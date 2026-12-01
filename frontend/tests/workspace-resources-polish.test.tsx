@@ -92,11 +92,10 @@ test("shows searchable resources and redacts sensitive outputs", async () => {
   expect(view.queryByText("never-render")).toBeNull();
 
   // jsdom has no layout. React Flow requires a measured canvas to initialize its viewport.
-  const getBoundingClientRect = Element.prototype.getBoundingClientRect;
   spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element): DOMRect {
     return this.classList.contains("react-flow__renderer")
       ? new window.DOMRect(0, 0, 800, 544)
-      : getBoundingClientRect.call(this);
+      : new window.DOMRect();
   });
   fireEvent.click(view.getByRole("tab", { name: "Dependency graph" }));
   await waitFor((): void => {
