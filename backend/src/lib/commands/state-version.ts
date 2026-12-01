@@ -16,7 +16,7 @@ import type { DeepReadonly } from "../utils";
 type StateVersion = Readonly<typeof stateVersions.$inferSelect>;
 type Workspace = DeepReadonly<typeof workspaces.$inferSelect>;
 type WorkspaceRow = Readonly<typeof workspaces.$inferSelect>;
-type Transaction = Pick<typeof db, "query" | "update">;
+type Transaction = DeepReadonly<Pick<typeof db, "query" | "update">>;
 
 export type CommitStateVersionInput = Readonly<{
   stateVersionId: string;
@@ -136,7 +136,7 @@ function existingCommitResult(reservation: StateVersion, incomingSha256: string)
 }
 
 async function commitPendingReservation(
-  tx: Readonly<Transaction>,
+  tx: Transaction,
   reservation: Readonly<StateVersion>,
   workspace: Workspace,
   parsedTerraformState: Readonly<Record<string, unknown>>,
