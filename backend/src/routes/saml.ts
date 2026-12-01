@@ -329,7 +329,7 @@ function logoutRequestFields(request: DomElement | null): {
 }
 
 function logoutSignedRequestMatches(signedXml: string, requestId: string, nameId: string): boolean {
-  const signedDoc = new DOMParser({ errorHandler: (): void => undefined }).parseFromString(signedXml, "text/xml");
+  const signedDoc = new DOMParser({ onError: (): void => undefined }).parseFromString(signedXml, "text/xml");
   const signedRequests = signedDoc.getElementsByTagNameNS("*", "LogoutRequest");
   const signedRequest = signedRequests.length === 1 ? signedRequests.item(0) : null;
   if (signedRequest === null || signedRequest.getAttribute("ID") !== requestId) return false;
@@ -370,7 +370,7 @@ function verifyLogoutSignature(
   if (certificates.length === 0) return { valid: false, error: "No IdP certificate configured" };
   let doc: ReturnType<DOMParser["parseFromString"]>;
   try {
-    doc = new DOMParser({ errorHandler: (): void => undefined }).parseFromString(xml, "text/xml");
+    doc = new DOMParser({ onError: (): void => undefined }).parseFromString(xml, "text/xml");
   } catch {
     return { valid: false, error: "SAML logout request is not valid XML" };
   }
@@ -506,7 +506,7 @@ function parseSamlAssertionNode(xml: string): {
 } {
   let doc: ReturnType<DOMParser["parseFromString"]>;
   try {
-    doc = new DOMParser({ errorHandler: (): void => undefined }).parseFromString(xml, "text/xml");
+    doc = new DOMParser({ onError: (): void => undefined }).parseFromString(xml, "text/xml");
   } catch {
     throw new SamlAuthError(400, "SAML response is not valid XML");
   }
@@ -880,7 +880,7 @@ function decodeSamlXml(samlResponse: string): string {
 function parseSamlResponseDocument(xml: string): DomElement {
   let responseDoc: ReturnType<DOMParser["parseFromString"]>;
   try {
-    responseDoc = new DOMParser({ errorHandler: (): void => undefined }).parseFromString(xml, "text/xml");
+    responseDoc = new DOMParser({ onError: (): void => undefined }).parseFromString(xml, "text/xml");
   } catch {
     throw new SamlAuthError(400, "The SAML response could not be parsed.");
   }
@@ -919,10 +919,7 @@ function parseVerifiedAssertion(assertionXml: string): DomElement {
   // Parse only the assertion that was actually covered by the verified
   // signature — never the full untrusted document.
   try {
-    const verifiedDoc = new DOMParser({ errorHandler: (): void => undefined }).parseFromString(
-      assertionXml,
-      "text/xml",
-    );
+    const verifiedDoc = new DOMParser({ onError: (): void => undefined }).parseFromString(assertionXml, "text/xml");
     const assertion = domElement(verifiedDoc, "Assertion");
     if (assertion === null) throw new Error("no assertion");
     return assertion;

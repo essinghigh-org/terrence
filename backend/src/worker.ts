@@ -1145,7 +1145,7 @@ async function storePlanCheckResults(
   workspaceId: string,
   planJson: JsonObject,
   association: Readonly<{ assessmentResultId?: string; runId?: string }>,
-  database: typeof db = db,
+  database: Pick<typeof db, "delete" | "insert"> = db,
 ): Promise<StoredCheckSummary> {
   const rawChecks = Array.isArray(planJson["checks"]) ? planJson["checks"] : [];
   if (association.runId !== undefined) {
@@ -6166,7 +6166,9 @@ function assertAssessmentCoordinatorOwnership(): void {
   }
 }
 
-async function withAssessmentCoordinatorFence<T>(work: (database: typeof db) => Promise<T>): Promise<T> {
+async function withAssessmentCoordinatorFence<T>(
+  work: (database: Pick<typeof db, "query" | "update" | "delete" | "insert">) => Promise<T>,
+): Promise<T> {
   const expectedEpoch = assessmentCoordinatorEpoch();
   if (!haEnabled() || expectedEpoch === null) return work(db);
   assertAssessmentCoordinatorOwnership();
@@ -6752,8 +6754,7 @@ async function claimAssessmentExecution(assessmentResultId: string): Promise<num
   try {
     return await db.transaction(async (transaction): Promise<number | undefined> => {
       await assertControlPlaneCoordinatorFenceTx(transaction, epoch);
-      const database = transaction as typeof db;
-      const updated = await database
+      const updated = await transaction
         .update(assessmentResults)
         .set({ status: "running" })
         .where(and(eq(assessmentResults.id, assessmentResultId), eq(assessmentResults.status, "pending")))

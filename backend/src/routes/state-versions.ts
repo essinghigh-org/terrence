@@ -2700,9 +2700,7 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
       if (sv.status === "pending" && sv.statePayload === null) {
-        const discarded = await db.transaction(async (tx) =>
-          discardStateReservation(tx as typeof db, sv, ws, "discarded"),
-        );
+        const discarded = await db.transaction(async (tx) => discardStateReservation(tx, sv, ws, "discarded"));
         if (!discarded) {
           (set as { status: number }).status = 409;
           return {

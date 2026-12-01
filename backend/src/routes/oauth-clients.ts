@@ -863,7 +863,11 @@ function azureDevOpsClientError(
   return undefined;
 }
 
-async function saveAzureDevOpsPat(tx: typeof db, clientId: string, token: string): Promise<void> {
+async function saveAzureDevOpsPat(
+  tx: Readonly<Pick<typeof db, "query" | "insert" | "update">>,
+  clientId: string,
+  token: string,
+): Promise<void> {
   if (isPostgres) {
     const database = tx as unknown as { execute: (query: unknown) => Promise<unknown> };
     await database.execute(sql`SELECT id FROM oauth_clients WHERE id = ${clientId} FOR UPDATE`);
@@ -884,7 +888,10 @@ async function saveAzureDevOpsPat(tx: typeof db, clientId: string, token: string
   }
 }
 
-async function unchangedOAuthClientCredentialScope(tx: typeof db, previous: OcItem): Promise<boolean> {
+async function unchangedOAuthClientCredentialScope(
+  tx: Readonly<Pick<typeof db, "query">>,
+  previous: OcItem,
+): Promise<boolean> {
   if (isPostgres) {
     const database = tx as unknown as { execute: (query: unknown) => Promise<unknown> };
     await database.execute(sql`SELECT id FROM oauth_clients WHERE id = ${previous.id} FOR UPDATE`);
