@@ -21,7 +21,10 @@ export function stateReservationObsolete(reservation: Reservation, workspace: Wo
 
 /** Lock the workspace row until transaction commit without altering its lock.
  * The predicate rejects a handoff since the caller authorized the operation. */
-export async function fenceStateWorkspace(tx: DeepReadonly<typeof db>, workspace: Workspace): Promise<boolean> {
+export async function fenceStateWorkspace(
+  tx: Readonly<Pick<typeof db, "update">>,
+  workspace: Workspace,
+): Promise<boolean> {
   const rows = await tx
     .update(workspaces)
     .set({ locked: workspace.locked })
@@ -66,7 +69,7 @@ export async function pruneStateReservations(tx: DeepReadonly<typeof db>, worksp
 }
 
 export async function discardStateReservation(
-  tx: DeepReadonly<typeof db>,
+  tx: Readonly<Pick<typeof db, "delete" | "insert">>,
   reservation: Reservation,
   workspace: Workspace,
   reason: "upload-expired" | "lock-changed" | "discarded",
