@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 
 import { WorkspaceResources } from "../src/components/WorkspaceResources";
@@ -91,6 +91,12 @@ test("shows searchable resources and redacts sensitive outputs", async () => {
   expect(view.getByText("Sensitive value")).toBeTruthy();
   expect(view.queryByText("never-render")).toBeNull();
 
+  // jsdom has no layout. React Flow requires a measured canvas to initialize its viewport.
+  spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element): DOMRect {
+    return this.classList.contains("react-flow__renderer")
+      ? new window.DOMRect(0, 0, 800, 544)
+      : new window.DOMRect();
+  });
   fireEvent.click(view.getByRole("tab", { name: "Dependency graph" }));
   await waitFor((): void => {
     const canvas = view.getByRole("region", { name: "Terraform resource dependency graph" });
