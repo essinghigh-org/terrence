@@ -1,4 +1,7 @@
+@layer theme, base, xyflow, components, utilities;
+
 @import "tailwindcss";
+@import "@xyflow/react/style.css";
 
 @plugin "tailwindcss-animate";
 

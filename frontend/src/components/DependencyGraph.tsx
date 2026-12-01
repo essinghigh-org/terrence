@@ -1,7 +1,5 @@
 import { createElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  applyEdgeChanges,
-  applyNodeChanges,
   Background,
   BackgroundVariant,
   Controls,
@@ -11,12 +9,12 @@ import {
   Position,
   ReactFlow,
   type Edge,
-  type EdgeChange,
   type Node,
-  type NodeChange,
   type NodeHandle,
   type NodeProps,
   type NodeTypes,
+  type OnEdgesChange,
+  type OnNodesChange,
   type ReactFlowInstance,
 } from "@xyflow/react";
 import {
@@ -635,11 +633,11 @@ export function DependencyGraph({
     setEdges(toFlowEdges(graph, dark));
   }, [graph, dark]);
 
-  const onNodesChange = useCallback((changes: NodeChange<ResourceFlowNode>[]): void => {
-    setNodes((current): ResourceFlowNode[] => applyNodeChanges(changes, current));
+  const onNodesChange = useCallback<OnNodesChange<ResourceFlowNode>>((changes): void => {
+    setNodes((current): ResourceFlowNode[] => changes.applyTo(current));
   }, []);
-  const onEdgesChange = useCallback((changes: EdgeChange<FlowEdge>[]): void => {
-    setEdges((current): FlowEdge[] => applyEdgeChanges(changes, current));
+  const onEdgesChange = useCallback<OnEdgesChange<FlowEdge>>((changes): void => {
+    setEdges((current): FlowEdge[] => changes.applyTo(current));
   }, []);
 
   const nodeTypes = useMemo<NodeTypes>((): NodeTypes => ({ resource: ResourceNodeComponent }), []);
@@ -714,9 +712,8 @@ export function DependencyGraph({
           onNodesChange={onNodesChange}
           onEdgesChange={onEdgesChange}
           nodeTypes={nodeTypes}
-          colorMode={dark ? "dark" : "light"}
           fitView
-          fitViewOptions={{ padding: 0.2, maxZoom: 1.25, duration: 500 }}
+          fitViewOptions={{ padding: "8.33%", maxZoom: 1.25, duration: 500 }}
           minZoom={0.15}
           maxZoom={2.5}
           zoomOnDoubleClick={false}
