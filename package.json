@@ -10,14 +10,14 @@
   "devDependencies": {
     "@biomejs/biome": "2.6.9",
     "eslint": "10.16.0",
-    "knip": "^6.49.0",
+    "knip": "^6.50.0",
     "typescript": "npm:@typescript/typescript6@6.0.2",
     "typescript-eslint": "8.74.0"
   },
   "overrides": {
-    "brace-expansion": "5.1.0",
+    "brace-expansion": "5.1.2",
     "esbuild": "0.28.2",
-    "minimatch": "11.0.9"
+    "minimatch": "11.0.10"
   },
   "scripts": {
     "prepare": "if test -d .git; then ln -sf ../../scripts/pre-commit .git/hooks/pre-commit; fi",
