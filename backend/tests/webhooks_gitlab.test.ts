@@ -1,17 +1,16 @@
 import * as fc from "fast-check";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { eq } from "drizzle-orm";
 import { db } from "../src/db";
 import { setExternalUrlTransportForTests } from "../src/lib/url-safety";
-import { handleGitlabWebhook, gitlabPushCommitListTruncated } from "../src/lib/webhooks";
+import { handleGitlabWebhook, gitlabPushCommitListTruncated, waitForVcsStatusReports } from "../src/lib/webhooks";
 import { configurationVersions, oauthClients, oauthTokens, organizations, runs, workspaces } from "../src/db/schema";
 
-describe("GitLab merge-request file trigger filtering (kanban 1.6)", () => {
+describe("GitLab merge-request file trigger filtering", () => {
   const orgId = "org-gitlab-filter-test";
   const workspaceId = "ws-gitlab-filter-test";
   const oauthClientId = "oauthc-gitlab-filter-test";
   const oauthTokenId = "oautht-gitlab-filter-test";
-  const originalFetch = globalThis.fetch;
   let mergeRequestDiffs: unknown = [{ old_path: "docs/readme.md", new_path: "docs/readme.md" }];
   let mergeRequestDiffPageTwo: unknown;
   let mergeRequestNextPage: string | null = null;
@@ -80,8 +79,7 @@ describe("GitLab merge-request file trigger filtering (kanban 1.6)", () => {
       queueAllRuns: true,
     });
 
-    const mockFetch = async (input: string | URL | Request): Promise<Response> => {
-      const url = input instanceof Request ? input.url : input.toString();
+    setExternalUrlTransportForTests(async ({ url }) => {
       mergeRequestUrls.push(url);
       if (url.includes("/merge_requests/7/diffs")) {
         const page = new URL(url).searchParams.get("page");
@@ -97,9 +95,11 @@ describe("GitLab merge-request file trigger filtering (kanban 1.6)", () => {
       }
       if (url.includes("/statuses/")) return Response.json({});
       throw new Error(`Unexpected outbound request: ${url}`);
-    };
-    setExternalUrlTransportForTests(async (target): Promise<Response> => mockFetch(target.url));
-    globalThis.fetch = Object.assign(mockFetch, { preconnect: originalFetch.preconnect });
+    });
+  });
+
+  afterEach(async () => {
+    expect(await waitForVcsStatusReports(2000)).toBeTrue();
   });
 
   beforeEach(async () => {
@@ -114,7 +114,6 @@ describe("GitLab merge-request file trigger filtering (kanban 1.6)", () => {
 
   afterAll(async () => {
     setExternalUrlTransportForTests(undefined);
-    globalThis.fetch = originalFetch;
     await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
     await db.delete(oauthTokens).where(eq(oauthTokens.id, oauthTokenId));
     await db.delete(oauthClients).where(eq(oauthClients.id, oauthClientId));
@@ -136,6 +135,7 @@ describe("GitLab merge-request file trigger filtering (kanban 1.6)", () => {
       (payload["object_attributes"] as Record<string, unknown>)["source_project_id"] = sourceProject;
       await handleGitlabWebhook("Merge Request Hook", payload);
       expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).toHaveLength(0);
+      expect(mergeRequestUrls).toHaveLength(0);
       expect(tarballFetches).toBe(0);
     }
   });

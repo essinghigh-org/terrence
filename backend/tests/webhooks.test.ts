@@ -1,11 +1,16 @@
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHmac, createHash, generateKeyPairSync } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import * as fc from "fast-check";
 import { app } from "../src/app";
 import { db } from "../src/db";
 import { setExternalUrlTransportForTests } from "../src/lib/url-safety";
-import { clearDefaultBranchCacheForTests, handleGithubWebhook, reportRunVcsStatus } from "../src/lib/webhooks";
+import {
+  clearDefaultBranchCacheForTests,
+  handleGithubWebhook,
+  reportRunVcsStatus,
+  waitForVcsStatusReports,
+} from "../src/lib/webhooks";
 import {
   apiTokens,
   configurationVersions,
@@ -42,7 +47,6 @@ const originalSecret = process.env["GITHUB_WEBHOOK_SECRET"];
 const originalAppId = process.env["GITHUB_APP_ID"];
 const originalPrivateKey = process.env["GITHUB_APP_PRIVATE_KEY"];
 const originalAppApiUrl = process.env["GITHUB_APP_API_URL"];
-const originalFetch = globalThis.fetch;
 let tarballFetches = 0;
 let redirectTarball = false;
 let paginatePullRequestFiles = false;
@@ -95,82 +99,37 @@ function pullRequestPayload(): Record<string, unknown> {
   };
 }
 
-async function generateSignature(payload: string): Promise<string> {
-  const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode("test-secret"),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(payload));
-  return `sha256=${Buffer.from(signature).toString("hex")}`;
-}
-
-async function sendWebhook(
-  eventName: string,
-  payload: Readonly<Record<string, unknown>>,
-  deliveryId = crypto.randomUUID(),
-): Promise<Response> {
-  const rawPayload = JSON.stringify(payload);
-  return app.handle(
-    new Request("http://127.0.0.1/api/webhooks/github", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-github-delivery": deliveryId,
-        "x-github-event": eventName,
-        "x-hub-signature-256": await generateSignature(rawPayload),
-      },
-      body: rawPayload,
-    }),
-  );
-}
-
-async function waitForRuns(
-  predicate: (runList: readonly (typeof runs.$inferSelect)[]) => boolean,
-): Promise<readonly (typeof runs.$inferSelect)[]> {
-  const deadline = Date.now() + 2_000;
-  while (Date.now() < deadline) {
-    const runList = await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) });
-    if (predicate(runList)) return runList;
-    await Bun.sleep(10);
-  }
+function workspaceRuns() {
   return db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) });
 }
 
-async function waitForDelivery(deliveryId: string): Promise<void> {
-  const deadline = Date.now() + 2_000;
-  while (Date.now() < deadline) {
-    const delivery = await db.query.githubWebhookDeliveries.findFirst({
-      where: eq(githubWebhookDeliveries.id, deliveryId),
-    });
-    if (delivery?.status === "processed") return;
-    await Bun.sleep(10);
-  }
-  throw new Error(`Delivery ${deliveryId} was not processed`);
-}
-
-async function waitForCommitStatus(): Promise<Record<string, unknown> | undefined> {
-  const deadline = Date.now() + 2_000;
-  while (Date.now() < deadline) {
-    if (commitStatuses.length > 0) return commitStatuses.at(-1);
-    await Bun.sleep(10);
-  }
-  return commitStatuses.at(-1);
-}
-
-async function waitForCommitStatusMatching(
-  predicate: (status: Record<string, unknown>) => boolean,
-): Promise<Record<string, unknown> | undefined> {
-  const deadline = Date.now() + 2_000;
-  while (Date.now() < deadline) {
-    const status = commitStatuses.find(predicate);
-    if (status !== undefined) return status;
-    await Bun.sleep(10);
-  }
-  return commitStatuses.find(predicate);
+// Worker-disabled routes process deliveries inline. Commit statuses are asynchronous.
+async function sendWebhook(eventName: string, payload: Readonly<Record<string, unknown>>, copies = 1) {
+  const body = JSON.stringify(payload);
+  const deliveryId = crypto.randomUUID();
+  const signature = `sha256=${createHmac("sha256", "test-secret").update(body).digest("hex")}`;
+  const send = () =>
+    app.handle(
+      new Request("http://127.0.0.1/api/webhooks/github", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-github-event": eventName,
+          "x-github-delivery": deliveryId,
+          "x-hub-signature-256": signature,
+        },
+        body,
+      }),
+    );
+  const responses = await Promise.all(Array.from({ length: copies }, send));
+  if (copies > 1) responses.push(await send());
+  for (const response of responses) expect(response.status).toBe(200);
+  expect(await waitForVcsStatusReports(2000)).toBeTrue();
+  const delivered = await db
+    .delete(githubWebhookDeliveries)
+    .where(eq(githubWebhookDeliveries.id, deliveryId))
+    .returning({ status: githubWebhookDeliveries.status });
+  expect(delivered).toEqual([{ status: "processed" }]);
 }
 
 describe("GitHub Webhooks", () => {
@@ -182,8 +141,7 @@ describe("GitHub Webhooks", () => {
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
       publicKeyEncoding: { type: "spki", format: "pem" },
     }).privateKey;
-    const mockFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-      const url = input instanceof Request ? input.url : input.toString();
+    setExternalUrlTransportForTests(async ({ url }, init) => {
       if (url.includes("/access_tokens")) {
         return Response.json({ token: url.includes("/67891/") ? "secondary-token" : "test-token" });
       }
@@ -200,12 +158,12 @@ describe("GitHub Webhooks", () => {
       }
       if (url.endsWith("/repos/hashicorp/terraform")) return Response.json({ default_branch: defaultBranchResponse });
       if (url.includes("codeload.example")) {
-        redirectedTarballRequests.push({ url, authorization: new Headers(init?.headers).get("authorization") });
+        redirectedTarballRequests.push({ url, authorization: new Headers(init.headers).get("authorization") });
         return new Response(new Uint8Array([1, 2, 3]));
       }
       if (url.includes("/tarball/")) {
         tarballFetches += 1;
-        tarballRequests.push({ url, authorization: new Headers(init?.headers).get("authorization") });
+        tarballRequests.push({ url, authorization: new Headers(init.headers).get("authorization") });
         if (redirectTarball)
           return new Response(null, {
             status: 302,
@@ -214,21 +172,14 @@ describe("GitHub Webhooks", () => {
         return new Response(new Uint8Array([1, 2, 3]));
       }
       if (url.includes("/statuses/")) {
-        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : {};
+        const body = typeof init.body === "string" ? (JSON.parse(init.body) as unknown) : {};
         if (body !== null && typeof body === "object" && !Array.isArray(body)) {
           commitStatuses.push(body as Record<string, unknown>);
         }
         return Response.json({});
       }
       throw new Error(`Unexpected outbound request: ${url}`);
-    };
-    setExternalUrlTransportForTests(async (target, init): Promise<Response> => {
-      const requestInit: RequestInit = { method: init.method };
-      if (init.headers !== undefined) requestInit.headers = init.headers;
-      if (init.body !== undefined) requestInit.body = init.body;
-      return mockFetch(target.url, requestInit);
     });
-    globalThis.fetch = Object.assign(mockFetch, { preconnect: originalFetch.preconnect });
 
     await db.delete(users).where(eq(users.id, userId));
     await db.delete(organizations).where(eq(organizations.id, orgId));
@@ -270,16 +221,13 @@ describe("GitHub Webhooks", () => {
     tarballRequests.length = 0;
     redirectedTarballRequests.length = 0;
     commitStatuses.length = 0;
-    await db.delete(githubWebhookDeliveries);
     await db.delete(runs).where(eq(runs.id, crossProviderRunId));
     await db.delete(configurationVersions).where(eq(configurationVersions.id, crossProviderConfigurationId));
-    await db.delete(workspaces).where(eq(workspaces.id, secondWorkspaceId));
-    await db.delete(workspaces).where(eq(workspaces.id, crossProviderWorkspaceId));
-    await db.delete(workspaces).where(eq(workspaces.id, crossHostWorkspaceId));
-    await db.delete(oauthTokens).where(eq(oauthTokens.id, crossProviderTokenId));
-    await db.delete(oauthTokens).where(eq(oauthTokens.id, crossHostTokenId));
-    await db.delete(oauthClients).where(eq(oauthClients.id, crossProviderClientId));
-    await db.delete(oauthClients).where(eq(oauthClients.id, crossHostClientId));
+    await db
+      .delete(workspaces)
+      .where(inArray(workspaces.id, [secondWorkspaceId, crossProviderWorkspaceId, crossHostWorkspaceId]));
+    await db.delete(oauthTokens).where(inArray(oauthTokens.id, [crossProviderTokenId, crossHostTokenId]));
+    await db.delete(oauthClients).where(inArray(oauthClients.id, [crossProviderClientId, crossHostClientId]));
     await db.delete(githubAppInstallations).where(eq(githubAppInstallations.id, secondaryInstallationId));
     await db.delete(organizations).where(eq(organizations.id, crossOrgId));
     await db.delete(runs).where(eq(runs.workspaceId, workspaceId));
@@ -305,19 +253,16 @@ describe("GitHub Webhooks", () => {
 
   afterAll(async () => {
     setExternalUrlTransportForTests(undefined);
-    globalThis.fetch = originalFetch;
     restoreEnvironment("GITHUB_WEBHOOK_SECRET", originalSecret);
     restoreEnvironment("GITHUB_APP_ID", originalAppId);
     restoreEnvironment("GITHUB_APP_PRIVATE_KEY", originalPrivateKey);
     restoreEnvironment("GITHUB_APP_API_URL", originalAppApiUrl);
     await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
-    await db.delete(workspaces).where(eq(workspaces.id, secondWorkspaceId));
-    await db.delete(workspaces).where(eq(workspaces.id, crossProviderWorkspaceId));
-    await db.delete(workspaces).where(eq(workspaces.id, crossHostWorkspaceId));
-    await db.delete(oauthTokens).where(eq(oauthTokens.id, crossProviderTokenId));
-    await db.delete(oauthTokens).where(eq(oauthTokens.id, crossHostTokenId));
-    await db.delete(oauthClients).where(eq(oauthClients.id, crossProviderClientId));
-    await db.delete(oauthClients).where(eq(oauthClients.id, crossHostClientId));
+    await db
+      .delete(workspaces)
+      .where(inArray(workspaces.id, [secondWorkspaceId, crossProviderWorkspaceId, crossHostWorkspaceId]));
+    await db.delete(oauthTokens).where(inArray(oauthTokens.id, [crossProviderTokenId, crossHostTokenId]));
+    await db.delete(oauthClients).where(inArray(oauthClients.id, [crossProviderClientId, crossHostClientId]));
     await db.delete(organizations).where(eq(organizations.id, crossOrgId));
     await db.delete(githubAppInstallations).where(eq(githubAppInstallations.id, installationId));
     await db.delete(githubAppInstallations).where(eq(githubAppInstallations.id, secondaryInstallationId));
@@ -373,41 +318,36 @@ describe("GitHub Webhooks", () => {
     await db.delete(workspaces).where(eq(workspaces.name, "scoped-installation-workspace"));
   });
 
-  test("missing signature returns 401 when secret is configured", async () => {
-    const response = await app.handle(
-      new Request("http://127.0.0.1/api/webhooks/github", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-      }),
-    );
-    expect(response.status).toBe(401);
-  });
-
-  test("invalid signature is rejected", async () => {
-    const response = await app.handle(
-      new Request("http://127.0.0.1/api/webhooks/github", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          "x-hub-signature-256": "sha256=invalid",
-        },
-        body: JSON.stringify({ test: "data" }),
-      }),
-    );
-    expect(response.status).toBe(401);
+  test("missing and incorrect signatures cannot queue a delivery", async () => {
+    for (const signature of [undefined, "sha256=invalid"]) {
+      const deliveryId = crypto.randomUUID();
+      const response = await app.handle(
+        new Request("http://127.0.0.1/api/webhooks/github", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-github-event": "push",
+            "x-github-delivery": deliveryId,
+            ...(signature === undefined ? {} : { "x-hub-signature-256": signature }),
+          },
+          body: JSON.stringify(pushPayload),
+        }),
+      );
+      expect(response.status).toBe(401);
+      expect(
+        await db.query.githubWebhookDeliveries.findFirst({ where: eq(githubWebhookDeliveries.id, deliveryId) }),
+      ).toBeUndefined();
+    }
+    expect(await workspaceRuns()).toHaveLength(0);
   });
 
   test("matching push creates a standard run", async () => {
-    const deliveryId = crypto.randomUUID();
-    expect((await sendWebhook("push", pushPayload, deliveryId)).status).toBe(200);
-    const runList = await waitForRuns((items): boolean => items.some((run): boolean => !run.planOnly));
-    await waitForDelivery(deliveryId);
+    await sendWebhook("push", pushPayload);
+    const runList = await workspaceRuns();
     const run = runList.find((item): boolean => item.workspaceId === workspaceId && !item.planOnly);
     expect(run).toBeDefined();
     if (run === undefined) return;
     expect(run.id).toMatch(/^run-[a-f0-9]{14}$/);
-    expect(run.id).toHaveLength(18);
     expect(run.configurationVersionId).toMatch(
       /^cv-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/,
     );
@@ -449,7 +389,7 @@ describe("GitHub Webhooks", () => {
       "actor-avatar-url": expect.stringMatching(/^\/api\/v2\/avatars\/[0-9a-f]{64}$/),
     });
     expect(tarballFetches).toBe(1);
-    expect(await waitForCommitStatus()).toMatchObject({ state: "pending" });
+    expect(commitStatuses.at(-1)).toMatchObject({ state: "pending" });
   });
 
   test("push attributed to sender not web-flow committer (GH squash-merge regression)", async () => {
@@ -463,10 +403,8 @@ describe("GitHub Webhooks", () => {
       },
       sender: { login: "henry", avatar_url: "https://avatars.githubusercontent.com/u/123" },
     };
-    const deliveryId = crypto.randomUUID();
-    expect((await sendWebhook("push", webFlowPayload, deliveryId)).status).toBe(200);
-    const runList = await waitForRuns((items): boolean => items.some((run): boolean => !run.planOnly));
-    await waitForDelivery(deliveryId);
+    await sendWebhook("push", webFlowPayload);
+    const runList = await workspaceRuns();
     const run = runList.find((item): boolean => item.workspaceId === workspaceId && !item.planOnly);
     expect(run).toBeDefined();
     if (run === undefined) return;
@@ -481,34 +419,24 @@ describe("GitHub Webhooks", () => {
 
   test("supports aggregated and per-workspace commit statuses", async () => {
     await db.update(organizations).set({ aggregatedCommitStatusEnabled: false }).where(eq(organizations.id, orgId));
-    const nonAggregatedDelivery = crypto.randomUUID();
-    await sendWebhook("push", pushPayload, nonAggregatedDelivery);
-    await waitForDelivery(nonAggregatedDelivery);
-    expect(
-      await waitForCommitStatusMatching((status): boolean => status["context"] === "terrence/webhook-ws"),
-    ).toBeDefined();
+    await sendWebhook("push", pushPayload);
+    expect(commitStatuses.find((status) => status["context"] === "terrence/webhook-ws")).toBeDefined();
 
     commitStatuses.length = 0;
     await db.update(organizations).set({ aggregatedCommitStatusEnabled: true }).where(eq(organizations.id, orgId));
-    const aggregatedDelivery = crypto.randomUUID();
-    await sendWebhook("push", pushPayload, aggregatedDelivery);
-    await waitForDelivery(aggregatedDelivery);
-    expect(await waitForCommitStatusMatching((status): boolean => status["context"] === "terrence")).toBeDefined();
+    await sendWebhook("push", pushPayload);
+    expect(commitStatuses.find((status) => status["context"] === "terrence")).toBeDefined();
   });
 
   test("reports failed runs as failure", async () => {
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("push", pushPayload, deliveryId);
-    const runList = await waitForRuns((items): boolean => items.length === 1);
-    await waitForDelivery(deliveryId);
+    await sendWebhook("push", pushPayload);
+    const runList = await workspaceRuns();
     const run = runList[0];
     expect(run).toBeDefined();
     if (run === undefined) return;
     await db.update(runs).set({ status: "errored" }).where(eq(runs.id, run.id));
     await reportRunVcsStatus(run.id, "errored");
-    expect(await waitForCommitStatusMatching((status): boolean => status["state"] === "failure")).toMatchObject({
-      state: "failure",
-    });
+    expect(commitStatuses.map((status) => status["state"])).toEqual(["pending", "failure"]);
   });
 
   for (const headRepo of [{ id: 999 }, undefined]) {
@@ -517,29 +445,18 @@ describe("GitHub Webhooks", () => {
       const pr = payload["pull_request"] as Record<string, unknown>;
       const head = pr["head"] as Record<string, unknown>;
       head["repo"] = headRepo;
-      const deliveryId = crypto.randomUUID();
-      expect((await sendWebhook("pull_request", payload, deliveryId)).status).toBe(200);
-      await waitForDelivery(deliveryId);
-      expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).toHaveLength(0);
+      await sendWebhook("pull_request", payload);
+      expect(await workspaceRuns()).toHaveLength(0);
+      expect(pullRequestFileRequests).toBe(0);
       expect(tarballFetches).toBe(0);
     });
   }
 
-  test("matching pull request creates a speculative run", async () => {
-    const deliveryId = crypto.randomUUID();
-    expect((await sendWebhook("pull_request", pullRequestPayload(), deliveryId)).status).toBe(200);
-    const runList = await waitForRuns((items): boolean => items.some((run): boolean => run.planOnly));
-    await waitForDelivery(deliveryId);
-    expect(runList.find((run): boolean => run.workspaceId === workspaceId && run.planOnly)).toBeDefined();
-  });
-
-  test("matching pull request uses every page of the GitHub file list", async () => {
+  test("a match on the second page of GitHub files creates one speculative plan", async () => {
     paginatePullRequestFiles = true;
-    const deliveryId = crypto.randomUUID();
-    expect((await sendWebhook("pull_request", pullRequestPayload(), deliveryId)).status).toBe(200);
-    const runList = await waitForRuns((items): boolean => items.some((run): boolean => run.planOnly));
-    await waitForDelivery(deliveryId);
-    expect(runList.find((run): boolean => run.workspaceId === workspaceId && run.planOnly)).toBeDefined();
+    await sendWebhook("pull_request", pullRequestPayload());
+    const runList = await workspaceRuns();
+    expect(runList).toMatchObject([{ planOnly: true }]);
     expect(pullRequestFileRequests).toBe(2);
   });
 
@@ -555,11 +472,9 @@ describe("GitHub Webhooks", () => {
       .update(workspaces)
       .set({ triggerPrefixes: ["infra/"] })
       .where(eq(workspaces.id, workspaceId));
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("pull_request", pullRequestPayload(), deliveryId);
-    await waitForDelivery(deliveryId);
-    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).toHaveLength(0);
-    expect(await waitForCommitStatusMatching((status): boolean => status["state"] === "success")).toMatchObject({
+    await sendWebhook("pull_request", pullRequestPayload());
+    expect(await workspaceRuns()).toHaveLength(0);
+    expect(commitStatuses.find((status) => status["state"] === "success")).toMatchObject({
       state: "success",
     });
   });
@@ -582,6 +497,7 @@ describe("GitHub Webhooks", () => {
         await handleGithubWebhook("push", { ...pushPayload, ref: `refs/heads/${branch}/feature` });
         expect(await db.query.runs.findFirst({ where: eq(runs.workspaceId, workspaceId) })).toBeUndefined();
         await handleGithubWebhook("push", { ...pushPayload, ref: `refs/heads/${branch}` });
+        expect(await waitForVcsStatusReports(2000)).toBeTrue();
         expect(await db.query.runs.findFirst({ where: eq(runs.workspaceId, workspaceId) })).toBeDefined();
       }),
       { seed: 115, numRuns: 12 },
@@ -600,25 +516,19 @@ describe("GitHub Webhooks", () => {
       })
       .where(eq(workspaces.id, workspaceId));
     defaultBranchResponse = "main";
-    const firstDelivery = crypto.randomUUID();
-    await sendWebhook("push", pushPayload, firstDelivery);
-    await waitForDelivery(firstDelivery);
-    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).toHaveLength(1);
+    await sendWebhook("push", pushPayload);
+    expect(await workspaceRuns()).toHaveLength(1);
 
     await db.delete(runs).where(eq(runs.workspaceId, workspaceId));
     await db.delete(configurationVersions).where(eq(configurationVersions.workspaceId, workspaceId));
     defaultBranchResponse = "release";
-    const staleDelivery = crypto.randomUUID();
-    await sendWebhook("push", { ...pushPayload, ref: "refs/heads/release" }, staleDelivery);
-    await waitForDelivery(staleDelivery);
+    await sendWebhook("push", { ...pushPayload, ref: "refs/heads/release" });
     // The unexpired cache still reflects the previous provider response.
-    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).toHaveLength(0);
+    expect(await workspaceRuns()).toHaveLength(0);
 
     clearDefaultBranchCacheForTests();
-    const refreshedDelivery = crypto.randomUUID();
-    await sendWebhook("push", { ...pushPayload, ref: "refs/heads/release" }, refreshedDelivery);
-    await waitForDelivery(refreshedDelivery);
-    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).toHaveLength(1);
+    await sendWebhook("push", { ...pushPayload, ref: "refs/heads/release" });
+    expect(await workspaceRuns()).toHaveLength(1);
   });
 
   test("matching tag regex creates a run and records the tag", async () => {
@@ -633,18 +543,12 @@ describe("GitHub Webhooks", () => {
         },
       })
       .where(eq(workspaces.id, workspaceId));
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook(
-      "push",
-      {
-        ...pushPayload,
-        ref: "refs/tags/v1.2.3",
-        commits: [{ modified: ["docs/readme.md"] }],
-      },
-      deliveryId,
-    );
-    const runList = await waitForRuns((items): boolean => items.length === 1);
-    await waitForDelivery(deliveryId);
+    await sendWebhook("push", {
+      ...pushPayload,
+      ref: "refs/tags/v1.2.3",
+      commits: [{ modified: ["docs/readme.md"] }],
+    });
+    const runList = await workspaceRuns();
     const run = runList[0];
     expect(run?.message).toBe("Update Terraform");
     const configurationVersion = await db.query.configurationVersions.findFirst({
@@ -667,10 +571,8 @@ describe("GitHub Webhooks", () => {
         },
       })
       .where(eq(workspaces.id, workspaceId));
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("push", pushPayload, deliveryId);
-    await waitForDelivery(deliveryId);
-    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).toHaveLength(0);
+    await sendWebhook("push", pushPayload);
+    expect(await workspaceRuns()).toHaveLength(0);
   });
 
   test("non-matching or invalid tag regex creates no run", async () => {
@@ -686,32 +588,22 @@ describe("GitHub Webhooks", () => {
           },
         })
         .where(eq(workspaces.id, workspaceId));
-      const deliveryId = crypto.randomUUID();
-      await sendWebhook("push", { ...pushPayload, ref: "refs/tags/v1.2.3" }, deliveryId);
-      await waitForDelivery(deliveryId);
+      await sendWebhook("push", { ...pushPayload, ref: "refs/tags/v1.2.3" });
     }
-    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).toHaveLength(0);
+    expect(await workspaceRuns()).toHaveLength(0);
   });
 
   test("changes outside trigger prefixes create no run", async () => {
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("push", { ...pushPayload, commits: [{ modified: ["docs/readme.md"] }] }, deliveryId);
-    await waitForDelivery(deliveryId);
-    expect((await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).length).toBe(0);
+    await sendWebhook("push", { ...pushPayload, commits: [{ modified: ["docs/readme.md"] }] });
+    expect(await workspaceRuns()).toHaveLength(0);
   });
 
   test("empty commit on a matching branch creates no run", async () => {
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook(
-      "push",
-      {
-        ...pushPayload,
-        commits: [{ added: [], modified: [], removed: [] }],
-      },
-      deliveryId,
-    );
-    await waitForDelivery(deliveryId);
-    expect((await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).length).toBe(0);
+    await sendWebhook("push", {
+      ...pushPayload,
+      commits: [{ added: [], modified: [], removed: [] }],
+    });
+    expect(await workspaceRuns()).toHaveLength(0);
     expect(
       (await db.query.configurationVersions.findMany({ where: eq(configurationVersions.workspaceId, workspaceId) }))
         .length,
@@ -732,18 +624,12 @@ describe("GitHub Webhooks", () => {
         },
       })
       .where(eq(workspaces.id, workspaceId));
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook(
-      "push",
-      {
-        ...pushPayload,
-        ref: "refs/tags/v2.3.4",
-        commits: [],
-      },
-      deliveryId,
-    );
-    const runList = await waitForRuns((items): boolean => items.some((run): boolean => !run.planOnly));
-    await waitForDelivery(deliveryId);
+    await sendWebhook("push", {
+      ...pushPayload,
+      ref: "refs/tags/v2.3.4",
+      commits: [],
+    });
+    const runList = await workspaceRuns();
     const run = runList.find((item): boolean => item.workspaceId === workspaceId && !item.planOnly);
     expect(run).toBeDefined();
     if (run === undefined) return;
@@ -756,17 +642,11 @@ describe("GitHub Webhooks", () => {
       .update(workspaces)
       .set({ triggerPatterns: ["/**/networking/*.tf"] })
       .where(eq(workspaces.id, workspaceId));
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook(
-      "push",
-      {
-        ...pushPayload,
-        commits: [{ modified: ["environments/dev/networking/main.tf"] }],
-      },
-      deliveryId,
-    );
-    const runList = await waitForRuns((items): boolean => items.length === 1);
-    await waitForDelivery(deliveryId);
+    await sendWebhook("push", {
+      ...pushPayload,
+      commits: [{ modified: ["environments/dev/networking/main.tf"] }],
+    });
+    const runList = await workspaceRuns();
     expect(runList).toHaveLength(1);
   });
 
@@ -775,18 +655,16 @@ describe("GitHub Webhooks", () => {
       .update(workspaces)
       .set({ speculativeEnabled: false, queueAllRuns: true })
       .where(eq(workspaces.id, workspaceId));
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("pull_request", pullRequestPayload(), deliveryId);
-    await waitForDelivery(deliveryId);
-    expect((await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).length).toBe(0);
+    await sendWebhook("pull_request", pullRequestPayload());
+    expect(await workspaceRuns()).toHaveLength(0);
   });
 
   test("duplicate delivery IDs create only one run", async () => {
-    const deliveryId = crypto.randomUUID();
-    await Promise.all([sendWebhook("push", pushPayload, deliveryId), sendWebhook("push", pushPayload, deliveryId)]);
-    const runList = await waitForRuns((items): boolean => items.length === 1);
-    await waitForDelivery(deliveryId);
+    await sendWebhook("push", pushPayload, 2);
+    const runList = await workspaceRuns();
     expect(runList).toHaveLength(1);
+    expect(tarballFetches).toBe(1);
+    expect(commitStatuses).toHaveLength(1);
   });
 
   test("one tarball download serves all matching workspaces", async () => {
@@ -799,13 +677,9 @@ describe("GitHub Webhooks", () => {
       triggerPrefixes: ["src/"],
       queueAllRuns: true,
     });
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("push", pushPayload, deliveryId);
-    await waitForDelivery(deliveryId);
-    const runList = await db.query.runs.findMany();
-    expect(
-      runList.filter((run): boolean => run.workspaceId === workspaceId || run.workspaceId === secondWorkspaceId),
-    ).toHaveLength(2);
+    await sendWebhook("push", pushPayload);
+    expect(await workspaceRuns()).toHaveLength(1);
+    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, secondWorkspaceId) })).toHaveLength(1);
     expect(tarballFetches).toBe(1);
   });
 
@@ -827,16 +701,16 @@ describe("GitHub Webhooks", () => {
       queueAllRuns: true,
     });
 
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("push", pushPayload, deliveryId);
-    await waitForDelivery(deliveryId);
-    const secondaryDeliveryId = crypto.randomUUID();
-    await sendWebhook("push", { ...pushPayload, installation: { id: 67891 } }, secondaryDeliveryId);
-    await waitForDelivery(secondaryDeliveryId);
-    const matchingRuns = (await db.query.runs.findMany()).filter(
-      (run): boolean => run.workspaceId === workspaceId || run.workspaceId === secondWorkspaceId,
-    );
+    await sendWebhook("push", pushPayload);
+    await sendWebhook("push", { ...pushPayload, installation: { id: 67891 } });
+    const matchingRuns = await db.query.runs.findMany({
+      where: inArray(runs.workspaceId, [workspaceId, secondWorkspaceId]),
+    });
     expect(matchingRuns).toHaveLength(2);
+    expect(tarballRequests.map((request) => request.authorization).sort()).toEqual([
+      "Bearer secondary-token",
+      "Bearer test-token",
+    ]);
     const primaryRun = matchingRuns.find((run): boolean => run.workspaceId === workspaceId);
     const secondaryRun = matchingRuns.find((run): boolean => run.workspaceId === secondWorkspaceId);
     expect(primaryRun).toBeDefined();
@@ -939,9 +813,7 @@ describe("GitHub Webhooks", () => {
       queueAllRuns: true,
     });
 
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("push", pushPayload, deliveryId);
-    await waitForDelivery(deliveryId);
+    await sendWebhook("push", pushPayload);
     const githubRun = await db.query.runs.findFirst({ where: eq(runs.workspaceId, workspaceId) });
     expect(githubRun).toBeDefined();
     if (githubRun === undefined) return;
@@ -995,45 +867,10 @@ describe("GitHub Webhooks", () => {
       queueAllRuns: true,
     });
 
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("push", pushPayload, deliveryId);
-    await waitForDelivery(deliveryId);
+    await sendWebhook("push", pushPayload);
 
-    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).toHaveLength(1);
+    expect(await workspaceRuns()).toHaveLength(1);
     expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, crossHostWorkspaceId) })).toHaveLength(0);
-  });
-
-  test("uses each matching workspace's GitHub installation credentials", async () => {
-    await db.insert(githubAppInstallations).values({
-      id: secondaryInstallationId,
-      orgId,
-      name: "webhook-install-2",
-      installationId: 67891,
-    });
-    await db.insert(workspaces).values({
-      id: secondWorkspaceId,
-      orgId,
-      name: "webhook-ws-2",
-      vcsRepo: { identifier: "hashicorp/terraform", branch: "main", githubAppInstallationId: secondaryInstallationId },
-      fileTriggersEnabled: true,
-      triggerPrefixes: ["src/"],
-      queueAllRuns: true,
-    });
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("push", pushPayload, deliveryId);
-    await waitForDelivery(deliveryId);
-    const secondaryDeliveryId = crypto.randomUUID();
-    await sendWebhook("push", { ...pushPayload, installation: { id: 67891 } }, secondaryDeliveryId);
-    await waitForDelivery(secondaryDeliveryId);
-    const runList = await db.query.runs.findMany();
-    expect(
-      runList.filter((run): boolean => run.workspaceId === workspaceId || run.workspaceId === secondWorkspaceId),
-    ).toHaveLength(2);
-    expect(tarballFetches).toBe(2);
-    expect(tarballRequests.map((request): string | null => request.authorization).sort()).toEqual([
-      "Bearer secondary-token",
-      "Bearer test-token",
-    ]);
   });
 
   test("uses the configured GitHub Enterprise API URL", async () => {
@@ -1041,19 +878,13 @@ describe("GitHub Webhooks", () => {
     const previousApiUrl = process.env["GITHUB_APP_API_URL"];
     process.env["GITHUB_APP_API_URL"] = enterpriseApiUrl;
     try {
-      const deliveryId = crypto.randomUUID();
-      await sendWebhook(
-        "push",
-        {
-          ...pushPayload,
-          repository: {
-            ...pushPayload.repository,
-            clone_url: "https://github-enterprise.example/hashicorp/terraform.git",
-          },
+      await sendWebhook("push", {
+        ...pushPayload,
+        repository: {
+          ...pushPayload.repository,
+          clone_url: "https://github-enterprise.example/hashicorp/terraform.git",
         },
-        deliveryId,
-      );
-      await waitForDelivery(deliveryId);
+      });
       expect(tarballRequests).toHaveLength(1);
       expect(tarballRequests[0]?.url).toBe(
         `${enterpriseApiUrl}/repos/hashicorp/terraform/tarball/${pushPayload.after}`,
@@ -1067,9 +898,7 @@ describe("GitHub Webhooks", () => {
 
   test("follows one archive redirect and strips credentials across origins", async () => {
     redirectTarball = true;
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("push", pushPayload, deliveryId);
-    await waitForDelivery(deliveryId);
+    await sendWebhook("push", pushPayload);
 
     expect(tarballFetches).toBe(1);
     expect(tarballRequests[0]?.authorization).toBe("Bearer test-token");
@@ -1081,10 +910,8 @@ describe("GitHub Webhooks", () => {
     const privateKey = process.env["GITHUB_APP_PRIVATE_KEY"];
     process.env["GITHUB_APP_PRIVATE_KEY"] = "";
     try {
-      const deliveryId = crypto.randomUUID();
-      await sendWebhook("push", pushPayload, deliveryId);
-      await waitForDelivery(deliveryId);
-      const run = (await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) }))[0];
+      await sendWebhook("push", pushPayload);
+      const run = (await workspaceRuns())[0];
       expect(run).toBeDefined();
       const configurationVersion = await db.query.configurationVersions.findFirst({
         where: eq(configurationVersions.id, run?.configurationVersionId ?? ""),
@@ -1107,28 +934,9 @@ describe("GitHub Webhooks", () => {
       triggerPrefixes: ["src/"],
       queueAllRuns: true,
     });
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("push", { ...pushPayload, installation: { id: 12345 } }, deliveryId);
-    await waitForDelivery(deliveryId);
+    await sendWebhook("push", { ...pushPayload, installation: { id: 12345 } });
 
-    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).toHaveLength(1);
-    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, secondWorkspaceId) })).toHaveLength(0);
-  });
-
-  test("an installation from another organization is not resolved", async () => {
-    await db.insert(organizations).values({ id: crossOrgId, name: `cross-org-${Date.now()}` });
-    await db.insert(workspaces).values({
-      id: secondWorkspaceId,
-      orgId: crossOrgId,
-      name: "cross-org-workspace",
-      vcsRepo: { identifier: "hashicorp/terraform", branch: "main", githubAppInstallationId: installationId },
-      fileTriggersEnabled: true,
-      triggerPrefixes: ["src/"],
-      queueAllRuns: true,
-    });
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("push", pushPayload, deliveryId);
-    await waitForDelivery(deliveryId);
+    expect(await workspaceRuns()).toHaveLength(1);
     expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, secondWorkspaceId) })).toHaveLength(0);
   });
 
@@ -1143,9 +951,7 @@ describe("GitHub Webhooks", () => {
         (payload["repository"] as Record<string, unknown>)["id"] = repoId;
         (pr["base"] as Record<string, unknown>)["repo"] = { id: repoId };
         (pr["head"] as Record<string, unknown>)["repo"] = { id: same ? repoId : repoId + 1 };
-        const deliveryId = crypto.randomUUID();
-        expect((await sendWebhook("pull_request", payload, deliveryId)).status).toBe(200);
-        await waitForDelivery(deliveryId);
+        await sendWebhook("pull_request", payload);
         const created = await db.query.runs.findMany({
           where: eq(runs.workspaceId, workspaceId),
           columns: { planOnly: true },

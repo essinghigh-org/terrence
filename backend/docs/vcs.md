@@ -109,6 +109,11 @@ Runs report their status back to the commit:
 - Pull requests show the plan result.
 
 Terrence uses the GitHub App, OAuth connection or Azure DevOps PAT to publish statuses.
+While a provider request is in progress, each process keeps the latest waiting update for that run.
+Other runs can report independently. Intermediate states may be skipped. Delivery is best effort
+and ordering across separate controllers is not guaranteed. The run timeline in Terrence retains
+the transition history. During shutdown Terrence gives outstanding status updates up to
+two seconds of the remaining `TERRENCE_DRAIN_GRACE_MS` budget.
 
 ## Webhook endpoints
 

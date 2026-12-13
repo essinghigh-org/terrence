@@ -17,6 +17,7 @@ import {
 import { sweepUploadTemps } from "./src/lib/upload-sweep";
 import { storageDir } from "./src/db/driver";
 import { shutdownLogging } from "./src/lib/log";
+import { waitForVcsStatusReports } from "./src/lib/webhooks";
 import {
   assertClusterCompatibility,
   assertPreMigrationClusterCompatibility,
@@ -264,6 +265,7 @@ async function shutdown(signal: "SIGTERM" | "SIGINT"): Promise<void> {
   let checkpointFailed = false;
   try {
     const drainGraceMs = integerSetting("TERRENCE_DRAIN_GRACE_MS");
+    const drainDeadline = performance.now() + drainGraceMs;
     const drain = waitForWorkerDrain(drainGraceMs);
     const server = app.server;
     const systemServer = systemApiApp.server;
@@ -297,6 +299,9 @@ async function shutdown(signal: "SIGTERM" | "SIGINT"): Promise<void> {
     // without overlapping an old apply.
     await stopControlPlaneCoordinator();
     await stopDistributedEventBus();
+    if (!(await waitForVcsStatusReports(Math.min(2_000, drainDeadline - performance.now())))) {
+      console.warn("[terrence] Exiting with outstanding VCS status updates");
+    }
     checkpointWal();
   } catch (error: unknown) {
     checkpointFailed = true;

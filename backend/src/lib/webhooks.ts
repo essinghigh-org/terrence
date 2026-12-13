@@ -1866,9 +1866,54 @@ async function postVcsStatus(
   return postBitbucketStatus(context, status.state, runStatus);
 }
 
+type VcsReport = Readonly<{ runStatus: string; state: VcsCommitState }>;
+const statusReports = new Map<string, { latest: VcsReport; done: Promise<void> }>();
+
+/** After HTTP and worker intake stop, let outstanding posts finish within the remaining shutdown grace. */
+export async function waitForVcsStatusReports(timeoutMs: number): Promise<boolean> {
+  if (statusReports.size === 0) return true;
+  if (timeoutMs <= 0) return false;
+  const deadline = Promise.withResolvers<boolean>();
+  const timer = setTimeout((): void => {
+    deadline.resolve(false);
+  }, timeoutMs);
+  try {
+    const pending: Promise<void>[] = [];
+    for (const entry of statusReports.values()) pending.push(entry.done);
+    const done = Promise.all(pending);
+    return await Promise.race([done.then(() => true), deadline.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// A slow pending POST must not land after a newer result from this process.
+// Keep only the latest unsent update per run and no credentials between posts.
 export async function reportRunVcsStatus(runId: string, runStatus: string): Promise<void> {
-  const initialState = vcsStatus(runStatus);
-  if (initialState === undefined) return;
+  const state = vcsStatus(runStatus);
+  if (state === undefined) return;
+  const latest = { runStatus, state };
+  const active = statusReports.get(runId);
+  if (active !== undefined) {
+    active.latest = latest;
+    return active.done;
+  }
+  const done = Promise.withResolvers<undefined>();
+  const entry = { latest, done: done.promise };
+  statusReports.set(runId, entry);
+  try {
+    for (;;) {
+      const report = entry.latest;
+      await sendRunVcsStatus(runId, report);
+      if (entry.latest === report) return;
+    }
+  } finally {
+    statusReports.delete(runId);
+    done.resolve(undefined);
+  }
+}
+
+async function sendRunVcsStatus(runId: string, { runStatus, state: initialState }: VcsReport): Promise<void> {
   try {
     const context = await loadRunVcsStatusContext(runId);
     if (context === undefined) return;
@@ -2324,6 +2369,10 @@ async function matchingWebhookWorkspaces(
   details: DeepReadonly<WebhookDetails>,
   githubInstallationPredicate?: GithubInstallationPredicate,
 ): Promise<readonly DeepReadonly<typeof workspaces.$inferSelect>[]> {
+  // Azure verifies repository identity through its API after connection
+  // selection. Other providers already supplied it in the authenticated event.
+  if (provider !== "azure_devops" && details.pullRequestNumber !== undefined && details.trustedPullRequest !== true)
+    return [];
   const candidates = await db.query.workspaces.findMany({
     where: sql`${jsonExtract(workspaces.vcsRepo, "$.identifier")} = ${details.repoFullName}`,
   });

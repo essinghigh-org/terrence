@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
-import { beforeAll, beforeEach, afterAll, describe, expect, test } from "bun:test";
-import { and, eq } from "drizzle-orm";
+import { beforeAll, afterEach, afterAll, describe, expect, test } from "bun:test";
+import { and, eq, inArray } from "drizzle-orm";
 import * as fc from "fast-check";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
@@ -17,7 +17,12 @@ import {
 } from "../../src/db/schema";
 import { encryptSecret } from "../../src/lib/secrets";
 import { setExternalUrlTransportForTests } from "../../src/lib/url-safety";
-import { handleBitbucketWebhook, refetchConfigurationVersion, reportRunVcsStatus } from "../../src/lib/webhooks";
+import {
+  handleBitbucketWebhook,
+  refetchConfigurationVersion,
+  reportRunVcsStatus,
+  waitForVcsStatusReports,
+} from "../../src/lib/webhooks";
 
 const orgId = "org-provider-webhooks";
 const gitlabWorkspaceId = "ws-provider-gitlab";
@@ -26,11 +31,13 @@ const bitbucketReleaseWorkspaceId = "ws-provider-bitbucket-release";
 const bitbucketTagWorkspaceId = "ws-provider-bitbucket-tag";
 const gitlabTokenId = "ot-provider-gitlab";
 const bitbucketTokenId = "ot-provider-bitbucket";
-const originalFetch = globalThis.fetch;
 const originalGitlabSecret = process.env["GITLAB_WEBHOOK_SECRET"];
 const originalBitbucketSecret = process.env["BITBUCKET_WEBHOOK_SECRET"];
-const fetches: { authorization: string | null; url: string }[] = [];
-const requestBodies: { body: string; url: string }[] = [];
+const workspaceIds = [gitlabWorkspaceId, bitbucketWorkspaceId, bitbucketReleaseWorkspaceId, bitbucketTagWorkspaceId];
+const requests: { authorization: string | null; url: string; body?: string }[] = [];
+const reports: string[] = [];
+let holdBitbucket: Promise<void> | undefined;
+let reported = Promise.withResolvers<undefined>();
 
 const gitlabPayload = {
   object_kind: "push",
@@ -83,18 +90,23 @@ const bitbucketPayload = {
   },
 };
 
-async function waitForUploaded(workspaceId: string): Promise<typeof configurationVersions.$inferSelect | undefined> {
-  const deadline = Date.now() + 2_000;
-  while (Date.now() < deadline) {
-    const version = await db.query.configurationVersions.findFirst({
-      where: eq(configurationVersions.workspaceId, workspaceId),
-    });
-    if (version?.status === "uploaded" || version?.status === "errored") return version;
-    await Bun.sleep(10);
-  }
-  return db.query.configurationVersions.findFirst({
-    where: eq(configurationVersions.workspaceId, workspaceId),
-  });
+function configuration(workspaceId: string) {
+  return db.query.configurationVersions.findFirst({ where: eq(configurationVersions.workspaceId, workspaceId) });
+}
+
+type Provider = "gitlab" | "bitbucket";
+function deliver(provider: Provider, body: string, headers: Readonly<Record<string, string>> = {}) {
+  const authentication: Record<string, string> =
+    provider === "gitlab"
+      ? { "x-gitlab-event": "Push Hook", "x-gitlab-token": "gitlab-secret" }
+      : { "x-event-key": "repo:push", "x-hub-signature": bitbucketSignature(body) };
+  return app.handle(
+    new Request(`http://127.0.0.1/api/webhooks/${provider}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/vnd.api+json", ...authentication, ...headers },
+      body,
+    }),
+  );
 }
 
 function bitbucketSignature(rawBody: string): string {
@@ -105,24 +117,25 @@ describe("GitLab and Bitbucket webhooks", () => {
   beforeAll(async () => {
     process.env["GITLAB_WEBHOOK_SECRET"] = "gitlab-secret";
     process.env["BITBUCKET_WEBHOOK_SECRET"] = "bitbucket-secret";
-    const mockFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-      const url = input instanceof Request ? input.url : input.toString();
-      const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
-      fetches.push({ authorization: headers.get("authorization"), url });
-      const body = init?.body;
-      requestBodies.push({
-        body: body instanceof URLSearchParams ? body.toString() : typeof body === "string" ? body : "",
-        url,
-      });
-      return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
-    };
-    setExternalUrlTransportForTests(async (target, init): Promise<Response> => {
-      const requestInit: RequestInit = { method: init.method };
-      if (init.headers !== undefined) requestInit.headers = init.headers;
-      if (init.body !== undefined) requestInit.body = init.body;
-      return mockFetch(target.url, requestInit);
+    setExternalUrlTransportForTests(async ({ url }, { headers, body }) => {
+      const authorization = new Headers(headers).get("authorization");
+      requests.push({ url, authorization, ...(body === undefined ? {} : { body }) });
+      if (body !== undefined && url.includes("/statuses/")) {
+        const bitbucket = url.endsWith("/statuses/build");
+        if (bitbucket && holdBitbucket !== undefined) {
+          const gate = holdBitbucket;
+          holdBitbucket = undefined;
+          await gate;
+        }
+        const state = bitbucket
+          ? (JSON.parse(body) as { state: string }).state
+          : new URLSearchParams(body).get("state");
+        reports.push(state ?? "");
+        reported.resolve(undefined);
+        reported = Promise.withResolvers<undefined>();
+      }
+      return new Response(new Uint8Array([1, 2, 3]));
     });
-    globalThis.fetch = Object.assign(mockFetch, { preconnect: originalFetch.preconnect });
 
     await db.delete(organizations).where(eq(organizations.id, orgId));
     await db.insert(organizations).values({ id: orgId, name: "provider-webhooks" });
@@ -201,41 +214,27 @@ describe("GitLab and Bitbucket webhooks", () => {
     ]);
   });
 
-  beforeEach(async () => {
-    fetches.length = 0;
-    requestBodies.length = 0;
-    await db.delete(runs).where(eq(runs.workspaceId, gitlabWorkspaceId));
-    await db.delete(runs).where(eq(runs.workspaceId, bitbucketWorkspaceId));
-    await db.delete(runs).where(eq(runs.workspaceId, bitbucketReleaseWorkspaceId));
-    await db.delete(runs).where(eq(runs.workspaceId, bitbucketTagWorkspaceId));
-    await db.delete(configurationVersions).where(eq(configurationVersions.workspaceId, gitlabWorkspaceId));
-    await db.delete(configurationVersions).where(eq(configurationVersions.workspaceId, bitbucketWorkspaceId));
-    await db.delete(configurationVersions).where(eq(configurationVersions.workspaceId, bitbucketReleaseWorkspaceId));
-    await db.delete(configurationVersions).where(eq(configurationVersions.workspaceId, bitbucketTagWorkspaceId));
+  afterEach(async () => {
+    holdBitbucket = undefined;
+    expect(await waitForVcsStatusReports(2000)).toBeTrue();
+    await db.delete(runs).where(inArray(runs.workspaceId, workspaceIds));
+    await db.delete(configurationVersions).where(inArray(configurationVersions.workspaceId, workspaceIds));
+    requests.length = 0;
+    reports.length = 0;
   });
 
-  afterAll(() => {
+  afterAll(async () => {
     setExternalUrlTransportForTests(undefined);
-    globalThis.fetch = originalFetch;
-    process.env["GITLAB_WEBHOOK_SECRET"] = originalGitlabSecret;
-    process.env["BITBUCKET_WEBHOOK_SECRET"] = originalBitbucketSecret;
+    if (originalGitlabSecret === undefined) delete process.env["GITLAB_WEBHOOK_SECRET"];
+    else process.env["GITLAB_WEBHOOK_SECRET"] = originalGitlabSecret;
+    if (originalBitbucketSecret === undefined) delete process.env["BITBUCKET_WEBHOOK_SECRET"];
+    else process.env["BITBUCKET_WEBHOOK_SECRET"] = originalBitbucketSecret;
+    await db.delete(organizations).where(eq(organizations.id, orgId));
   });
 
   test("validates GitLab token, parses a push, queues a run, and downloads configuration", async () => {
-    const rawBody = JSON.stringify(gitlabPayload);
-    const response = await app.handle(
-      new Request("http://127.0.0.1/api/webhooks/gitlab", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          "x-gitlab-event": "Push Hook",
-          "x-gitlab-token": "gitlab-secret",
-        },
-        body: rawBody,
-      }),
-    );
-    expect(response.status).toBe(200);
-    const version = await waitForUploaded(gitlabWorkspaceId);
+    expect((await deliver("gitlab", JSON.stringify(gitlabPayload))).status).toBe(200);
+    const version = await configuration(gitlabWorkspaceId);
     const run = await db.query.runs.findFirst({ where: eq(runs.workspaceId, gitlabWorkspaceId) });
     expect(version).toMatchObject({
       source: "gitlab",
@@ -262,18 +261,14 @@ describe("GitLab and Bitbucket webhooks", () => {
       triggerReason: "push",
       workspaceId: gitlabWorkspaceId,
     });
-    expect(fetches).toContainEqual({
+    expect(requests).toContainEqual({
       authorization: "Bearer gitlab-token",
       url: `https://gitlab.example/api/v4/projects/platform%2Finfrastructure/repository/archive.tar.gz?sha=${gitlabPayload.checkout_sha}`,
     });
     await reportRunVcsStatus(run.id, "applied");
-    expect(
-      requestBodies.some(
-        ({ body, url }): boolean =>
-          url.includes(`/statuses/${gitlabPayload.checkout_sha}`) &&
-          new URLSearchParams(body).get("state") === "success",
-      ),
-    ).toBe(true);
+    expect(reports).toEqual(["pending", "success"]);
+    const posted = requests.filter(({ url }) => url.endsWith(`/statuses/${gitlabPayload.checkout_sha}`));
+    expect(posted.map(({ body }) => new URLSearchParams(body).get("state"))).toEqual(["pending", "success"]);
 
     await db
       .update(configurationVersions)
@@ -303,14 +298,21 @@ describe("GitLab and Bitbucket webhooks", () => {
           links: { html: { href: "https://bitbucket.org/platform/infrastructure/pull-requests/7" } },
         },
       };
-      await handleBitbucketWebhook("pullrequest:created", payload);
+      expect(
+        (await deliver("bitbucket", JSON.stringify(payload), { "x-event-key": "pullrequest:created" })).status,
+      ).toBe(200);
       const created = await db.query.runs.findMany({ where: eq(runs.workspaceId, bitbucketWorkspaceId) });
-      expect(created).toHaveLength(sourceId === repositoryId ? 1 : 0);
       if (sourceId === repositoryId) {
-        const configuration = await db.query.configurationVersions.findFirst({
-          where: eq(configurationVersions.id, created[0]!.configurationVersionId!),
+        expect(created).toMatchObject([{ planOnly: true }]);
+        expect(await configuration(bitbucketWorkspaceId)).toMatchObject({
+          id: created[0]?.configurationVersionId,
+          ingressAttributes: { trustedPullRequest: true },
         });
-        expect(configuration?.ingressAttributes?.trustedPullRequest).toBe(true);
+        expect(await waitForVcsStatusReports(2000)).toBeTrue();
+        expect(reports).toEqual(["INPROGRESS"]);
+      } else {
+        expect(created).toHaveLength(0);
+        expect(requests).toHaveLength(0);
       }
     }
   });
@@ -324,20 +326,11 @@ describe("GitLab and Bitbucket webhooks", () => {
           await db.delete(githubWebhookDeliveries).where(delivery);
           const workspaceId = provider === "gitlab" ? gitlabWorkspaceId : bitbucketWorkspaceId;
           const body = JSON.stringify(provider === "gitlab" ? gitlabPayload : bitbucketPayload);
-          const headers =
-            provider === "gitlab"
-              ? { "x-gitlab-event": "Push Hook", "x-gitlab-token": "gitlab-secret", "x-gitlab-event-uuid": uuid }
-              : { "x-event-key": "repo:push", "x-hub-signature": bitbucketSignature(body), "x-request-uuid": uuid };
+          const header = provider === "gitlab" ? "x-gitlab-event-uuid" : "x-request-uuid";
           const send = async () => {
-            const response = await app.handle(
-              new Request(`http://127.0.0.1/api/webhooks/${provider}`, {
-                method: "POST",
-                headers: { "Content-Type": "application/vnd.api+json", ...headers },
-                body,
-              }),
-            );
-            expect(response.status).toBe(200);
+            expect((await deliver(provider, body, { [header]: uuid })).status).toBe(200);
           };
+          const start = reports.length;
           const deliveries = () =>
             db.query.runs.findMany({ columns: { id: true }, where: eq(runs.workspaceId, workspaceId) });
           const before = new Set((await deliveries()).map(({ id }) => id));
@@ -346,6 +339,8 @@ describe("GitLab and Bitbucket webhooks", () => {
           expect((await db.query.githubWebhookDeliveries.findFirst({ where: delivery }))?.status).toBe("processed");
           const created = (await deliveries()).filter(({ id }) => !before.has(id));
           expect(created).toHaveLength(1);
+          expect(await waitForVcsStatusReports(2000)).toBeTrue();
+          expect(reports.slice(start)).toEqual([provider === "gitlab" ? "pending" : "INPROGRESS"]);
           const capsule = await db.query.runProvenanceCapsules.findFirst({
             where: eq(runProvenanceCapsules.runId, created[0]!.id),
           });
@@ -359,21 +354,10 @@ describe("GitLab and Bitbucket webhooks", () => {
   });
 
   test("a failed inline delivery can be retried with the same provider UUID", async () => {
-    const send = async (changes: readonly unknown[]) => {
-      const body = JSON.stringify({ ...bitbucketPayload, push: { changes } });
-      return app.handle(
-        new Request("http://127.0.0.1/api/webhooks/bitbucket", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/vnd.api+json",
-            "x-event-key": "repo:push",
-            "x-hub-signature": bitbucketSignature(body),
-            "x-request-uuid": "retry-oversized",
-          },
-          body,
-        }),
-      );
-    };
+    const send = (changes: readonly unknown[]) =>
+      deliver("bitbucket", JSON.stringify({ ...bitbucketPayload, push: { changes } }), {
+        "x-request-uuid": "retry-oversized",
+      });
     expect((await send(Array.from({ length: 33 }, () => ({})))).ok).toBe(false);
     expect(
       (
@@ -382,7 +366,9 @@ describe("GitLab and Bitbucket webhooks", () => {
         })
       )?.status,
     ).toBe("queued");
+    expect(requests).toHaveLength(0);
     expect((await send(bitbucketPayload.push.changes)).status).toBe(200);
+    expect(await waitForVcsStatusReports(2000)).toBeTrue();
     expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, bitbucketWorkspaceId) })).toHaveLength(1);
   });
 
@@ -400,19 +386,7 @@ describe("GitLab and Bitbucket webhooks", () => {
         },
       ],
     });
-    const response = await app.handle(
-      new Request("http://127.0.0.1/api/webhooks/gitlab", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          "x-gitlab-event": "Push Hook",
-          "x-gitlab-token": "gitlab-secret",
-          "x-gitlab-event-uuid": "empty-commit",
-        },
-        body: rawBody,
-      }),
-    );
-    expect(response.status).toBe(200);
+    expect((await deliver("gitlab", rawBody, { "x-gitlab-event-uuid": "empty-commit" })).status).toBe(200);
     expect(
       (
         await db.query.githubWebhookDeliveries.findFirst({
@@ -426,64 +400,54 @@ describe("GitLab and Bitbucket webhooks", () => {
         where: eq(configurationVersions.workspaceId, gitlabWorkspaceId),
       }),
     ).toHaveLength(0);
-    expect(fetches).toHaveLength(0);
+    expect(requests).toHaveLength(0);
   });
 
-  test("rejects an invalid GitLab token without creating a run", async () => {
-    const response = await app.handle(
-      new Request("http://127.0.0.1/api/webhooks/gitlab", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          "x-gitlab-event": "Push Hook",
-          "x-gitlab-token": "wrong",
-        },
-        body: JSON.stringify(gitlabPayload),
-      }),
-    );
-    expect(response.status).toBe(401);
-    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, gitlabWorkspaceId) })).toHaveLength(0);
-  });
-
-  test("validates Bitbucket HMAC, parses a push, queues a run, and downloads configuration", async () => {
-    const rawBody = JSON.stringify(bitbucketPayload);
-    const response = await app.handle(
-      new Request("http://127.0.0.1/api/webhooks/bitbucket", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          "x-event-key": "repo:push",
-          "x-hub-signature": bitbucketSignature(rawBody),
-        },
-        body: rawBody,
-      }),
-    );
-    expect(response.status).toBe(200);
-    const version = await waitForUploaded(bitbucketWorkspaceId);
-    const run = await db.query.runs.findFirst({ where: eq(runs.workspaceId, bitbucketWorkspaceId) });
-    expect(version).toMatchObject({
-      source: "bitbucket",
-      status: "uploaded",
-      ingressAttributes: {
-        branch: "main",
-        commitSha: "abcdef1234567890abcdef1234567890abcdef12",
-        senderUsername: "bitbucket-user",
-      },
-    });
-    expect(run?.planOnly).toBe(false);
-    expect(fetches).toContainEqual({
-      authorization: "Bearer bitbucket-token",
-      url: "https://api.bitbucket.org/2.0/repositories/platform/infrastructure/src/abcdef1234567890abcdef1234567890abcdef12.tar.gz",
-    });
-    if (run === undefined) throw new Error("Expected Bitbucket run");
-    await reportRunVcsStatus(run.id, "errored");
+  test("rejects a bad GitLab token and a Bitbucket signature for different JSON bytes before downloading", async () => {
+    expect((await deliver("gitlab", JSON.stringify(gitlabPayload), { "x-gitlab-token": "wrong" })).status).toBe(401);
+    const signature = bitbucketSignature(JSON.stringify(bitbucketPayload));
     expect(
-      requestBodies.some(({ body, url }): boolean => {
-        if (!url.endsWith("/statuses/build")) return false;
-        const parsed = JSON.parse(body) as { state?: unknown };
-        return parsed.state === "FAILED";
-      }),
-    ).toBe(true);
+      (await deliver("bitbucket", JSON.stringify(bitbucketPayload, null, 2), { "x-hub-signature": signature })).status,
+    ).toBe(401);
+    expect(await db.query.runs.findMany({ where: inArray(runs.workspaceId, workspaceIds) })).toHaveLength(0);
+    expect(requests).toHaveLength(0);
+  });
+
+  test("a slow Bitbucket status cannot overwrite a finished run or delay a second run", async () => {
+    // Sign exactly the bytes the provider supplied, including non-canonical whitespace.
+    const blocked = Promise.withResolvers<undefined>();
+    holdBitbucket = blocked.promise;
+    let updates: Promise<void>[] = [];
+    try {
+      expect((await deliver("bitbucket", JSON.stringify(bitbucketPayload, null, 2))).status).toBe(200);
+      const run = await db.query.runs.findFirst({ where: eq(runs.workspaceId, bitbucketWorkspaceId) });
+      if (run === undefined) throw new Error("Bitbucket run missing");
+      const sha = bitbucketPayload.push.changes[0]!.new.target.hash;
+      expect(run.planOnly).toBe(false);
+      expect(await configuration(bitbucketWorkspaceId)).toMatchObject({
+        id: run.configurationVersionId,
+        source: "bitbucket",
+        status: "uploaded",
+        ingressAttributes: { branch: "main", commitSha: sha, senderUsername: "bitbucket-user" },
+      });
+      expect(requests).toContainEqual({
+        authorization: "Bearer bitbucket-token",
+        url: `https://api.bitbucket.org/2.0/repositories/platform/infrastructure/src/${sha}.tar.gz`,
+      });
+      updates = ["fetching", "plan_queued", "planning", "errored"].map((status) => reportRunVcsStatus(run.id, status));
+      expect((await deliver("gitlab", JSON.stringify(gitlabPayload))).status).toBe(200);
+      if (reports.length === 0) await reported.promise;
+      expect(reports).toEqual(["pending"]);
+      expect(await waitForVcsStatusReports(1)).toBeFalse();
+    } finally {
+      blocked.resolve(undefined);
+      await Promise.all(updates);
+    }
+    expect(await waitForVcsStatusReports(0)).toBeTrue();
+    expect(reports).toEqual(["pending", "INPROGRESS", "FAILED"]);
+    const posted = requests.filter(({ url }) => url.endsWith("/statuses/build"));
+    expect(posted).toHaveLength(2);
+    expect(posted[0]?.url).toEqual(posted[1]?.url);
   });
 
   // Regression: 9952f23
@@ -494,7 +458,7 @@ describe("GitLab and Bitbucket webhooks", () => {
         const rejection = await handleBitbucketWebhook("repo:push", payload).catch((error: unknown) => error);
         expect(rejection).toBeInstanceOf(Error);
         expect((rejection as Error).message).toContain("ref changes");
-        expect(fetches).toHaveLength(0);
+        expect(requests).toHaveLength(0);
       }),
       { seed: 1011, examples: [[33]] },
     );
@@ -527,26 +491,16 @@ describe("GitLab and Bitbucket webhooks", () => {
         ],
       },
     };
-    const rawBody = JSON.stringify(payload);
-    const response = await app.handle(
-      new Request("http://127.0.0.1/api/webhooks/bitbucket", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          "x-event-key": "repo:push",
-          "x-hub-signature": bitbucketSignature(rawBody),
-        },
-        body: rawBody,
-      }),
-    );
-    expect(response.status).toBe(200);
+    expect((await deliver("bitbucket", JSON.stringify(payload))).status).toBe(200);
+    expect(await waitForVcsStatusReports(2000)).toBeTrue();
+    expect(reports).toEqual(["INPROGRESS", "INPROGRESS", "INPROGRESS"]);
 
     const [mainVersion, releaseVersion, tagVersion] = await Promise.all([
-      waitForUploaded(bitbucketWorkspaceId),
-      waitForUploaded(bitbucketReleaseWorkspaceId),
-      waitForUploaded(bitbucketTagWorkspaceId),
+      configuration(bitbucketWorkspaceId),
+      configuration(bitbucketReleaseWorkspaceId),
+      configuration(bitbucketTagWorkspaceId),
     ]);
-    expect(fetches.filter((entry) => entry.url.endsWith(`${mainSha}.tar.gz`))).toHaveLength(1);
+    expect(requests.filter((entry) => entry.url.endsWith(`${mainSha}.tar.gz`))).toHaveLength(1);
     if (!mainVersion?.archivePath || !releaseVersion?.archivePath || !tagVersion?.archivePath)
       throw new Error("Expected all revision archives");
     const { stat, unlink } = await import("node:fs/promises");
@@ -562,71 +516,5 @@ describe("GitLab and Bitbucket webhooks", () => {
     expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, bitbucketWorkspaceId) })).toHaveLength(1);
     expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, bitbucketReleaseWorkspaceId) })).toHaveLength(1);
     expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, bitbucketTagWorkspaceId) })).toHaveLength(1);
-  });
-
-  test("rejects an invalid Bitbucket signature without creating a run", async () => {
-    const response = await app.handle(
-      new Request("http://127.0.0.1/api/webhooks/bitbucket", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          "x-event-key": "repo:push",
-          "x-hub-signature": "sha256=wrong",
-        },
-        body: JSON.stringify(bitbucketPayload),
-      }),
-    );
-    expect(response.status).toBe(401);
-    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, bitbucketWorkspaceId) })).toHaveLength(0);
-  });
-
-  // Regression: the Bitbucket HMAC must verify against the exact bytes on the
-  // wire. Clients (e.g. python-requests with a dict body) commonly send
-  // pretty-printed JSON; re-serializing the parsed object compactly before
-  // computing the HMAC rejected every non-canonical delivery.
-  test("verifies a Bitbucket signature over a pretty-printed (non-canonical) body", async () => {
-    const rawBody = JSON.stringify(bitbucketPayload, null, 2);
-    const response = await app.handle(
-      new Request("http://127.0.0.1/api/webhooks/bitbucket", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          "x-event-key": "repo:push",
-          "x-hub-signature": bitbucketSignature(rawBody),
-        },
-        body: rawBody,
-      }),
-    );
-    expect(response.status).toBe(200);
-    const version = await waitForUploaded(bitbucketWorkspaceId);
-    expect(version).toMatchObject({
-      source: "bitbucket",
-      status: "uploaded",
-      ingressAttributes: {
-        branch: "main",
-        commitSha: "abcdef1234567890abcdef1234567890abcdef12",
-        senderUsername: "bitbucket-user",
-      },
-    });
-  });
-
-  test("rejects a Bitbucket signature computed over a different serialization", async () => {
-    // Signature over the compact form, delivery in pretty-printed form: the
-    // bytes differ, so the signature MUST NOT verify.
-    const prettyBody = JSON.stringify(bitbucketPayload, null, 2);
-    const compactSignature = bitbucketSignature(JSON.stringify(bitbucketPayload));
-    const response = await app.handle(
-      new Request("http://127.0.0.1/api/webhooks/bitbucket", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          "x-event-key": "repo:push",
-          "x-hub-signature": compactSignature,
-        },
-        body: prettyBody,
-      }),
-    );
-    expect(response.status).toBe(401);
-    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, bitbucketWorkspaceId) })).toHaveLength(0);
   });
 });

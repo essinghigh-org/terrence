@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
@@ -19,7 +19,7 @@ import {
 } from "../../src/db/schema";
 import { encryptSecret } from "../../src/lib/secrets";
 import { setExternalUrlTransportForTests } from "../../src/lib/url-safety";
-import { createConfigurationVersionFromVcs, reportRunVcsStatus } from "../../src/lib/webhooks";
+import { createConfigurationVersionFromVcs, reportRunVcsStatus, waitForVcsStatusReports } from "../../src/lib/webhooks";
 import { handleVcsWebhookJob, processVcsWebhookPayload } from "../../src/lib/webhook-jobs";
 import { azureDevOpsZipFixture } from "../fixtures/ado-zip";
 
@@ -226,6 +226,9 @@ describe("Azure DevOps authenticated service hooks", () => {
     submoduleTree = false;
     submoduleFiles = [{ name: "main.tf", data: "terraform {}" }];
     archiveEntries = [{ name: "main.tf", data: "terraform {}" }];
+  });
+  afterEach(async () => {
+    expect(await waitForVcsStatusReports(2000)).toBeTrue();
   });
   afterAll(async () => {
     setExternalUrlTransportForTests(undefined);
