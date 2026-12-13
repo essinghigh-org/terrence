@@ -7,6 +7,7 @@ import { inArray } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import { users, apiTokens } from "../../src/db/schema";
+import lifecycleContract from "../../src/data/provider_lifecycle_contract.json" with { type: "json" };
 import { saveVersionCacheFile } from "../../src/lib/version-cache";
 
 const originalCacheFile = process.env["TERRENCE_VERSION_CACHE_FILE"];
@@ -64,15 +65,14 @@ describe("admin provider surface (kanban 11.18)", () => {
         resources?: unknown[];
         resources_covered?: number;
         "latest-available"?: string | null;
-        lifecycle_contract?: { version?: number; fixtures?: unknown[] };
+        lifecycle_contract?: unknown;
       };
     };
     expect(typeof body.data.provider).toBe("string");
     expect(Array.isArray(body.data.resources)).toBe(true);
     expect(body.data.resources_covered).toBeGreaterThan(0);
     expect(body.data["latest-available"]).toBe("0.80.0");
-    expect(body.data.lifecycle_contract?.version).toBe(1);
-    expect(body.data.lifecycle_contract?.fixtures?.length).toBeGreaterThanOrEqual(6);
+    expect(body.data.lifecycle_contract).toEqual(lifecycleContract);
   });
 
   it("rejects non-admin users", async () => {
