@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -7,8 +7,6 @@ import { systemApiApp } from "../../src/app";
 import { db } from "../../src/db";
 import { apiTokens, organizations, users, workspaces } from "../../src/db/schema";
 import { setExternalUrlTransportForTests } from "../../src/lib/url-safety";
-
-const SYSTEM_API_RATE_LIMIT_MS = 1100;
 
 describe("System administration API contract", () => {
   const suffix = crypto.randomUUID();
@@ -110,6 +108,26 @@ describe("System administration API contract", () => {
     }
   });
 
+  it("limits a system token across endpoints and accepts a retry when its window closes", async () => {
+    const token = await tokenFor("retry");
+    const start = Date.now();
+    try {
+      setSystemTime(start);
+      expect((await request("/api/v1/usage/bundle", { token })).status).toBe(200);
+      const path = "/api/v1/diagnostics?check=database.connection";
+      const accept = "application/json";
+      setSystemTime(start + 999);
+      const limited = await request(path, { token, accept });
+      expect(limited.status).toBe(429);
+      expect(limited.headers.get("retry-after")).toBe("1");
+      expect((await request(path, { accept })).status).toBe(200);
+      setSystemTime(start + 1000);
+      expect((await request(path, { token, accept })).status).toBe(200);
+    } finally {
+      setSystemTime();
+    }
+  });
+
   it("runs filtered diagnostics and validates requests", async () => {
     const response = await request("/api/v1/diagnostics?check=database.connection&timeout=5", {
       accept: "application/json",
@@ -127,13 +145,10 @@ describe("System administration API contract", () => {
       },
     ]);
 
-    await Bun.sleep(SYSTEM_API_RATE_LIMIT_MS);
     const invalidTimeout = await request("/api/v1/diagnostics?timeout=0", { accept: "application/json" });
     expect(invalidTimeout.status).toBe(400);
-    await Bun.sleep(SYSTEM_API_RATE_LIMIT_MS);
     const invalidAccept = await request("/api/v1/diagnostics", { accept: "text/plain" });
     expect(invalidAccept.status).toBe(406);
-    await Bun.sleep(SYSTEM_API_RATE_LIMIT_MS);
     const invalidNode = await request("/api/v1/diagnostics?nodes=not-this-node", { accept: "application/json" });
     expect(invalidNode.status).toBe(400);
   });

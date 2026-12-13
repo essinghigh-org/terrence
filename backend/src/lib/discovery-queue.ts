@@ -102,8 +102,10 @@ export function discover<T>(
         started = true;
         active++;
         activeByHost.set(hostKey, (activeByHost.get(hostKey) ?? 0) + 1);
+        // The caller can abort after admission but before dispatch. A
+        // transport that ignores AbortSignal should never start in that gap.
         void Promise.resolve()
-          .then(async (): Promise<T> => operation(controller.signal))
+          .then(async (): Promise<T | null> => (controller.signal.aborted ? null : operation(controller.signal)))
           .then(
             (value): void => {
               operationFinished = true;

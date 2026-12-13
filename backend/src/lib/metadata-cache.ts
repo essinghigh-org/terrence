@@ -37,7 +37,7 @@ function set(key: string, value: string | null): void {
   store.set(key, { value, expiresAt: Date.now() + TTL_MS });
 }
 
-/** Read a cached org name (null when absent or expired). */
+/** A cached miss is null. Absent and expired entries return undefined. */
 export function cachedOrganizationName(orgId: string): string | null | undefined {
   return get(`org:${orgId}`);
 }
@@ -50,10 +50,4 @@ export function cacheOrganizationName(orgId: string, name: string | null): void 
 /** Drop cached values after a rename so subsequent responses reflect it. */
 export function invalidateOrganizationName(orgId: string): void {
   store.delete(`org:${orgId}`);
-}
-
-/** Test hook: clears the whole cache. */
-/** @public Intentional surface: benchmark/test hook or cross-module API. */
-export function clearMetadataCache(): void {
-  store.clear();
 }

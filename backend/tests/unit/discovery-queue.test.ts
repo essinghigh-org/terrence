@@ -1,7 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { processSnapshot } from "../../src/lib/process-metrics";
 import { discover, discoveryStats } from "../../src/lib/discovery-queue";
-import { cacheOrganizationName, cachedOrganizationName, clearMetadataCache } from "../../src/lib/metadata-cache";
+import {
+  cacheOrganizationName,
+  cachedOrganizationName,
+  invalidateOrganizationName,
+} from "../../src/lib/metadata-cache";
 
 test("bounds total discovery work and reserves capacity for unrelated hosts", async () => {
   const before = discoveryStats();
@@ -9,7 +13,7 @@ test("bounds total discovery work and reserves capacity for unrelated hosts", as
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const requests = Array.from({ length: 5000 }, () =>
+  const requests = Array.from({ length: 33 }, () =>
     discover("slow.example", async () => {
       await gate;
       return "slow";
@@ -17,7 +21,7 @@ test("bounds total discovery work and reserves capacity for unrelated hosts", as
   );
   try {
     expect(requests.filter((request) => request !== null)).toHaveLength(32);
-    expect(discoveryStats()).toMatchObject({ active: 2, queued: 30, rejected: before.rejected + 4968 });
+    expect(discoveryStats()).toMatchObject({ active: 2, queued: 30, rejected: before.rejected + 1 });
     expect(await discover("fast.example", async () => "fast")).toBe("fast");
     await Bun.sleep(0);
     requests.push(
@@ -39,109 +43,88 @@ test("bounds total discovery work and reserves capacity for unrelated hosts", as
   expect(discoveryStats()).toMatchObject({ active: 0, queued: 0 });
 });
 
-test("expires queued work without running it and keeps canceled active work counted until it stops", async () => {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const signals: AbortSignal[] = [];
-  let queuedStarted = false;
-  const active = Array.from({ length: 2 }, () =>
-    discover("timeout.example", async (signal) => {
-      signals.push(signal);
-      await gate; // Deliberately ignore cancellation to check admission safety.
-      return true;
-    }),
-  );
-  const queued = discover("timeout.example", async () => {
-    queuedStarted = true;
-    return true;
-  });
-  try {
-    expect(await Promise.all([...active, queued])).toEqual([null, null, null]);
-    expect(signals.every((signal) => signal.aborted)).toBe(true);
-    expect(queuedStarted).toBe(false);
-    expect(discoveryStats()).toMatchObject({ active: 2, queued: 0 });
-  } finally {
-    release();
-    await Bun.sleep(0);
-  }
-  expect(discoveryStats()).toMatchObject({ active: 0, queued: 0 });
-}, 7000);
-
-test("propagates caller cancellation without allowing a queued slot to start", async () => {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const activeSignals: AbortSignal[] = [];
-  let queuedStarted = false;
-  const active = Array.from({ length: 2 }, () =>
-    discover("Cancel.Example.", async (signal) => {
-      activeSignals.push(signal);
-      await gate;
-      return "active";
-    }),
-  );
+test("cancellation before dispatch skips the upstream request entirely", async () => {
   const controller = new AbortController();
-  const queued = discover(
-    "cancel.example",
+  let started = false;
+  const handle = discover(
+    "avatar.example",
     async () => {
-      queuedStarted = true;
-      return "queued";
+      started = true;
+      return "image";
     },
     { signal: controller.signal },
   );
-  try {
-    expect(queued).not.toBeNull();
-    await Bun.sleep(0);
-    expect(discoveryStats()).toMatchObject({ active: 2, queued: 1 });
-    controller.abort();
-    expect(await queued).toBeNull();
-    expect(queuedStarted).toBe(false);
-    expect(discoveryStats()).toMatchObject({ active: 2, queued: 0 });
-    expect(activeSignals.every((signal) => !signal.aborted)).toBe(true);
-  } finally {
-    release();
-    await Promise.all(active.filter((request): request is Promise<string | null> => request !== null));
-  }
+  expect(handle).not.toBeNull();
+  controller.abort();
+  expect(await handle).toBeNull();
   await Bun.sleep(0);
+  expect(started).toBe(false);
   expect(discoveryStats()).toMatchObject({ active: 0, queued: 0 });
 });
 
-test("cancels an active operation promptly but retains its admission slot until it stops", async () => {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let observedSignal: AbortSignal | undefined;
+test.each(["deadline", "caller"])("%s stops queued work but keeps unresponsive operations counted", async (reason) => {
+  const { promise: gate, resolve: release } = Promise.withResolvers<undefined>();
+  const before = discoveryStats();
   const controller = new AbortController();
-  const request = discover(
-    "active-cancel.example",
-    async (signal) => {
-      observedSignal = signal;
-      await gate;
-      return "ignored";
-    },
-    { signal: controller.signal },
-  );
+  const waiting = new AbortController();
+  const signals: AbortSignal[] = [];
+  const start = (host: string, caller = controller) =>
+    discover(
+      host,
+      async (signal) => {
+        signals.push(signal);
+        await gate; // Simulate a transport that ignores cancellation.
+        return "late";
+      },
+      { signal: caller.signal },
+    );
+
+  jest.useFakeTimers();
   try {
-    await Bun.sleep(0);
-    controller.abort();
-    expect(await request).toBeNull();
-    expect(observedSignal?.aborted).toBe(true);
-    expect(discoveryStats()).toMatchObject({ active: 1, queued: 0 });
+    const pending = [start("Slow.Example."), start("slow.example"), start("slow.example", waiting)];
+    await Promise.resolve();
+    expect(signals).toHaveLength(2);
+    expect(discoveryStats()).toMatchObject({ active: 2, queued: 1 });
+    jest.advanceTimersByTime(3999);
+    expect(signals.every((signal) => !signal.aborted)).toBe(true);
+    if (reason === "deadline") jest.advanceTimersByTime(1);
+    else {
+      waiting.abort();
+      expect(discoveryStats()).toMatchObject({ active: 2, queued: 0 });
+      expect(signals.every((signal) => !signal.aborted)).toBe(true);
+      controller.abort();
+    }
+    expect(discoveryStats()).toMatchObject({
+      active: 2,
+      queued: 0,
+      canceled: before.canceled + (reason === "caller" ? 3 : 0),
+      timedOut: before.timedOut + (reason === "deadline" ? 3 : 0),
+    });
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    expect(await Promise.all(pending.filter((p) => p !== null))).toEqual([null, null, null]);
   } finally {
-    release();
+    jest.useRealTimers();
+    release(undefined);
     await Bun.sleep(0);
   }
+  expect(signals).toHaveLength(2);
   expect(discoveryStats()).toMatchObject({ active: 0, queued: 0 });
 });
 
-test("metadata cache has a fixed entry budget", () => {
-  clearMetadataCache();
-  for (let i = 0; i < 2000; i++) cacheOrganizationName(`org-${i}`, `name-${i}`);
-  expect(cachedOrganizationName("org-0")).toBeUndefined();
-  expect(cachedOrganizationName("org-1999")).toBe("name-1999");
-  clearMetadataCache();
+test("recent organization lookups survive eviction and expire even when the result was missing", () => {
+  const prefix = crypto.randomUUID();
+  const id = (i: number) => prefix + "-" + i;
+  jest.useFakeTimers();
+  try {
+    for (let i = 0; i <= 1024; i++) cacheOrganizationName(id(i), i === 1024 ? null : String(i));
+    expect(cachedOrganizationName(id(0))).toBeUndefined();
+    expect(cachedOrganizationName(id(1))).toBe("1");
+    expect(cachedOrganizationName(id(1024))).toBeNull();
+    jest.advanceTimersByTime(60_000);
+    expect(cachedOrganizationName(id(1))).toBeUndefined();
+    expect(cachedOrganizationName(id(1024))).toBeUndefined();
+  } finally {
+    jest.useRealTimers();
+    for (let i = 0; i <= 1024; i++) invalidateOrganizationName(id(i));
+  }
 });
