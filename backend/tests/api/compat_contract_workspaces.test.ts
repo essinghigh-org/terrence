@@ -69,7 +69,13 @@ describe("remote-workflow workspaces contract", () => {
     expectPaginationMeta(body);
     expect(body.meta.pagination["total-count"]).toBe(1);
     await expectNoContent(await request(byId, { method: "DELETE", headers }));
-    for (const path of [byName, byId]) await expectErrorResponse(await request(path, { headers }), 404);
+    await expectErrorResponse(await request(byName, { headers }), 404);
+    const replacement = await create(name);
+    expect(replacement.id).not.toBe(resource.id);
+    expect((await expectSuccessResponse(await request(byName, { headers }), 200, "workspaces")).id).toBe(
+      replacement.id,
+    );
+    await expectErrorResponse(await request(byId, { headers }), 404);
   });
 
   it("hides a real workspace from another organization's owner by ID, name and list", async () => {

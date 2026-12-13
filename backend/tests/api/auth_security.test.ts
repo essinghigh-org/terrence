@@ -2,7 +2,8 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fc from "fast-check";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
-import { db } from "../../src/db";
+import { db, getQueryLog, isPostgres, resetQueryCount, setQueryLogging } from "../../src/db";
+import { envFlag } from "../../src/lib/env";
 import { apiTokens, users } from "../../src/db/schema";
 import { clearLoginFailures, LOGIN_FAILURE_WINDOW_MS, recordFailedLogin } from "../../src/lib/login-lockout";
 import { hashAuthenticationToken, legacyHashAuthenticationToken } from "../../src/lib/token-service";
@@ -69,6 +70,31 @@ it("upgrades only valid API digests and never treats run or system credentials a
     }
   } finally {
     await db.delete(apiTokens).where(eq(apiTokens.id, id));
+  }
+});
+
+it("rejects an oversized bearer before looking up credentials", async () => {
+  // Capture on SQLite, where query instrumentation can be enabled per test.
+  const old = process.env["TERRENCE_QUERY_COUNT"];
+  if (!isPostgres) {
+    process.env["TERRENCE_QUERY_COUNT"] = "1";
+    setQueryLogging(true);
+  }
+  try {
+    for (const token of [crypto.randomUUID(), "x".repeat(513), "x".repeat(4096)]) {
+      resetQueryCount();
+      const response = await app.handle(
+        new Request("http://localhost/api/v2/account/details", {
+          headers: { Authorization: "Bearer " + token },
+        }),
+      );
+      expect(response.status).toBe(401);
+      if (!isPostgres) expect(getQueryLog().some((sql) => sql.includes("api_tokens"))).toBe(token.length === 36);
+    }
+  } finally {
+    if (old === undefined) delete process.env["TERRENCE_QUERY_COUNT"];
+    else process.env["TERRENCE_QUERY_COUNT"] = old;
+    if (!isPostgres) setQueryLogging(envFlag("TERRENCE_QUERY_LOG"));
   }
 });
 

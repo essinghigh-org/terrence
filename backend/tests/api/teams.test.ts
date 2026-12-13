@@ -390,11 +390,16 @@ describe("teams and team access API contract", () => {
     const filterTwBody = await filterTwRes.json();
     expect(filterTwBody.data.some((tw: any) => tw.id === twId)).toBeTrue();
 
-    // 9. Clean up team workspace access and team
+    // No team privilege or credentials may survive deletion.
+    const identity = () => request("/api/v2/account/details", "GET", undefined, teamTokenSecret);
+    expect((await identity()).status).toBe(200);
     const deleteTwRes = await request(`/api/v2/team-workspaces/${twId}`, "DELETE");
     expect(deleteTwRes.status).toBe(204);
 
     const deleteTeamRes = await request(`/api/v2/teams/${teamId}`, "DELETE");
     expect(deleteTeamRes.status).toBe(204);
+    expect((await request(`/api/v2/teams/${teamId}`)).status).toBe(404);
+    expect((await request(membershipPath)).status).toBe(404);
+    expect((await identity()).status).toBe(401);
   });
 });
