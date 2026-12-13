@@ -1,7 +1,7 @@
 import { executionSetting, integrationSetting, integerSetting } from "../lib/runtime-config";
 import { localSignupEnabled } from "../lib/settings";
 import { Elysia } from "elysia";
-import { databaseCurrentTimeMs, databaseSchemaVersion, db, rawQueryAll } from "../db";
+import { databaseCurrentTimeMs, databaseSchemaVersion, db, rawQueryAll, sqliteWritesPaused } from "../db";
 import { authPlugin } from "../auth";
 import { probeLandlockAbi, runNetPolicy, runSandboxRequired } from "../lib/sandbox";
 import { envFlag } from "../lib/env";
@@ -1025,7 +1025,7 @@ async function persistReadinessNode(
   // Only the heartbeat path persists the node row. Every readiness probe
   // responding on load-balancer or orchestrator intervals would otherwise
   // write the row on each request for zero freshness gain.
-  if (database !== "OK" || nodeIdentityStatus !== "OK" || !persistNode) return;
+  if (sqliteWritesPaused || database !== "OK" || nodeIdentityStatus !== "OK" || !persistNode) return;
 
   const now = await databaseCurrentTimeMs();
   const nodeId = readinessNodeId();
@@ -1158,6 +1158,7 @@ type ReadinessResult = {
 };
 
 export async function markControlPlaneNodeDraining(): Promise<void> {
+  if (sqliteWritesPaused) return;
   const predicate = haEnabled()
     ? and(eq(controlPlaneNodes.id, readinessNodeId()), eq(controlPlaneNodes.instanceId, controlPlaneInstanceId))
     : eq(controlPlaneNodes.id, readinessNodeId());

@@ -1,7 +1,8 @@
 import { newResourceId } from "./resource-id";
 import { and, asc, eq, exists, gt, inArray, lt, lte, or, sql } from "drizzle-orm";
 import { envFlag } from "./env";
-import { db } from "../db";
+import { db, sqliteWritesPaused } from "../db";
+import { isMaintenanceActive } from "./maintenance";
 import { durableJobs } from "../db/schema";
 import { log } from "./log";
 import { jitteredPollDelay } from "./poll-jitter";
@@ -689,7 +690,7 @@ export function startDurableJobWorker(handlers: Readonly<Partial<Record<DurableJ
       // Keeping this edge lazy avoids importing the execution sandbox while
       // standalone helpers (including agent authentication) use this module.
       const { workerQueueDraining } = await import("../worker");
-      if (workerQueueDraining()) return;
+      if (workerQueueDraining() || sqliteWritesPaused || isMaintenanceActive()) return;
 
       activeDurableClaims += 1;
       claimCounted = true;

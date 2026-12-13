@@ -66,6 +66,20 @@ function requireSqliteClient(): Database {
   return sqliteClient;
 }
 
+// Between the final migration check and process restart every handler and
+// worker still uses this SQLite connection, even after the boot file changes.
+export let sqliteWritesPaused = false;
+
+export function setSqliteWritesPaused(paused: boolean): boolean {
+  if (paused === sqliteWritesPaused) return true;
+  const client = requireSqliteClient();
+  // query_only cannot prevent an existing transaction from committing.
+  if (paused && (client.inTransaction || sqliteTransactionCompletion !== null)) return false;
+  client.run(paused ? "PRAGMA query_only = ON" : "PRAGMA query_only = OFF");
+  sqliteWritesPaused = paused;
+  return true;
+}
+
 const gatedSqliteQueryMethods = new Set(["run", "all", "get", "values"]);
 const sqliteTransactionContext = new AsyncLocalStorage<symbol>();
 

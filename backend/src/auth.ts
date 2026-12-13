@@ -1,6 +1,6 @@
 import { runConfigurationTrusted } from "./lib/run-trust";
 import { Elysia } from "elysia";
-import { db } from "./db";
+import { db, sqliteWritesPaused } from "./db";
 import { apiTokens, refreshSessions, runTokens, runs, users, teams, systemApiTokens } from "./db/schema";
 import { and, eq, gt, inArray, isNull } from "drizzle-orm";
 import { tokenHashCandidates } from "./lib/token-service";
@@ -90,7 +90,7 @@ async function lookupApiToken(
     .where(inArray(apiTokens.token, tokenHashes))
     .limit(2);
   const row = rows.find((candidate): boolean => candidate.token.token === tokenHash) ?? rows[0];
-  if (row?.token.token === legacyTokenHash) {
+  if (!sqliteWritesPaused && row?.token.token === legacyTokenHash) {
     await db.update(apiTokens).set({ token: tokenHash }).where(eq(apiTokens.id, row.token.id));
     return { token: { ...row.token, token: tokenHash }, user: row.user ?? null };
   }
@@ -113,7 +113,7 @@ async function resolveRunToken(
   const runRows = await db.select().from(runTokens).where(inArray(runTokens.tokenHash, tokenHashes)).limit(2);
   const runToken = runRows.find((candidate): boolean => candidate.tokenHash === tokenHash) ?? runRows[0];
   if (runToken === undefined) return null;
-  if (runToken.tokenHash === legacyTokenHash) {
+  if (!sqliteWritesPaused && runToken.tokenHash === legacyTokenHash) {
     await db.update(runTokens).set({ tokenHash }).where(eq(runTokens.id, runToken.id));
   }
   const now = Date.now();
@@ -153,7 +153,7 @@ async function resolveSystemToken(
     .limit(2);
   const systemRow = systemRows.find((candidate): boolean => candidate.tokenHash === tokenHash) ?? systemRows[0];
   if (systemRow === undefined) return null;
-  if (systemRow.tokenHash === legacyTokenHash) {
+  if (!sqliteWritesPaused && systemRow.tokenHash === legacyTokenHash) {
     await db.update(systemApiTokens).set({ tokenHash }).where(eq(systemApiTokens.id, systemRow.id));
   }
   const now = Date.now();
@@ -163,7 +163,7 @@ async function resolveSystemToken(
   if (systemRow.expiresAt <= now) {
     return { ...anonymousAuth("expired"), systemToken: null };
   }
-  if (systemRow.lastUsedAt === null || now - systemRow.lastUsedAt > 60000) {
+  if (!sqliteWritesPaused && (systemRow.lastUsedAt === null || now - systemRow.lastUsedAt > 60000)) {
     await db.update(systemApiTokens).set({ lastUsedAt: now }).where(eq(systemApiTokens.id, systemRow.id));
   }
   rateLimitPrincipals.set(request, `system:${systemRow.id}`);
@@ -294,7 +294,7 @@ export const authPlugin = new Elysia({ name: "auth" })
     const now = Date.now();
     const freshnessError = await validateApiTokenFreshness(token, now);
     if (freshnessError !== null) return freshnessError;
-    await touchApiTokenLastUsed(token, now);
+    if (!sqliteWritesPaused) await touchApiTokenLastUsed(token, now);
     const usedToken: AuthToken = { ...token, lastUsedAt: now };
     rememberRateLimitPrincipal(request, token);
 

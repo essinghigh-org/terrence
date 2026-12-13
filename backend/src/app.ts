@@ -13,6 +13,7 @@ import { envFlag } from "./lib/env";
 import { authPlugin, authenticatedRateLimitKey } from "./auth";
 import { distributedFixedWindowContext } from "./lib/distributed-rate-limit";
 import { isPostgres } from "./db/driver";
+import { sqliteWritesPaused } from "./db";
 import { trustedClientIpForPeer, socketPeerAddress } from "./lib/client-ip";
 import { recordRequestPeer } from "./lib/utils";
 import { oauthPlugin } from "./oauth";
@@ -534,6 +535,11 @@ export function handleAppError(
   const { code, error, set, request } = context;
   const mutableSet = set as MutableErrorSet;
   const pathname = new URL(request.url).pathname;
+  if (sqliteWritesPaused && error instanceof Error && "code" in error && error.code === "SQLITE_READONLY") {
+    const response = migrationUnavailable(mutableSet);
+    settleErrorRequestMetrics(request, code, mutableSet.status, null);
+    return response;
+  }
   const { constraint, bodyTooLarge } = applyAppErrorStatus(error, code, mutableSet);
   settleErrorRequestMetrics(request, code, mutableSet.status, bodyTooLarge);
   return formatAppErrorResponse(error, code, pathname, constraint, bodyTooLarge, mutableSet);
@@ -1035,13 +1041,40 @@ function rejectScopedSiteAdminAccess(
   return undefined;
 }
 
+function migrationUnavailable(set: SetObject): AppErrorDocument {
+  const response = set as MutableErrorSet;
+  response.status = 503;
+  response.headers["Retry-After"] = "5";
+  response.headers["Cache-Control"] = "no-store";
+  response.headers["Content-Type"] = JSON_API_MEDIA_TYPE;
+  return {
+    errors: [
+      {
+        status: "503",
+        title: "Database migration",
+        detail: "Writes are paused while switching to PostgreSQL. Retry after Terrence restarts.",
+      },
+    ],
+  };
+}
+
+function migrationWriteGuard({ request, set }: Pick<RequestContext, "request" | "set">): AppErrorDocument | undefined {
+  if (!sqliteWritesPaused || request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS")
+    return;
+  if (request.method === "POST" && new URL(request.url).pathname === "/api/v2/admin/db-migration/restart") return;
+  return migrationUnavailable(set);
+}
+
 export const app = new Elysia()
   .onRequest(({ request, server, set }: RequestContext): Record<string, unknown> | undefined => {
     if (requestHostAllowed(request, server)) return undefined;
     (set as { status: number }).status = 421;
     return { errors: [{ status: "421", title: "Misdirected Request" }] };
   })
+  .onRequest(migrationWriteGuard)
   .use(authPlugin)
+  // A long upload can start before the pause and finish parsing afterward.
+  .onBeforeHandle(migrationWriteGuard)
   .onBeforeHandle(
     ({
       request,
@@ -1447,7 +1480,9 @@ export const app = new Elysia()
 // The System API has its own listener in production; privileged diagnostics
 // are deliberately not mounted on the public application listener.
 export const systemApiApp = new Elysia({ name: "system-api-listener" })
+  .onRequest(migrationWriteGuard)
   .onParse(parseBoundedRequestBody)
+  .onBeforeHandle(migrationWriteGuard)
   .use(systemHealthRoutes)
   .use(systemAdminRoutes)
   // Security-header and error-handling parity with the application listener:

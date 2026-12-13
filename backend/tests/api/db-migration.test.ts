@@ -19,8 +19,8 @@ import { encryptSecret, decryptSecret } from "../../src/lib/secrets";
 import { readFileSync, existsSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { eq, count } from "drizzle-orm";
-import { app } from "../../src/app";
-import { db, isPostgres } from "../../src/db";
+import { app, systemApiApp } from "../../src/app";
+import { db, isPostgres, setSqliteWritesPaused } from "../../src/db";
 import {
   apiTokens,
   configurationVersions,
@@ -39,6 +39,7 @@ import { databaseAdmin, hasPostgres, temporaryPostgres } from "../db/database-ad
 import type { PublicWizardState } from "../../src/lib/migration/wizard";
 import { bootDatabase } from "../db/migration-prefix";
 const { adminId, adminTokenId, adminRequest } = databaseAdmin();
+const { adminRequest: restartRequest } = databaseAdmin();
 const orgId = `mig-org-${crypto.randomUUID()}`;
 const workspaceId = `ws-mig-${crypto.randomUUID()}`;
 const runId = `run-${crypto.randomUUID()}`;
@@ -503,10 +504,43 @@ describe("database migration wizard", () => {
           await credentials.close();
         }
         await db.update(apiTokens).set({ lastUsedAt: Date.now() }).where(eq(apiTokens.id, adminTokenId));
+        const writer = new Database(String(sourceUrl).replace(/^file:/, ""), { create: false });
+        try {
+          writer.run("BEGIN IMMEDIATE");
+          const busy = await switchBackend();
+          expect(busy.status).toBe(409);
+          expect(await busy.text()).toContain("reserve SQLite");
+          expect(readBootConfigFile(storageDir).database).toBeUndefined();
+        } finally {
+          writer.close();
+        }
         const switched = await switchBackend();
         expect(switched.status).toBe(200);
         expect((await publicState(switched)).phase).toBe("switched");
+
+        // A second operator's unused token would normally update last_used_at.
+        // They can review the switch and restart, but no new work may be
+        // accepted into the old database while waiting for the restart.
+        const status = await app.handle(restartRequest("/api/v2/admin/db-migration/status"));
+        expect(status.status).toBe(200);
+        expect((await publicState(status)).phase).toBe("switched");
+        const lateWrite = await app.handle(
+          adminRequest("/api/v2/organizations", "POST", {
+            data: { type: "organizations", attributes: { name: "late-write", email: "admin@homelab.local" } },
+          }),
+        );
+        expect(lateWrite.status).toBe(503);
+        expect(lateWrite.headers.get("retry-after")).toBeTruthy();
+        expect((await systemApiApp.handle(adminRequest("/api/v1/nodes/primary/drain", "POST"))).status).toBe(503);
+        const result = await db
+          .update(workspaces)
+          .set({ name: "late-worker" })
+          .where(eq(workspaces.id, workspaceId))
+          .catch((error: unknown) => error);
+        expect(result).toMatchObject({ code: "SQLITE_READONLY" });
+        expect((await app.handle(restartRequest("/api/v2/admin/db-migration/restart", "POST"))).status).toBe(200);
       } finally {
+        setSqliteWritesPaused(false);
         if (sourceUrl !== undefined) process.env["DATABASE_URL"] = sourceUrl;
       }
       const config = readBootConfigFile(storageDir);

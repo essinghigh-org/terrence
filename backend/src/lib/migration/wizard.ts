@@ -24,8 +24,8 @@ import { Database } from "bun:sqlite";
 import { count, eq, inArray } from "drizzle-orm";
 import { envFlag } from "../env";
 import { verifyArtifactReferences, type ArtifactReferenceCheck } from "./artifacts";
-import { db } from "../../db";
-import { checkpointWal } from "../../db";
+import { checkpointWal, db, setSqliteWritesPaused } from "../../db";
+import { nodeDrainSnapshot } from "../node-drain";
 import { readBundledMigrationJournalRows, type MigrationJournalRow } from "../../db/reconcile";
 import { agentJobs, assessmentResults, runs } from "../../db/schema";
 import { parseBootConfig, writeBootDatabaseConfig, writeDatabaseUrlSecret } from "../boot-config";
@@ -1052,15 +1052,23 @@ async function verifyTables(
   return results;
 }
 
-function openSourceSnapshot(): Database {
+function openSourceSnapshot(reserve = false): Database {
   const { path, memory } = sourceSqlitePath();
   if (memory) throw new WizardError("Cannot migrate an in-memory source database.");
-  const client = new Database(path, { readonly: true, create: false });
-  // One long-lived read transaction = one consistent WAL snapshot across all
-  // tables for the whole copy+verify (SQLite readers never block writers).
-  client.run("BEGIN");
-  client.query("SELECT 1 FROM sqlite_master").get();
-  return client;
+  const client = new Database(path, { readonly: !reserve, create: false });
+  try {
+    // The copy is an ordinary WAL reader. At cutover, reserve the writer
+    // slot until the boot file is published so another connection cannot
+    // commit between the final snapshot and the switch. Never write data.
+    client.run(reserve ? "BEGIN IMMEDIATE" : "BEGIN");
+    if (reserve) client.run("PRAGMA query_only = ON");
+    client.query("SELECT 1 FROM sqlite_master").get();
+    return client;
+  } catch (error) {
+    closeSourceSnapshot(client);
+    if (reserve) throw new WizardError("Could not reserve SQLite for the switch. Pause writes and retry.");
+    throw error;
+  }
 }
 
 function closeSourceSnapshot(client: Readonly<Database>): void {
@@ -1116,7 +1124,8 @@ async function waitForDrain(ctx: Readonly<JobContext>): Promise<void> {
     const active = activeRuns[0]?.n ?? 0;
     const claimed = claimedAgentJobs[0]?.n ?? 0;
     const assessments = runningAssessments[0]?.n ?? 0;
-    if (active === 0 && claimed === 0 && assessments === 0) {
+    const jobs = nodeDrainSnapshot().activeDurableJobs;
+    if (active === 0 && claimed === 0 && assessments === 0 && jobs === 0) {
       ctx.setState({
         ...ctx.state,
         steps: ctx.state.steps.map(
@@ -1132,14 +1141,14 @@ async function waitForDrain(ctx: Readonly<JobContext>): Promise<void> {
           step.key === "drain"
             ? {
                 ...step,
-                detail: `Waiting: ${active} run(s), ${claimed} agent job(s), ${assessments} assessment(s) in progress`,
+                detail: `Waiting: ${active} run(s), ${claimed} agent job(s), ${assessments} assessment(s), ${jobs} background job(s) in progress`,
               }
             : step,
       ),
     });
     if (Date.now() > deadline) {
       throw new WizardError(
-        `Drain timed out after ${Math.round(timeoutMs / 60_000)} minutes: ${active} run(s), ${claimed} agent job(s), ${assessments} assessment(s) still active. ` +
+        `Drain timed out after ${Math.round(timeoutMs / 60_000)} minutes: ${active} run(s), ${claimed} agent job(s), ${assessments} assessment(s), ${jobs} background job(s) still active. ` +
           "The source database was not modified. Cancel the runs, then resume the migration.",
       );
     }
@@ -1243,13 +1252,11 @@ function abortMigration(): WizardState {
 /** The operator can spend time reviewing a completed copy. Recheck the
  * live databases and files before changing the next boot, including when a
  * previous controller wrote an incomplete report. */
-async function recheckSwitch(url: string): Promise<void> {
+async function verifyAndSwitch(url: string, urlSecret: string): Promise<void> {
   const target = await openPostgres(url);
   let snapshot: Database | null = null;
   try {
-    snapshot = openSourceSnapshot();
-    const version = (): unknown => snapshot?.query("PRAGMA data_version").values()[0]?.[0];
-    const before = version();
+    snapshot = openSourceSnapshot(true);
     const plans = planTables(inspectSourceSchema(snapshot));
     await target.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     const verification = await verifyTables(snapshot, target, plans, true);
@@ -1264,14 +1271,19 @@ async function recheckSwitch(url: string): Promise<void> {
     if (references.some((check) => check.unavailable > 0))
       throw new WizardError("Restore the missing archive files before switching.");
     await target.unsafe("COMMIT");
-    snapshot.run("ROLLBACK");
-    if (before !== version()) throw new WizardError("The source changed during verification. Pause writes and retry.");
+    try {
+      await writeDatabaseUrlSecret(storageDir, urlSecret, url);
+      writeBootDatabaseConfig(storageDir, { driver: "postgres", urlSecret });
+    } catch {
+      throw new WizardError("Could not save the PostgreSQL connection. Check the storage directory and retry.");
+    }
   } catch (error) {
     if (error instanceof WizardError) throw error;
     throw new WizardError("Could not verify the copy. Check the target connection and schema before retrying.");
   } finally {
     if (snapshot !== null) closeSourceSnapshot(snapshot);
-    await target.end();
+    // A disconnect error must not undo a successful publication.
+    await target.end().catch(() => undefined);
   }
 }
 
@@ -1290,10 +1302,23 @@ export async function switchBackend(): Promise<PublicWizardState> {
     }
     const url = decryptSecretSync(state.targetEncrypted, storageDir);
     const urlSecret = "database-" + state.id;
-    await recheckSwitch(url);
-    await writeDatabaseUrlSecret(storageDir, urlSecret, url);
-    writeBootDatabaseConfig(storageDir, { driver: "postgres", urlSecret });
-    exitMaintenance();
+    sourceSqlitePath();
+    const activity = nodeDrainSnapshot();
+    if (
+      activity.activeRunExecutions ||
+      activity.activeAssessments ||
+      activity.activeDurableJobs ||
+      !setSqliteWritesPaused(true)
+    )
+      throw new WizardError("Work is still in progress. Wait for it to finish before switching.");
+    try {
+      await verifyAndSwitch(url, urlSecret);
+    } catch (error) {
+      setSqliteWritesPaused(false);
+      throw error;
+    }
+    // The boot config is authoritative. Keep this process read-only even
+    // if saving the last progress update fails after the atomic rename.
     return saveWizardState({ ...state, phase: "switched", error: null, targetEncrypted: "" });
   });
 }

@@ -30,7 +30,7 @@ import { terraformVariableLine } from "./lib/tfvars";
 import { executionVariables } from "./lib/effective-variables";
 import { newResourceId } from "./lib/resource-id";
 import { envFlag } from "./lib/env";
-import { databaseCurrentTimeMs, db } from "./db";
+import { databaseCurrentTimeMs, db, sqliteWritesPaused } from "./db";
 import {
   runs,
   configurationVersions,
@@ -8214,7 +8214,10 @@ export function startCoordinatorWorkerQueue(): void {
   const arm = (cycle: () => Promise<void>, interval: number): void => {
     if (!generationActive()) return;
     const timer = setTimeout((): void => {
-      if (generationActive()) void cycle();
+      if (!generationActive()) return;
+      // A failed cutover releases the pause. Keep timers armed for that case.
+      if (sqliteWritesPaused) arm(cycle, interval);
+      else void cycle();
     }, jitteredPollDelay(interval));
     timer.unref?.();
   };

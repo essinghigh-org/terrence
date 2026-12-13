@@ -1,5 +1,5 @@
 import { and, asc, count, eq, gt, inArray, lt } from "drizzle-orm";
-import { db } from "../db";
+import { db, sqliteWritesPaused } from "../db";
 import { ssoChallenges } from "../db/schema";
 import { log } from "./log";
 
@@ -12,6 +12,7 @@ export async function purgeExpiredSsoChallenges(now = Date.now()): Promise<void>
 }
 
 const challengePurgeTimer = setInterval((): void => {
+  if (sqliteWritesPaused) return;
   void purgeExpiredSsoChallenges().catch((error: unknown): void => {
     log.warn("Failed to purge expired SSO challenges", {
       error: error instanceof Error ? error.message : String(error),
