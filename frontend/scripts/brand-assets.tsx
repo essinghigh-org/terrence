@@ -116,8 +116,8 @@ function panorama(format: keyof typeof artwork, theme: keyof typeof bannerColors
   // Fix both inks to the artwork's background, regardless of the reader's theme.
   const lettering = wordmark
     .replace(/<style>.*?<\/style>\s*/s, "")
-    .replaceAll("#53291F", ink)
-    .replaceAll("#EA472E", accent)
+    .replace(/#53291F/g, ink)
+    .replace(/#EA472E/g, accent)
     .replace("<svg ", `<svg ${word} `);
   const lines = Array.from({ length: 20 }, (_, i): string => {
     const stroke = contours[Math.floor(i / 5)] ?? contours[2];
