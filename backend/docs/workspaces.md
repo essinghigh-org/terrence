@@ -85,6 +85,16 @@ The workspace list loads 50 rows at a time. Name/tag search, project and run-sta
 
 **Export matching workspaces** explicitly traverses the current query and downloads workspace metadata as JSON. It reports progress and supports cancellation. Each page checks authorization again; a failed or cancelled export never downloads a partial file. Exports stop at 100 pages or 10,000 records; narrow the query for larger organizations. Rate-limit and temporary-unavailable responses are retried up to three times per page, honoring `Retry-After` waits of up to 30 seconds.
 
+### Smaller API responses
+
+On `GET /api/v2/organizations/{organization}/workspaces`, use `fields[workspaces]` to request only the attributes and relationships your client displays. To include the latest run for each workspace, add `include=current_run` and select its fields with `fields[runs]`.
+
+```http
+GET /api/v2/organizations/homelab/workspaces?include=current_run&fields[workspaces]=name,current-run&fields[runs]=status
+```
+
+Omitting a field list preserves the full response. An empty list keeps resource identifiers and links. Pagination, access checks, and summary counts are independent of the fields selected.
+
 ### Reproducing the list benchmark
 
 Build the frontend, then run from `backend` on a host with the browser test dependencies:

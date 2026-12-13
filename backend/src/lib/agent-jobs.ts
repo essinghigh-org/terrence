@@ -9,6 +9,7 @@ import {
   type WorkspacePolicySnapshot,
   type WorkspacePolicyEvaluation,
 } from "./workspace-policy-gate";
+import { createHash } from "node:crypto";
 import { runConfigurationTrusted } from "./run-trust";
 import { integerSetting } from "./runtime-config";
 import { newResourceId } from "./resource-id";
@@ -34,7 +35,7 @@ import { reportRunVcsStatus } from "./webhooks";
 import { planJsonResourceCounts, readPlanJsonArtifact, writePlanJsonArtifact, type PlanJson } from "./plan-json";
 import type { DeepReadonly } from "./utils";
 import { insertStateVersionWithSerialTx } from "./state-serial";
-import { encryptStatePayload, parseTerraformStatePayload } from "./validation";
+import { encryptStateFields, parseTerraformStatePayload } from "./validation";
 import { variableValueForRead } from "./variable-crypto";
 import { isAgentPoolTokenActive } from "./agent-token";
 import { canTransitionRunStatus, isTerminalRunStatus } from "./run-status";
@@ -211,6 +212,7 @@ export type ClaimedAgentJob = Readonly<{
   workspace: Workspace;
   configuration: Readonly<typeof configurationVersions.$inferSelect> | null;
   inputState: Readonly<typeof stateVersions.$inferSelect> | null;
+  planJobId: string | null;
   planResult: Readonly<Record<string, unknown>> | null;
   policyEvaluation: AgentPolicyEvaluation | null;
   nativePolicy?: NativeRun | null;
@@ -1180,6 +1182,15 @@ async function prepareClaimedNativePolicy(
   return nativePolicy;
 }
 
+async function sourcePlan(job: AgentJob): Promise<Pick<ClaimedAgentJob, "planJobId" | "planResult">> {
+  if (job.phase !== "apply") return { planJobId: null, planResult: null };
+  const plan = await db.query.agentJobs.findFirst({
+    where: and(eq(agentJobs.runId, job.runId), eq(agentJobs.phase, "plan")),
+    columns: { id: true, status: true, result: true },
+  });
+  return { planJobId: plan?.status === "completed" ? plan.id : null, planResult: plan?.result ?? null };
+}
+
 async function claimedJobDetails(job: AgentJob): Promise<ClaimedAgentJob | undefined> {
   const run = await db.query.runs.findFirst({ where: eq(runs.id, job.runId) });
   if (run === undefined || !(await runConfigurationTrusted(run))) return undefined;
@@ -1198,11 +1209,7 @@ async function claimedJobDetails(job: AgentJob): Promise<ClaimedAgentJob | undef
       ),
       orderBy: [desc(stateVersions.serial)],
     }),
-    job.phase === "apply"
-      ? db.query.agentJobs.findFirst({
-          where: and(eq(agentJobs.runId, run.id), eq(agentJobs.phase, "plan")),
-        })
-      : Promise.resolve(undefined),
+    sourcePlan(job),
   ]);
   if (workspace === undefined) return undefined;
   if (!(await admitAgentJobDelivery(job, workspace))) return undefined;
@@ -1220,7 +1227,7 @@ async function claimedJobDetails(job: AgentJob): Promise<ClaimedAgentJob | undef
     workspace,
     configuration: configuration ?? null,
     inputState: inputState ?? null,
-    planResult: planJob?.result ?? null,
+    ...planJob,
     policyEvaluation,
     nativePolicy,
   };
@@ -1493,7 +1500,9 @@ export async function appendAgentJobLog(
   jobId: string,
   fencingToken: number,
   outputText: string,
+  stream?: Readonly<{ sequence: string | null; terminal: boolean }>,
 ): Promise<boolean> {
+  const text = stripAnsiEscape(outputText);
   return db.transaction(async (transaction): Promise<boolean> => {
     const database = transaction as unknown as Database;
     const claimed = await database
@@ -1510,7 +1519,41 @@ export async function appendAgentJobLog(
       .returning({ phase: agentJobs.phase, runId: agentJobs.runId });
     const job = claimed[0];
     if (job === undefined) return false;
-    await insertAgentJobLog(database, job, stripAnsiEscape(outputText), Date.now());
+    const now = Date.now();
+    if (stream?.sequence === null) {
+      // Legacy clients have no retry identity. Retain their two-second
+      // heuristic, comparing the same normalized text as the stored row.
+      if (text.trim() === "") return true;
+      const last = await database.query.logs.findFirst({
+        where: and(eq(logs.runId, job.runId), eq(logs.phase, job.phase)),
+        orderBy: [desc(logs.createdAt), desc(logs.id)],
+        columns: { outputText: true, createdAt: true },
+      });
+      if (last !== undefined && last.outputText === text && now - last.createdAt < 2000) return true;
+    }
+    if (stream?.sequence != null) {
+      // PATCH retries and the closing PUT share a sequence. The primary key
+      // is durable across restarts and preserves ordering for same-ms writes.
+      // Run readers see log IDs. Keep job and lease details private.
+      const key = createHash("sha256").update(`${jobId}:${fencingToken}`).digest("hex").slice(0, 32);
+      const id = `agent:${key}:${stream.sequence.padStart(20, "0")}`;
+      if (!stream.terminal || text !== "") {
+        const inserted = await database
+          .insert(logs)
+          .values({ id, runId: job.runId, phase: job.phase, outputText: text, createdAt: now })
+          .onConflictDoNothing({ target: logs.id })
+          .returning({ id: logs.id });
+        if (inserted.length !== 0) return true;
+      }
+      // Never ACK a different chunk using an existing sequence. A job with
+      // no output sends a bare terminator, which needs no stored log line.
+      const previous = await database.query.logs.findFirst({
+        where: eq(logs.id, id),
+        columns: { outputText: true },
+      });
+      return (previous?.outputText ?? "") === text;
+    }
+    await insertAgentJobLog(database, job, text, now);
     return true;
   });
 }
@@ -1924,9 +1967,11 @@ async function persistApplyStateVersion(
   await insertStateVersionWithSerialTx(database, {
     id: crypto.randomUUID(),
     workspaceId: run.workspaceId,
-    statePayload: await encryptStatePayload(completion.statePayload),
-    jsonState: await encryptStatePayload(completion.jsonState ?? completion.statePayload),
-    jsonStateOutputs: await encryptStatePayload(completion.jsonStateOutputs),
+    ...(await encryptStateFields(
+      completion.statePayload,
+      completion.jsonState ?? completion.statePayload,
+      completion.jsonStateOutputs,
+    )),
     runId: run.id,
     createdBy: run.createdBy,
     status: "finalized",

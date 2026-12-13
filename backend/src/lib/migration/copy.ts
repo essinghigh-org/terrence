@@ -13,7 +13,7 @@
 //     everything else from the declared SQLite type).
 import { createHash } from "node:crypto";
 import type { SQLQueryBindings } from "bun:sqlite";
-import { toComparableString } from "../utils";
+import { toComparableString } from "../comparable";
 import type { DeepReadonly } from "../types";
 
 export type SqliteQueryable = Readonly<{

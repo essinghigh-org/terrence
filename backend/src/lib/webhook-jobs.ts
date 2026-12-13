@@ -51,7 +51,10 @@ function nonEmptyString(value: unknown): string | undefined {
   return trimmed === "" ? undefined : trimmed;
 }
 
-function encodedEventIdentity(parts: readonly string[]): string {
+function encodedEventIdentity(parts: readonly string[]): string | null {
+  // JSON can contain unpaired surrogates. Encoding them throws, and
+  // replacing them would silently merge unrelated delivery identities.
+  if (parts.some((part): boolean => !part.isWellFormed())) return null;
   return parts.map(encodeURIComponent).join(":");
 }
 
@@ -83,7 +86,7 @@ function bitbucketChangeHashes(
   return { before, after };
 }
 
-function bitbucketChangeIdentity(value: unknown): string | undefined {
+function bitbucketChangeIdentity(value: unknown): string | null {
   const change = objectValue(value);
   const next = objectValue(change?.["new"]);
   const previous = objectValue(change?.["old"]);
@@ -91,7 +94,7 @@ function bitbucketChangeIdentity(value: unknown): string | undefined {
   const type = nonEmptyString(reference?.["type"]);
   const name = nonEmptyString(reference?.["name"]);
   const { before, after } = bitbucketChangeHashes(next, previous);
-  if (type === undefined || name === undefined || (before === undefined && after === undefined)) return undefined;
+  if (type === undefined || name === undefined || (before === undefined && after === undefined)) return null;
   return encodedEventIdentity([type, name, before ?? "", after ?? ""]);
 }
 
@@ -102,7 +105,7 @@ function bitbucketEventIdentity(eventName: string, payload: Readonly<Record<stri
   const changeIdentities: string[] = [];
   for (const change of changes) {
     const identity = bitbucketChangeIdentity(change);
-    if (identity === undefined) return null;
+    if (identity === null) return null;
     changeIdentities.push(identity);
   }
   changeIdentities.sort();
@@ -205,13 +208,18 @@ async function dispatch(
  * worker-disabled nodes (tests, benchmarks, API-only processes) so deliveries
  * never strand in `queued`.
  */
-export async function processVcsWebhookPayload(body: DeepReadonly<VcsWebhookJobPayload>, attempts = 1): Promise<void> {
+export async function processVcsWebhookPayload(
+  body: DeepReadonly<VcsWebhookJobPayload>,
+  attempts = 1,
+  claimProviderId = false,
+): Promise<void> {
   const provider = body.provider;
   const eventName = body.eventName;
   const deliveryId = body.deliveryId;
   const payload = body.payload;
+  const guarded = provider === "azure_devops" || claimProviderId;
   try {
-    if (provider === "azure_devops" && deliveryId !== null) {
+    if (guarded && deliveryId !== null) {
       const claimed = await db
         .update(githubWebhookDeliveries)
         .set({ status: "processing" })
@@ -236,7 +244,7 @@ export async function processVcsWebhookPayload(body: DeepReadonly<VcsWebhookJobP
       // Dead-letter only once the durable queue has exhausted its attempts;
       // earlier failures stay claimable for the next retry pass.
       if (attempts >= DURABLE_MAX_ATTEMPTS) await setDeliveryStatus(deliveryId, "failed");
-      else if (provider === "azure_devops") await setDeliveryStatus(deliveryId, "queued");
+      else if (guarded) await setDeliveryStatus(deliveryId, "queued");
     }
     throw error;
   }

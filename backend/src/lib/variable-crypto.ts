@@ -11,7 +11,9 @@ export type EncryptedVariableWrite = {
 /** Encrypt a variable value for persistence when sensitive. */
 export async function variableValueForWrite(sensitive: boolean, plaintext: string): Promise<EncryptedVariableWrite> {
   if (!sensitive) return { value: plaintext, valueEncrypted: null };
-  return { value: "", valueEncrypted: await encryptSecret(plaintext) };
+  // Callers pass user input or previously decrypted text. Even a value that
+  // happens to match the ciphertext format must be encrypted as plaintext.
+  return { value: "", valueEncrypted: await encryptSecret(plaintext, { force: true }) };
 }
 
 /**

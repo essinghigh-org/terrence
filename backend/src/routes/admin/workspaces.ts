@@ -1,10 +1,9 @@
 import { Elysia } from "elysia";
 import { authPlugin } from "../../auth";
 import { db } from "../../db";
-import { workspaces } from "../../db/schema";
+import { organizations, workspaces } from "../../db/schema";
 import { eq } from "drizzle-orm";
 import type { ParamCtx } from "./types";
-import type { WsItem } from "./helpers";
 import { deleteWorkspace } from "../../lib/lifecycle";
 export const workspacesRoutes = new Elysia({ name: "admin-workspaces" })
   .use(authPlugin)
@@ -13,13 +12,30 @@ export const workspacesRoutes = new Elysia({ name: "admin-workspaces" })
       (set as { status: number }).status = 404;
       return { errors: [{ status: "404", title: "Not Found" }] };
     }
-    const allWs = await db.query.workspaces.findMany();
+    const allWs = await db
+      .select({
+        id: workspaces.id,
+        name: workspaces.name,
+        org: organizations.name,
+        terraformVersion: workspaces.terraformVersion,
+        autoApply: workspaces.autoApply,
+        locked: workspaces.locked,
+      })
+      .from(workspaces)
+      .innerJoin(organizations, eq(workspaces.orgId, organizations.id))
+      .orderBy(organizations.name, workspaces.name);
     return {
       data: allWs.map(
-        (w: WsItem): Record<string, unknown> => ({
+        (w): Record<string, unknown> => ({
           id: w.id,
           type: "workspaces",
-          attributes: { name: w.name, "terraform-version": w.terraformVersion, locked: w.locked },
+          attributes: {
+            name: w.name,
+            "organization-name": w.org,
+            "terraform-version": w.terraformVersion,
+            "auto-apply": w.autoApply === true,
+            locked: w.locked,
+          },
         }),
       ),
     };

@@ -9,12 +9,11 @@ import { runResource } from "../../lib/response";
 import { linkageForRuns } from "../runs";
 import { FINAL_RUN_STATUSES } from "../../lib/utils";
 import { auditLog } from "../../lib/utils";
-import { inspectRunQueue, queueInspectionResource, queueInspectorCapacity } from "../../lib/queue-inspector";
+import { inspectRunQueues } from "../../lib/queue-inspector";
 import providerSurface from "../../data/provider_surface.json";
 import providerLifecycleContract from "../../data/provider_lifecycle_contract.json" with { type: "json" };
 import { getLatestTfeProviderVersion } from "../../lib/provider-version";
 import type { ParamCtx } from "./types";
-import type { RunItem } from "./helpers";
 export const runsRoutes = new Elysia({ name: "admin-runs" })
   .use(authPlugin)
   .get("/api/v2/admin/runs", async ({ user, set }: ParamCtx): Promise<unknown> => {
@@ -23,8 +22,19 @@ export const runsRoutes = new Elysia({ name: "admin-runs" })
       return { errors: [{ status: "404", title: "Not Found" }] };
     }
     const activeRuns = await db.query.runs.findMany({
+      // The queue needs no input variables, addresses, status history or execution material.
+      columns: {
+        id: true,
+        workspaceId: true,
+        status: true,
+        createdAt: true,
+        message: true,
+        scheduledAt: true,
+        planOnly: true,
+        savePlan: true,
+      },
       where: notInArray(runs.status, FINAL_RUN_STATUSES),
-      orderBy: [desc(runs.createdAt)],
+      orderBy: [desc(runs.createdAt), desc(runs.id)],
       limit: 200,
     });
     const snapshotAt = Date.now();
@@ -46,28 +56,17 @@ export const runsRoutes = new Elysia({ name: "admin-runs" })
       ...(localConcurrencyLimit === undefined ? {} : { localConcurrencyLimit }),
       ...(localExecuting === undefined ? {} : { localExecuting }),
     };
-    const [capacity, inspections] = await Promise.all([
-      queueInspectorCapacity(snapshotAt),
-      Promise.all(
-        activeRuns.map(
-          async (run): Promise<readonly [string, Record<string, unknown>]> => [
-            run.id,
-            queueInspectionResource(await inspectRunQueue(run, queueContext)),
-          ],
-        ),
-      ),
-    ]);
-    const inspectionByRunId = new Map(inspections);
+    const { capacity, inspections } = await inspectRunQueues(activeRuns, queueContext);
     return {
       data: activeRuns.map(
-        (r: RunItem): Record<string, unknown> => ({
+        (r, index): Record<string, unknown> => ({
           id: r.id,
           type: "runs",
           attributes: {
             status: r.status,
             message: r.message,
             "created-at": new Date(r.createdAt).toISOString(),
-            "queue-inspection": inspectionByRunId.get(r.id) ?? null,
+            "queue-inspection": inspections[index] ?? null,
             actions: {
               "is-cancelable": true,
               "is-force-cancelable": true,

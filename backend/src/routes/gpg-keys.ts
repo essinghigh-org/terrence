@@ -228,28 +228,27 @@ export const gpgKeyRoutes = new Elysia({ name: "registry-gpg-keys" })
         };
       }
 
+      const candidates = await db
+        .select({ id: organizations.id, name: organizations.name })
+        .from(organizations)
+        .where(inArray(organizations.name, namespaces));
       const authorized = await Promise.all(
-        namespaces.map(async (namespace): Promise<string | undefined> => {
-          const org = await db.query.organizations.findFirst({ where: eq(organizations.name, namespace) });
-          return org !== undefined && (await canReadGpgKeys(org.id, user?.id, tokenOrgId ?? null, teamId ?? null))
-            ? namespace
-            : undefined;
+        candidates.map(async (org): Promise<string | undefined> => {
+          return (await canReadGpgKeys(org.id, user?.id, tokenOrgId ?? null, teamId ?? null)) ? org.name : undefined;
         }),
       );
-      const authorizedNamespaces = new Set(
-        authorized.filter((namespace): namespace is string => namespace !== undefined),
-      );
-      if (authorizedNamespaces.size === 0) {
+      const authorizedNamespaces = authorized.filter((namespace): namespace is string => namespace !== undefined);
+      if (authorizedNamespaces.length === 0) {
         (set as { status: number }).status = 403;
         return { errors: [{ status: "403", title: "Forbidden" }] };
       }
 
       const page = pageRequest(request);
-      const where = inArray(registryGpgKeys.namespace, [...authorizedNamespaces]);
+      const where = inArray(registryGpgKeys.namespace, authorizedNamespaces);
       const [matching, countRows] = await Promise.all([
         db.query.registryGpgKeys.findMany({
           where,
-          orderBy: [desc(registryGpgKeys.createdAt)],
+          orderBy: [desc(registryGpgKeys.createdAt), desc(registryGpgKeys.id)],
           limit: page.size,
           offset: (page.number - 1) * page.size,
         }),

@@ -1,3 +1,4 @@
+import { outputResourceId } from "./state-output-index";
 import { readStateSummary, type StateSummary } from "./state-summary";
 import { createHash } from "node:crypto";
 import { db } from "../db";
@@ -22,14 +23,14 @@ import {
   organizationDataRetentionPolicies,
   dataRetentionPolicies,
 } from "../db/schema";
-import { eq, asc } from "drizzle-orm";
+import { eq, asc, inArray } from "drizzle-orm";
 import { issueRunLogCapability, signedApiURL, type RunLogCapability } from "./capabilities";
 import type { AuthorizedRunCapability, AuthorizedStateAccess } from "./authorized-resources";
 import type { DeepReadonly } from "./types";
 import {
   CLIENT_ENCRYPTED_STATE_ERROR,
-  decodeStatePayload,
-  isClientEncryptedState,
+  readStateDocument,
+  isEncryptedStateEnvelope,
   parsePersistedRunInputs,
   parsePersistedStatusMetadata,
   parseStatePayload,
@@ -188,10 +189,38 @@ export function tokenResource(token: ApiTokenWithRaw, includeSecret = false): Re
 
 type OrganizationParam = DeepReadonly<typeof organizations.$inferSelect>;
 
-export async function organizationResource(org: OrganizationParam): Promise<Record<string, unknown>> {
-  const retention = await db.query.organizationDataRetentionPolicies.findFirst({
-    where: eq(organizationDataRetentionPolicies.organizationId, org.id),
+type Retention = Readonly<{ id: string; deleteOlderThanNDays: number | null }> | null;
+
+function retentionRelationship(retention: Retention, related: string): Record<string, unknown> {
+  return {
+    data:
+      retention === null
+        ? null
+        : {
+            id: retention.id,
+            type:
+              retention.deleteOlderThanNDays === null
+                ? "data-retention-policy-dont-deletes"
+                : "data-retention-policy-delete-olders",
+          },
+    links: { related },
+  };
+}
+
+export async function organizationResources(orgs: readonly OrganizationParam[]): Promise<Record<string, unknown>[]> {
+  if (orgs.length === 0) return [];
+  const policies = await db.query.organizationDataRetentionPolicies.findMany({
+    where: inArray(
+      organizationDataRetentionPolicies.organizationId,
+      orgs.map((org) => org.id),
+    ),
+    columns: { organizationId: true, id: true, deleteOlderThanNDays: true },
   });
+  const byOrg = new Map(policies.map((policy) => [policy.organizationId, policy] as const));
+  return orgs.map((org) => organizationResource(org, byOrg.get(org.id) ?? null));
+}
+
+export function organizationResource(org: OrganizationParam, retention: Retention): Record<string, unknown> {
   const name = encodeURIComponent(org.name);
   return {
     id: org.name,
@@ -221,19 +250,10 @@ export async function organizationResource(org: OrganizationParam): Promise<Reco
       "owners-team-saml-role-id": org.ownersTeamSamlRoleId,
     },
     relationships: {
-      "data-retention-policy": {
-        data:
-          retention === undefined
-            ? null
-            : {
-                id: retention.id,
-                type:
-                  retention.deleteOlderThanNDays === null
-                    ? "data-retention-policy-dont-deletes"
-                    : "data-retention-policy-delete-olders",
-              },
-        links: { related: `/api/v2/organizations/${name}/relationships/data-retention-policy` },
-      },
+      "data-retention-policy": retentionRelationship(
+        retention,
+        `/api/v2/organizations/${name}/relationships/data-retention-policy`,
+      ),
       "oauth-tokens": { links: { related: `/api/v2/organizations/${name}/oauth-tokens` } },
       "authentication-token": { links: { related: `/api/v2/organizations/${name}/authentication-token` } },
       "entitlement-set": { links: { related: `/api/v2/organizations/${name}/entitlement-set` } },
@@ -263,8 +283,6 @@ export type WorkspaceResourcePermissions = Readonly<{
 type WorkspaceResourceOptions = Readonly<{
   /** Preloaded org name; skips the per-workspace organizations lookup. */
   readonly orgName?: string | null;
-  /** Preloaded tags for this workspace; skips the per-workspace tags query. */
-  readonly tags?: readonly DeepReadonly<typeof workspaceTags.$inferSelect>[];
   /**
    * Latest run for this workspace (10.4). `undefined` omits the
    * current-run relationship entirely; `null` emits `{ data: null }`
@@ -330,7 +348,7 @@ function buildWorkspaceFlagAttributes(workspace: WorkspaceParam): Record<string,
 function buildWorkspaceAttributes(
   workspace: WorkspaceParam,
   permissions: WorkspaceResourcePermissions,
-  tags: readonly DeepReadonly<typeof workspaceTags.$inferSelect>[],
+  tagNames: readonly string[],
   iacBinary: string,
 ): Record<string, unknown> {
   return {
@@ -342,7 +360,7 @@ function buildWorkspaceAttributes(
     "auto-destroy-activity-duration": workspace.autoDestroyActivityDuration ?? null,
     "inherits-project-auto-destroy": workspace.inheritsProjectAutoDestroy,
     "setting-overwrites": workspace.settingOverwrites ?? { "execution-mode": false, "agent-pool": false },
-    "tag-names": tags.map((tag: DeepReadonly<typeof workspaceTags.$inferSelect>): string => tag.key),
+    "tag-names": tagNames,
     "iac-binary": iacBinary,
     locked: workspace.locked === true,
     "locked-reason": workspace.lockedReason ?? (workspace.locked === true ? "Locked manually" : null),
@@ -362,7 +380,8 @@ function buildWorkspaceAttributes(
 function buildWorkspaceRelationships(
   workspace: WorkspaceParam,
   orgName: string | null | undefined,
-  options?: WorkspaceResourceOptions,
+  retention: Retention,
+  options: WorkspaceResourceOptions,
 ): Record<string, unknown> {
   const base: Record<string, unknown> = {
     organization: {
@@ -383,10 +402,11 @@ function buildWorkspaceRelationships(
     "remote-state-consumers": {
       links: { related: `/api/v2/workspaces/${workspace.id}/relationships/remote-state-consumers` },
     },
-    "data-retention-policy": {
-      links: { related: `/api/v2/workspaces/${workspace.id}/relationships/data-retention-policy` },
-    },
-    ...(options?.currentRun === undefined
+    "data-retention-policy": retentionRelationship(
+      retention,
+      `/api/v2/workspaces/${workspace.id}/relationships/data-retention-policy`,
+    ),
+    ...(options.currentRun === undefined
       ? {}
       : {
           "current-run": {
@@ -397,50 +417,45 @@ function buildWorkspaceRelationships(
   return base;
 }
 
-async function fetchWorkspaceTagsAndOrg(
-  workspace: WorkspaceParam,
-  options?: WorkspaceResourceOptions,
-): Promise<[readonly DeepReadonly<typeof workspaceTags.$inferSelect>[], string | null | undefined]> {
-  const [tags, orgName] = await Promise.all([
-    options?.tags ??
-      db.query.workspaceTags.findMany({
-        where: eq(workspaceTags.workspaceId, workspace.id),
-        orderBy: [asc(workspaceTags.key)],
-      }),
-    options?.orgName ?? organizationName(workspace.orgId),
-  ]);
-  return [tags, orgName];
-}
-
 export async function workspaceResource(
   workspace: WorkspaceParam,
   defaultIacBinary: string | null | undefined,
   permissions: WorkspaceResourcePermissions,
-  options?: WorkspaceResourceOptions,
+  options: WorkspaceResourceOptions = {},
 ): Promise<Record<string, unknown>> {
-  const [tags, orgName] = await fetchWorkspaceTagsAndOrg(workspace, options);
-  const retention = await db.query.dataRetentionPolicies.findFirst({
-    where: eq(dataRetentionPolicies.workspaceId, workspace.id),
+  const [tags, orgName, retention] = await Promise.all([
+    db.query.workspaceTags.findMany({
+      where: eq(workspaceTags.workspaceId, workspace.id),
+      orderBy: [asc(workspaceTags.key)],
+      columns: { key: true },
+    }),
+    options.orgName ?? organizationName(workspace.orgId),
+    db.query.dataRetentionPolicies.findFirst({
+      where: eq(dataRetentionPolicies.workspaceId, workspace.id),
+      columns: { id: true, deleteOlderThanNDays: true },
+    }),
+  ]);
+  return workspaceListResource(workspace, defaultIacBinary, permissions, {
+    ...options,
+    orgName,
+    tagNames: tags.map((tag) => tag.key),
+    retention: retention ?? null,
   });
-  const relationships = buildWorkspaceRelationships(workspace, orgName, options);
-  relationships["data-retention-policy"] = {
-    data:
-      retention === undefined
-        ? null
-        : {
-            id: retention.id,
-            type:
-              retention.deleteOlderThanNDays === null
-                ? "data-retention-policy-dont-deletes"
-                : "data-retention-policy-delete-olders",
-          },
-    links: { related: `/api/v2/workspaces/${workspace.id}/relationships/data-retention-policy` },
-  };
+}
+
+/** Keep list serialization synchronous: all relationships must be loaded with the page. */
+export function workspaceListResource(
+  workspace: WorkspaceParam,
+  defaultIacBinary: string | null | undefined,
+  permissions: WorkspaceResourcePermissions,
+  options: WorkspaceResourceOptions & Readonly<{ tagNames: readonly string[]; retention: Retention }>,
+): Record<string, unknown> {
+  const relationships = buildWorkspaceRelationships(workspace, options.orgName, options.retention, options);
   const iacBinary = workspace.iacBinary ?? defaultIacBinary ?? "terraform";
   return {
     id: workspace.id,
     type: "workspaces",
-    attributes: buildWorkspaceAttributes(workspace, permissions, tags, iacBinary),
+    attributes: buildWorkspaceAttributes(workspace, permissions, options.tagNames, iacBinary),
     relationships,
     links: { self: `/api/v2/workspaces/${workspace.id}` },
   };
@@ -454,6 +469,7 @@ export async function projectResource(
   teamCount = 0,
   permissions: Record<string, boolean> = { "can-update": true, "can-destroy": true, "can-create-workspace": true },
   orgName?: string | null,
+  effectiveTagIds?: readonly string[],
 ): Promise<Record<string, unknown>> {
   const relationshipOrgName = orgName !== undefined ? (orgName ?? null) : await organizationName(project.orgId);
   return {
@@ -461,12 +477,18 @@ export async function projectResource(
     type: "projects",
     attributes: {
       name: project.name,
+      "is-default": project.isDefault,
       description: project.description,
       "workspace-count": workspaceCount,
       "team-count": teamCount,
       "default-execution-mode": project.defaultExecutionMode ?? "remote",
       "auto-destroy-activity-duration": project.autoDestroyActivityDuration ?? null,
-      "setting-overwrites": project.settingOverwrites ?? { "execution-mode": false },
+      "setting-overwrites": {
+        "execution-mode": false,
+        ...project.settingOverwrites,
+        "default-execution-mode": project.settingOverwrites?.["execution-mode"] ?? false,
+        "default-agent-pool": project.settingOverwrites?.["agent-pool"] ?? false,
+      },
       "created-at": new Date(project.createdAt).toISOString(),
       permissions,
     },
@@ -481,6 +503,9 @@ export async function projectResource(
         links: { related: `/api/v2/projects/${project.id}/tag-bindings` },
       },
       "effective-tag-bindings": {
+        ...(effectiveTagIds === undefined
+          ? {}
+          : { data: effectiveTagIds.map((id) => ({ id, type: "effective-tag-bindings" })) }),
         links: { related: `/api/v2/projects/${project.id}/effective-tag-bindings` },
       },
     },
@@ -517,7 +542,9 @@ export function projectTagBindingResource(pt: ProjectTagParam, effective = false
   };
 }
 
-type VarSetVariableParam = DeepReadonly<typeof variableSetVariables.$inferSelect>;
+type VarSetVariableParam = DeepReadonly<
+  Omit<typeof variableSetVariables.$inferSelect, "valueEncrypted"> & { valueEncrypted?: string | null }
+>;
 
 export function variableSetVariableResource(variable: VarSetVariableParam): Record<string, unknown> {
   return {
@@ -566,38 +593,43 @@ export function variableSetVariableUpdate(
 type VarSetParam = DeepReadonly<typeof variableSets.$inferSelect>;
 
 type VariableSetResourceOptions = Readonly<{
-  readonly workspaceLinks?: readonly DeepReadonly<typeof variableSetWorkspaces.$inferSelect>[];
-  readonly projectLinks?: readonly DeepReadonly<typeof variableSetProjects.$inferSelect>[];
-  readonly stackLinks?: readonly DeepReadonly<typeof stackVariableSets.$inferSelect>[];
-  readonly variables?: readonly DeepReadonly<typeof variableSetVariables.$inferSelect>[];
+  readonly workspaceLinks?: readonly Readonly<{ workspaceId: string }>[];
+  readonly projectLinks?: readonly Readonly<{ projectId: string }>[];
+  readonly stackLinks?: readonly Readonly<{ stackId: string }>[];
+  readonly variables?: readonly (Readonly<{ id: string }> | VarSetVariableParam)[];
+  readonly variableAccess?: "ids" | "expanded" | "restricted";
   readonly orgName?: string | null;
 }>;
 
 export async function variableSetResource(
   variableSet: VarSetParam,
-  options?: VariableSetResourceOptions,
+  options: VariableSetResourceOptions = {},
 ): Promise<Record<string, unknown>> {
   // Each collection is loaded independently: callers may preload some or all
   // of them (list handlers batch per page); anything omitted is fetched here.
   const [workspaceLinks, projectLinks, stackLinks, variables] = await Promise.all([
-    options?.workspaceLinks ??
+    options.workspaceLinks ??
       db.query.variableSetWorkspaces.findMany({
         where: eq(variableSetWorkspaces.variableSetId, variableSet.id),
+        columns: { workspaceId: true },
       }),
-    options?.projectLinks ??
+    options.projectLinks ??
       db.query.variableSetProjects.findMany({
         where: eq(variableSetProjects.variableSetId, variableSet.id),
+        columns: { projectId: true },
       }),
-    options?.stackLinks ??
+    options.stackLinks ??
       db.query.stackVariableSets.findMany({
         where: eq(stackVariableSets.variableSetId, variableSet.id),
+        columns: { stackId: true },
       }),
-    options?.variables ??
+    options.variables ??
       db.query.variableSetVariables.findMany({
         where: eq(variableSetVariables.variableSetId, variableSet.id),
+        columns: { id: true },
       }),
   ]);
-  const orgName = options?.orgName !== undefined ? options.orgName : await organizationName(variableSet.orgId);
+  const orgName = options.orgName !== undefined ? options.orgName : await organizationName(variableSet.orgId);
   return {
     id: variableSet.id,
     type: "varsets",
@@ -619,35 +651,29 @@ export async function variableSetResource(
           ? { data: { id: orgName ?? variableSet.orgId, type: "organizations" } }
           : { data: { id: variableSet.parentProjectId, type: "projects" } },
       workspaces: {
-        data: workspaceLinks.map(
-          (link: DeepReadonly<typeof variableSetWorkspaces.$inferSelect>): { id: string; type: string } => ({
-            id: link.workspaceId,
-            type: "workspaces",
-          }),
-        ),
+        data: workspaceLinks.map((link: Readonly<{ workspaceId: string }>): { id: string; type: string } => ({
+          id: link.workspaceId,
+          type: "workspaces",
+        })),
       },
       projects: {
-        data: projectLinks.map(
-          (link: DeepReadonly<typeof variableSetProjects.$inferSelect>): { id: string; type: string } => ({
-            id: link.projectId,
-            type: "projects",
-          }),
-        ),
+        data: projectLinks.map((link: Readonly<{ projectId: string }>): { id: string; type: string } => ({
+          id: link.projectId,
+          type: "projects",
+        })),
       },
       stacks: {
-        data: stackLinks.map(
-          (link: DeepReadonly<typeof stackVariableSets.$inferSelect>): { id: string; type: string } => ({
-            id: link.stackId,
-            type: "stacks",
-          }),
-        ),
+        data: stackLinks.map((link: Readonly<{ stackId: string }>): { id: string; type: string } => ({
+          id: link.stackId,
+          type: "stacks",
+        })),
       },
       vars: {
-        data: variables.map(
-          (variable: DeepReadonly<typeof variableSetVariables.$inferSelect>): { id: string; type: string } => ({
-            id: variable.id,
-            type: "vars",
-          }),
+        ...(options.variableAccess === "restricted" ? { meta: { "can-read-values": false } } : {}),
+        data: variables.map((variable) =>
+          options.variableAccess === "expanded" && "key" in variable
+            ? variableSetVariableResource(variable)
+            : { id: variable.id, type: "vars" },
         ),
       },
     },
@@ -1200,45 +1226,83 @@ export function applyResource(
 
 export type StateParam = DeepReadonly<typeof stateVersions.$inferSelect>;
 
-export function stateOutputResources(state: StateParam): Record<string, unknown>[] {
-  const parsed = parseStatePayload(state.statePayload);
+type OutputSource = Pick<StateParam, "id" | "statePayload">;
+type StateDetail =
+  | StateParam
+  | (Omit<StateParam, "jsonState" | "jsonStateOutputs"> & { readonly hasJsonState: boolean });
+
+function stateOutputs(parsed: Readonly<Record<string, unknown>> | null): Record<string, unknown> {
   const outputs = parsed?.["outputs"];
-  if (outputs === null || outputs === undefined || typeof outputs !== "object" || Array.isArray(outputs)) return [];
+  return outputs !== null && typeof outputs === "object" && !Array.isArray(outputs)
+    ? (outputs as Record<string, unknown>)
+    : {};
+}
 
-  return Object.entries(outputs).map(([name, raw]: readonly [string, unknown]): Record<string, unknown> => {
-    const id = `wsout-${createHash("sha256").update(`${state.id}\0${name}`).digest("hex")}`;
-    const output =
-      raw !== null && raw !== undefined && typeof raw === "object" && !Array.isArray(raw)
-        ? (raw as Record<string, unknown>)
-        : { value: raw };
-    const value = output["value"];
-    const rawType = output["type"];
-    const detailedType =
-      rawType ??
-      (Array.isArray(value)
-        ? ["tuple", value.map((item: unknown): string => typeof item)]
-        : value === null
-          ? "null"
-          : typeof value === "object"
-            ? "object"
-            : typeof value);
-    const type = typeof detailedType === "string" ? detailedType : Array.isArray(value) ? "array" : "object";
+function serializeOutput(id: string, name: string, raw: unknown, redact: boolean): Record<string, unknown> {
+  const output =
+    raw !== null && raw !== undefined && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : { value: raw };
+  const value = output["value"];
+  const rawType = output["type"];
+  const detailedType =
+    rawType ??
+    (Array.isArray(value)
+      ? ["tuple", value.map((item: unknown): string => typeof item)]
+      : value === null
+        ? "null"
+        : typeof value === "object"
+          ? "object"
+          : typeof value);
+  const type = typeof detailedType === "string" ? detailedType : Array.isArray(value) ? "array" : "object";
 
-    return {
-      id,
-      type: "state-version-outputs",
-      attributes: {
-        name,
-        value,
-        sensitive: output["sensitive"] === true,
-        type,
-        "detailed-type": detailedType,
-      },
-      links: {
-        self: `/api/v2/state-version-outputs/${id}`,
-      },
-    };
-  });
+  return {
+    id,
+    type: "state-version-outputs",
+    attributes: {
+      name,
+      value: redact && output["sensitive"] === true ? null : value,
+      sensitive: output["sensitive"] === true,
+      type,
+      "detailed-type": detailedType,
+    },
+    links: {
+      self: `/api/v2/state-version-outputs/${id}`,
+    },
+  };
+}
+
+// The index supplies a name, never a value. Verify its stable ID against
+// the canonical state before reading a single output.
+export function stateOutputById(state: OutputSource, id: string, indexedName?: string): Record<string, unknown> | null {
+  const parsed = parseStatePayload(state.statePayload);
+  if (isEncryptedStateEnvelope(parsed)) return null;
+  const outputs = stateOutputs(parsed);
+  const name = indexedName ?? Object.keys(outputs).find((key): boolean => outputResourceId(state.id, key) === id);
+  if (name === undefined || !Object.hasOwn(outputs, name) || outputResourceId(state.id, name) !== id) return null;
+  return serializeOutput(id, name, outputs[name], false);
+}
+
+export function stateOutputPage(
+  state: OutputSource,
+  page: Readonly<{ number: number; size: number }> | null,
+  redact: boolean,
+): { data: Record<string, unknown>[]; total: number } | null {
+  const parsed = parseStatePayload(state.statePayload);
+  if (isEncryptedStateEnvelope(parsed)) return null;
+  const outputs = stateOutputs(parsed);
+  const names = Object.keys(outputs);
+  const selected = page === null ? names : names.slice((page.number - 1) * page.size, page.number * page.size);
+  return {
+    data: selected.map(
+      (name): Record<string, unknown> => serializeOutput(outputResourceId(state.id, name), name, outputs[name], redact),
+    ),
+    total: names.length,
+  };
+}
+
+export function stateOutputResources(state: OutputSource): Record<string, unknown>[] {
+  return stateOutputPage(state, null, false)?.data ?? [];
 }
 
 type OutputResourceRef = { id: string; type: string };
@@ -1323,7 +1387,7 @@ function buildStateAggregates(resources: readonly StateResource[]): StateAggrega
 }
 
 function getStateAvailability(
-  state: StateParam,
+  state: StateDetail,
   payload: string,
 ): { rawStateAvailable: boolean; jsonStateAvailable: boolean; pending: boolean } {
   const backingDataAvailable =
@@ -1331,13 +1395,15 @@ function getStateAvailability(
     state.status !== "backing_data_permanently_deleted" &&
     state.status !== "discarded";
   const rawStateAvailable = backingDataAvailable && payload !== "";
-  const jsonStateAvailable = backingDataAvailable && typeof state.jsonState === "string" && state.jsonState !== "";
+  const jsonStateAvailable =
+    backingDataAvailable &&
+    ("hasJsonState" in state ? state.hasJsonState : typeof state.jsonState === "string" && state.jsonState !== "");
   const pending = state.status === "pending";
   return { rawStateAvailable, jsonStateAvailable, pending };
 }
 
 function buildStateCoreAttributes(
-  state: StateParam,
+  state: StateDetail,
   parsed: Readonly<Record<string, unknown> | null>,
   resources: readonly StateResource[],
   aggregates: StateAggregates,
@@ -1431,7 +1497,7 @@ function buildStateRunAttributes(
 }
 
 function buildStateVersionAttributes(
-  state: StateParam,
+  state: StateDetail,
   parsed: Readonly<Record<string, unknown> | null>,
   resources: readonly StateResource[],
   aggregates: StateAggregates,
@@ -1449,32 +1515,33 @@ function buildStateVersionAttributes(
   };
 }
 
-function buildStateVersionRelationships(state: StateParam): Record<string, unknown> {
-  const outputResources = stateOutputResources(state);
+function buildStateVersionRelationships(
+  state: StateDetail,
+  parsed: Readonly<Record<string, unknown>> | null,
+): Record<string, unknown> {
   return {
     workspace: { data: { id: state.workspaceId, type: "workspaces" } },
     run: state.runId !== null ? { data: { id: state.runId, type: "runs" } } : { data: null },
     "created-by": state.createdBy !== null ? { data: { id: state.createdBy, type: "users" } } : { data: null },
     outputs: {
-      data: outputResources.map(
-        (output): OutputResourceRef => ({ id: output["id"] as string, type: output["type"] as string }),
+      data: Object.keys(stateOutputs(parsed)).map(
+        (name): OutputResourceRef => ({ id: outputResourceId(state.id, name), type: "state-version-outputs" }),
       ),
     },
   };
 }
 
 export function stateVersionResource(
-  state: StateParam,
+  state: StateDetail,
   request: Readonly<{ url: string }>,
   includeState = false,
   run?: Readonly<{ status: string; message: string | null }> | null,
   authorization?: AuthorizedStateAccess,
 ): Record<string, unknown> {
-  const parsed = parseStatePayload(state.statePayload);
-  const resources = extractStateResources(parsed);
+  const { text: payload, parsed } = readStateDocument(state.statePayload);
+  const encrypted = isEncryptedStateEnvelope(parsed);
+  const resources = encrypted ? [] : extractStateResources(parsed);
   const aggregates = buildStateAggregates(resources);
-  const payload = state.statePayload === null ? "" : decodeStatePayload(state.statePayload);
-  const encrypted = isClientEncryptedState(payload);
   const flags = getStateAvailability(state, payload);
   if (encrypted) flags.jsonStateAvailable = false;
   return {
@@ -1505,7 +1572,7 @@ export function stateVersionResource(
         : {}),
     },
     relationships: {
-      ...buildStateVersionRelationships(state),
+      ...buildStateVersionRelationships(state, encrypted ? null : parsed),
       ...(encrypted ? { outputs: { data: null, meta: { "unavailable-reason": CLIENT_ENCRYPTED_STATE_ERROR } } } : {}),
     },
     links: { self: `/api/v2/state-versions/${state.id}` },

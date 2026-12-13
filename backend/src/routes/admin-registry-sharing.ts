@@ -6,7 +6,7 @@ import { db } from "../db";
 import { organizations, registryPartnerships, type users } from "../db/schema";
 import type { DeepReadonly } from "../lib/utils";
 import { apiError, pageRequest, pagination } from "../lib/utils";
-import { organizationResource } from "../lib/response";
+import { organizationResources } from "../lib/response";
 
 type ParamCtx = Readonly<{
   params: Readonly<Record<string, string>>;
@@ -148,7 +148,7 @@ async function consumerResources(
       partnerships.map((partnership): string => partnership.consumerOrgId),
     ),
   });
-  return Promise.all(consumers.map(organizationResource));
+  return organizationResources(consumers);
 }
 
 function relationshipIdentifiers(body: unknown): string[] | null {

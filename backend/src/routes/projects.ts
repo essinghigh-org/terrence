@@ -1,10 +1,31 @@
 import { newResourceId } from "../lib/resource-id";
 import { Elysia } from "elysia";
-import { db } from "../db";
-import { agentPools, projects, projectTags, workspaces, teamWorkspaces, type users } from "../db/schema";
+import { db, isPostgres } from "../db";
+import { jsonExtract } from "../lib/db-json";
+import {
+  addProjectTags,
+  includedProjectTags,
+  projectTagFilters,
+  projectTagReplacement,
+  replaceProjectTags,
+} from "../lib/project-tags";
+import {
+  agentPools,
+  organizations,
+  projects,
+  projectTags,
+  reservedTagKeys,
+  workspaceTags,
+  workspaces,
+  teamWorkspaces,
+  type users,
+} from "../db/schema";
 import { eq, and, inArray, count, countDistinct, asc, isNotNull, sql } from "drizzle-orm";
 import { projectResource, projectTagBindingResource } from "../lib/response";
 import {
+  apiError,
+  caseInsensitiveLike,
+  notFound,
   checkOrgPermission,
   checkOrganizationPermission,
   checkProjectPermission,
@@ -61,11 +82,6 @@ type ParamCtx = Readonly<{
   teamId: string | null;
   request: Readonly<{ url: string }>;
   set: SetObj;
-}>;
-
-type TagEntry = Readonly<{
-  readonly key: string;
-  readonly value: string | null;
 }>;
 
 type ProjectSettings = Readonly<{
@@ -133,10 +149,18 @@ function parseDefaultAgentPool(
     }
     return { provided: true, value: resource["id"] };
   }
-  if (!Object.prototype.hasOwnProperty.call(attributes, "default-agent-pool")) {
+  return poolFromAttributes(attributes);
+}
+
+function poolFromAttributes(
+  attributes: Readonly<Record<string, unknown>>,
+): { provided: boolean; value: string | null } | { error: string } {
+  if (!("default-agent-pool" in attributes) && !("default-agent-pool-id" in attributes)) {
     return { provided: false, value: null };
   }
-  const value = attributes["default-agent-pool"];
+  const value =
+    "default-agent-pool-id" in attributes ? attributes["default-agent-pool-id"] : attributes["default-agent-pool"];
+  if (value === "") return { provided: true, value: null };
   return typeof value === "string" || value === null
     ? { provided: true, value }
     : { error: "default-agent-pool must be an agent pool ID or null" };
@@ -155,18 +179,55 @@ function resolveExecutionMode(
   return { mode: defaultExecutionMode };
 }
 
-function applyExecutionModeOverwrite(
+// go-tfe names these flags default-*, while our UI uses the shorter keys.
+// Store one pair and return both spellings to keep all clients in sync.
+async function projectOverrides(
+  orgId: string,
   attributes: Readonly<Record<string, unknown>>,
-  defaultExecutionMode: string,
-  overwrites: Readonly<{ value: Record<string, boolean> }>,
-): void {
-  if (
-    attributes["default-execution-mode"] !== undefined &&
-    (attributes["setting-overwrites"] === undefined ||
-      !Object.prototype.hasOwnProperty.call(attributes["setting-overwrites"] as object, "execution-mode"))
-  ) {
-    overwrites.value["execution-mode"] = defaultExecutionMode !== "remote";
-  }
+  existing: ExistingProjectSettings | undefined,
+): Promise<{ attributes: Readonly<Record<string, unknown>>; flags: Record<string, boolean> } | { error: string }> {
+  const input = attributes["setting-overwrites"];
+  const parsed = parseSettingOverwrites(input, existing?.settingOverwrites);
+  if ("error" in parsed) return parsed;
+  const { "default-execution-mode": legacyMode, "default-agent-pool": legacyPool, ...flags } = parsed.value;
+  const explicit = (input ?? {}) as Readonly<Record<string, boolean>>;
+  const mode = explicit["default-execution-mode"] ?? explicit["execution-mode"];
+  const pool = explicit["default-agent-pool"] ?? explicit["agent-pool"] ?? mode;
+  const provided = attributes["default-execution-mode"] !== undefined;
+  const flag = (explicitValue: boolean | undefined, previous: boolean | undefined) =>
+    explicitValue ?? (provided || previous === true);
+  flags["execution-mode"] = flag(mode, legacyMode ?? flags["execution-mode"]);
+  flags["agent-pool"] = flag(pool, legacyPool ?? flags["agent-pool"]);
+  return {
+    flags,
+    attributes: await inheritedProjectAttributes(orgId, attributes, existing, mode === false, pool === false),
+  };
+}
+
+async function inheritedProjectAttributes(
+  orgId: string,
+  attributes: Readonly<Record<string, unknown>>,
+  existing: ExistingProjectSettings | undefined,
+  resetMode: boolean,
+  resetPool: boolean,
+): Promise<Readonly<Record<string, unknown>>> {
+  const inherit = existing === undefined && attributes["default-execution-mode"] === undefined;
+  if (!resetMode && !resetPool && !inherit) return attributes;
+  const org = await db.query.organizations.findFirst({
+    where: eq(organizations.id, orgId),
+    columns: { defaultExecutionMode: true, defaultAgentPoolId: true },
+  });
+  const mode =
+    resetMode || inherit
+      ? (org?.defaultExecutionMode ?? "remote")
+      : (attributes["default-execution-mode"] ?? existing?.defaultExecutionMode);
+  const pool = mode === "agent" ? org?.defaultAgentPoolId : null;
+  return {
+    ...(inherit ? { "default-agent-pool-id": pool } : {}),
+    ...attributes,
+    "default-execution-mode": mode,
+    ...(resetPool ? { "default-agent-pool-id": pool } : {}),
+  };
 }
 
 function resolveAutoDestroyDuration(
@@ -222,17 +283,15 @@ async function projectSettings(
   attributes: Readonly<Record<string, unknown>>,
   existing?: ExistingProjectSettings,
 ): Promise<Readonly<{ value: ProjectSettings }> | Readonly<{ error: string }>> {
-  const mode = resolveExecutionMode(attributes, existing);
-  if ("error" in mode) return mode;
-
-  const overwrites = parseSettingOverwrites(attributes["setting-overwrites"], existing?.settingOverwrites);
+  const overwrites = await projectOverrides(orgId, attributes, existing);
   if ("error" in overwrites) return overwrites;
-  applyExecutionModeOverwrite(attributes, mode.mode, overwrites);
+  const mode = resolveExecutionMode(overwrites.attributes, existing);
+  if ("error" in mode) return mode;
 
   const duration = resolveAutoDestroyDuration(attributes, existing);
   if ("error" in duration) return duration;
 
-  const pool = await resolveAgentPoolId(orgId, projectId, mode.mode, data, attributes, existing);
+  const pool = await resolveAgentPoolId(orgId, projectId, mode.mode, data, overwrites.attributes, existing);
   if ("error" in pool) return pool;
 
   return {
@@ -240,18 +299,18 @@ async function projectSettings(
       defaultExecutionMode: mode.mode,
       defaultAgentPoolId: pool.poolId,
       autoDestroyActivityDuration: duration.duration,
-      settingOverwrites: overwrites.value,
+      settingOverwrites: overwrites.flags,
     },
   };
 }
 
-export function defaultProjectValues(orgId: string): typeof projects.$inferInsert {
+export function defaultProjectValues(orgId: string, defaultExecutionMode = "remote"): typeof projects.$inferInsert {
   return {
     id: newResourceId("prj"),
     orgId,
     name: "Default Project",
     description: "Default Project for Organization",
-    defaultExecutionMode: "remote",
+    defaultExecutionMode,
     settingOverwrites: { "execution-mode": false },
     isDefault: true,
     createdAt: Date.now(),
@@ -271,7 +330,7 @@ export async function ensureDefaultProject(orgId: string): Promise<typeof projec
   return project;
 }
 
-function projectCreateFields(body: unknown): {
+function projectFields(body: unknown): {
   data: Record<string, unknown> | undefined;
   attributes: Record<string, unknown>;
   name: string;
@@ -285,102 +344,145 @@ function projectCreateFields(body: unknown): {
   return { data, attributes, name: typeof attributes["name"] === "string" ? attributes["name"] : "" };
 }
 
-async function insertProject(
-  newProj: typeof projects.$inferInsert,
-  set: SetObj,
-): Promise<{ created: typeof projects.$inferSelect } | { error: unknown }> {
-  try {
-    await db.insert(projects).values(newProj);
-  } catch (error: unknown) {
-    if (!isUniqueConstraintError(error)) throw error;
-    (set as { status: number }).status = 409;
-    return {
-      error: {
-        errors: [
-          { status: "409", title: "Conflict", detail: "A project with this name already exists in the organization" },
-        ],
-      },
-    };
-  }
-  const created = await db.query.projects.findFirst({ where: eq(projects.id, newProj.id) });
-  if (created === undefined) throw new Error("Unable to create project");
-  return { created };
-}
-
-function parseProjectPatch(
-  body: unknown,
-  set: SetObj,
-):
-  | {
-      data: Record<string, unknown> | undefined;
-      attributes: Record<string, unknown>;
-    }
-  | { failure: unknown } {
-  const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
-  const data = payload["data"] as Record<string, unknown> | undefined;
-  const attributes =
-    typeof data?.["attributes"] === "object" && data["attributes"] !== null
-      ? (data["attributes"] as Record<string, unknown>)
-      : {};
-  if (
-    data !== null &&
-    typeof data === "object" &&
-    "type" in data &&
-    data["type"] !== undefined &&
-    data["type"] !== "projects"
-  ) {
-    (set as { status: number }).status = 422;
-    return { failure: { errors: [{ status: "422", title: "Unprocessable Entity", detail: "Invalid type" }] } };
-  }
-  if (attributes["name"] !== undefined && typeof attributes["name"] === "string" && attributes["name"].trim() === "") {
-    (set as { status: number }).status = 422;
-    return { failure: { errors: [{ status: "422", title: "Unprocessable Entity", detail: "Name is required" }] } };
-  }
-  return { data, attributes };
+function projectConflict(set: SetObj, error: unknown) {
+  if (!isUniqueConstraintError(error)) throw error;
+  return apiError(set, 409, "Conflict", "A project with this name already exists in the organization");
 }
 
 function projectPatchUpdates(
   attributes: Record<string, unknown>,
   settings: ProjectSettings,
-): Partial<typeof projects.$inferInsert> {
+  previous: ExistingProjectSettings,
+) {
   const updates: Partial<typeof projects.$inferInsert> = {};
   if (typeof attributes["name"] === "string") updates.name = attributes["name"];
   if (attributes["description"] !== undefined)
     updates.description = typeof attributes["description"] === "string" ? attributes["description"] : null;
-  return { ...updates, ...settings };
+  if (
+    settings.defaultExecutionMode !== previous.defaultExecutionMode ||
+    settings.defaultAgentPoolId !== previous.defaultAgentPoolId
+  ) {
+    updates.defaultExecutionMode = settings.defaultExecutionMode;
+    updates.defaultAgentPoolId = settings.defaultAgentPoolId;
+  }
+  if (settings.autoDestroyActivityDuration !== previous.autoDestroyActivityDuration)
+    updates.autoDestroyActivityDuration = settings.autoDestroyActivityDuration;
+  if (attributes["setting-overwrites"] !== undefined || attributes["default-execution-mode"] !== undefined) {
+    updates.settingOverwrites = settings.settingOverwrites;
+  }
+  // A tags-only PATCH still serializes with other tag writers without
+  // writing stale settings from a concurrent request back to this row.
+  return Object.keys(updates).length ? updates : { name: sql`${projects.name}` };
 }
 
-function workspaceProjectUpdates(
-  workspace: typeof workspaces.$inferSelect,
-  settings: ProjectSettings,
-): Partial<typeof workspaces.$inferInsert> {
-  const workspaceUpdates: Partial<typeof workspaces.$inferInsert> = {};
-  const overwrites = workspace.settingOverwrites ?? {};
-  if (overwrites["execution-mode"] !== true) {
-    workspaceUpdates.executionMode = settings.defaultExecutionMode;
-    if (settings.defaultExecutionMode !== "agent") {
-      workspaceUpdates.agentPoolId = null;
-    } else if (overwrites["agent-pool"] !== true) {
-      workspaceUpdates.agentPoolId = settings.defaultAgentPoolId;
-    }
-  }
-  if (workspace.inheritsProjectAutoDestroy) {
-    workspaceUpdates.autoDestroyActivityDuration = settings.autoDestroyActivityDuration;
-  }
-  return workspaceUpdates;
+// Apply defaults in SQL against current membership and overrides. A metadata
+// PATCH must neither load every workspace nor rewrite inherited settings.
+function workspaceOverride(key: string) {
+  return sql`coalesce(${jsonExtract(workspaces.settingOverwrites, `$.${key}`)} = ${isPostgres ? "true" : 1}, false)`;
 }
 
-function groupWorkspaceUpdates(
-  updatesById: Map<string, Partial<typeof workspaces.$inferInsert>>,
-): { ids: string[]; update: Partial<typeof workspaces.$inferInsert> }[] {
-  const groups = new Map<string, { ids: string[]; update: Partial<typeof workspaces.$inferInsert> }>();
-  for (const [workspaceId, update] of updatesById) {
-    const key = JSON.stringify(update);
-    const group = groups.get(key);
-    if (group === undefined) groups.set(key, { ids: [workspaceId], update });
-    else group.ids.push(workspaceId);
-  }
-  return [...groups.values()];
+function inheritedWorkspaceUpdates(settings: ExistingProjectSettings) {
+  const explicitMode = workspaceOverride("execution-mode");
+  const explicitPool = workspaceOverride("agent-pool");
+  const mode = settings.defaultExecutionMode ?? "remote";
+  const keepPool = mode === "agent" ? sql`${workspaces.agentPoolId} is not null` : sql`false`;
+  const pool =
+    mode === "agent"
+      ? sql`case when ${explicitPool} and ${keepPool} then ${workspaces.agentPoolId} else ${settings.defaultAgentPoolId} end`
+      : sql`null`;
+  // A provider may send agent-pool-id="" on a remote workspace. With no
+  // actual pool to preserve, remove its stale flag so later rotations apply.
+  const withoutPool = isPostgres
+    ? sql`${workspaces.settingOverwrites} - 'agent-pool'`
+    : sql`json_remove(${workspaces.settingOverwrites}, '$.agent-pool')`;
+  return {
+    settingOverwrites: sql`case when ${explicitPool} and not ${explicitMode} and not (${keepPool}) then ${withoutPool} else ${workspaces.settingOverwrites} end`,
+    executionMode: sql`case when ${explicitMode} then ${workspaces.executionMode} else ${mode} end`,
+    agentPoolId: sql`case when ${explicitMode} then ${workspaces.agentPoolId} else ${pool} end`,
+    autoDestroyActivityDuration: sql`case when ${workspaces.inheritsProjectAutoDestroy} then ${settings.autoDestroyActivityDuration} else ${workspaces.autoDestroyActivityDuration} end`,
+  };
+}
+
+async function moveProjectWorkspaces(
+  destination: ExistingProjectSettings & Readonly<{ id: string; orgId: string }>,
+  workspaceIds: readonly string[],
+): Promise<string | undefined> {
+  const scope = and(eq(workspaces.orgId, destination.orgId), inArray(workspaces.id, [...workspaceIds]));
+  return db.transaction(
+    async (tx) => {
+      const [row] = await tx.select({ total: count() }).from(workspaces).where(scope);
+      if (row?.total !== workspaceIds.length) return "Workspaces must belong to the project organization";
+      // A bulk move cannot bypass the same reserved-key check used by a
+      // single workspace PATCH. Reject the batch before changing any row.
+      const [locked] = await tx
+        .select({ key: reservedTagKeys.key })
+        .from(reservedTagKeys)
+        .innerJoin(projectTags, eq(projectTags.key, reservedTagKeys.key))
+        .innerJoin(workspaceTags, eq(workspaceTags.key, reservedTagKeys.key))
+        .innerJoin(workspaces, eq(workspaces.id, workspaceTags.workspaceId))
+        .where(
+          and(
+            scope,
+            eq(reservedTagKeys.orgId, destination.orgId),
+            eq(reservedTagKeys.disableOverrides, true),
+            eq(projectTags.projectId, destination.id),
+            sql`(${workspaces.projectId} is null or ${workspaces.projectId} <> ${destination.id})`,
+          ),
+        )
+        .limit(1);
+      if (locked) return `Tag key "${locked.key}" cannot override its inherited project tag`;
+      await tx
+        .update(workspaces)
+        .set({ projectId: destination.id, ...inheritedWorkspaceUpdates(destination) })
+        .where(scope);
+      return undefined;
+    },
+    isPostgres ? undefined : { behavior: "immediate" },
+  );
+}
+
+async function authorizedProject({ params, user, orgId, teamId }: ParamCtx, permission: "read" | "update" | "delete") {
+  const project = await db.query.projects.findFirst({ where: eq(projects.id, params["project_id"] ?? "") });
+  if (project && (await checkProjectPermission(project.id, project.orgId, user?.id, orgId, teamId, permission)))
+    return project;
+  return undefined;
+}
+
+async function readProjectTags(context: ParamCtx, effective: boolean): Promise<unknown> {
+  const project = await authorizedProject(context, "read");
+  if (!project) return notFound(context.set);
+  const tags = await db.query.projectTags.findMany({
+    where: eq(projectTags.projectId, project.id),
+    orderBy: [asc(projectTags.key)],
+  });
+  return { data: tags.map((tag) => projectTagBindingResource(tag, effective)) };
+}
+
+async function writeProjectTags(context: ParamCtx, create: boolean): Promise<unknown> {
+  const { set, body } = context;
+  const project = await authorizedProject(context, "update");
+  if (!project) return notFound(set);
+  const result = await addProjectTags(project.id, body, create);
+  if ("error" in result) return apiError(set, 422, "Unprocessable Entity", result.error);
+  (set as { status: number }).status = create ? 201 : 200;
+  return result;
+}
+
+// Audit finding 11: the CLI lists with filter[names] and scans only the
+// returned page for an exact match. Accept repeated params and
+// comma-separated values (both go-tfe encodings) so lookups hit past
+// page one instead of falling through to a duplicate create.
+function projectNameFilter(search: Readonly<Pick<URLSearchParams, "getAll" | "get">>) {
+  const names = search
+    .getAll("filter[names]")
+    .flatMap((value) => value.split(","))
+    .map((value) => value.trim())
+    .filter(Boolean);
+  if (names.length) return inArray(projects.name, names);
+  const query = search.get("q")?.trim();
+  if (!query) return undefined;
+  const literal = query.replace(/[!%_]/g, "!$&");
+  return sql`${caseInsensitiveLike(projects.name, `%${literal}%`)} escape '!'`;
 }
 
 export const projectRoutes = new Elysia({ name: "projects" })
@@ -390,14 +492,8 @@ export const projectRoutes = new Elysia({ name: "projects" })
     async ({ params, user, orgId: tokenOrgId, teamId: tokenTeamId, request, set }: ParamCtx): Promise<unknown> => {
       const orgName = params["org_name"] ?? "";
       const org = await cachedOrgByName(orgName);
-      if (org === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (!(await checkOrgPermission(user?.id, org.id, "member", tokenOrgId, tokenTeamId))) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (org === undefined) return notFound(set);
+      if (!(await checkOrgPermission(user?.id, org.id, "member", tokenOrgId, tokenTeamId))) return notFound(set);
       const { number, size } = pageRequest(request);
       const allowedProjectIds = await projectIdsForPermission(
         org.id,
@@ -409,38 +505,40 @@ export const projectRoutes = new Elysia({ name: "projects" })
       if (allowedProjectIds !== null && allowedProjectIds.length === 0) {
         return { data: [], ...pagination(request, number, size, 0) };
       }
-      // Audit finding 11: the CLI lists with filter[names] and scans only the
-      // returned page for an exact match. Accept repeated params and
-      // comma-separated values (both go-tfe encodings) so lookups hit past
-      // page one instead of falling through to a duplicate create.
-      const nameFilter = new URL(request.url).searchParams
-        .getAll("filter[names]")
-        .flatMap((value): string[] => value.split(","))
-        .map((value): string => value.trim())
-        .filter((value): boolean => value !== "");
+      const search = new URL(request.url).searchParams;
       const accessScope =
         allowedProjectIds === null
           ? eq(projects.orgId, org.id)
           : and(eq(projects.orgId, org.id), inArray(projects.id, [...allowedProjectIds]));
-      const scope = nameFilter.length > 0 ? and(accessScope, inArray(projects.name, nameFilter)) : accessScope;
+      const scope = and(accessScope, projectNameFilter(search), ...projectTagFilters(search));
       const [projList, countRows] = await Promise.all([
-        db.query.projects.findMany({
-          where: scope,
-          orderBy: [asc(projects.name)],
-          limit: size,
-          offset: (number - 1) * size,
-        }),
+        db
+          .select()
+          .from(projects)
+          .where(scope)
+          .orderBy(asc(projects.name))
+          .limit(size)
+          .offset((number - 1) * size),
         db.select({ total: count() }).from(projects).where(scope),
       ]);
       const totalCount = countRows[0]?.total ?? 0;
-      const counts = await countsByProject(projList.map((p): string => p.id));
+      const ids = projList.map((p): string => p.id);
+      const [counts, tags] = await Promise.all([countsByProject(ids), includedProjectTags(search, ids)]);
       return {
         data: await Promise.all(
           projList.map(async (project): Promise<Record<string, unknown>> => {
             const projectCounts = counts.get(project.id) ?? { workspaceCount: 0, teamCount: 0 };
-            return projectResource(project, projectCounts.workspaceCount, projectCounts.teamCount, undefined, org.name);
+            return projectResource(
+              project,
+              projectCounts.workspaceCount,
+              projectCounts.teamCount,
+              undefined,
+              org.name,
+              tags?.byProject.get(project.id),
+            );
           }),
         ),
+        ...(tags ? { included: tags.included } : {}),
         ...pagination(request, number, size, totalCount),
       };
     },
@@ -453,435 +551,185 @@ export const projectRoutes = new Elysia({ name: "projects" })
       if (
         org === undefined ||
         !(await checkOrganizationPermission(org.id, user?.id, tokenOrgId, tokenTeamId ?? null, "manage-projects"))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const fields = projectCreateFields(body);
-      if (fields.name === "") {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: "Name is required" }] };
-      }
+      )
+        return notFound(set);
+      const fields = projectFields(body);
+      if (fields.data?.["type"] !== undefined && fields.data["type"] !== "projects")
+        return apiError(set, 422, "Unprocessable Entity", "Invalid type");
+      if (fields.name.trim() === "") return apiError(set, 422, "Unprocessable Entity", "Name is required");
+      const tags = projectTagReplacement(fields.data);
+      if ("error" in tags) return apiError(set, 422, "Unprocessable Entity", tags.error);
       await ensureDefaultProject(org.id);
       const id = newResourceId("prj");
       const settings = await projectSettings(org.id, id, fields.data, fields.attributes);
-      if ("error" in settings) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: settings.error }] };
-      }
+      if ("error" in settings) return apiError(set, 422, "Unprocessable Entity", settings.error);
       const description =
         typeof fields.attributes["description"] === "string" ? fields.attributes["description"] : null;
-      const inserted = await insertProject(
-        {
-          id,
-          orgId: org.id,
-          name: fields.name,
-          description,
-          ...settings.value,
-          createdAt: Date.now(),
-        },
-        set,
-      );
-      if ("error" in inserted) return inserted.error;
-      (set as { status: number }).status = 201;
-      return { data: await projectResource(inserted.created, 0, 0) };
-    },
-  )
-  .get(
-    "/api/v2/projects/:project_id",
-    async ({ params, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
-      const projectId = params["project_id"] ?? "";
-      const project = await db.query.projects.findFirst({ where: eq(projects.id, projectId) });
-      if (
-        project === undefined ||
-        !(await checkProjectPermission(project.id, project.orgId, user?.id, tokenOrgId, tokenTeamId ?? null, "read"))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const projectCounts = (await countsByProject([projectId])).get(projectId) ?? { workspaceCount: 0, teamCount: 0 };
-      const canUpdate = await checkProjectPermission(
-        project.id,
-        project.orgId,
-        user?.id,
-        tokenOrgId,
-        tokenTeamId ?? null,
-        "update",
-      );
-      const canDestroy = await checkProjectPermission(
-        project.id,
-        project.orgId,
-        user?.id,
-        tokenOrgId,
-        tokenTeamId ?? null,
-        "delete",
-      );
-      const canCreateWorkspace = await checkProjectWorkspaceOperation(
-        project.id,
-        project.orgId,
-        user?.id,
-        tokenOrgId,
-        tokenTeamId ?? null,
-        "create",
-      );
-      return {
-        data: await projectResource(project, projectCounts.workspaceCount, projectCounts.teamCount, {
-          "can-update": canUpdate,
-          "can-destroy": canDestroy,
-          "can-create-workspace": canCreateWorkspace,
-        }),
-      };
-    },
-  )
-  .patch(
-    "/api/v2/projects/:project_id",
-    async ({ params, body, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
-      const projectId = params["project_id"] ?? "";
-      const project = await db.query.projects.findFirst({ where: eq(projects.id, projectId) });
-      if (
-        project === undefined ||
-        !(await checkProjectPermission(project.id, project.orgId, user?.id, tokenOrgId, tokenTeamId ?? null, "update"))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const parsed = parseProjectPatch(body, set);
-      if ("failure" in parsed) return parsed.failure;
-      const settings = await projectSettings(project.orgId, projectId, parsed.data, parsed.attributes, project);
-      if ("error" in settings) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: settings.error }] };
-      }
-      const updates = projectPatchUpdates(parsed.attributes, settings.value);
-      const projectWorkspaces = await db.query.workspaces.findMany({ where: eq(workspaces.projectId, projectId) });
       try {
-        await db.transaction(async (tx): Promise<void> => {
-          await tx.update(projects).set(updates).where(eq(projects.id, projectId));
-          // Batch the per-workspace setting fan-out: workspaces that resolve to the
-          // same resulting update are written with one query keyed by an IN clause,
-          // instead of updating each workspace one-by-one.
-          const updatesById = new Map<string, Partial<typeof workspaces.$inferInsert>>();
-          for (const workspace of projectWorkspaces) {
-            const workspaceUpdates = workspaceProjectUpdates(workspace, settings.value);
-            if (Object.keys(workspaceUpdates).length > 0) {
-              updatesById.set(workspace.id, workspaceUpdates);
-            }
-          }
-          for (const group of groupWorkspaceUpdates(updatesById)) {
-            await tx.update(workspaces).set(group.update).where(inArray(workspaces.id, group.ids));
-          }
+        const created = await db.transaction(async (tx) => {
+          const [row] = await tx
+            .insert(projects)
+            .values({ id, orgId: org.id, name: fields.name, description, ...settings.value, createdAt: Date.now() })
+            .returning();
+          if (!row) throw new Error("Unable to create project");
+          if (tags.entries?.length) await replaceProjectTags(tx, id, tags.entries);
+          return row;
         });
+        (set as { status: number }).status = 201;
+        return { data: await projectResource(created, 0, 0, undefined, org.name) };
       } catch (error: unknown) {
-        if (!isUniqueConstraintError(error)) throw error;
-        (set as { status: number }).status = 409;
-        return {
-          errors: [
-            { status: "409", title: "Conflict", detail: "A project with this name already exists in the organization" },
-          ],
-        };
+        return projectConflict(set, error);
       }
-      const updated = await db.query.projects.findFirst({ where: eq(projects.id, projectId) });
-      if (updated === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const updatedCounts = (await countsByProject([projectId])).get(projectId) ?? {
-        workspaceCount: projectWorkspaces.length,
-        teamCount: 0,
-      };
-      return { data: await projectResource(updated, updatedCounts.workspaceCount, updatedCounts.teamCount) };
     },
   )
-  .delete(
-    "/api/v2/projects/:project_id",
-    async ({ params, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
-      const projectId = params["project_id"] ?? "";
-      const project = await db.query.projects.findFirst({ where: eq(projects.id, projectId) });
-      if (
-        project === undefined ||
-        !(await checkProjectPermission(project.id, project.orgId, user?.id, tokenOrgId, tokenTeamId ?? null, "delete"))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (project.isDefault) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict", detail: "The default project cannot be deleted" }] };
-      }
-      const workspace = await db.query.workspaces.findFirst({ where: eq(workspaces.projectId, projectId) });
-      if (workspace !== undefined) {
-        (set as { status: number }).status = 409;
-        return {
-          errors: [{ status: "409", title: "Conflict", detail: "Project must be empty before it can be deleted" }],
-        };
-      }
-      await db.delete(projects).where(eq(projects.id, projectId));
-      (set as { status: number }).status = 204;
-      return {};
-    },
-  )
+  .get("/api/v2/projects/:project_id", async (context: ParamCtx): Promise<unknown> => {
+    const { user, orgId: tokenOrgId, teamId: tokenTeamId, request, set } = context;
+    const project = await authorizedProject(context, "read");
+    if (!project) return notFound(set);
+    const projectId = project.id;
+    const tags = await includedProjectTags(new URL(request.url).searchParams, [projectId]);
+    const projectCounts = (await countsByProject([projectId])).get(projectId) ?? { workspaceCount: 0, teamCount: 0 };
+    const canUpdate = await checkProjectPermission(
+      project.id,
+      project.orgId,
+      user?.id,
+      tokenOrgId,
+      tokenTeamId ?? null,
+      "update",
+    );
+    const canDestroy = await checkProjectPermission(
+      project.id,
+      project.orgId,
+      user?.id,
+      tokenOrgId,
+      tokenTeamId ?? null,
+      "delete",
+    );
+    const canCreateWorkspace = await checkProjectWorkspaceOperation(
+      project.id,
+      project.orgId,
+      user?.id,
+      tokenOrgId,
+      tokenTeamId ?? null,
+      "create",
+    );
+    return {
+      data: await projectResource(
+        project,
+        projectCounts.workspaceCount,
+        projectCounts.teamCount,
+        {
+          "can-update": canUpdate,
+          "can-destroy": canDestroy && !project.isDefault && projectCounts.workspaceCount === 0,
+          "can-create-workspace": canCreateWorkspace,
+        },
+        undefined,
+        tags?.byProject.get(project.id),
+      ),
+      ...(tags ? { included: tags.included } : {}),
+    };
+  })
+  .patch("/api/v2/projects/:project_id", async (context: ParamCtx): Promise<unknown> => {
+    const { body, set } = context;
+    const project = await authorizedProject(context, "update");
+    if (!project) return notFound(set);
+    const projectId = project.id;
+    const parsed = projectFields(body);
+    if (parsed.data?.["type"] !== undefined && parsed.data["type"] !== "projects")
+      return apiError(set, 422, "Unprocessable Entity", "Invalid type");
+    if (parsed.attributes["name"] !== undefined && parsed.name.trim() === "")
+      return apiError(set, 422, "Unprocessable Entity", "Name is required");
+    const settings = await projectSettings(project.orgId, projectId, parsed.data, parsed.attributes, project);
+    if ("error" in settings) return apiError(set, 422, "Unprocessable Entity", settings.error);
+    const updates = projectPatchUpdates(parsed.attributes, settings.value, project);
+    const tags = projectTagReplacement(parsed.data);
+    if ("error" in tags) return apiError(set, 422, "Unprocessable Entity", tags.error);
+    let updated;
+    try {
+      updated = await db.transaction(async (tx) => {
+        const [row] = await tx.update(projects).set(updates).where(eq(projects.id, projectId)).returning();
+        if (!row) return undefined;
+        if (tags.entries !== undefined) await replaceProjectTags(tx, projectId, tags.entries);
+        const next = settings.value;
+        if (
+          next.defaultExecutionMode !== project.defaultExecutionMode ||
+          next.defaultAgentPoolId !== project.defaultAgentPoolId
+        ) {
+          const { agentPoolId, settingOverwrites } = inheritedWorkspaceUpdates(next);
+          await tx
+            .update(workspaces)
+            .set({ executionMode: next.defaultExecutionMode, agentPoolId, settingOverwrites })
+            .where(and(eq(workspaces.projectId, projectId), sql`not ${workspaceOverride("execution-mode")}`));
+        }
+        if (next.autoDestroyActivityDuration !== project.autoDestroyActivityDuration) {
+          await tx
+            .update(workspaces)
+            .set({ autoDestroyActivityDuration: next.autoDestroyActivityDuration })
+            .where(and(eq(workspaces.projectId, projectId), eq(workspaces.inheritsProjectAutoDestroy, true)));
+        }
+        return row;
+      });
+    } catch (error: unknown) {
+      return projectConflict(set, error);
+    }
+    if (updated === undefined) return notFound(set);
+    const updatedCounts = (await countsByProject([projectId])).get(projectId) ?? {
+      workspaceCount: 0,
+      teamCount: 0,
+    };
+    return { data: await projectResource(updated, updatedCounts.workspaceCount, updatedCounts.teamCount) };
+  })
+  .delete("/api/v2/projects/:project_id", async (context: ParamCtx): Promise<unknown> => {
+    const { set } = context;
+    const project = await authorizedProject(context, "delete");
+    if (!project) return notFound(set);
+    const projectId = project.id;
+    if (project.isDefault) return apiError(set, 409, "Conflict", "The default project cannot be deleted");
+    const workspace = await db.query.workspaces.findFirst({
+      where: eq(workspaces.projectId, projectId),
+      columns: { id: true },
+    });
+    if (workspace) return apiError(set, 409, "Conflict", "Project must be empty before it can be deleted");
+    await db.delete(projects).where(eq(projects.id, projectId));
+    (set as { status: number }).status = 204;
+    return {};
+  })
   // --- Project Tag Bindings ---
-  .get(
-    "/api/v2/projects/:project_id/tag-bindings",
-    async ({ params, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
-      const projectId = params["project_id"] ?? "";
-      const project = await db.query.projects.findFirst({ where: eq(projects.id, projectId) });
-      if (
-        project === undefined ||
-        !(await checkProjectPermission(project.id, project.orgId, user?.id, tokenOrgId, tokenTeamId ?? null, "read"))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const tags = await db.query.projectTags.findMany({ where: eq(projectTags.projectId, projectId) });
-      return {
-        data: tags.map(
-          (t: Readonly<typeof projectTags.$inferSelect>): Record<string, unknown> => projectTagBindingResource(t),
-        ),
-      };
-    },
+  .get("/api/v2/projects/:project_id/tag-bindings", async (context: ParamCtx) => readProjectTags(context, false))
+  .get("/api/v2/projects/:project_id/effective-tag-bindings", async (context: ParamCtx) =>
+    readProjectTags(context, true),
   )
-  .get(
-    "/api/v2/projects/:project_id/effective-tag-bindings",
-    async ({ params, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
-      const projectId = params["project_id"] ?? "";
-      const project = await db.query.projects.findFirst({ where: eq(projects.id, projectId) });
-      if (
-        project === undefined ||
-        !(await checkProjectPermission(project.id, project.orgId, user?.id, tokenOrgId, tokenTeamId ?? null, "read"))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const tags = await db.query.projectTags.findMany({ where: eq(projectTags.projectId, projectId) });
-      return {
-        data: tags.map(
-          (t: Readonly<typeof projectTags.$inferSelect>): Record<string, unknown> => projectTagBindingResource(t, true),
-        ),
-      };
-    },
-  )
-  .patch(
-    "/api/v2/projects/:project_id/tag-bindings",
-    async ({ params, body, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
-      const projectId = params["project_id"] ?? "";
-      const project = await db.query.projects.findFirst({ where: eq(projects.id, projectId) });
-      if (
-        project === undefined ||
-        !(await checkProjectPermission(project.id, project.orgId, user?.id, tokenOrgId, tokenTeamId ?? null, "update"))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
-      const items = Array.isArray(payload["data"])
-        ? payload["data"]
-        : payload["data"] === undefined
-          ? []
-          : [payload["data"]];
-      const entries: TagEntry[] = items.map((item): TagEntry => {
-        const resource = item !== null && typeof item === "object" ? (item as Record<string, unknown>) : {};
+  .patch("/api/v2/projects/:project_id/tag-bindings", async (context: ParamCtx) => writeProjectTags(context, false))
+  .post("/api/v2/projects/:project_id/tag-bindings", async (context: ParamCtx) => writeProjectTags(context, true))
+  .delete("/api/v2/projects/:project_id/tag-bindings", async (context: ParamCtx): Promise<unknown> => {
+    const { body, set } = context;
+    const project = await authorizedProject(context, "update");
+    if (!project) return notFound(set);
+    const projectId = project.id;
+    const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
+    const items = payload["data"];
+    const tagList = Array.isArray(items) ? items : [items];
+    const keys = tagList
+      .map((item: unknown): string => {
+        const i = item !== null && typeof item === "object" ? (item as Record<string, unknown>) : {};
         const attrs =
-          resource["attributes"] !== null && typeof resource["attributes"] === "object"
-            ? (resource["attributes"] as Record<string, unknown>)
+          typeof i["attributes"] === "object" && i["attributes"] !== null
+            ? (i["attributes"] as Record<string, unknown>)
             : {};
-        return {
-          key: typeof attrs["key"] === "string" ? attrs["key"] : "",
-          value: typeof attrs["value"] === "string" ? attrs["value"] : null,
-        };
-      });
-      if (entries.some((entry): boolean => entry.key === "" || entry.value === null || entry.value === "")) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "Each tag binding requires a string key and value",
-            },
-          ],
-        };
-      }
-      if (entries.length === 0 || entries.length > 10) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "At least one and no more than ten tag bindings are required",
-            },
-          ],
-        };
-      }
-      if (new Set(entries.map((entry): string => entry.key)).size !== entries.length) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [{ status: "422", title: "Unprocessable Entity", detail: "Tag binding keys must be unique" }],
-        };
-      }
-      await db
-        .insert(projectTags)
-        .values(
-          entries.map((entry): typeof projectTags.$inferInsert => ({
-            id: newResourceId("ptag"),
-            projectId,
-            key: entry.key,
-            value: entry.value,
-          })),
-        )
-        .onConflictDoUpdate({ target: [projectTags.projectId, projectTags.key], set: { value: sql`excluded.value` } });
-      const tags = await db.query.projectTags.findMany({ where: eq(projectTags.projectId, projectId) });
-      (set as { status: number }).status = 200;
-      return { data: tags.map((tag): Record<string, unknown> => projectTagBindingResource(tag)) };
-    },
-  )
-  .post(
-    "/api/v2/projects/:project_id/tag-bindings",
-    async ({ params, body, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
-      const projectId = params["project_id"] ?? "";
-      const project = await db.query.projects.findFirst({ where: eq(projects.id, projectId) });
-      if (
-        project === undefined ||
-        !(await checkProjectPermission(project.id, project.orgId, user?.id, tokenOrgId, tokenTeamId ?? null, "update"))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
-      const items = Array.isArray(payload["data"])
-        ? payload["data"]
-        : payload["data"] === undefined
-          ? []
-          : [payload["data"]];
-      const entries: TagEntry[] = items.map((item: unknown): TagEntry => {
-        const resource = item !== null && typeof item === "object" ? (item as Record<string, unknown>) : {};
-        const attrs =
-          resource["attributes"] !== null && typeof resource["attributes"] === "object"
-            ? (resource["attributes"] as Record<string, unknown>)
-            : {};
-        return {
-          key: typeof attrs["key"] === "string" ? attrs["key"] : "",
-          value: typeof attrs["value"] === "string" ? attrs["value"] : null,
-        };
-      });
-      if (entries.some((entry): boolean => entry.key === "" || entry.value === null || entry.value === "")) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "Each tag binding requires a string key and value",
-            },
-          ],
-        };
-      }
-      if (entries.length === 0 || entries.length > 10) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "At least one and no more than ten tag bindings are required",
-            },
-          ],
-        };
-      }
-      if (new Set(entries.map((entry): string => entry.key)).size !== entries.length) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [{ status: "422", title: "Unprocessable Entity", detail: "Tag binding keys must be unique" }],
-        };
-      }
-      // Single upsert upserts all requested tag bindings in one statement
-      // (insert new keys, update values for existing ones) instead of a
-      // per-row UPDATE loop on top of a separate INSERT.
-      await db
-        .insert(projectTags)
-        .values(
-          entries.map((e: TagEntry): typeof projectTags.$inferInsert => ({
-            id: newResourceId("ptag"),
-            projectId,
-            key: e.key,
-            value: e.value,
-          })),
-        )
-        .onConflictDoUpdate({
-          target: [projectTags.projectId, projectTags.key],
-          set: { value: sql`excluded.value` },
-        });
-      const allTags = await db.query.projectTags.findMany({
-        where: and(
-          eq(projectTags.projectId, projectId),
-          inArray(
-            projectTags.key,
-            entries.map((e): string => e.key),
-          ),
-        ),
-      });
-      const created = allTags.map(
-        (pt: Readonly<typeof projectTags.$inferSelect>): Record<string, unknown> => projectTagBindingResource(pt),
-      );
-      (set as { status: number }).status = 201;
-      return { data: created };
-    },
-  )
-  .delete(
-    "/api/v2/projects/:project_id/tag-bindings",
-    async ({
-      params,
-      body,
-      user,
-      orgId: tokenOrgId,
-      teamId: tokenTeamId,
-      set,
-    }: ParamCtx): Promise<Record<string, never> | { errors: { status: string; title: string }[] }> => {
-      const projectId = params["project_id"] ?? "";
-      const project = await db.query.projects.findFirst({ where: eq(projects.id, projectId) });
-      if (
-        project === undefined ||
-        !(await checkProjectPermission(project.id, project.orgId, user?.id, tokenOrgId, tokenTeamId ?? null, "update"))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
-      const items = payload["data"];
-      const tagList = Array.isArray(items) ? items : [items];
-      const keys = tagList
-        .map((item: unknown): string => {
-          const i = item !== null && typeof item === "object" ? (item as Record<string, unknown>) : {};
-          const attrs =
-            typeof i["attributes"] === "object" && i["attributes"] !== null
-              ? (i["attributes"] as Record<string, unknown>)
-              : {};
-          return typeof attrs["key"] === "string" ? attrs["key"] : typeof i["key"] === "string" ? i["key"] : "";
-        })
-        .filter((k: string): boolean => k !== "");
-      if (keys.length > 0)
-        await db.delete(projectTags).where(and(eq(projectTags.projectId, projectId), inArray(projectTags.key, keys)));
-      (set as { status: number }).status = 204;
-      return {};
-    },
-  )
+        return typeof attrs["key"] === "string" ? attrs["key"] : typeof i["key"] === "string" ? i["key"] : "";
+      })
+      .filter((k: string): boolean => k !== "");
+    if (keys.length > 0)
+      await db.delete(projectTags).where(and(eq(projectTags.projectId, projectId), inArray(projectTags.key, keys)));
+    (set as { status: number }).status = 204;
+    return {};
+  })
   .post(
     "/api/v2/projects/:project_id/relationships/workspaces",
-    async ({
-      params,
-      body,
-      user,
-      orgId: tokenOrgId,
-      teamId: tokenTeamId,
-      set,
-    }: ParamCtx): Promise<Record<string, never> | { errors: { status: string; title: string; detail?: string }[] }> => {
+    async ({ params, body, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
       const projectId = params["project_id"] ?? "";
       const destination = await db.query.projects.findFirst({ where: eq(projects.id, projectId) });
-      if (destination === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (destination === undefined) return notFound(set);
       const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
       const items = Array.isArray(payload["data"]) ? payload["data"] : [];
       const workspaceIds = items
@@ -893,18 +741,8 @@ export const projectRoutes = new Elysia({ name: "projects" })
             : "";
         })
         .filter((id): boolean => id !== "");
-      if (workspaceIds.length !== items.length || workspaceIds.length === 0) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "data must contain workspace resource identifiers",
-            },
-          ],
-        };
-      }
+      if (workspaceIds.length !== items.length || !workspaceIds.length)
+        return apiError(set, 422, "Unprocessable Entity", "data must contain workspace resource identifiers");
       if (
         !(await checkProjectWorkspaceOperation(
           destination.id,
@@ -915,41 +753,10 @@ export const projectRoutes = new Elysia({ name: "projects" })
           "move",
           workspaceIds,
         ))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const sourceWorkspaces = await db.query.workspaces.findMany({ where: inArray(workspaces.id, workspaceIds) });
-      if (
-        sourceWorkspaces.length !== workspaceIds.length ||
-        sourceWorkspaces.some((workspace): boolean => workspace.orgId !== destination.orgId)
-      ) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "Workspaces must belong to the project organization",
-            },
-          ],
-        };
-      }
-      const destinationExecutionMode = destination.defaultExecutionMode ?? "remote";
-      await db.transaction(async (tx): Promise<void> => {
-        for (const workspace of sourceWorkspaces) {
-          const overwrites = workspace.settingOverwrites ?? {};
-          const updates: Partial<typeof workspaces.$inferInsert> = { projectId };
-          if (overwrites["execution-mode"] !== true) {
-            updates.executionMode = destinationExecutionMode;
-            if (destinationExecutionMode !== "agent") updates.agentPoolId = null;
-            else if (overwrites["agent-pool"] !== true) updates.agentPoolId = destination.defaultAgentPoolId;
-          }
-          if (workspace.inheritsProjectAutoDestroy)
-            updates.autoDestroyActivityDuration = destination.autoDestroyActivityDuration;
-          await tx.update(workspaces).set(updates).where(eq(workspaces.id, workspace.id));
-        }
-      });
+      )
+        return notFound(set);
+      const error = await moveProjectWorkspaces(destination, workspaceIds);
+      if (error !== undefined) return apiError(set, 422, "Unprocessable Entity", error);
       (set as { status: number }).status = 204;
       return {};
     },

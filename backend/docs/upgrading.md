@@ -51,3 +51,15 @@ The fixture does not advertise downgrade safety. Migrations are forward-only; re
 ## Nightly tags
 
 Nightly builds track the default branch and may include unfinished migrations. Do not run nightly against data you cannot afford to rebuild; nightly-to-stable moves are upgrades like any other, but stable-to-nightly-to-stable round trips are not tested.
+
+## Project-owned variable sets
+
+Upgrade every API server and worker before creating selectively assigned project-owned variable sets with the provider. Older workers treat ownership as a project-wide assignment. Rolling back to those workers while selective sets exist can expose variables to other workspaces in the project.
+
+The SQLite and PostgreSQL migrations preserve existing project-wide assignments. New sets created with the provider's project parent relationship require explicit assignments. See [Variable sets](variable-sets) before changing who receives shared values.
+
+## Remote agents and saved plans
+
+Upgrade every controller before updating the [Rust agent](https://github.com/essinghigh-org/terrence-agent). Older controllers cannot verify new artifact signatures tied to a job lease. New controllers still accept previously issued URLs until they expire.
+
+An apply can use a saved plan from a different job of the same run once both upgrades are in place. The controller identifies the job that produced the plan, and the agent checks that identity against the saved manifest. Until both sides support this field, keep plan and apply on the same job ID.

@@ -11,6 +11,8 @@ import {
   workspaceTags,
   configurationVersions,
   variableSets,
+  variableSetProjects,
+  variableSetWorkspaces,
   auditLogs,
   dataRetentionPolicies,
   organizationDataRetentionPolicies,
@@ -36,7 +38,22 @@ import {
   registryModules,
   registryModuleVersions,
 } from "../db/schema";
-import { and, desc, eq, exists, gte, ilike, inArray, isNull, like, lt, notInArray, or, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  exists,
+  gte,
+  ilike,
+  inArray,
+  type SQL,
+  isNull,
+  like,
+  lt,
+  notInArray,
+  or,
+  sql,
+} from "drizzle-orm";
 import { timingSafeEqual, createHash, createHmac, randomBytes } from "node:crypto";
 import { access, appendFile, rm } from "node:fs/promises";
 import { createReadStream, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -76,9 +93,10 @@ export function caseInsensitiveLike(
   return isPostgres ? ilike(column, pattern) : like(column, pattern);
 }
 
-import type { DeepReadonly } from "./types";
+import type { DeepReadonly, RequestWithUrl } from "./types";
 
-export type { DeepReadonly };
+export type { DeepReadonly, RequestWithUrl };
+export { cursorPagination, pageRequest, pagination } from "./pagination";
 
 const PUBLIC_URL = executionSetting("PUBLIC_URL");
 
@@ -1457,8 +1475,9 @@ export async function workspaceIdsForPermission(
   return workspaceIdsForPermissionUnscoped(orgId, userId, tokenOrgId, tokenTeamId, required);
 }
 
-/** The ten permission levels the workspace resource builders need. */
+/** Permission levels used by workspace resources and their includes. */
 export type WorkspacePermissionSets = {
+  runRead: ReadonlySet<string> | null;
   read: ReadonlySet<string> | null;
   plan: ReadonlySet<string> | null;
   apply: ReadonlySet<string> | null;
@@ -1476,6 +1495,7 @@ const PERMISSION_SET_LEVELS: readonly {
   readonly permission: WorkspacePermission;
 }[] = [
   { key: "read", permission: "read" },
+  { key: "runRead", permission: "run-read" },
   { key: "plan", permission: "plan" },
   { key: "apply", permission: "apply" },
   { key: "lock", permission: "lock" },
@@ -1605,6 +1625,58 @@ export async function checkRegistryReadPermission(
   return partnership !== undefined;
 }
 
+// A project selector can see the sets that project owns. A workspace or
+// tag selector can only see sets actually assigned to a matching workspace.
+// Use this same boundary for lists, direct IDs and nested variable requests.
+export async function scopedVarsetIds(orgId: string): Promise<SQL | undefined> {
+  const scopes = currentTokenScopes();
+  if (scopes === null) return undefined;
+  const workspaceIds = await scopeWorkspaceIdsForOrg(scopes, orgId);
+  if (workspaceIds === null) return undefined;
+  const owned = [...(scopes.projects ?? [])];
+  if (workspaceIds.length === 0 && owned.length === 0) return sql`false`;
+
+  // Build independent membership sets so listing many sets does not scan all
+  // the token's workspaces for each row. Keep assignment IDs inside SQL.
+  const scopedProjects = new Set(owned);
+  if (workspaceIds.length > 0) {
+    const rows = await db
+      .selectDistinct({ projectId: workspaces.projectId })
+      .from(workspaces)
+      .where(and(eq(workspaces.orgId, orgId), inArray(workspaces.id, [...workspaceIds])));
+    for (const row of rows) if (row.projectId !== null) scopedProjects.add(row.projectId);
+  }
+  const direct = db
+    .select({ id: variableSetWorkspaces.variableSetId })
+    .from(variableSetWorkspaces)
+    .innerJoin(workspaces, eq(workspaces.id, variableSetWorkspaces.workspaceId))
+    .innerJoin(variableSets, eq(variableSets.id, variableSetWorkspaces.variableSetId))
+    .where(
+      and(
+        eq(workspaces.orgId, orgId),
+        inArray(workspaces.id, [...workspaceIds]),
+        or(isNull(variableSets.parentProjectId), eq(variableSets.parentProjectId, workspaces.projectId)),
+      ),
+    );
+  const applied = db
+    .select({ id: variableSetProjects.variableSetId })
+    .from(variableSetProjects)
+    .innerJoin(variableSets, eq(variableSets.id, variableSetProjects.variableSetId))
+    .where(
+      and(
+        inArray(variableSetProjects.projectId, [...scopedProjects]),
+        or(isNull(variableSets.parentProjectId), eq(variableSets.parentProjectId, variableSetProjects.projectId)),
+      ),
+    );
+  return or(
+    and(isNull(variableSets.parentProjectId), eq(variableSets.global, true)),
+    inArray(variableSets.parentProjectId, owned),
+    and(eq(variableSets.implicitProjectAssignment, true), inArray(variableSets.parentProjectId, [...scopedProjects])),
+    inArray(variableSets.id, applied),
+    inArray(variableSets.id, direct),
+  );
+}
+
 export async function findAuthorizedVariableSet(
   variableSetId: string,
   userId: string | undefined,
@@ -1615,7 +1687,14 @@ export async function findAuthorizedVariableSet(
   const variableSet = await db.query.variableSets.findFirst({ where: eq(variableSets.id, variableSetId) });
   if (variableSet === undefined) return undefined;
   const hasPerm = await checkOrganizationPermission(variableSet.orgId, userId, tokenOrgId, tokenTeamId, required);
-  return hasPerm ? variableSet : undefined;
+  if (!hasPerm) return undefined;
+  const scoped = await scopedVarsetIds(variableSet.orgId);
+  if (scoped === undefined) return variableSet;
+  const [visible] = await db
+    .select()
+    .from(variableSets)
+    .where(and(eq(variableSets.id, variableSetId), scoped));
+  return visible;
 }
 
 function isJsonApiData(item: unknown, expectedType: string): item is { readonly id: string; readonly type: string } {
@@ -1810,78 +1889,6 @@ export async function findLogCapability(
     createHmac("sha256", SIGNED_URL_SECRET).update(`${runId}\n${phase}\n${run.logToken}\n${match[1]}`).digest("hex"),
   );
   return timingSafeEqual(expected, Buffer.from(match[2])) ? run : undefined;
-}
-
-export type RequestWithUrl = Readonly<{ readonly url: string }>;
-
-export function pageRequest(request: RequestWithUrl): { number: number; size: number } {
-  const params = new URL(request.url).searchParams;
-  const number = Number.parseInt(params.get("page[number]") ?? "1", 10);
-  const size = Number.parseInt(params.get("page[size]") ?? "20", 10);
-  return {
-    number: Number.isSafeInteger(number) && number > 0 ? number : 1,
-    size: Number.isSafeInteger(size) && size > 0 ? Math.min(size, 100) : 20,
-  };
-}
-
-/** Cursor pagination (303-305): keyset helper for enormous tables. */
-/** @lintignore Intentional surface: large-table consumers opt into cursor pagination. */
-export function cursorPagination(
-  request: RequestWithUrl,
-  cursor: string | null,
-  pageSize: number,
-  hasMore: boolean,
-): { links: Record<string, string | null>; meta: Record<string, unknown> } {
-  const nextCursor = hasMore ? cursor : null;
-  const base = new URL(request.url);
-  const linkFor = (c: string | null): string | null => {
-    if (c === null) return null;
-    const u = new URL(base.toString());
-    u.searchParams.set("page[cursor]", c);
-    u.searchParams.set("page[size]", String(pageSize));
-    return u.toString();
-  };
-  return {
-    links: { self: request.url, first: linkFor(null), prev: null, next: linkFor(nextCursor), last: null },
-    meta: { pagination: { "page-size": pageSize, "next-cursor": nextCursor, cursor: cursor } },
-  };
-}
-
-export function pagination(
-  request: RequestWithUrl,
-  currentPage: number,
-  pageSize: number,
-  totalCount: number,
-): { links: Record<string, string | null>; meta: Record<string, unknown> } {
-  // Empty collections still expose page 1 through first/last links. Keep the
-  // metadata consistent with those links instead of reporting zero pages.
-  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
-  const pageLink = (page: number): string => {
-    const url = new URL(request.url);
-    url.searchParams.set("page[number]", String(page));
-    url.searchParams.set("page[size]", String(pageSize));
-    return url.toString();
-  };
-
-  return {
-    links: {
-      self: request.url,
-      first: pageLink(1),
-      prev: currentPage > 1 ? pageLink(currentPage - 1) : null,
-      next: currentPage < totalPages ? pageLink(currentPage + 1) : null,
-      last: pageLink(Math.max(1, totalPages)),
-    },
-    meta: {
-      pagination: {
-        "current-page": currentPage,
-        "page-size": pageSize,
-        "prev-page": currentPage > 1 ? currentPage - 1 : null,
-        "next-page": currentPage < totalPages ? currentPage + 1 : null,
-        "total-pages": totalPages,
-        "total-count": totalCount,
-      },
-    },
-  };
 }
 
 export function apiURL(request: RequestWithUrl, path: string): string {
@@ -2343,10 +2350,10 @@ export function workspaceRunHistoryWhere(request: RequestWithUrl, workspaceId: s
 /** Build the same filtered run-history predicate for an authorized organization scope. */
 export function organizationRunHistoryWhere(
   request: RequestWithUrl,
-  workspaceIds: readonly string[],
+  visible: NonNullable<RunWhereCondition>,
 ): ReturnType<typeof and> {
   const params = new URL(request.url).searchParams;
-  let conditions: RunWhereConditions = [inArray(runs.workspaceId, [...workspaceIds])];
+  let conditions: RunWhereConditions = [visible];
   conditions = addWorkspaceNamesFilter(conditions, runHistoryCsv(params, "filter[workspace_names]"));
   conditions = addWorkspaceNameFilter(conditions, params.get("filter[workspace][name]"));
   conditions = addWorkspaceNameFilter(conditions, params.get("search[name]"));

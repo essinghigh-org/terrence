@@ -8,9 +8,12 @@ import {
 } from "../lib/state-reservations";
 import { Elysia } from "elysia";
 import { createHash } from "node:crypto";
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
+import { preferredEncoding } from "../lib/content-encoding";
 import { join } from "node:path";
 import { mkdir, readFile, rm } from "node:fs/promises";
-import { db } from "../db";
+import { db, isPostgres } from "../db";
 import {
   agentJobs,
   configurationVersions,
@@ -24,11 +27,16 @@ import {
   teams,
   type users,
 } from "../db/schema";
-import { eq, and, desc, count, inArray, ne, or, isNull, sql } from "drizzle-orm";
-import { stateVersionResource, stateOutputResources, stateVersionSummaryResource } from "../lib/response";
+import { eq, and, desc, count, inArray, notInArray, ne, or, isNull, sql } from "drizzle-orm";
+import { readStateSummary } from "../lib/state-summary";
+import { stateVersionResource, stateOutputById, stateOutputPage, stateVersionSummaryResource } from "../lib/response";
 import {
+  CLIENT_ENCRYPTED_STATE_ERROR,
+  encryptStateFields,
   encryptStatePayload,
   isClientEncryptedState,
+  isEncryptedStateEnvelope,
+  readStateDocument,
   parseTerraformStatePayload,
   statePayloadError,
   statePayloadWithSerial,
@@ -40,14 +48,14 @@ import { validSignedApiURL } from "../lib/capabilities";
 import { isUniqueConstraintError } from "../lib/validation";
 import { authPlugin } from "../auth";
 import { scheduleExplorerInventory } from "../lib/explorer-inventory";
-import { insertStateOutputIndex, replaceStateOutputIndex } from "../lib/state-output-index";
+import { prepareStateIndex, replaceStateOutputIndex } from "../lib/state-output-index";
 import { persistUploadBody } from "../lib/upload-body";
 import { acquireUploadTempLease, releaseUploadTempLease } from "../lib/upload-temp-lease";
 import { storageDir } from "../db/driver";
 import { auditLogValues } from "../lib/audit-trail";
 import { authorizedStateAccess } from "../lib/authorized-resources";
 import { pageRequest, pagination } from "../lib/pagination";
-import { commitStateVersion } from "../lib/commands/state-version";
+import { commitStateVersion, stateLineageError } from "../lib/commands/state-version";
 import {
   acquireRecoveryPromotionLock,
   inspectRecoveryCopy,
@@ -167,26 +175,6 @@ async function replayStateVersion(
     where: and(eq(stateVersions.id, resourceId), eq(stateVersions.workspaceId, workspaceId)),
   });
   return state === undefined ? fallback : { data: stateVersionResource(state, request) };
-}
-
-function stateLineageError(
-  previousState: Readonly<{ statePayload: string | null }> | undefined,
-  incomingState: Readonly<Record<string, unknown>>,
-): string | null {
-  if (previousState === undefined) return null;
-  if (typeof previousState.statePayload !== "string" || previousState.statePayload === "") {
-    return "State lineage cannot be validated because the workspace history has no state payload";
-  }
-  let previous: Record<string, unknown> | null;
-  try {
-    previous = parseTerraformStatePayload(decodeStatePayload(previousState.statePayload));
-  } catch {
-    previous = null;
-  }
-  if (previous === null) {
-    return "State lineage cannot be validated because the workspace history contains an invalid state payload";
-  }
-  return incomingState["lineage"] === previous["lineage"] ? null : "State lineage does not match the workspace history";
 }
 
 type RecoveryReviewCheck = Readonly<{
@@ -916,11 +904,8 @@ function assertStatePayloadMd5(statePayload: string | null, md5Attribute: unknow
       errors: [{ status: "400", title: "Bad Request", detail: "md5 is required when state is supplied" }],
     });
   }
-  const expected = createHash("md5").update(statePayload).digest("base64");
-  if (
-    md5Attribute !== expected &&
-    md5Attribute.toLowerCase() !== createHash("md5").update(statePayload).digest("hex")
-  ) {
+  const expected = createHash("md5").update(statePayload).digest();
+  if (md5Attribute !== expected.toString("base64") && md5Attribute.toLowerCase() !== expected.toString("hex")) {
     throw new StateVersionRejected(422, {
       errors: [{ status: "422", title: "Unprocessable Entity", detail: "md5 does not match the state payload" }],
     });
@@ -1036,25 +1021,26 @@ async function insertStateVersionRecord(args: InsertStateVersionArgs): Promise<v
           columns: { serial: true },
         });
         if (latestAny !== undefined && serial <= latestAny.serial) throw new StateSerialConflictError();
-        await t.insert(stateVersions).values({
-          id,
-          workspaceId,
-          serial,
-          expectedMd5,
-          expectedLineage,
-          uploadExpiresAt: statePayload === null ? Date.now() + STATE_UPLOAD_TTL_MS : null,
-          uploadLock: statePayload === null ? stateUploadLock(ws) : null,
-          uploadSha256: statePayload === null ? null : createHash("sha256").update(statePayload).digest("hex"),
-          runId,
-          statePayload: await encryptStatePayload(statePayload),
-          jsonState: await encryptStatePayload(jsonState ?? statePayload),
-          jsonStateOutputs: await encryptStatePayload(jsonStateOutputs),
-          createdBy: relatedRunCreatedBy ?? createdBy,
-          intermediate,
-          status: statePayload === null ? "pending" : "finalized",
-          createdAt: Date.now(),
-        });
-        await insertStateOutputIndex(t, id, workspaceId, jsonState, statePayload);
+        await commitStateVersionAtSerialTx(
+          t,
+          {
+            id,
+            workspaceId,
+            serial,
+            expectedMd5,
+            expectedLineage,
+            uploadExpiresAt: statePayload === null ? Date.now() + STATE_UPLOAD_TTL_MS : null,
+            uploadLock: statePayload === null ? stateUploadLock(ws) : null,
+            runId,
+            ...(await encryptStateFields(statePayload, jsonState ?? statePayload, jsonStateOutputs)),
+            createdBy: relatedRunCreatedBy ?? createdBy,
+            intermediate,
+            status: statePayload === null ? "pending" : "finalized",
+            createdAt: Date.now(),
+          },
+          statePayload,
+          jsonState,
+        );
         await t.insert(auditLogs).values(
           auditLogValues({
             action: "create",
@@ -1340,12 +1326,11 @@ async function promoteRecoveryCapture(
               workspaceId: workspace.id,
               serial,
               runId,
-              uploadSha256: createHash("sha256").update(promoted).digest("hex"),
-              statePayload: await encryptStatePayload(promoted),
-              jsonState: await encryptStatePayload(promoted),
-              jsonStateOutputs: await encryptStatePayload(
+              ...(await encryptStateFields(
+                promoted,
+                promoted,
                 latestParsed["outputs"] === undefined ? null : JSON.stringify(latestParsed["outputs"]),
-              ),
+              )),
               createdBy: run.createdBy,
               status: "finalized",
               terraformVersion:
@@ -1536,6 +1521,7 @@ async function commitUploadedState(args: {
         const latest = await t.query.stateVersions.findFirst({
           where: and(eq(stateVersions.workspaceId, args.workspaceId), eq(stateVersions.status, "finalized")),
           orderBy: [desc(stateVersions.serial)],
+          columns: { serial: true },
         });
         // Race-safe serial assignment (issue #569): a concurrent first import
         // may have landed between the pre-check and this transaction. When a
@@ -1543,25 +1529,28 @@ async function commitUploadedState(args: {
         if (latest !== undefined && args.incomingSerial !== latest.serial + 1) throw new StateSerialConflictError();
         const serial = latest === undefined ? args.incomingSerial : latest.serial + 1;
         const id = crypto.randomUUID();
-        await t.insert(stateVersions).values({
-          id,
-          workspaceId: args.workspaceId,
-          serial,
-          uploadSha256: createHash("sha256").update(args.rawState).digest("hex"),
-          statePayload: await encryptStatePayload(args.rawState),
-          jsonState: await encryptStatePayload(args.rawState),
-          jsonStateOutputs: await encryptStatePayload(
-            args.parsed["outputs"] === undefined ? null : JSON.stringify(args.parsed["outputs"]),
-          ),
-          runId: args.run?.runId ?? null,
-          createdBy: args.runCreatedBy ?? args.userId ?? null,
-          status: "finalized",
-          terraformVersion:
-            typeof args.parsed["terraform_version"] === "string" ? args.parsed["terraform_version"] : null,
-          intermediate: false,
-          createdAt: Date.now(),
-        });
-        await insertStateOutputIndex(t, id, args.workspaceId, args.rawState, args.rawState);
+        await commitStateVersionAtSerialTx(
+          t,
+          {
+            id,
+            workspaceId: args.workspaceId,
+            serial,
+            ...(await encryptStateFields(
+              args.rawState,
+              args.rawState,
+              args.parsed["outputs"] === undefined ? null : JSON.stringify(args.parsed["outputs"]),
+            )),
+            runId: args.run?.runId ?? null,
+            createdBy: args.runCreatedBy ?? args.userId ?? null,
+            status: "finalized",
+            terraformVersion:
+              typeof args.parsed["terraform_version"] === "string" ? args.parsed["terraform_version"] : null,
+            intermediate: false,
+            createdAt: Date.now(),
+          },
+          args.rawState,
+          args.rawState,
+        );
         await t.insert(auditLogs).values(
           auditLogValues({
             action: "promote",
@@ -1728,28 +1717,34 @@ async function commitRollbackVersion(args: {
         const latest = await tx.query.stateVersions.findFirst({
           where: eq(stateVersions.workspaceId, args.workspaceId),
           orderBy: [desc(stateVersions.serial)],
+          columns: { serial: true },
         });
         const serial = (latest?.serial ?? 0) + 1;
         if (!Number.isSafeInteger(serial)) throw new StateSerialConflictError();
         const promoted = statePayloadWithSerial(args.source.sourcePayload, serial);
-        await tx.insert(stateVersions).values({
-          id,
-          workspaceId: args.workspaceId,
-          serial,
-          uploadSha256: createHash("sha256").update(promoted).digest("hex"),
-          statePayload: await encryptStatePayload(promoted),
-          jsonState: await encryptStatePayload(promoted),
-          jsonStateOutputs: await encryptStatePayload(JSON.stringify(args.source.parsedSource["outputs"] ?? {})),
-          vcsCommitSha: args.source.source.vcsCommitSha,
-          vcsCommitUrl: args.source.source.vcsCommitUrl,
-          runId: null,
-          createdBy: args.userId ?? null,
-          terraformVersion: args.source.source.terraformVersion,
-          intermediate: false,
-          status: "finalized",
-          createdAt: Date.now(),
-        });
-        await insertStateOutputIndex(tx, id, args.workspaceId, promoted, promoted);
+        await commitStateVersionAtSerialTx(
+          tx,
+          {
+            id,
+            workspaceId: args.workspaceId,
+            serial,
+            ...(await encryptStateFields(
+              promoted,
+              promoted,
+              JSON.stringify(args.source.parsedSource["outputs"] ?? {}),
+            )),
+            vcsCommitSha: args.source.source.vcsCommitSha,
+            vcsCommitUrl: args.source.source.vcsCommitUrl,
+            runId: null,
+            createdBy: args.userId ?? null,
+            terraformVersion: args.source.source.terraformVersion,
+            intermediate: false,
+            status: "finalized",
+            createdAt: Date.now(),
+          },
+          promoted,
+          promoted,
+        );
       }),
     );
   } catch (error) {
@@ -1824,6 +1819,17 @@ async function authorizeIndexWorkspaces(
   return allowedWorkspaceIds;
 }
 
+// Both databases can answer octet_length from the stored byte count. A
+// comparison with an empty string forces SQLite to read the overflow pages.
+const hasJsonState = sql<boolean>`coalesce(octet_length(${stateVersions.jsonState}) > 0, false)`
+  .mapWith(Boolean)
+  .as("has_json_state");
+const stateDetail = {
+  columns: { jsonState: false, jsonStateOutputs: false },
+  extras: { hasJsonState },
+} as const;
+const outputColumns = { id: true, workspaceId: true, status: true, statePayload: true } as const;
+
 async function fetchStateVersionIndex(
   allowedWorkspaceIds: Set<string>,
   workspaceFilter: string | null,
@@ -1842,25 +1848,35 @@ async function fetchStateVersionIndex(
   if (workspaceFilter !== null) conditions.push(eq(stateVersions.workspaceId, workspaceFilter));
   if (runFilter !== null) conditions.push(eq(stateVersions.runId, runFilter));
   const where = and(...conditions);
-  const [versions, countRows] = await Promise.all([
+  const offset = (number - 1) * size;
+  const countVersions = () => db.select({ total: count() }).from(stateVersions).where(where);
+  // SQLite stores status after the raw state, so even COUNT may traverse
+  // each overflow chain. A single extra row tells us when the exact total
+  // is already available. PostgreSQL can fetch its count in parallel.
+  const [versions, counted] = await Promise.all([
     db.query.stateVersions.findMany({
       where,
       columns: { statePayload: false, jsonState: false, jsonStateOutputs: false },
       extras: {
-        hasRawState: sql<boolean>`${stateVersions.statePayload} IS NOT NULL AND ${stateVersions.statePayload} <> ''`
+        hasRawState: sql<boolean>`coalesce(octet_length(${stateVersions.statePayload}) > 0, false)`
           .mapWith(Boolean)
           .as("has_raw_state"),
-        hasJsonState: sql<boolean>`${stateVersions.jsonState} IS NOT NULL AND ${stateVersions.jsonState} <> ''`
-          .mapWith(Boolean)
-          .as("has_json_state"),
+        hasJsonState,
       },
-      orderBy: [desc(stateVersions.serial), desc(stateVersions.createdAt)],
-      limit: size,
-      offset: (number - 1) * size,
+      orderBy:
+        workspaceFilter === null
+          ? [desc(stateVersions.serial), desc(stateVersions.createdAt)]
+          : [desc(stateVersions.serial)],
+      limit: isPostgres ? size : size + 1,
+      offset,
     }),
-    db.select({ total: count() }).from(stateVersions).where(where),
+    isPostgres ? countVersions() : undefined,
   ]);
-  return { versions, total: countRows[0]?.total ?? 0 };
+  if (counted === undefined && versions.length <= size && (offset === 0 || versions.length > 0)) {
+    return { versions, total: offset + versions.length };
+  }
+  const rows = counted ?? (await countVersions());
+  return { versions: versions.slice(0, size), total: rows[0]?.total ?? 0 };
 }
 
 async function attachIndexRunData(versions: Awaited<ReturnType<typeof fetchStateVersionIndex>>["versions"]) {
@@ -1903,19 +1919,20 @@ async function findIndexedStateOutput(
   const indexed = await db.query.stateOutputIndex.findFirst({ where: eq(stateOutputIndex.outputId, outputId) });
   if (indexed === undefined) return null;
   const [stateVersion, ws] = await Promise.all([
-    db.query.stateVersions.findFirst({ where: eq(stateVersions.id, indexed.stateVersionId) }),
+    db.query.stateVersions.findFirst({ columns: outputColumns, where: eq(stateVersions.id, indexed.stateVersionId) }),
     db.query.workspaces.findFirst({ where: eq(workspaces.id, indexed.workspaceId) }),
   ]);
   if (
     stateVersion !== undefined &&
+    stateVersion.workspaceId === indexed.workspaceId &&
     ws !== undefined &&
     !["discarded", "backing_data_soft_deleted", "backing_data_permanently_deleted"].includes(
       stateVersion.status ?? "",
     ) &&
     ((await checkWorkspacePermission(ws, user?.id, orgId, teamId, "state-outputs")) || checkRunStateAccess(run, ws.id))
   ) {
-    const output = stateOutputResources(stateVersion).find(({ id }): boolean => id === outputId);
-    if (output !== undefined) return { data: output };
+    const output = stateOutputById(stateVersion, outputId, indexed.name);
+    if (output !== null) return { data: output };
   }
   throw new StateVersionRejected(404, { errors: [{ status: "404", title: "Not Found" }] });
 }
@@ -1924,7 +1941,7 @@ async function matchLegacyCandidateOutput(
   candidate: { id: string; workspaceId: string; status: string | null },
   authorizedWorkspaceIds: Set<string>,
   outputId: string,
-): Promise<ReturnType<typeof stateOutputResources>[number] | null> {
+): Promise<ReturnType<typeof stateOutputById>> {
   if (
     !authorizedWorkspaceIds.has(candidate.workspaceId) ||
     ["discarded", "backing_data_soft_deleted", "backing_data_permanently_deleted"].includes(candidate.status ?? "")
@@ -1932,13 +1949,55 @@ async function matchLegacyCandidateOutput(
     return null;
   // Fetch one authorized payload at a time so a bounded candidate set
   // cannot retain many potentially large state documents simultaneously.
-  const stateVersion = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, candidate.id) });
+  const stateVersion = await db.query.stateVersions.findFirst({
+    columns: outputColumns,
+    where: eq(stateVersions.id, candidate.id),
+  });
   if (
     stateVersion === undefined ||
+    stateVersion.workspaceId !== candidate.workspaceId ||
     ["discarded", "backing_data_soft_deleted", "backing_data_permanently_deleted"].includes(stateVersion.status ?? "")
   )
     return null;
-  return stateOutputResources(stateVersion).find(({ id }): boolean => id === outputId) ?? null;
+  return stateOutputById(stateVersion, outputId);
+}
+
+async function legacyOutputCandidates() {
+  // Summary-era writes commit all output names in the state transaction.
+  // SQLite probes the state_version_id index before sorting, avoiding the
+  // overflow pages containing created_at. Earlier indexes used shorter IDs.
+  const candidates = await db.query.stateVersions.findMany({
+    columns: { id: true, workspaceId: true, status: true, stateSummary: true, uploadSha256: true },
+    where: isPostgres
+      ? undefined
+      : or(
+          isNull(stateVersions.stateSummary),
+          notInArray(stateVersions.id, db.select({ id: stateOutputIndex.stateVersionId }).from(stateOutputIndex)),
+        ),
+    orderBy: [desc(stateVersions.createdAt), desc(stateVersions.serial)],
+    limit: MAX_LEGACY_STATE_OUTPUT_CANDIDATES,
+  });
+  // PostgreSQL plans the same predicate as a hash of the entire output
+  // index. Its metadata reads are cheap, so limit first and count only
+  // those versions' output rows.
+  const counts =
+    isPostgres && candidates.length > 0
+      ? await db
+          .select({ id: stateOutputIndex.stateVersionId, indexed: count() })
+          .from(stateOutputIndex)
+          .where(
+            inArray(
+              stateOutputIndex.stateVersionId,
+              candidates.map(({ id }): string => id),
+            ),
+          )
+          .groupBy(stateOutputIndex.stateVersionId)
+      : [];
+  const indexed = new Map(counts.map(({ id, indexed }): [string, number] => [id, indexed]));
+  return candidates.filter((candidate): boolean => {
+    const summary = readStateSummary(candidate.stateSummary, candidate.uploadSha256);
+    return summary?.status !== "ready" || summary.outputCount !== (indexed.get(candidate.id) ?? 0);
+  });
 }
 
 async function probeLegacyStateOutput(
@@ -1948,14 +2007,7 @@ async function probeLegacyStateOutput(
   teamId: string | null,
   run: ParamCtx["run"],
 ): Promise<{ data: unknown } | null> {
-  // The index is authoritative for new rows. Keep pre-index state reachable
-  // through a bounded compatibility probe, but never load or parse an
-  // unbounded portion of the instance's state history for a miss.
-  const legacyCandidates = await db.query.stateVersions.findMany({
-    columns: { id: true, workspaceId: true, status: true },
-    orderBy: [desc(stateVersions.createdAt), desc(stateVersions.serial)],
-    limit: MAX_LEGACY_STATE_OUTPUT_CANDIDATES,
-  });
+  const legacyCandidates = await legacyOutputCandidates();
   if (legacyCandidates.length === 0) return null;
   const legacyWorkspaceIds = [...new Set(legacyCandidates.map((candidate): string => candidate.workspaceId))];
   const legacyWorkspaces = await db.query.workspaces.findMany({
@@ -2226,13 +2278,9 @@ async function commitJsonUpload(args: {
     const row = won[0];
     if (row === undefined) return false;
     if (row.status === "finalized") {
-      await replaceStateOutputIndex(
-        tx,
-        args.stateVersionId,
-        args.sv.workspaceId,
-        args.jsonState,
-        row.statePayload === null ? null : decodeStatePayload(row.statePayload),
-      );
+      const index = prepareStateIndex(args.stateVersionId, args.sv.workspaceId, row.statePayload, args.jsonState);
+      await tx.update(stateVersions).set(index.columns).where(eq(stateVersions.id, args.stateVersionId));
+      await replaceStateOutputIndex(tx, args.stateVersionId, index.rows);
     }
     return true;
   });
@@ -2256,6 +2304,132 @@ async function resolveStateVersionRead(
     throw new StateVersionRejected(404, { errors: [{ status: "404", title: "Not Found" }] });
   }
   return ws;
+}
+
+const compressState = promisify(gzip);
+
+/** Only encode the standalone document. Never mix state bytes with
+ * request-derived content, and keep small downloads cheap. */
+async function stateDownload(payload: string, request: Request, set: SetObj): Promise<string | Response> {
+  const headers = set.headers as Record<string, string>;
+  headers["Content-Type"] = "application/json";
+  headers["Vary"] = "Accept-Encoding";
+  const accept = request.headers.get("accept-encoding");
+  const encoding = preferredEncoding(accept);
+  if (encoding === null) return new Response(null, { status: 406 });
+  if (encoding === "identity" || (payload.length < 4096 && preferredEncoding(accept, false) === "identity"))
+    return payload;
+  const encoded = await compressState(payload, { level: 1 });
+  return new Response(encoded, { headers: { "Content-Encoding": "gzip" } });
+}
+
+function jsonDownloadPayload(raw: string | null, json: string): string | null {
+  if (raw === json) {
+    const { text, parsed } = readStateDocument(json);
+    return isEncryptedStateEnvelope(parsed) ? null : text;
+  }
+  return isClientEncryptedState(raw) ? null : decodeStatePayload(json);
+}
+
+async function downloadWorkspace(workspaceId: string, path: string, { request, user, orgId, teamId, run }: ParamCtx) {
+  const ws = await db.query.workspaces.findFirst({ where: eq(workspaces.id, workspaceId) });
+  if (ws === undefined) return undefined;
+  return validSignedApiURL(request, path) ||
+    (await checkWorkspacePermission(ws, user?.id, orgId, teamId, "state-read")) ||
+    checkRunStateAccess(run, ws.id)
+    ? ws
+    : undefined;
+}
+
+async function downloadStateVersion(ctx: ParamCtx, endpoint: "download" | "json-download"): Promise<unknown> {
+  const { params, user, request, set } = ctx;
+  const stateVersionId = params["state_version_id"] ?? "";
+  const json = endpoint === "json-download";
+  const sv = await db.query.stateVersions.findFirst({
+    columns: { workspaceId: true, serial: true, status: true, statePayload: true, jsonState: json },
+    where: eq(stateVersions.id, stateVersionId),
+  });
+  if (sv === undefined) {
+    (set as { status: number }).status = 404;
+    return { errors: [{ status: "404", title: "Not Found" }] };
+  }
+  const path = `/api/v2/state-versions/${stateVersionId}/${endpoint}`;
+  const ws = await downloadWorkspace(sv.workspaceId, path, ctx);
+  const stored = json ? "jsonState" in sv && sv.jsonState : sv.statePayload;
+  if (
+    ws === undefined ||
+    typeof stored !== "string" ||
+    stored === "" ||
+    ["discarded", "backing_data_soft_deleted", "backing_data_permanently_deleted"].includes(sv.status ?? "")
+  ) {
+    (set as { status: number }).status = 404;
+    return { errors: [{ status: "404", title: "Not Found" }] };
+  }
+  const payload = json ? jsonDownloadPayload(sv.statePayload, stored) : decodeStatePayload(stored);
+  if (payload === null) {
+    (set as { status: number }).status = 422;
+    return {
+      errors: [{ status: "422", title: "Unsupported state representation", detail: CLIENT_ENCRYPTED_STATE_ERROR }],
+    };
+  }
+  await auditLog("read", "state-version", stateVersionId, user?.id ?? null, ws.orgId, {
+    workspaceId: sv.workspaceId,
+    endpoint,
+    stateVersionSerial: sv.serial,
+  });
+  return stateDownload(payload, request, set);
+}
+
+function stateOutputsResponse(
+  state: Readonly<{ id: string; statePayload: string | null }>,
+  request: Request,
+  set: SetObj,
+  paginated: boolean,
+): unknown {
+  const page = paginated ? pageRequest(request) : null;
+  const redact = new URL(request.url).searchParams.get("redact") === "true";
+  const outputs = stateOutputPage(state, page, redact);
+  if (outputs === null) {
+    (set as { status: number }).status = 422;
+    return {
+      errors: [{ status: "422", title: "Unsupported state representation", detail: CLIENT_ENCRYPTED_STATE_ERROR }],
+    };
+  }
+  return {
+    data: outputs.data,
+    ...(page === null ? {} : pagination(request, page.number, page.size, outputs.total)),
+  };
+}
+
+async function readVersionOutputs(
+  { params, user, orgId, teamId, run, request, set }: ParamCtx,
+  paginated: boolean,
+): Promise<unknown> {
+  if ((user === undefined || user === null) && orgId === null && teamId === null && run === null) {
+    (set as { status: number }).status = 401;
+    return { errors: [{ status: "401", title: "Unauthorized" }] };
+  }
+  const sv = await db.query.stateVersions.findFirst({
+    columns: outputColumns,
+    where: eq(stateVersions.id, params["state_version_id"] ?? ""),
+  });
+  if (
+    sv === undefined ||
+    ["discarded", "backing_data_soft_deleted", "backing_data_permanently_deleted"].includes(sv.status ?? "")
+  ) {
+    (set as { status: number }).status = 404;
+    return { errors: [{ status: "404", title: "Not Found" }] };
+  }
+  const ws = await db.query.workspaces.findFirst({ where: eq(workspaces.id, sv.workspaceId) });
+  if (
+    ws === undefined ||
+    (!(await checkWorkspacePermission(ws, user?.id, orgId, teamId, "state-outputs")) &&
+      !checkRunStateAccess(run, ws.id))
+  ) {
+    (set as { status: number }).status = 404;
+    return { errors: [{ status: "404", title: "Not Found" }] };
+  }
+  return stateOutputsResponse(sv, request, set, paginated);
 }
 
 export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
@@ -2311,45 +2485,8 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
       const { number, size } = pageRequest(request);
-      // Issue #703: see the index endpoint above; listings exclude pending
-      // upload reservations (NULL statuses predate the default and stay listed).
-      const where = and(
-        eq(stateVersions.workspaceId, workspaceId),
-        or(isNull(stateVersions.status), ne(stateVersions.status, "pending")),
-      );
-      const [versions, countRows] = await Promise.all([
-        db.query.stateVersions.findMany({
-          where,
-          columns: { statePayload: false, jsonState: false, jsonStateOutputs: false },
-          extras: {
-            hasRawState: sql<boolean>`${stateVersions.statePayload} IS NOT NULL AND ${stateVersions.statePayload} <> ''`
-              .mapWith(Boolean)
-              .as("has_raw_state"),
-            hasJsonState: sql<boolean>`${stateVersions.jsonState} IS NOT NULL AND ${stateVersions.jsonState} <> ''`
-              .mapWith(Boolean)
-              .as("has_json_state"),
-          },
-          orderBy: [desc(stateVersions.serial)],
-          limit: size,
-          offset: (number - 1) * size,
-        }),
-        db.select({ total: count() }).from(stateVersions).where(where),
-      ]);
-      const totalCount = countRows[0]?.total ?? 0;
-      // Batch-fetch runs for state versions that have runId set
-      const runIds = [
-        ...new Set(versions.map((sv): string | null => sv.runId).filter((id): id is string => id !== null)),
-      ];
-      const runMap = new Map<string, Readonly<{ status: string; message: string | null }>>();
-      if (runIds.length > 0) {
-        const runRows = await db.query.runs.findMany({
-          where: inArray(runs.id, runIds),
-          columns: { id: true, status: true, message: true },
-        });
-        for (const r of runRows) {
-          runMap.set(r.id, { status: r.status, message: r.message });
-        }
-      }
+      const { versions, total } = await fetchStateVersionIndex(new Set([workspaceId]), workspaceId, null, number, size);
+      const runMap = await attachIndexRunData(versions);
       return {
         data: versions.map(
           (sv): Record<string, unknown> =>
@@ -2360,7 +2497,7 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
               authorizedStateAccess(sv.workspaceId, "state-read"),
             ),
         ),
-        ...pagination(request, number, size, totalCount),
+        ...pagination(request, number, size, total),
       };
     },
   )
@@ -2382,6 +2519,7 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
       const sv = await db.query.stateVersions.findFirst({
+        ...stateDetail,
         where: and(
           eq(stateVersions.workspaceId, workspaceId),
           eq(stateVersions.status, "finalized"),
@@ -2410,7 +2548,7 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
   )
   .get(
     "/api/v2/workspaces/:workspace_id/current-state-version-outputs",
-    async ({ params, user, orgId, teamId, run, set }: ParamCtx): Promise<unknown> => {
+    async ({ params, user, orgId, teamId, run, request, set }: ParamCtx): Promise<unknown> => {
       const workspaceId = params["workspace_id"] ?? "";
       const ws =
         run !== null && run.workspaceId === workspaceId
@@ -2424,6 +2562,7 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
       const sv = await db.query.stateVersions.findFirst({
+        columns: outputColumns,
         where: and(
           eq(stateVersions.workspaceId, workspaceId),
           eq(stateVersions.status, "finalized"),
@@ -2435,15 +2574,7 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      if (isClientEncryptedState(sv.statePayload)) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            { status: "422", title: "Unsupported state representation", detail: statePayloadError(sv.statePayload) },
-          ],
-        };
-      }
-      return { data: stateOutputResources(sv) };
+      return stateOutputsResponse(sv, request, set, false);
     },
   )
   .patch(
@@ -2511,7 +2642,10 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
     "/api/v2/state-versions/:state_version_id",
     async ({ params, user, orgId, teamId, run, request, set }: ParamCtx): Promise<unknown> => {
       const stateVersionId = params["state_version_id"] ?? "";
-      const sv = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, stateVersionId) });
+      const sv = await db.query.stateVersions.findFirst({
+        ...stateDetail,
+        where: eq(stateVersions.id, stateVersionId),
+      });
       if (sv === undefined) {
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
@@ -2540,80 +2674,11 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
   )
   .get(
     "/api/v2/state-versions/:state_version_id/state-version-outputs",
-    async ({ params, user, orgId, teamId, run, request, set }: ParamCtx): Promise<unknown> => {
-      if ((user === undefined || user === null) && orgId === null && teamId === null && run === null) {
-        (set as { status: number }).status = 401;
-        return { errors: [{ status: "401", title: "Unauthorized" }] };
-      }
-      const stateVersionId = params["state_version_id"] ?? "";
-      const sv = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, stateVersionId) });
-      if (sv === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const ws = await db.query.workspaces.findFirst({ where: eq(workspaces.id, sv.workspaceId) });
-      if (
-        ws === undefined ||
-        (!(await checkWorkspacePermission(ws, user?.id, orgId, teamId, "state-outputs")) &&
-          !checkRunStateAccess(run, ws.id))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (["discarded", "backing_data_soft_deleted", "backing_data_permanently_deleted"].includes(sv.status ?? "")) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (isClientEncryptedState(sv.statePayload)) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            { status: "422", title: "Unsupported state representation", detail: statePayloadError(sv.statePayload) },
-          ],
-        };
-      }
-      const { number, size } = pageRequest(request);
-      const outputs = stateOutputResources(sv);
-      const sliced = outputs.slice((number - 1) * size, number * size);
-      return { data: sliced, ...pagination(request, number, size, outputs.length) };
-    },
+    async (ctx: ParamCtx): Promise<unknown> => readVersionOutputs(ctx, true),
   )
   .get(
     "/api/v2/state-versions/:state_version_id/outputs",
-    async ({ params, user, orgId, teamId, run, set }: ParamCtx): Promise<unknown> => {
-      if ((user === undefined || user === null) && orgId === null && teamId === null && run === null) {
-        (set as { status: number }).status = 401;
-        return { errors: [{ status: "401", title: "Unauthorized" }] };
-      }
-      const stateVersionId = params["state_version_id"] ?? "";
-      const sv = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, stateVersionId) });
-      if (sv === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const ws = await db.query.workspaces.findFirst({ where: eq(workspaces.id, sv.workspaceId) });
-      if (
-        ws === undefined ||
-        (!(await checkWorkspacePermission(ws, user?.id, orgId, teamId, "state-outputs")) &&
-          !checkRunStateAccess(run, ws.id))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (["discarded", "backing_data_soft_deleted", "backing_data_permanently_deleted"].includes(sv.status ?? "")) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (isClientEncryptedState(sv.statePayload)) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            { status: "422", title: "Unsupported state representation", detail: statePayloadError(sv.statePayload) },
-          ],
-        };
-      }
-      return { data: stateOutputResources(sv) };
-    },
+    async (ctx: ParamCtx): Promise<unknown> => readVersionOutputs(ctx, false),
   )
   .get(
     "/api/v2/state-version-outputs/:state_version_output_id",
@@ -2642,48 +2707,7 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
   )
   .get(
     "/api/v2/state-versions/:state_version_id/json-download",
-    async ({ params, user, orgId, teamId, run, request, set }: ParamCtx): Promise<unknown> => {
-      const stateVersionId = params["state_version_id"] ?? "";
-      const sv = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, stateVersionId) });
-      if (sv === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const ws = await db.query.workspaces.findFirst({ where: eq(workspaces.id, sv.workspaceId) });
-      const path = `/api/v2/state-versions/${stateVersionId}/json-download`;
-      if (
-        ws === undefined ||
-        (!validSignedApiURL(request, path) &&
-          !(await checkWorkspacePermission(ws, user?.id, orgId, teamId, "state-read")) &&
-          !checkRunStateAccess(run, ws.id))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (
-        typeof sv.jsonState !== "string" ||
-        sv.jsonState === "" ||
-        ["discarded", "backing_data_soft_deleted", "backing_data_permanently_deleted"].includes(sv.status ?? "")
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (isClientEncryptedState(sv.statePayload)) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            { status: "422", title: "Unsupported state representation", detail: statePayloadError(sv.statePayload) },
-          ],
-        };
-      }
-      (set.headers as Record<string, string>)["Content-Type"] = "application/json";
-      await auditLog("read", "state-version", stateVersionId, user?.id ?? null, ws.orgId, {
-        workspaceId: sv.workspaceId,
-        endpoint: "json-download",
-        stateVersionSerial: sv.serial,
-      });
-      return decodeStatePayload(sv.jsonState);
-    },
+    async (ctx: ParamCtx): Promise<unknown> => downloadStateVersion(ctx, "json-download"),
   )
   .delete(
     "/api/v2/state-versions/:state_version_id",
@@ -2721,41 +2745,7 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
   )
   .get(
     "/api/v2/state-versions/:state_version_id/download",
-    async ({ params, user, orgId, teamId, run, request, set }: ParamCtx): Promise<unknown> => {
-      const stateVersionId = params["state_version_id"] ?? "";
-      const sv = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, stateVersionId) });
-      if (sv === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const ws = await db.query.workspaces.findFirst({ where: eq(workspaces.id, sv.workspaceId) });
-      const path = `/api/v2/state-versions/${stateVersionId}/download`;
-      if (
-        ws === undefined ||
-        (!validSignedApiURL(request, path) &&
-          !(await checkWorkspacePermission(ws, user?.id, orgId, teamId, "state-read")) &&
-          !checkRunStateAccess(run, ws.id))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (
-        typeof sv.statePayload !== "string" ||
-        sv.statePayload === "" ||
-        ["discarded", "backing_data_soft_deleted", "backing_data_permanently_deleted"].includes(sv.status ?? "")
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const payload = decodeStatePayload(sv.statePayload);
-      (set.headers as Record<string, string>)["Content-Type"] = "application/json";
-      await auditLog("read", "state-version", stateVersionId, user?.id ?? null, ws.orgId, {
-        workspaceId: sv.workspaceId,
-        endpoint: "download",
-        stateVersionSerial: sv.serial,
-      });
-      return payload;
-    },
+    async (ctx: ParamCtx): Promise<unknown> => downloadStateVersion(ctx, "download"),
   )
   .put(
     "/api/v2/state-versions/:state_version_id/upload",

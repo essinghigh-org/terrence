@@ -1,7 +1,7 @@
 import { newResourceId } from "../lib/resource-id";
 import { generateAuthenticationToken, hashAuthenticationToken } from "../lib/token-service";
 import { Elysia } from "elysia";
-import { and, asc, count, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, count, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { authPlugin } from "../auth";
 import { db, isPostgres } from "../db";
 import {
@@ -123,62 +123,59 @@ function tokenResource(token: ScimToken, rawToken?: string): Record<string, unkn
 
 export async function reconcileTeam(team: MappedTeam, groupId: string, transaction: unknown): Promise<void> {
   const tx = transaction as typeof db;
-  const links = await tx.query.scimGroupMemberships.findMany({
-    where: eq(scimGroupMemberships.groupId, groupId),
-  });
-  const identities =
-    links.length === 0
-      ? []
-      : await tx.query.scimUserIdentities.findMany({
-          where: inArray(
-            scimUserIdentities.id,
-            links.map((link): string => link.scimUserId),
-          ),
-        });
-  const userIds = [...new Set(identities.map((identity): string => identity.userId))];
+  const userIds = tx
+    .select({ userId: scimUserIdentities.userId })
+    .from(scimGroupMemberships)
+    .innerJoin(scimUserIdentities, eq(scimUserIdentities.id, scimGroupMemberships.scimUserId))
+    .where(eq(scimGroupMemberships.groupId, groupId));
 
-  // SCIM owns only the rows it created. Manual/admin team assignments must
-  // survive the next directory sync.
+  // Preserve existing links, including their provenance and creation time.
+  // Only SCIM-managed links that left this group can be revoked here.
   await tx
     .delete(teamMemberships)
-    .where(and(eq(teamMemberships.teamId, team.id), eq(teamMemberships.ssoSource, "scim")));
+    .where(
+      and(
+        eq(teamMemberships.teamId, team.id),
+        eq(teamMemberships.ssoSource, "scim"),
+        notInArray(teamMemberships.userId, userIds),
+      ),
+    );
 
-  // Pre-fetch all org memberships to avoid N+1
-  const existingMemberships =
-    userIds.length === 0
-      ? new Map<string, typeof organizationMemberships.$inferSelect>()
-      : new Map(
-          (
-            await tx.query.organizationMemberships.findMany({
-              where: and(
-                inArray(organizationMemberships.userId, userIds),
-                eq(organizationMemberships.orgId, team.orgId),
-              ),
-            })
-          ).map((m): [string, typeof organizationMemberships.$inferSelect] => [m.userId, m]),
-        );
+  const desired = userIds.as("desired");
+  const missing = await tx
+    .select({ userId: desired.userId, orgLink: organizationMemberships.id, teamLink: teamMemberships.id })
+    .from(desired)
+    .leftJoin(
+      organizationMemberships,
+      and(eq(organizationMemberships.orgId, team.orgId), eq(organizationMemberships.userId, desired.userId)),
+    )
+    .leftJoin(teamMemberships, and(eq(teamMemberships.teamId, team.id), eq(teamMemberships.userId, desired.userId)))
+    .where(or(isNull(organizationMemberships.id), isNull(teamMemberships.id)));
 
-  for (const userId of userIds) {
-    const membership = existingMemberships.get(userId);
-    if (membership === undefined) {
-      await tx.insert(organizationMemberships).values({
+  // Keep statement bind counts bounded even on a team's initial sync.
+  const batchSize = 1000;
+  for (let i = 0; i < missing.length; i += batchSize) {
+    const batch = missing.slice(i, i + batchSize);
+    const orgRows = batch
+      .filter((row) => row.orgLink === null)
+      .map(({ userId }) => ({
         id: newResourceId("orgmem"),
         userId,
         orgId: team.orgId,
         role: "member",
         status: "active",
-      });
-    }
-    await tx
-      .insert(teamMemberships)
-      .values({
+      }));
+    const teamRows = batch
+      .filter((row) => row.teamLink === null)
+      .map(({ userId }) => ({
         id: newResourceId("tm"),
-        teamId: team.id,
         userId,
+        teamId: team.id,
         createdAt: Date.now(),
         ssoSource: "scim",
-      })
-      .onConflictDoNothing();
+      }));
+    if (orgRows.length > 0) await tx.insert(organizationMemberships).values(orgRows);
+    if (teamRows.length > 0) await tx.insert(teamMemberships).values(teamRows).onConflictDoNothing();
   }
 }
 

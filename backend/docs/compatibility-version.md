@@ -7,7 +7,7 @@ description: How Terrence tracks Terraform/OpenTofu remote-workflow compatibilit
 
 # Compatibility version policy
 
-Terrence tracks a small, testable compatibility boundary rather than claiming parity with a complete hosted Terraform product.
+Terrence tracks support for each Terraform Enterprise workflow through versioned tests. Check the provider release, CLI matrix and feature limits together.
 
 ## Contracts
 
@@ -15,7 +15,7 @@ Terrence tracks a small, testable compatibility boundary rather than claiming pa
 - The official `hashicorp/tfe` provider is tested against the released version recorded in `backend/src/data/provider_surface.json`.
 - Terrence-native product behavior is tested by the normal API and WebUI suites.
 
-See [Compatibility contracts](compatibility) for the ownership model and the explicit non-goals.
+See [Compatibility contracts](compatibility) for the ownership model and current limits.
 
 ## Discovery version
 

@@ -16,7 +16,7 @@ import {
   type users,
 } from "../db/schema";
 import { eq, and, asc, count, inArray } from "drizzle-orm";
-import { organizationResource, organizationName } from "../lib/response";
+import { organizationResource, organizationResources, organizationName } from "../lib/response";
 import { auditLog, caseInsensitiveLike, checkOrganizationPermissionsMany, checkOrgPermission } from "../lib/utils";
 import { applyDataRetentionGarbageCollection, deleteOrganization } from "../lib/lifecycle";
 import { pageRequest, pagination } from "../lib/pagination";
@@ -62,7 +62,7 @@ async function organizationResourceForPrincipal(
   tokenOrgId: string | null | undefined,
   tokenTeamId: string | null | undefined,
 ): Promise<Record<string, unknown>> {
-  const [canManageOrganization, orgPermissionFlags, capabilities, costEnabled] = await Promise.all([
+  const [canManageOrganization, orgPermissionFlags, capabilities, costEnabled, retention] = await Promise.all([
     checkOrgPermission(userId, org.id, "owner", tokenOrgId ?? null, tokenTeamId ?? null),
     checkOrganizationPermissionsMany(org.id, userId, tokenOrgId, tokenTeamId, [
       "manage-workspaces",
@@ -80,6 +80,10 @@ async function organizationResourceForPrincipal(
     ]),
     getSiteCapabilities(),
     costEstimationEnabledForOrganization(org.id),
+    db.query.organizationDataRetentionPolicies.findFirst({
+      where: eq(organizationDataRetentionPolicies.organizationId, org.id),
+      columns: { id: true, deleteOlderThanNDays: true },
+    }),
   ]);
   const [
     canManageWorkspaces,
@@ -95,7 +99,7 @@ async function organizationResourceForPrincipal(
     canManageProviders,
     canManageModules,
   ] = orgPermissionFlags;
-  const resource = await organizationResource(org);
+  const resource = organizationResource(org, retention ?? null);
   return {
     ...resource,
     attributes: {
@@ -611,7 +615,7 @@ async function insertOrganization(args: {
         orgId: id,
         role: "owner",
       });
-      await t.insert(projects).values(defaultProjectValues(id));
+      await t.insert(projects).values(defaultProjectValues(id, org.defaultExecutionMode));
     });
   } catch (error: unknown) {
     if (isUniqueConstraintError(error)) {
@@ -857,7 +861,7 @@ export const organizationRoutes = new Elysia({ name: "organizations" })
     ]);
     const totalCount = countRows[0]?.total ?? 0;
     return {
-      data: await Promise.all(orgs.map(organizationResource)),
+      data: await organizationResources(orgs),
       ...pagination(request, number, size, totalCount),
     };
   })
@@ -1259,48 +1263,27 @@ export const organizationRoutes = new Elysia({ name: "organizations" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const wsList = await db.query.workspaces.findMany({ where: eq(workspaces.orgId, org.id), columns: { id: true } });
-      const wsIds = wsList.map((w) => w.id);
-      if (wsIds.length === 0) {
-        const { number, size } = pageRequest(request);
-        return { data: [], ...pagination(request, number, size, 0) };
-      }
-
-      const tags = await db.query.workspaceTags.findMany({ where: inArray(workspaceTags.workspaceId, wsIds) });
-      const tagCounts = new Map<string, number>();
-      for (const t of tags) {
-        tagCounts.set(t.key, (tagCounts.get(t.key) ?? 0) + 1);
-      }
-
+      // A workspace can bind a key only once. Group before transferring rows so
+      // the result scales with distinct keys, even when every workspace shares them.
+      const tags = await db
+        .select({ name: workspaceTags.key, instances: count() })
+        .from(workspaces)
+        .innerJoin(workspaceTags, eq(workspaceTags.workspaceId, workspaces.id))
+        .where(eq(workspaces.orgId, org.id))
+        .groupBy(workspaceTags.key)
+        .orderBy(asc(workspaceTags.key));
+      // Keep literal substring matching and Unicode case folding identical across dialects.
       const query = new URL(request.url).searchParams.get("q")?.toLocaleLowerCase() ?? "";
-      let items = [...tagCounts.entries()].map(
-        ([name, countVal]): {
-          id: string;
-          type: string;
-          attributes: { name: string; "created-at": string; "instance-count": number };
-          relationships: { organization: { data: { id: string; type: string } } };
-        } => ({
-          id: `tag-${org.name}-${name}`,
-          type: "tags",
-          attributes: {
-            name,
-            "created-at": new Date().toISOString(),
-            "instance-count": countVal,
-          },
-          relationships: {
-            organization: { data: { id: org.name, type: "organizations" } },
-          },
-        }),
-      );
-
-      if (query !== "") {
-        items = items.filter((i) => i.attributes.name.toLocaleLowerCase().includes(query));
-      }
-
+      const matching = query === "" ? tags : tags.filter(({ name }) => name.toLocaleLowerCase().includes(query));
       const { number, size } = pageRequest(request);
-      const total = items.length;
-      const paginated = items.slice((number - 1) * size, number * size);
-      return { data: paginated, ...pagination(request, number, size, total) };
+      const createdAt = new Date().toISOString();
+      const data = matching.slice((number - 1) * size, number * size).map(({ name, instances }) => ({
+        id: `tag-${org.name}-${name}`,
+        type: "tags",
+        attributes: { name, "created-at": createdAt, "instance-count": instances },
+        relationships: { organization: { data: { id: org.name, type: "organizations" } } },
+      }));
+      return { data, ...pagination(request, number, size, matching.length) };
     },
   )
   .delete(

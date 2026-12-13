@@ -2,52 +2,49 @@
 title: Projects
 category: Organizations and access
 order: 20
-description: Group workspaces and apply settings to a group.
+description: Group workspaces, manage inherited settings and share access.
 ---
 
 # Projects
 
-A project groups workspaces inside an organization. Projects organize large organizations and apply settings to a group of workspaces at once.
+A project groups workspaces inside one organization. Terrence creates a default project for every new organization. Start there if you manage one lab. Create another project when a group of workspaces needs different team access, variables, policies or execution settings.
 
 ## Create a project
 
-Create a project from the projects page or the API. A project needs a name, unique within the organization. Projects can be nested under another project.
+Open **Projects** in the organization and choose a name unique to that organization. If you use the API, send the following body to `POST /api/v2/organizations/:org_name/projects`.
 
-## What projects control
+```json
+{
+  "data": {
+    "type": "projects",
+    "attributes": { "name": "Home network" },
+    "relationships": {
+      "tag-bindings": {
+        "data": [
+          { "type": "tag-bindings", "attributes": { "key": "environment", "value": "lab" } }
+        ]
+      }
+    }
+  }
+}
+```
 
-- Workspace organization and navigation.
-- Variable set attachment by project.
-- Policy set attachment by project.
-- Project-level permissions for teams.
-- Default agent-pool assignment for project workspaces.
+When creating a workspace, omit the project relationship to use the default project. The API returns `is-default` on projects so integrations can recognize the default even after a rename.
 
-## Workspaces in projects
+## Inheritance
 
-A workspace belongs to exactly one project or none. When you create a workspace, choose its project. Workspaces without a project live at the organization level.
+Workspaces inherit the project's execution mode, agent pool and inactivity period for automatic destruction unless they override those settings. Moving a workspace changes which project settings, tags, variable sets and policies apply. Check [team permissions](teams) and [auto-destroy settings](auto-destroy) before moving workspaces.
 
-Moving a workspace between projects changes which project-scoped settings apply.
+With `hashicorp/tfe`, manage the project and its tags in `tfe_project`. Use `tfe_project_settings` to select a default execution mode and, for agent execution, a pool allowed for that project. Clearing the provider overrides restores the organization's current execution mode and applicable pool.
 
-## Project permissions
+## Query projects and tags
 
-Teams can be granted project-level permissions:
+- `GET /api/v2/organizations/:org_name/projects?q=network` searches names without regard to case. Exact `filter[names]` values take precedence over `q`.
+- `filter[tagged][0][key]=environment&filter[tagged][0][value]=lab` matches the key and value on the same tag. Increment the index to require further matches.
+- Add `include=effective_tag_bindings` to the list or `GET /api/v2/projects/:id` to return the tags in the same response.
 
-- Read access to the project and its workspaces.
-- Management of workspaces in the project.
-- Management of variable sets attached to the project.
+A project can have up to ten unique tag keys. To add or update individual tags, use `PATCH /api/v2/projects/:id/tag-bindings`. To **replace all tags**, send `relationships.tag-bindings.data` in a project PATCH as shown in the create example. An empty array clears every tag. Omitting the relationship leaves tags unchanged.
 
-## Deleting a project
+## Delete a project
 
-Deleting a project has two options:
-
-- Move the workspaces back to the organization level.
-- Delete the workspaces with the project.
-
-The second option removes all workspace data.
-
-## API surface
-
-- `GET /api/v2/organizations/:org_name/projects`
-- `POST /api/v2/organizations/:org_name/projects`
-- `PATCH /api/v2/projects/:id`
-- `DELETE /api/v2/projects/:id`
-- Team project permissions: `POST /api/v2/team-projects`
+Move all workspaces to another project first. `DELETE /api/v2/projects/:id` returns a conflict for a nonempty project or the default project. Deleting a project never deletes its workspaces.

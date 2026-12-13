@@ -218,8 +218,13 @@ async function durableWebhookEnqueue(
     deliveryId: string | null;
     authenticatedClientId?: string;
   }>,
+  claimProviderId = false,
 ): Promise<void> {
-  if (input.deliveryId !== null) {
+  // A provider UUID identifies one delivery. A synthesized ref/change key
+  // can describe a later, legitimate push after a branch is reset.
+  if (claimProviderId && input.deliveryId !== null) {
+    if (!(await claimProviderDelivery(input.deliveryId))) return;
+  } else if (input.deliveryId !== null && (input.provider === "gitlab" || input.provider === "bitbucket")) {
     await db
       .insert(githubWebhookDeliveries)
       .values({ id: input.deliveryId, status: "queued", receivedAt: Date.now() })
@@ -227,26 +232,14 @@ async function durableWebhookEnqueue(
   }
   if (envFlag("TERRENCE_DISABLE_WORKER")) {
     const { processVcsWebhookPayload } = await import("../lib/webhook-jobs");
-    await processVcsWebhookPayload({
-      provider: input.provider,
-      eventName: input.eventName,
-      payload: input.payload,
-      deliveryId: input.deliveryId,
-      ...(input.authenticatedClientId === undefined ? {} : { authenticatedClientId: input.authenticatedClientId }),
-    });
+    await processVcsWebhookPayload(input, 1, claimProviderId);
     return;
   }
-  await enqueueVcsWebhookJob({
-    provider: input.provider,
-    eventName: input.eventName,
-    payload: input.payload,
-    deliveryId: input.deliveryId,
-    ...(input.authenticatedClientId === undefined ? {} : { authenticatedClientId: input.authenticatedClientId }),
-  });
+  await enqueueVcsWebhookJob(input);
 }
 
 /** Recover a claim/enqueue crash gap without dispatching an existing delivery twice. */
-async function claimAzureDevOpsDelivery(deliveryId: string): Promise<boolean> {
+async function claimProviderDelivery(deliveryId: string): Promise<boolean> {
   const claimed = await db
     .insert(githubWebhookDeliveries)
     .values({ id: deliveryId, status: "queued", receivedAt: Date.now() })
@@ -798,22 +791,21 @@ export const miscRoutes = new Elysia({ name: "misc" })
       if (eventName === null || eventName === "") return webhookUnprocessable(set, "Missing GitLab event header");
       const parsed = webhookPayload(body);
       if (parsed === undefined) return webhookUnprocessable(set, "Invalid webhook payload");
-      await durableWebhookEnqueue({
-        provider: "gitlab",
-        eventName,
-        payload: parsed.payload,
-        deliveryId: vcsWebhookDeliveryId(
-          "gitlab",
+      const headerId = firstWebhookHeader(request, [
+        "x-gitlab-event-uuid",
+        "x-gitlab-webhook-uuid",
+        "webhook-id",
+        "idempotency-key",
+      ]);
+      await durableWebhookEnqueue(
+        {
+          provider: "gitlab",
           eventName,
-          parsed.payload,
-          firstWebhookHeader(request, [
-            "x-gitlab-event-uuid",
-            "x-gitlab-webhook-uuid",
-            "webhook-id",
-            "idempotency-key",
-          ]),
-        ),
-      });
+          payload: parsed.payload,
+          deliveryId: vcsWebhookDeliveryId("gitlab", eventName, parsed.payload, headerId),
+        },
+        headerId !== null,
+      );
       return webhookAcknowledged;
     },
   )
@@ -831,17 +823,16 @@ export const miscRoutes = new Elysia({ name: "misc" })
       if (!sameSecret(signature, expected)) return webhookUnauthorized(set, "Invalid Bitbucket webhook signature");
       const eventName = request.headers.get("x-event-key");
       if (eventName === null || eventName === "") return webhookUnprocessable(set, "Missing Bitbucket event header");
-      await durableWebhookEnqueue({
-        provider: "bitbucket",
-        eventName,
-        payload: parsed.payload,
-        deliveryId: vcsWebhookDeliveryId(
-          "bitbucket",
+      const headerId = firstWebhookHeader(request, ["x-request-uuid"]);
+      await durableWebhookEnqueue(
+        {
+          provider: "bitbucket",
           eventName,
-          parsed.payload,
-          firstWebhookHeader(request, ["x-request-uuid"]),
-        ),
-      });
+          payload: parsed.payload,
+          deliveryId: vcsWebhookDeliveryId("bitbucket", eventName, parsed.payload, headerId),
+        },
+        headerId !== null,
+      );
       return webhookAcknowledged;
     },
   )
@@ -871,7 +862,7 @@ export const miscRoutes = new Elysia({ name: "misc" })
       )
     )
       return webhookUnauthorized(set, "Azure DevOps webhook organization does not match the connection");
-    if (!(await claimAzureDevOpsDelivery(deliveryId))) return webhookAcknowledged;
+    if (!(await claimProviderDelivery(deliveryId))) return webhookAcknowledged;
     try {
       await durableWebhookEnqueue({
         provider: "azure_devops",

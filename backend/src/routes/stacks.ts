@@ -1,8 +1,8 @@
 import { newResourceId } from "../lib/resource-id";
 import { Elysia } from "elysia";
-import { and, desc, eq, inArray, notInArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { authPlugin } from "../auth";
-import { db } from "../db";
+import { db, isPostgres } from "../db";
 import {
   agentPools,
   durableJobs,
@@ -27,7 +27,7 @@ import {
 } from "../lib/utils";
 import { isValidTagsRegex } from "../lib/vcs-repo";
 import { cachedOrgByName } from "../lib/cached-lookups";
-import { enqueueDurableJob } from "../lib/durable-jobs";
+import { enqueueDurableJob, newDurableJob } from "../lib/durable-jobs";
 import { isCurrentStackStateRecord, isStackStoragePath } from "../lib/stack-worker";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -250,12 +250,76 @@ async function enqueueStackConfiguration(configuration: StackRecordItem): Promis
   );
 }
 
+function stackDeploymentPayload(runId: string, organizationId: string | null) {
+  return { runId, organizationId, jobClass: "run", estimatedBytes: 32 * 1024 * 1024 };
+}
+
 async function enqueueStackDeployment(runId: string, organizationId: string | null, dedupeKey: string): Promise<void> {
-  await enqueueDurableJob(
-    "stack-deployment",
-    { runId, organizationId, jobClass: "run", estimatedBytes: 32 * 1024 * 1024 },
-    { dedupeKey },
-  );
+  await enqueueDurableJob("stack-deployment", stackDeploymentPayload(runId, organizationId), { dedupeKey });
+}
+
+async function rerunStackGroup(group: StackRecordItem, organizationId: string): Promise<void> {
+  const now = Date.now();
+  // A new attempt must never inherit an expired deadline or released lock.
+  // Retain extension fields, component selection and the original phase.
+  const payload = isPostgres
+    ? sql`${stackRecords.payload} - '{error,plan-started-at,apply-started-at,fencing-token,fencingToken,lockAcquired}'::text[]`
+    : sql`json_remove(${stackRecords.payload}, '$.error', '$.plan-started-at', '$.apply-started-at', '$.fencing-token', '$.fencingToken', '$.lockAcquired')`;
+  await db.transaction(async (tx): Promise<void> => {
+    // Claim the exact retryable set. A concurrent replay finds no matches.
+    const runs = await tx
+      .update(stackRecords)
+      .set({ status: "planning", payload, updatedAt: now })
+      .where(
+        and(
+          eq(stackRecords.stackId, group.stackId),
+          eq(stackRecords.parentId, group.id),
+          eq(stackRecords.recordType, "stack-deployment-runs"),
+          inArray(stackRecords.status, ["failed", "canceled"]),
+        ),
+      )
+      .returning({ id: stackRecords.id });
+    if (runs.length === 0) return;
+    await tx.update(stackRecords).set({ status: "pending", updatedAt: now }).where(eq(stackRecords.id, group.id));
+    // Bound SQL parameters and leave historical step payloads in the database.
+    const attempt = crypto.randomUUID();
+    for (let offset = 0; offset < runs.length; offset += 256) {
+      const ids = runs.slice(offset, offset + 256).map(({ id }) => id);
+      const ranked = tx
+        .select({
+          id: stackRecords.id,
+          rank: sql<number>`row_number() over (partition by ${stackRecords.parentId}
+          order by ${stackRecords.createdAt} desc, ${stackRecords.updatedAt} desc, ${stackRecords.id} desc)`.as("rank"),
+        })
+        .from(stackRecords)
+        .where(
+          and(
+            eq(stackRecords.stackId, group.stackId),
+            eq(stackRecords.recordType, "stack-deployment-steps"),
+            inArray(stackRecords.parentId, ids),
+          ),
+        )
+        .as("ranked");
+      await tx
+        .update(stackRecords)
+        .set({ status: "queued", payload, updatedAt: now })
+        .where(inArray(stackRecords.id, tx.select({ id: ranked.id }).from(ranked).where(eq(ranked.rank, 1))));
+      // Retire any old agent claim before making the run visible to workers.
+      await tx
+        .update(stackAgentJobs)
+        .set({ status: "canceled", agentId: null, completedAt: now, updatedAt: now })
+        .where(
+          and(inArray(stackAgentJobs.deploymentRunId, ids), inArray(stackAgentJobs.status, ["queued", "claimed"])),
+        );
+      await tx.insert(durableJobs).values(
+        ids.map((id) =>
+          newDurableJob("stack-deployment", stackDeploymentPayload(id, organizationId), {
+            dedupeKey: `stack-run:${id}:rerun:${attempt}`,
+          }),
+        ),
+      );
+    }
+  });
 }
 
 async function stackDetails(
@@ -1692,45 +1756,7 @@ export const stackRoutes = new Elysia({ name: "stacks" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const now = Date.now();
-      const rerunIds: string[] = [];
-      await db.transaction(async (tx): Promise<void> => {
-        await tx
-          .update(stackRecords)
-          .set({ status: "pending", updatedAt: now })
-          .where(eq(stackRecords.id, authorized.record.id));
-        const runs = await tx.query.stackRecords.findMany({
-          where: and(
-            eq(stackRecords.parentId, authorized.record.id),
-            eq(stackRecords.recordType, "stack-deployment-runs"),
-            or(eq(stackRecords.status, "failed"), eq(stackRecords.status, "canceled")),
-          ),
-          columns: { id: true },
-        });
-        if (runs.length === 0) return;
-        const runIds = runs.map((r): string => r.id);
-        rerunIds.push(...runIds);
-        const steps = await tx.query.stackRecords.findMany({
-          where: and(eq(stackRecords.recordType, "stack-deployment-steps"), inArray(stackRecords.parentId, runIds)),
-          orderBy: [desc(stackRecords.createdAt)],
-        });
-        const latestStepByRun = new Map<string, (typeof steps)[number]>();
-        for (const s of steps) {
-          if (!latestStepByRun.has(s.parentId ?? "")) latestStepByRun.set(s.parentId ?? "", s);
-        }
-        for (const run of runs) {
-          await tx.update(stackRecords).set({ status: "planning", updatedAt: now }).where(eq(stackRecords.id, run.id));
-          const step = latestStepByRun.get(run.id);
-          if (step !== undefined)
-            await tx
-              .update(stackRecords)
-              .set({ status: "queued", payload: { ...(step.payload ?? {}), error: null }, updatedAt: now })
-              .where(eq(stackRecords.id, step.id));
-        }
-      });
-      for (const runId of rerunIds) {
-        await enqueueStackDeployment(runId, authorized.details.stack.orgId, `stack-run:${runId}:rerun:${now}`);
-      }
+      await rerunStackGroup(authorized.record, authorized.details.stack.orgId);
       (set as { status: number }).status = 204;
       return {};
     },

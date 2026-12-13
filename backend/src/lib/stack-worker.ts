@@ -1875,11 +1875,11 @@ async function executeStackDeploymentStep(
 export async function runStackDeploymentJob(job: Job, context: DurableJobContext): Promise<void> {
   const inputs = await loadStackDeploymentInputs(job, context);
   if (inputs === undefined) return;
-  const steps = await db.query.stackRecords.findMany({
+  const latest = await db.query.stackRecords.findFirst({
     where: and(eq(stackRecords.parentId, inputs.run.id), eq(stackRecords.recordType, "stack-deployment-steps")),
-    orderBy: [desc(stackRecords.createdAt)],
+    orderBy: [desc(stackRecords.createdAt), desc(stackRecords.updatedAt), desc(stackRecords.id)],
   });
-  const decision = await advanceStackDeploymentStep(inputs, steps[0]);
+  const decision = await advanceStackDeploymentStep(inputs, latest);
   if (decision.handled) return;
   const step = decision.step;
   const currentPhase = payloadString(step, "phase") ?? "plan";

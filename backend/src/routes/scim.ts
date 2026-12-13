@@ -17,7 +17,7 @@ import {
   teams,
   users,
 } from "../db/schema";
-import { and, asc, count, eq, gte, inArray, isNull, or, sql, type AnyColumn, type SQL } from "drizzle-orm";
+import { and, asc, count, eq, gte, inArray, isNull, notInArray, or, sql, type AnyColumn, type SQL } from "drizzle-orm";
 import { isUniqueConstraintError } from "../lib/validation";
 import { hashPassword } from "../lib/password-hashing";
 import { lockScimSiteRoleReconciliation, reconcileScimSiteAdmins, reconcileTeam } from "./scim-admin";
@@ -305,7 +305,7 @@ async function persistUserPatch(
 type GroupPatchState = {
   name: string;
   externalId: string | null | undefined;
-  memberIds: string[];
+  memberIds: Set<string>;
   membersChanged: boolean;
 };
 
@@ -325,20 +325,21 @@ function applyGroupWholeValue(state: GroupPatchState, value: ScimPayload): ScimP
 function applyGroupMembersPath(state: GroupPatchState, op: string, value: unknown): ScimPatchFailure | null {
   const ids = scimMemberIds(value);
   if (ids === null) return { status: 400, detail: "members must be an array of SCIM user identifiers" };
-  state.memberIds =
-    op === "add"
-      ? [...new Set([...state.memberIds, ...ids])]
-      : op === "remove"
-        ? state.memberIds.filter((id) => !new Set(ids).has(id))
-        : ids;
+  if (op === "replace") state.memberIds = ids;
+  else {
+    for (const id of ids) {
+      if (op === "remove") state.memberIds.delete(id);
+      else state.memberIds.add(id);
+    }
+  }
   state.membersChanged = true;
   return null;
 }
 
 function applyGroupMemberFilter(state: GroupPatchState, rawPath: string): ScimPatchFailure | null {
   const match = /value\s+eq\s+['"]([^'"]+)['"]/i.exec(rawPath);
-  if (match === null) return { status: 400, detail: "Invalid member filter" };
-  state.memberIds = state.memberIds.filter((id): boolean => id !== match[1]);
+  if (match?.[1] === undefined) return { status: 400, detail: "Invalid member filter" };
+  state.memberIds.delete(match[1]);
   state.membersChanged = true;
   return null;
 }
@@ -371,50 +372,60 @@ function applyGroupPatchOperation(state: GroupPatchState, rawOperation: unknown)
   return null;
 }
 
-async function parseGroupPatchOperations(
-  group: typeof scimGroups.$inferSelect,
-  payload: ScimPayload,
-): Promise<GroupPatchState | { failure: ScimPatchFailure }> {
+function applyGroupPatchOperations(state: GroupPatchState, payload: ScimPayload): ScimPatchFailure | null {
   const operations = Array.isArray(payload["Operations"]) ? payload["Operations"] : [];
-  if (operations.length > 100) return { failure: { status: 400, detail: "Too many operations" } };
-  const state: GroupPatchState = {
-    name: group.name,
-    externalId: undefined,
-    memberIds: (
-      await db.query.scimGroupMemberships.findMany({ where: eq(scimGroupMemberships.groupId, group.id) })
-    ).map((membership): string => membership.scimUserId),
-    membersChanged: false,
-  };
+  if (operations.length > 100) return { status: 400, detail: "Too many operations" };
   for (const rawOperation of operations) {
     const failure = applyGroupPatchOperation(state, rawOperation);
-    if (failure !== null) return { failure };
+    if (failure !== null) return failure;
   }
-  return state;
+  return null;
 }
 
-async function persistGroupPatch(
-  group: typeof scimGroups.$inferSelect,
-  state: GroupPatchState,
-): Promise<{ missingMember: boolean }> {
-  let missingMember = false;
-  await db.transaction(async (tx): Promise<void> => {
+async function updateScimGroup({ params, body, request, set }: RequestCtx, method: "PATCH" | "PUT"): Promise<unknown> {
+  if (!(await validateScimToken(request, set))) return scimError(set, 401, "Unauthorized");
+  set.headers["Content-Type"] = "application/scim+json";
+  const payload = body !== null && typeof body === "object" ? (body as ScimPayload) : {};
+  const result = await db.transaction(async (tx): Promise<typeof scimGroups.$inferSelect | ScimPatchFailure> => {
+    // Snapshot membership under the same lock as the write. Otherwise concurrent
+    // patches can both read the old group and overwrite each other's changes.
     await lockScimSiteRoleReconciliation(tx);
-    if (state.membersChanged && !(await replaceScimGroupMembers(group.id, state.memberIds, tx))) {
-      missingMember = true;
-      return;
+    const group = await tx.query.scimGroups.findFirst({ where: eq(scimGroups.id, params["id"] ?? "") });
+    if (group === undefined) return { status: 404, detail: "Group not found" };
+    const previous = new Set(
+      (
+        await tx.query.scimGroupMemberships.findMany({
+          where: eq(scimGroupMemberships.groupId, group.id),
+          columns: { scimUserId: true },
+        })
+      ).map((row) => row.scimUserId),
+    );
+    const state: GroupPatchState = {
+      name: group.name,
+      externalId: undefined,
+      memberIds: new Set(previous),
+      membersChanged: false,
+    };
+    const failure = method === "PUT" ? applyGroupWholeValue(state, payload) : applyGroupPatchOperations(state, payload);
+    if (failure !== null) return failure;
+    if (state.membersChanged) {
+      if (!(await replaceScimGroupMembers(group.id, state.memberIds, previous, tx)))
+        return { status: 404, detail: "Referenced SCIM user not found" };
+      await reconcileMappedTeams(group.id, tx);
     }
-    if (state.membersChanged) await reconcileMappedTeams(group.id, tx);
     await reconcileScimSiteAdmins(tx);
-    await tx
+    const [updated] = await tx
       .update(scimGroups)
       .set({
         name: state.name,
         ...(state.externalId === undefined ? {} : { externalId: state.externalId }),
         updatedAt: Date.now(),
       })
-      .where(eq(scimGroups.id, group.id));
+      .where(eq(scimGroups.id, group.id))
+      .returning();
+    return updated ?? { status: 500, detail: "Group was not updated" };
   });
-  return { missingMember };
+  return "status" in result ? scimError(set, result.status, result.detail) : scimGroupResource(result);
 }
 
 function scimUserResource(
@@ -435,83 +446,52 @@ function scimUserResource(
   };
 }
 
-type ScimGroupMembership = typeof scimGroupMemberships.$inferSelect;
+type ScimMember = { value: string; display: string };
+
+async function scimGroupResource(group: typeof scimGroups.$inferSelect): Promise<Record<string, unknown>> {
+  return buildScimGroupResource(group, await membersByGroup([group.id]));
+}
+
+async function membersByGroup(groupIds: readonly string[]): Promise<Map<string, ScimMember[]>> {
+  const byGroup = new Map<string, ScimMember[]>();
+  if (groupIds.length === 0) return byGroup;
+  // Resolve display names in SQL. Only the bounded page of group IDs is bound,
+  // even when the directory contains more identities than the DB parameter limit.
+  const rows = await db
+    .select({
+      groupId: scimGroupMemberships.groupId,
+      value: scimGroupMemberships.scimUserId,
+      display: sql<string>`coalesce(${users.username}, ${scimUserIdentities.username}, ${scimGroupMemberships.scimUserId})`,
+    })
+    .from(scimGroupMemberships)
+    .leftJoin(scimUserIdentities, eq(scimGroupMemberships.scimUserId, scimUserIdentities.id))
+    .leftJoin(users, eq(scimUserIdentities.userId, users.id))
+    .where(inArray(scimGroupMemberships.groupId, [...groupIds]))
+    .orderBy(asc(scimGroupMemberships.id));
+  for (const { groupId, value, display } of rows) {
+    const members = byGroup.get(groupId) ?? [];
+    members.push({ value, display });
+    byGroup.set(groupId, members);
+  }
+  return byGroup;
+}
 
 function buildScimGroupResource(
   group: typeof scimGroups.$inferSelect,
-  memberships: readonly ScimGroupMembership[],
-  names: ReadonlyMap<string, string>,
+  members: ReadonlyMap<string, ScimMember[]>,
 ): Record<string, unknown> {
-  const created = new Date(group.createdAt).toISOString();
-  const lastModified = new Date(group.updatedAt).toISOString();
   return {
     schemas: ["urn:ietf:params:scim:schemas:core:2.0:Group"],
     id: group.id,
     externalId: group.externalId ?? null,
     displayName: group.name,
-    members: memberships.map(
-      (membership): Record<string, string> => ({
-        value: membership.scimUserId,
-        display: names.get(membership.scimUserId) ?? membership.scimUserId,
-      }),
-    ),
-    meta: { resourceType: "Group", created, lastModified },
+    members: members.get(group.id) ?? [],
+    meta: {
+      resourceType: "Group",
+      created: new Date(group.createdAt).toISOString(),
+      lastModified: new Date(group.updatedAt).toISOString(),
+    },
   };
-}
-
-async function scimGroupResource(group: typeof scimGroups.$inferSelect): Promise<Record<string, unknown>> {
-  const memberships = await db.query.scimGroupMemberships.findMany({
-    where: eq(scimGroupMemberships.groupId, group.id),
-  });
-  const identityIds = memberships.map((membership): string => membership.scimUserId);
-  const identities =
-    identityIds.length === 0
-      ? []
-      : await db.query.scimUserIdentities.findMany({ where: inArray(scimUserIdentities.id, identityIds) });
-  const userIds = identities.map((identity): string => identity.userId);
-  const userRows =
-    userIds.length === 0
-      ? []
-      : await db.query.users.findMany({ where: inArray(users.id, userIds), columns: { id: true, username: true } });
-  const usernames = new Map(userRows.map((user): [string, string] => [user.id, user.username]));
-  const names = new Map(
-    identities.map((identity): [string, string] => [identity.id, usernames.get(identity.userId) ?? identity.username]),
-  );
-  return buildScimGroupResource(group, memberships, names);
-}
-
-async function scimGroupResources(
-  groups: readonly (typeof scimGroups.$inferSelect)[],
-): Promise<Record<string, unknown>[]> {
-  if (groups.length === 0) return [];
-  const groupIds = groups.map((group): string => group.id);
-  const memberships = await db.query.scimGroupMemberships.findMany({
-    where: inArray(scimGroupMemberships.groupId, groupIds),
-    orderBy: [asc(scimGroupMemberships.id)],
-  });
-  const identityIds = [...new Set(memberships.map((membership): string => membership.scimUserId))];
-  const identities =
-    identityIds.length === 0
-      ? []
-      : await db.query.scimUserIdentities.findMany({ where: inArray(scimUserIdentities.id, identityIds) });
-  const userIds = [...new Set(identities.map((identity): string => identity.userId))];
-  const userRows =
-    userIds.length === 0
-      ? []
-      : await db.query.users.findMany({ where: inArray(users.id, userIds), columns: { id: true, username: true } });
-  const usernames = new Map(userRows.map((user): [string, string] => [user.id, user.username]));
-  const names = new Map(
-    identities.map((identity): [string, string] => [identity.id, usernames.get(identity.userId) ?? identity.username]),
-  );
-  const membershipsByGroup = new Map<string, ScimGroupMembership[]>();
-  for (const membership of memberships) {
-    const groupMemberships = membershipsByGroup.get(membership.groupId) ?? [];
-    groupMemberships.push(membership);
-    membershipsByGroup.set(membership.groupId, groupMemberships);
-  }
-  return groups.map(
-    (group): Record<string, unknown> => buildScimGroupResource(group, membershipsByGroup.get(group.id) ?? [], names),
-  );
 }
 
 function scimEmail(payload: ScimPayload): string | null {
@@ -529,68 +509,84 @@ function scimEmail(payload: ScimPayload): string | null {
   return value.trim().toLowerCase();
 }
 
-function scimMemberIds(value: unknown): string[] | null {
+function scimMemberIds(value: unknown): Set<string> | null {
   if (!Array.isArray(value)) return null;
-  const ids = value.map((item): string => {
-    if (item === null || typeof item !== "object") return "";
-    const id = (item as Record<string, unknown>)["value"];
-    return typeof id === "string" ? id : "";
+  const ids = new Set<string>();
+  for (const item of value) {
+    const id = item !== null && typeof item === "object" ? (item as ScimPayload)["value"] : null;
+    if (typeof id !== "string" || id === "") return null;
+    ids.add(id);
+  }
+  return ids;
+}
+
+// Each membership insert binds three values. Keep even large syncs below
+// SQLite and PostgreSQL statement parameter limits.
+const SCIM_MEMBER_BATCH = 1000;
+
+async function adoptLegacyMemberships(tx: typeof db, groupId: string): Promise<void> {
+  const mappings = await tx.query.teamScimGroupMappings.findMany({
+    where: eq(teamScimGroupMappings.scimGroupId, groupId),
   });
-  return ids.every((id): boolean => id !== "") ? [...new Set(ids)] : null;
+  // Adopt pre-provenance links before removing anyone from the group. Older
+  // manual grants and grants from other sources must survive directory sync.
+  const previousUsers = tx
+    .select({ id: scimUserIdentities.userId })
+    .from(scimGroupMemberships)
+    .innerJoin(scimUserIdentities, eq(scimUserIdentities.id, scimGroupMemberships.scimUserId))
+    .where(eq(scimGroupMemberships.groupId, groupId));
+  for (const mapping of mappings) {
+    await tx
+      .update(teamMemberships)
+      .set({ ssoSource: "scim" })
+      .where(
+        and(
+          eq(teamMemberships.teamId, mapping.teamId),
+          inArray(teamMemberships.userId, previousUsers),
+          isNull(teamMemberships.ssoSource),
+          gte(teamMemberships.createdAt, mapping.updatedAt),
+        ),
+      );
+  }
 }
 
 async function replaceScimGroupMembers(
   groupId: string,
-  ids: readonly string[],
+  ids: ReadonlySet<string>,
+  previous: ReadonlySet<string> = new Set(),
   transaction?: unknown,
 ): Promise<boolean> {
   const replace = async (transactionContext: unknown): Promise<boolean> => {
     const tx = transactionContext as typeof db;
-    const identities =
-      ids.length === 0
-        ? []
-        : await tx
-            .select({ id: scimUserIdentities.id })
-            .from(scimUserIdentities)
-            .where(inArray(scimUserIdentities.id, [...ids]));
-    if (identities.length !== ids.length) return false;
-
-    // Memberships synchronized before provenance tracking was introduced have
-    // a NULL source. Adopt the rows created by the mapping before replacing the
-    // group's membership links, while leaving older manual grants untouched.
-    const legacyIdentities = await tx.query.scimUserIdentities.findMany({
-      where: inArray(
-        scimUserIdentities.id,
-        (
-          await tx.query.scimGroupMemberships.findMany({
-            where: eq(scimGroupMemberships.groupId, groupId),
-          })
-        ).map((membership): string => membership.scimUserId),
-      ),
-    });
-    const legacyUserIds = legacyIdentities.map((identity): string => identity.userId);
-    if (legacyUserIds.length > 0) {
-      const mappings = await tx.query.teamScimGroupMappings.findMany({
-        where: eq(teamScimGroupMappings.scimGroupId, groupId),
-      });
-      for (const mapping of mappings) {
+    const added = [...ids].filter((id) => !previous.has(id));
+    // Validate every batch before writing. A missing identity returns a 404
+    // to the caller, which does not roll back an otherwise valid transaction.
+    for (let i = 0; i < added.length; i += SCIM_MEMBER_BATCH) {
+      const batch = added.slice(i, i + SCIM_MEMBER_BATCH);
+      const [found] = await tx
+        .select({ total: count() })
+        .from(scimUserIdentities)
+        .where(inArray(scimUserIdentities.id, batch));
+      if (found?.total !== batch.length) return false;
+    }
+    if (previous.size > 0) await adoptLegacyMemberships(tx, groupId);
+    const removed = [...previous].filter((id) => !ids.has(id));
+    const group = eq(scimGroupMemberships.groupId, groupId);
+    // A bulk removal may retain only a few members. The complement is safe
+    // to bind only if it fits in one statement, unlike a list of removals.
+    if (ids.size < removed.length && ids.size <= SCIM_MEMBER_BATCH) {
+      const keep = ids.size > 0 ? notInArray(scimGroupMemberships.scimUserId, [...ids]) : undefined;
+      await tx.delete(scimGroupMemberships).where(and(group, keep));
+    } else {
+      for (let i = 0; i < removed.length; i += SCIM_MEMBER_BATCH) {
         await tx
-          .update(teamMemberships)
-          .set({ ssoSource: "scim" })
-          .where(
-            and(
-              eq(teamMemberships.teamId, mapping.teamId),
-              inArray(teamMemberships.userId, legacyUserIds),
-              isNull(teamMemberships.ssoSource),
-              gte(teamMemberships.createdAt, mapping.updatedAt),
-            ),
-          );
+          .delete(scimGroupMemberships)
+          .where(and(group, inArray(scimGroupMemberships.scimUserId, removed.slice(i, i + SCIM_MEMBER_BATCH))));
       }
     }
-    await tx.delete(scimGroupMemberships).where(eq(scimGroupMemberships.groupId, groupId));
-    if (ids.length > 0) {
+    for (let i = 0; i < added.length; i += SCIM_MEMBER_BATCH) {
       await tx.insert(scimGroupMemberships).values(
-        ids.map((scimUserId): typeof scimGroupMemberships.$inferInsert => ({
+        added.slice(i, i + SCIM_MEMBER_BATCH).map((scimUserId): typeof scimGroupMemberships.$inferInsert => ({
           id: newResourceId("scimmember"),
           groupId,
           scimUserId,
@@ -1015,7 +1011,8 @@ export const scimRoutes = new Elysia({ name: "scim" })
         .offset(parsed.startIndex - 1),
       where === undefined ? groupCountQuery : groupCountQuery.where(where),
     ]);
-    const resources = await scimGroupResources(groupsList);
+    const members = await membersByGroup(groupsList.map((group) => group.id));
+    const resources = groupsList.map((group) => buildScimGroupResource(group, members));
     return {
       schemas: ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
       totalResults: countRows[0]?.total ?? 0,
@@ -1032,7 +1029,7 @@ export const scimRoutes = new Elysia({ name: "scim" })
     if (displayName === "") return scimError(set, 400, "displayName is required");
 
     const id = newResourceId("scimgroup");
-    const memberIds = payload["members"] === undefined ? [] : scimMemberIds(payload["members"]);
+    const memberIds = payload["members"] === undefined ? new Set<string>() : scimMemberIds(payload["members"]);
     if (memberIds === null) return scimError(set, 400, "members must be an array of SCIM user identifiers");
     const createdAt = Date.now();
     await db.insert(scimGroups).values({
@@ -1087,52 +1084,5 @@ export const scimRoutes = new Elysia({ name: "scim" })
     (set as { status: number }).status = 204;
     return {};
   })
-  .put("/scim/v2/Groups/:id", async ({ params, body, request, set }: RequestCtx): Promise<unknown> => {
-    if (!(await validateScimToken(request, set))) return scimError(set, 401, "Unauthorized");
-    set.headers["Content-Type"] = "application/scim+json";
-    const group = await db.query.scimGroups.findFirst({ where: eq(scimGroups.id, params["id"] ?? "") });
-    if (group === undefined) return scimError(set, 404, "Group not found");
-    const payload = body !== null && typeof body === "object" ? (body as ScimPayload) : {};
-    const name =
-      typeof payload["displayName"] === "string" && payload["displayName"].trim() !== ""
-        ? payload["displayName"].trim()
-        : group.name;
-    const memberIds = payload["members"] === undefined ? undefined : scimMemberIds(payload["members"]);
-    if (memberIds === null) return scimError(set, 400, "members must be an array of SCIM user identifiers");
-    let missingMember = false;
-    await db.transaction(async (tx): Promise<void> => {
-      await lockScimSiteRoleReconciliation(tx);
-      if (memberIds !== undefined && !(await replaceScimGroupMembers(group.id, memberIds, tx))) {
-        missingMember = true;
-        return;
-      }
-      if (memberIds !== undefined) await reconcileMappedTeams(group.id, tx);
-      await reconcileScimSiteAdmins(tx);
-      await tx
-        .update(scimGroups)
-        .set({
-          name,
-          ...(payload["externalId"] !== undefined
-            ? { externalId: typeof payload["externalId"] === "string" ? payload["externalId"] : null }
-            : {}),
-          updatedAt: Date.now(),
-        })
-        .where(eq(scimGroups.id, group.id));
-    });
-    if (missingMember) return scimError(set, 404, "Referenced SCIM user not found");
-    const updated = await db.query.scimGroups.findFirst({ where: eq(scimGroups.id, group.id) });
-    return updated === undefined ? scimError(set, 500, "Group was not updated") : scimGroupResource(updated);
-  })
-  .patch("/scim/v2/Groups/:id", async ({ params, body, request, set }: RequestCtx): Promise<unknown> => {
-    if (!(await validateScimToken(request, set))) return scimError(set, 401, "Unauthorized");
-    set.headers["Content-Type"] = "application/scim+json";
-    const group = await db.query.scimGroups.findFirst({ where: eq(scimGroups.id, params["id"] ?? "") });
-    if (group === undefined) return scimError(set, 404, "Group not found");
-    const payload = body !== null && typeof body === "object" ? (body as ScimPayload) : {};
-    const parsed = await parseGroupPatchOperations(group, payload);
-    if ("failure" in parsed) return scimError(set, parsed.failure.status, parsed.failure.detail);
-    const persisted = await persistGroupPatch(group, parsed);
-    if (persisted.missingMember) return scimError(set, 404, "Referenced SCIM user not found");
-    const updated = await db.query.scimGroups.findFirst({ where: eq(scimGroups.id, group.id) });
-    return updated === undefined ? scimError(set, 500, "Group was not updated") : scimGroupResource(updated);
-  });
+  .put("/scim/v2/Groups/:id", async (context: RequestCtx) => updateScimGroup(context, "PUT"))
+  .patch("/scim/v2/Groups/:id", async (context: RequestCtx) => updateScimGroup(context, "PATCH"));

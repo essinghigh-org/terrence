@@ -1651,13 +1651,13 @@ type VcsCommitState = "pending" | "success" | "failure";
 
 type RunVcsStatusContext = Readonly<{
   runId: string;
-  workspace: DeepReadonly<typeof workspaces.$inferSelect>;
+  orgId: string;
   repoFullName: string;
   commitSha: string;
   provider: VcsProvider;
   credentials: ProviderCredentials;
   baseContext: string;
-  organization: Readonly<{ name: string; aggregatedCommitStatusEnabled: boolean | null }> | undefined;
+  aggregatedCommitStatusEnabled: boolean | null;
   targetUrl: string | undefined;
 }>;
 
@@ -1672,113 +1672,88 @@ function vcsProviderFromSource(source: string | null): VcsProvider | undefined {
   return undefined;
 }
 
-type RunVcsStatusRecords = Readonly<{
-  workspace: DeepReadonly<typeof workspaces.$inferSelect> | undefined;
-  configuration: DeepReadonly<typeof configurationVersions.$inferSelect> | undefined;
-}>;
-
-type RunVcsStatusTarget = Readonly<{
-  workspace: DeepReadonly<typeof workspaces.$inferSelect>;
-  repoFullName: string;
-  commitSha: string;
-  provider: VcsProvider;
-}>;
-
-async function loadRunVcsStatusRecords(runId: string): Promise<RunVcsStatusRecords | undefined> {
-  const run = await db.query.runs.findFirst({ where: eq(runs.id, runId) });
-  if (run?.configurationVersionId === null || run?.configurationVersionId === undefined) return undefined;
-  const [workspace, configuration] = await Promise.all([
-    db.query.workspaces.findFirst({ where: eq(workspaces.id, run.workspaceId) }),
-    db.query.configurationVersions.findFirst({ where: eq(configurationVersions.id, run.configurationVersionId) }),
-  ]);
-  return { workspace, configuration };
-}
-
-function runVcsStatusTarget(records: DeepReadonly<RunVcsStatusRecords>): RunVcsStatusTarget | undefined {
-  const repoFullName = records.workspace?.vcsRepo?.identifier;
-  const commitSha = records.configuration?.ingressAttributes?.commitSha;
-  if (
-    records.workspace === undefined ||
-    records.configuration === undefined ||
-    typeof repoFullName !== "string" ||
-    typeof commitSha !== "string"
-  )
-    return undefined;
-  const provider = vcsProviderFromSource(records.configuration.source);
+async function loadRunVcsStatusContext(runId: string): Promise<RunVcsStatusContext | undefined> {
+  // A single snapshot of the run's source and destination. Never load run
+  // variables, plans or unrelated workspace settings to report a status.
+  const [record] = await db
+    .select({
+      workspace: { name: workspaces.name, orgId: workspaces.orgId, vcsRepo: workspaces.vcsRepo },
+      organization: organizations.name,
+      aggregatedCommitStatusEnabled: organizations.aggregatedCommitStatusEnabled,
+      source: configurationVersions.source,
+      ingress: configurationVersions.ingressAttributes,
+    })
+    .from(runs)
+    .innerJoin(workspaces, eq(workspaces.id, runs.workspaceId))
+    .innerJoin(organizations, eq(organizations.id, workspaces.orgId))
+    .innerJoin(
+      configurationVersions,
+      and(
+        eq(configurationVersions.id, runs.configurationVersionId),
+        eq(configurationVersions.workspaceId, runs.workspaceId),
+      ),
+    )
+    .where(eq(runs.id, runId));
+  if (record === undefined) return undefined;
+  const { workspace, organization, aggregatedCommitStatusEnabled, source, ingress } = record;
+  const repoFullName = workspace.vcsRepo?.identifier;
+  const commitSha = ingress?.commitSha;
+  const provider = vcsProviderFromSource(source);
+  if (typeof repoFullName !== "string" || typeof commitSha !== "string") return undefined;
   if (provider === undefined || !validRepository(repoFullName, provider) || !COMMIT_SHA_PATTERN.test(commitSha))
     return undefined;
-  return { workspace: records.workspace, repoFullName, commitSha, provider };
-}
-
-async function runVcsStatusCredentials(target: RunVcsStatusTarget): Promise<ProviderCredentials | undefined> {
-  return target.provider === "github"
-    ? githubCredentials(target.workspace)
-    : oauthProviderCredentials(target.workspace, target.provider);
-}
-
-function runVcsStatusTargetUrl(
-  runId: string,
-  workspace: DeepReadonly<typeof workspaces.$inferSelect>,
-  organization: Readonly<{ name: string }> | undefined,
-): string | undefined {
-  const publicUrl = process.env["PUBLIC_URL"]?.replace(/\/$/, "");
-  return publicUrl === undefined || organization === undefined
-    ? undefined
-    : `${publicUrl}/app/${encodeURIComponent(organization.name)}/workspaces/${encodeURIComponent(workspace.name)}/runs/${encodeURIComponent(runId)}`;
-}
-
-async function loadRunVcsStatusContext(runId: string): Promise<RunVcsStatusContext | undefined> {
-  const records = await loadRunVcsStatusRecords(runId);
-  if (records === undefined) return undefined;
-  const target = runVcsStatusTarget(records);
-  if (target === undefined) return undefined;
-  const credentials = await runVcsStatusCredentials(target);
+  const credentials =
+    provider === "github" ? await githubCredentials(workspace) : await oauthProviderCredentials(workspace, provider);
   if (credentials === undefined) return undefined;
-  const organization = await db.query.organizations.findFirst({
-    where: eq(organizations.id, target.workspace.orgId),
-    columns: { name: true, aggregatedCommitStatusEnabled: true },
-  });
-  const baseContext = `terrence/${target.workspace.name}`.slice(0, 100);
-  const targetUrl = runVcsStatusTargetUrl(runId, target.workspace, organization);
-  return { runId, ...target, credentials, baseContext, organization, targetUrl };
+  const baseContext = `terrence/${workspace.name}`.slice(0, 100);
+  const publicUrl = process.env["PUBLIC_URL"]?.replace(/\/$/, "");
+  const targetUrl =
+    publicUrl === undefined
+      ? undefined
+      : `${publicUrl}/app/${encodeURIComponent(organization)}/workspaces/${encodeURIComponent(workspace.name)}/runs/${encodeURIComponent(runId)}`;
+  return {
+    runId,
+    orgId: workspace.orgId,
+    repoFullName,
+    commitSha,
+    provider,
+    credentials,
+    baseContext,
+    aggregatedCommitStatusEnabled,
+    targetUrl,
+  };
 }
 
-async function githubRunsForCommit(
-  workspace: DeepReadonly<typeof workspaces.$inferSelect>,
-  repoFullName: string,
-  commitSha: string,
-): Promise<readonly DeepReadonly<typeof runs.$inferSelect>[]> {
-  const relatedWorkspaces = await db.query.workspaces.findMany({
-    where: and(
-      eq(workspaces.orgId, workspace.orgId),
-      sql`${jsonExtract(workspaces.vcsRepo, "$.identifier")} = ${repoFullName}`,
-    ),
-  });
-  const relatedWorkspaceIds = relatedWorkspaces.map((candidate): string => candidate.id);
-  if (relatedWorkspaceIds.length === 0) return [];
-  const relatedRuns = await db.query.runs.findMany({ where: inArray(runs.workspaceId, relatedWorkspaceIds) });
-  const configurationIds = relatedRuns
-    .map((relatedRun): string | null => relatedRun.configurationVersionId)
-    .filter((id): id is string => id !== null);
-  if (configurationIds.length === 0) return [];
-  const relatedConfigurations = await db.query.configurationVersions.findMany({
-    where: inArray(configurationVersions.id, configurationIds),
-  });
-  const configurationsById = new Map(relatedConfigurations.map((item): [string, typeof item] => [item.id, item]));
-  return relatedRuns.filter((relatedRun): boolean => {
-    const configuration = configurationsById.get(relatedRun.configurationVersionId ?? "");
-    return configuration?.source === "github" && configuration.ingressAttributes?.commitSha === commitSha;
-  });
-}
-
-function latestGithubRunsByWorkspace(
-  relatedRuns: readonly DeepReadonly<typeof runs.$inferSelect>[],
-): readonly DeepReadonly<typeof runs.$inferSelect>[] {
-  const latestPerWorkspace = new Map<string, DeepReadonly<typeof runs.$inferSelect>>();
-  for (const candidate of [...relatedRuns].sort((a, b): number => b.createdAt - a.createdAt)) {
-    if (!latestPerWorkspace.has(candidate.workspaceId)) latestPerWorkspace.set(candidate.workspaceId, candidate);
-  }
-  return [...latestPerWorkspace.values()];
+async function githubStatesForCommit(context: RunVcsStatusContext): Promise<readonly VcsCommitState[]> {
+  // Filter before ranking so a newer run on another revision cannot
+  // displace this commit. Return at most one status per workspace, even
+  // when the repository has more runs than the database bind limit.
+  const ranked = db
+    .select({
+      status: runs.status,
+      rank: sql<number>`row_number() over (partition by ${runs.workspaceId} order by ${runs.createdAt} desc, ${runs.id} desc)`.as(
+        "rank",
+      ),
+    })
+    .from(workspaces)
+    .innerJoin(configurationVersions, eq(configurationVersions.workspaceId, workspaces.id))
+    .innerJoin(
+      runs,
+      and(eq(runs.configurationVersionId, configurationVersions.id), eq(runs.workspaceId, workspaces.id)),
+    )
+    .where(
+      and(
+        eq(workspaces.orgId, context.orgId),
+        eq(jsonExtract(workspaces.vcsRepo, "$.identifier"), context.repoFullName),
+        eq(configurationVersions.source, "github"),
+        eq(jsonExtract(configurationVersions.ingressAttributes, "$.commitSha"), context.commitSha),
+      ),
+    )
+    .as("ranked");
+  const relatedRuns = await db.select({ status: ranked.status }).from(ranked).where(eq(ranked.rank, 1));
+  return relatedRuns
+    .map((relatedRun): VcsCommitState | undefined => vcsStatus(relatedRun.status))
+    .filter((value): value is VcsCommitState => value !== undefined);
 }
 
 async function aggregatedGithubStatus(
@@ -1787,13 +1762,8 @@ async function aggregatedGithubStatus(
   runStatus: string,
 ): Promise<GithubStatusDetails> {
   const base = { state: initialState, context: context.baseContext, description: `Terraform run ${runStatus}` };
-  if (context.organization?.aggregatedCommitStatusEnabled === false) return base;
-  const relatedRuns = latestGithubRunsByWorkspace(
-    await githubRunsForCommit(context.workspace, context.repoFullName, context.commitSha),
-  );
-  const relatedStates = relatedRuns
-    .map((relatedRun): VcsCommitState | undefined => vcsStatus(relatedRun.status))
-    .filter((value): value is VcsCommitState => value !== undefined);
+  if (context.aggregatedCommitStatusEnabled === false) return base;
+  const relatedStates = await githubStatesForCommit(context);
   const aggregateState: VcsCommitState = relatedStates.some((value): boolean => value === "failure")
     ? "failure"
     : relatedStates.length > 0 && relatedStates.every((value): boolean => value === "success")

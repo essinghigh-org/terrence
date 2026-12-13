@@ -1,8 +1,8 @@
 import { desc, eq } from "drizzle-orm";
 import type { db } from "../db";
 import { stateVersions as stateVersionsTable } from "../db/schema";
-import { insertStateOutputIndex } from "./state-output-index";
-import { decodeStatePayload } from "./validation";
+import { CLIENT_ENCRYPTED_STATE_ERROR } from "./validation";
+import { insertStateOutputIndex, prepareStateIndex } from "./state-output-index";
 
 /** Values used by the shared state commit path. The row serial is allocated
  * by the transaction after its workspace fence has been acquired. */
@@ -30,14 +30,13 @@ export async function commitStateVersionAtSerialTx(
   indexedJsonState: string | null = null,
 ): Promise<void> {
   const tx = transaction as typeof db;
-  await tx.insert(stateVersionsTable).values(values);
-  const statePayload =
-    indexedStatePayload ??
-    (values.statePayload === null || values.statePayload === undefined
-      ? null
-      : decodeStatePayload(values.statePayload));
-  const jsonState =
-    indexedJsonState ??
-    (values.jsonState === null || values.jsonState === undefined ? null : decodeStatePayload(values.jsonState));
-  await insertStateOutputIndex(tx, values.id, values.workspaceId, jsonState, statePayload);
+  const index = prepareStateIndex(
+    values.id,
+    values.workspaceId,
+    indexedStatePayload ?? values.statePayload ?? null,
+    indexedJsonState ?? values.jsonState ?? null,
+  );
+  if (index.opaque) throw new Error(CLIENT_ENCRYPTED_STATE_ERROR);
+  await tx.insert(stateVersionsTable).values({ ...values, ...index.columns });
+  await insertStateOutputIndex(tx, index.rows);
 }

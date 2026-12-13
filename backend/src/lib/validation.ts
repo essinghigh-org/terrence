@@ -467,8 +467,24 @@ export async function encryptStatePayload(payload: string | null): Promise<strin
   return payload === null ? null : encryptSecret(payload);
 }
 
+/** Both state fields must remain independently readable by older servers.
+ * When a producer uses raw state as its JSON representation, copy the same
+ * sealed bytes so both fields can use one encryption and one decryption. */
+export async function encryptStateFields(
+  raw: string | null,
+  json: string | null,
+  outputs: string | null,
+): Promise<{ statePayload: string | null; jsonState: string | null; jsonStateOutputs: string | null }> {
+  const statePayload = await encryptStatePayload(raw);
+  return {
+    statePayload,
+    jsonState: raw === json ? statePayload : await encryptStatePayload(json),
+    jsonStateOutputs: await encryptStatePayload(outputs),
+  };
+}
+
 export function decryptStatePayload(payload: string): string {
-  return isEncryptedSecret(payload) ? decryptSecretSync(payload, stateStorageDir()) : payload;
+  return decryptSecretSync(payload, stateStorageDir());
 }
 
 function hasOnlyAllowedFields(fields: readonly string[], allowed: readonly string[]): boolean {
@@ -586,31 +602,38 @@ export function tokenExpiry(value: unknown): number | null {
   return Date.parse(value);
 }
 
-export function decodeStatePayload(state: unknown): string {
-  if (typeof state !== "string") return JSON.stringify(state);
+type StateDocument = Readonly<{ text: string; parsed: Readonly<Record<string, unknown>> | null }>;
+
+function jsonDocument(text: string): StateDocument {
+  const parsed: unknown = JSON.parse(text);
+  return { text, parsed: isObjectRecord(parsed) ? parsed : null };
+}
+
+/** Read the exact bytes and the parsed object together. Do not normalize the
+ * text by re-serializing it: checksums, whitespace and wide numbers matter. */
+export function readStateDocument(state: string | null): StateDocument {
+  if (state === null) return { text: "", parsed: {} };
   const encrypted = isEncryptedSecret(state);
   const plaintext = encrypted ? decryptStatePayload(state) : state;
   try {
-    JSON.parse(plaintext);
-    return plaintext;
+    return jsonDocument(plaintext);
   } catch (error) {
     try {
-      const decoded = Buffer.from(plaintext, "base64").toString("utf8");
-      JSON.parse(decoded);
-      return decoded;
+      return jsonDocument(Buffer.from(plaintext, "base64").toString("utf8"));
     } catch {
       if (encrypted) throw error;
-      return plaintext;
+      return { text: plaintext, parsed: null };
     }
   }
 }
 
+export function decodeStatePayload(state: unknown): string {
+  return typeof state === "string" ? readStateDocument(state).text : JSON.stringify(state);
+}
+
 export function parseStatePayload(payload: string | null): Record<string, unknown> | null {
   try {
-    const state = JSON.parse(payload === null ? "{}" : decodeStatePayload(payload)) as unknown;
-    return state !== null && typeof state === "object" && !Array.isArray(state)
-      ? (state as Record<string, unknown>)
-      : null;
+    return readStateDocument(payload).parsed;
   } catch {
     return null;
   }
@@ -625,7 +648,10 @@ export const CLIENT_ENCRYPTED_STATE_ERROR =
 
 /** The OpenTofu envelope is JSON, but its contents cannot be inspected without client keys. */
 export function isClientEncryptedState(payload: string | null): boolean {
-  const state = parseStatePayload(payload);
+  return isEncryptedStateEnvelope(parseStatePayload(payload));
+}
+
+export function isEncryptedStateEnvelope(state: Readonly<Record<string, unknown>> | null): boolean {
   return state !== null && ("encryption_version" in state || "encrypted_data" in state);
 }
 
@@ -664,8 +690,7 @@ export function parseTerraformStatePayload(payload: string | null): Record<strin
   const state = parseStatePayload(payload);
   if (
     state === null ||
-    "encryption_version" in state ||
-    "encrypted_data" in state ||
+    isEncryptedStateEnvelope(state) ||
     state["version"] !== 4 ||
     !Number.isSafeInteger(state["serial"]) ||
     (state["serial"] as number) < 0 ||

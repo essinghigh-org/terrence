@@ -26,7 +26,7 @@ Terrence runs as a single container. The container holds the API server, the run
 
 Terrence supports the official `hashicorp/tfe` Terraform provider and the Terraform/OpenTofu remote workflows required by the platform. The provider surface is tracked against an explicit released provider version and exercised by end-to-end tests.
 
-General Terraform Enterprise or HCP Terraform API and feature parity is not a goal. An endpoint documented by TFE is not automatically part of Terrence; compatibility work must be justified by the provider, the CLI, or a concrete Terrence product requirement.
+If you are migrating from Terraform Enterprise, check the [supported workflows and current limits](compatibility). Some provider resources store settings without enabling the corresponding runtime feature.
 
 ## Architecture
 

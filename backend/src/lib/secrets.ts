@@ -287,8 +287,10 @@ function loadLegacyStaticKey(password: string): Buffer {
 }
 
 export function isEncryptedSecret(value: string): boolean {
-  const parts = value.split(":");
-  if (parts.length !== 5 || `${parts[0]}:${parts[1]}` !== ENCRYPTED_PREFIX) return false;
+  // Avoid splitting multi-megabyte plaintext states at every JSON colon.
+  if (!value.startsWith(`${ENCRYPTED_PREFIX}:`)) return false;
+  const parts = value.split(":", 6);
+  if (parts.length !== 5) return false;
   // Do not classify arbitrary user plaintext beginning with `enc:v1:` as a
   // ciphertext envelope. GCM envelopes always carry a 12-byte IV and 16-byte
   // authentication tag; an empty ciphertext is valid for an empty secret.

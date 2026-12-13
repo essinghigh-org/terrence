@@ -313,8 +313,10 @@ export async function digestTable(
     return { digest: hash.digest("hex"), rows, full: true };
   }
 
-  // Sample digest: first rows by PK (or a sorted set for PK-less tables).
-  const sampled = await source.readSampleRows(table.name, table.columns, orderColumns, sampleLimit);
+  // Order before LIMIT. Sorting a sample taken in physical insertion order
+  // cannot recover the same subset from the source and target join tables.
+  const sampleOrder = orderColumns.length > 0 ? orderColumns : table.columns.map((column) => column.name);
+  const sampled = await source.readSampleRows(table.name, table.columns, sampleOrder, sampleLimit);
   const frames = sampled.map((row) =>
     JSON.stringify(row.map((value, i): string => canonicalCell(value, modes[i] ?? "text"))),
   );
@@ -598,7 +600,7 @@ export class SqliteTransferTarget implements TransferTarget {
 // SQLite source
 // ---------------------------------------------------------------------------
 
-/** Stream rows from a bun:sqlite connection with keyset/offset pagination. */
+/** Use an independent ordered cursor so each page does not rescan the preceding rows. */
 async function streamSqliteRows(
   client: Readonly<Database>,
   name: string,
@@ -606,39 +608,25 @@ async function streamSqliteRows(
   batchSize: number,
   onBatch: (rows: readonly (readonly unknown[])[]) => Promise<void> | void,
 ): Promise<void> {
+  if (!Number.isSafeInteger(batchSize) || batchSize < 1) throw new RangeError("Expected a positive batch size");
   const quotedCols = columns.map((c) => `"${c.name}"`).join(",");
-  const primaryKey = columns.filter((c) => c.primary).map((c) => c.name);
-  if (primaryKey.length === 1) {
-    const primaryColumn = primaryKey[0];
-    if (primaryColumn === undefined) return;
-    // Keyset pagination: stable for tables mutated during the copy and
-    // memory-bounded regardless of table size.
-    let last: unknown = null;
-    let started = false;
-    for (;;) {
-      const rows = (
-        started
-          ? client.query(
-              `SELECT ${quotedCols} FROM "${name}" WHERE "${primaryColumn}" > ? ORDER BY "${primaryColumn}" LIMIT ${batchSize}`,
-            )
-          : client.query(`SELECT ${quotedCols} FROM "${name}" ORDER BY "${primaryColumn}" LIMIT ${batchSize}`)
-      ).all(...(started ? [last as string | number | bigint | null] : [])) as Record<string, unknown>[];
-      if (rows.length === 0) return;
-      await onBatch(rows.map((row) => columns.map((c) => row[c.name])));
-      started = true;
-      last = rows[rows.length - 1]?.[primaryColumn] ?? null;
+  const primary = columns.filter((c) => c.primary);
+  const orderBy = primary.length === 1 && primary[0] !== undefined ? `"${primary[0].name}"` : quotedCols;
+  const statement = client.prepare<Record<string, unknown>, []>(
+    `SELECT ${quotedCols} FROM "${name}" ORDER BY ${orderBy}`,
+  );
+  try {
+    let batch: unknown[][] = [];
+    for (const row of statement.iterate()) {
+      batch.push(columns.map((c) => row[c.name]));
+      if (batch.length === batchSize) {
+        await onBatch(batch);
+        batch = [];
+      }
     }
-  }
-  // No single-column PK: offset pagination (join tables are small). Order by all columns for determinism.
-  let offset = 0;
-  const orderByAll = columns.map((c) => `"${c.name}"`).join(",");
-  for (;;) {
-    const rows = client
-      .query(`SELECT ${quotedCols} FROM "${name}" ORDER BY ${orderByAll} LIMIT ${batchSize} OFFSET ${offset}`)
-      .all() as Record<string, unknown>[];
-    if (rows.length === 0) return;
-    await onBatch(rows.map((row) => columns.map((c) => row[c.name])));
-    offset += rows.length;
+    if (batch.length > 0) await onBatch(batch);
+  } finally {
+    statement.finalize();
   }
 }
 
@@ -710,7 +698,10 @@ export class SqliteTransferSource implements TransferSource {
   }
 
   public async beginSnapshot(): Promise<void> {
-    // Read-only connection; no explicit snapshot needed.
+    // BEGIN is deferred. Read the schema now to pin the WAL snapshot through
+    // all batches and verification, even if another connection writes later.
+    this.#client.run("BEGIN");
+    this.#client.query("SELECT 1 FROM sqlite_schema LIMIT 1").get();
   }
 
   public async endSnapshot(): Promise<void> {

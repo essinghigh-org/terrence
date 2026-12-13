@@ -17,13 +17,21 @@ A variable set can apply to:
 - Projects. Every workspace in the project receives the set.
 - The whole organization. The set applies to every workspace.
 
-The same set can attach to workspaces, projects, or both. The web interface shows the effective variable set for each workspace.
+The same set can attach to workspaces, projects, or both. The workspace view labels sets inherited from a project or the whole organization. Detach removes a direct link only. An inherited set keeps applying until its broader assignment changes.
+
+**Project ownership limits where you can assign a set.** When you create a set with the TFE provider or `data.relationships.parent`, select individual workspaces or explicitly assign the set to its owning project. An unassigned set appears in the project list but supplies no workspace values. Moving a workspace outside the owning project stops the set from applying there.
+
+Existing project-owned sets and sets created with only the legacy `parent-project-id` attribute still apply to every workspace in the owning project. Removing an individual link leaves that project-wide assignment in place.
 
 ## Priorities
 
-Each variable set has a priority. When several sets define the same key, the set with the higher priority wins. Workspace variables always win over variable-set variables.
+Priority is a switch. Leave it off for shared defaults that individual workspaces or runs can override. Turn it on to enforce a value across the workspaces that receive the set.
 
-Priorities are plain numbers. Assign deliberate gaps so later sets can slot between existing ones.
+For the same category and key, priority sets override run inputs, workspace variables and ordinary sets. A Terraform input and an environment variable can share a name.
+
+Among ordinary sets, project-owned sets take precedence over organization-owned sets. Within each group, workspace assignments take precedence over project assignments. Global defaults come last. Priority sets reverse this order, so a global priority value wins everywhere.
+
+If two sets still tie, Terrence picks the earliest name in Unicode code-point order, then the earliest set ID. Renaming a set can change which value wins.
 
 ## Sensitive variables
 
@@ -37,13 +45,21 @@ Deleting a variable set removes its variables from all attached workspaces.
 
 ## Permissions
 
-Managing variable sets requires the organization-level permission. The organization settings page lists all sets. Workspace users see the sets applied to their workspace.
+Managing variable sets requires the organization-level permission. The organization settings page lists all sets. Workspace users see the sets applied to their workspace. Tokens scoped to workspaces or tags can only read sets applied to the selected workspaces. Tokens scoped to a project can also read the sets it owns.
 
 ## API surface
 
-- `GET /api/v2/organizations/:org_name/variable-sets`
-- `POST /api/v2/organizations/:org_name/variable-sets`
-- `PATCH /api/v2/variable-sets/:id`
-- `DELETE /api/v2/variable-sets/:id`
-- `POST /api/v2/variable-sets/:id/relationships/workspaces`
-- `POST /api/v2/variable-sets/:id/relationships/projects`
+| Action | Endpoint |
+| --- | --- |
+| List or create sets | `GET` or `POST /api/v2/organizations/:org_name/varsets` |
+| List sets for a project | `GET /api/v2/projects/:project_id/varsets` |
+| List direct and inherited sets for a workspace | `GET /api/v2/workspaces/:workspace_id/varsets` |
+| Read, update or delete a set | `GET`, `PATCH` or `DELETE /api/v2/varsets/:id` |
+| Add or remove individual assignments | `POST` or `DELETE /api/v2/varsets/:id/relationships/:kind` |
+| List or add variables | `GET` or `POST /api/v2/varsets/:id/relationships/vars` |
+
+Use `workspaces`, `projects` or `stacks` for `:kind`. To replace all assignments of one kind, send its complete list in `data.relationships` when patching the set. An empty list clears that kind. Omitted relationships stay unchanged. The individual assignment endpoints treat empty lists as no-ops.
+
+On creation, `data.relationships.parent.data` can name the organization or identify a project by ID. A project-owned set cannot be global or assigned to another project. The owner is fixed at creation.
+
+List requests support `include=workspaces` to resolve readable workspace names and `include=vars` to fetch variables with each set. Variable set read access is required for expanded values. Sensitive values remain hidden.

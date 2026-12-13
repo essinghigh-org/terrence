@@ -7,7 +7,7 @@ description: The supported provider and Terraform/OpenTofu remote-workflow contr
 
 # Compatibility contracts
 
-Terrence is a self-hosted Terraform and OpenTofu run platform. Its compatibility promise is deliberately narrow and testable.
+Terrence runs Terraform and OpenTofu on infrastructure you control. If you are moving an existing setup, start with the provider and CLI versions in the [compatibility version policy](compatibility-version).
 
 ## Supported contracts
 
@@ -43,17 +43,11 @@ execution are unsupported. API/schema coverage does not establish execution
 support for these cases. See [Terraform policy runtime status](tfpolicy-runtime)
 for configuration, qualification evidence and the remaining limits.
 
-## Not a goal
+## Terraform Enterprise compatibility
 
-Terrence does not promise:
+Terrence aims to support Terraform Enterprise workflows on a self-hosted installation, including small home labs. Compatibility varies by feature. Check the [provider lifecycle evidence](compatibility-version#provider-lifecycle-evidence) and the feature documentation before you migrate. A matching resource schema alone cannot establish how imports, updates, permissions, execution or deletion behave.
 
-- General HCP Terraform API compatibility.
-- General Terraform Enterprise API compatibility.
-- Terraform Enterprise or HCP Terraform UI parity.
-- Enterprise administration or feature parity.
-- Support for arbitrary software that assumes Terrence is literally TFE.
-
-An endpoint being present in Terraform Enterprise documentation does not, by itself, make it a Terrence requirement. New compatibility work must be justified by the official provider, Terraform/OpenTofu CLI behavior, or a concrete Terrence product need.
+For example, `tfe_project` can create a project with tags, read them back, replace them, and clear them. `tfe_project_settings` can select an agent pool or reset execution settings to organization defaults. See [Projects](projects) for the API behavior. The HYOK flag described below has a narrower scope.
 
 An Explorer bulk action is an API-only operation. Its durable records use the logical `explorerBulkActionRecords` model over the historical `change_requests` table, and may emit the provider-valid `team:change_request` notification shape. Terrence does not expose a Change Requests list, detail, lifecycle, or UI for these records.
 
@@ -72,7 +66,7 @@ PROVIDER-only resources such as HYOK, no-code module definitions, token TTL poli
 
 ## Route ownership
 
-The manifest's `route_ownership` map covers every route module registered by `backend/src/app.ts`. A provider-only owner means the route remains for provider interoperability but must not acquire a normal-product UI by implication. New routes must be justified by one of the four supported classes; copying an HCP Terraform or Terraform Enterprise endpoint solely for parity is not sufficient.
+The manifest's `route_ownership` map covers every route module registered by `backend/src/app.ts`. A provider-only owner means the route remains for provider interoperability but must not acquire a normal-product UI by implication. For new routes, record the owning class and test the workflow that depends on each endpoint.
 
 ## Accepted-but-inert compatibility surfaces
 

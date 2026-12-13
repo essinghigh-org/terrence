@@ -27,7 +27,8 @@ import { integerSetting } from "./lib/runtime-config";
 import { normalizeRunVariables } from "./lib/run-variables";
 export { normalizeRunVariables } from "./lib/run-variables";
 import { terraformVariableLine } from "./lib/tfvars";
-import { compareCodePoints, compareVariableSets } from "./lib/variable-set-precedence";
+import { executionVariables } from "./lib/effective-variables";
+export { executionVariables } from "./lib/effective-variables";
 import { newResourceId } from "./lib/resource-id";
 import { envFlag } from "./lib/env";
 import { databaseCurrentTimeMs, db } from "./db";
@@ -35,14 +36,9 @@ import {
   runs,
   configurationVersions,
   workspaces,
-  workspaceVariables,
   logs,
   stateVersions,
   organizations,
-  variableSets,
-  variableSetWorkspaces,
-  variableSetProjects,
-  variableSetVariables,
   type policySetParameters,
   type policies,
   policyChecks,
@@ -139,7 +135,7 @@ import { createRunCgroup, destroyRunCgroup, killRunCgroup } from "./lib/run-cgro
 import { decryptSecret, encryptSecret, isEncryptedSecret } from "./lib/secrets";
 import { variableValueForRead } from "./lib/variable-crypto";
 import {
-  encryptStatePayload,
+  encryptStateFields,
   parsePersistedArtifact,
   parsePersistedRunInputs,
   parsePersistedStatusMetadata,
@@ -1809,132 +1805,6 @@ export function runTerraformVariableLines(
     .map((variable) => terraformVariableLine(variable.key, variable.value, false));
 }
 
-type ExecutionVariable = {
-  key: string;
-  value: string;
-  category: string;
-  hcl: boolean;
-  priority: boolean;
-  sensitive: boolean;
-};
-
-export async function executionVariables(
-  workspaceId: string,
-  orgId: string,
-  projectId: string | null,
-  workspaceVariableOverrides?: readonly Readonly<
-    Pick<ExecutionVariable, "key" | "value" | "category" | "hcl" | "sensitive">
-  >[],
-): Promise<ExecutionVariable[]> {
-  const [workspaceVars, workspaceLinks, projectLinks, orgVariableSets] = await Promise.all([
-    workspaceVariableOverrides === undefined
-      ? db.query.workspaceVariables.findMany({ where: eq(workspaceVariables.workspaceId, workspaceId) })
-      : Promise.resolve(workspaceVariableOverrides),
-    db.query.variableSetWorkspaces.findMany({ where: eq(variableSetWorkspaces.workspaceId, workspaceId) }),
-    projectId === null
-      ? Promise.resolve([])
-      : db.query.variableSetProjects.findMany({ where: eq(variableSetProjects.projectId, projectId) }),
-    db.query.variableSets.findMany({
-      where: eq(variableSets.orgId, orgId),
-      orderBy: [asc(variableSets.name), asc(variableSets.id)],
-    }),
-  ]);
-  const attached = new Set([
-    ...workspaceLinks.map((link: { readonly variableSetId: string }): string => link.variableSetId),
-    ...projectLinks.map((link: { readonly variableSetId: string }): string => link.variableSetId),
-  ]);
-  const workspaceSetIds = new Set(workspaceLinks.map((link): string => link.variableSetId));
-  const projectSetIds = new Set(projectLinks.map((link): string => link.variableSetId));
-  const ownedProjectSetIds = new Set(
-    orgVariableSets
-      .filter((set): boolean => projectId !== null && set.parentProjectId === projectId)
-      .map((set): string => set.id),
-  );
-  const activeSets = orgVariableSets
-    .filter(
-      (vs: { readonly global: boolean | null; readonly id: string }): boolean =>
-        vs.global === true || attached.has(vs.id) || ownedProjectSetIds.has(vs.id),
-    )
-    .sort((left, right): number => compareVariableSets(left, right, workspaceSetIds, projectSetIds));
-  const activeSetIds = activeSets.map((vs: { readonly id: string }): string => vs.id);
-
-  // Build priority lookup
-  const prioritySetIds = new Set(
-    activeSets
-      .filter((vs: { readonly priority: boolean | null; readonly id: string }): boolean => vs.priority === true)
-      .map((vs: { readonly id: string }): string => vs.id),
-  );
-
-  const setVars =
-    activeSetIds.length === 0
-      ? []
-      : await db.query.variableSetVariables.findMany({
-          where: inArray(variableSetVariables.variableSetId, activeSetIds),
-          orderBy: [asc(variableSetVariables.id)],
-        });
-  const setOrder = new Map(activeSets.map((set, index): [string, number] => [set.id, index]));
-  const orderedSetVars = [...setVars].sort(
-    (left, right): number =>
-      (setOrder.get(left.variableSetId) ?? Number.MAX_SAFE_INTEGER) -
-        (setOrder.get(right.variableSetId) ?? Number.MAX_SAFE_INTEGER) || compareCodePoints(left.id, right.id),
-  );
-
-  const effective = new Map<string, ExecutionVariable>();
-
-  // Decrypt sensitive variable values for execution (todo 167/168): rows
-  // store sensitive values encrypted at rest; runs need the plaintext.
-  // Overrides carry plaintext already (no encrypted column).
-  const decryptIfNeeded = async (variable: {
-    readonly value: string;
-    readonly valueEncrypted?: string | null;
-  }): Promise<string> =>
-    "valueEncrypted" in variable &&
-    variable.valueEncrypted !== null &&
-    variable.valueEncrypted !== undefined &&
-    variable.valueEncrypted !== ""
-      ? decryptSecret(variable.valueEncrypted)
-      : variable.value;
-
-  // 1. Non-priority variable set variables first
-  for (const variable of orderedSetVars) {
-    if (!prioritySetIds.has(variable.variableSetId)) {
-      effective.set(`${variable.category}:${variable.key}`, {
-        ...variable,
-        value: await decryptIfNeeded(variable),
-        hcl: variable.hcl === true,
-        priority: false,
-        sensitive: variable.sensitive === true,
-      });
-    }
-  }
-
-  // 2. Workspace variables override non-priority sets
-  for (const variable of workspaceVars) {
-    effective.set(`${variable.category}:${variable.key}`, {
-      ...variable,
-      value: await decryptIfNeeded(variable),
-      hcl: variable.hcl === true,
-      priority: false,
-      sensitive: variable.sensitive === true,
-    });
-  }
-
-  // 3. Priority variable set variables override everything
-  for (const variable of orderedSetVars) {
-    if (prioritySetIds.has(variable.variableSetId)) {
-      effective.set(`${variable.category}:${variable.key}`, {
-        ...variable,
-        value: await decryptIfNeeded(variable),
-        hcl: variable.hcl === true,
-        priority: true,
-        sensitive: variable.sensitive === true,
-      });
-    }
-  }
-
-  return [...effective.values()];
-}
-
 type ArchiveExtractionContext = Readonly<{
   runId?: string;
   phase?: string;
@@ -2266,12 +2136,8 @@ async function settleRunTaskResult(
   if (status !== "running") return { status, message, resultUrl };
   const latest = await waitForTaskSettlement(resultId, timeoutMs, runId);
   if (latest === "canceled") {
-    const canceledMessage = "Run task canceled with its run.";
-    await db
-      .update(runTaskResults)
-      .set({ status: "canceled", message: canceledMessage })
-      .where(eq(runTaskResults.id, resultId));
-    return { status: "canceled", message: canceledMessage, resultUrl };
+    // The stage owner closes this result and its undelivered siblings together.
+    return { status: "canceled", message: null, resultUrl };
   }
   if (latest !== undefined && ["passed", "failed"].includes(latest.status)) {
     return { status: latest.status, message: latest.message, resultUrl: latest.url };
@@ -2292,27 +2158,9 @@ async function executeSingleRunTask(
   run: typeof runs.$inferSelect | undefined,
   timeoutMs: number,
   entry: PendingRunTaskEntry,
-  entryList: readonly PendingRunTaskEntry[],
-  index: number,
 ): Promise<{ canceled: boolean; blockingFailed: boolean }> {
   const { enforcementLevel, isGlobal, task, resultId } = entry;
-  // Issue #584: a cancel during a run-task wait must stop the wait instead
-  // of holding the workspace lock/concurrency slot until the 1h timeout.
-  // Mark this and all not-yet-run results canceled and bail; the caller
-  // treats a false return as blocking, and the phase catch turns it into a
-  // clean "Run canceled." log line for an already-canceled run.
-  if (await runWasCanceled(runId)) {
-    await db
-      .update(runTaskResults)
-      .set({ status: "canceled", message: "Run task canceled with its run." })
-      .where(
-        inArray(
-          runTaskResults.id,
-          entryList.slice(index).map((remaining): string => remaining.resultId),
-        ),
-      );
-    return { canceled: true, blockingFailed: false };
-  }
+  if (await runWasCanceled(runId)) return { canceled: true, blockingFailed: false };
   const { payload, headers } = await buildRunTaskPayload(
     runId,
     workspace,
@@ -2358,19 +2206,25 @@ async function executeRunTasks(
 
   const entryList = await insertPendingRunTaskResults(runId, executions);
 
-  for (const [index, entry] of entryList.entries()) {
-    const outcome = await executeSingleRunTask(
-      runId,
-      workspace,
-      orgName,
-      stage,
-      run,
-      timeoutMs,
-      entry,
-      entryList,
-      index,
-    );
-    if (outcome.canceled) return false;
+  for (const entry of entryList) {
+    const outcome = await executeSingleRunTask(runId, workspace, orgName, stage, run, timeoutMs, entry);
+    if (outcome.canceled) {
+      // Cancellation can arrive before delivery or during a callback wait.
+      // Preserve already settled verdicts, including a concurrent callback.
+      await db
+        .update(runTaskResults)
+        .set({ status: "canceled", message: "Run task canceled with its run." })
+        .where(
+          and(
+            inArray(
+              runTaskResults.id,
+              entryList.map((task) => task.resultId),
+            ),
+            inArray(runTaskResults.status, ["pending", "running"]),
+          ),
+        );
+      return false;
+    }
     if (outcome.blockingFailed) proceed = false;
   }
 
@@ -4175,9 +4029,7 @@ async function saveApplyStateVersion(
     {
       id: crypto.randomUUID(),
       workspaceId,
-      statePayload: await encryptStatePayload(statePayload),
-      jsonState: await encryptStatePayload(jsonState),
-      jsonStateOutputs: await encryptStatePayload(jsonStateOutputs),
+      ...(await encryptStateFields(statePayload, jsonState, jsonStateOutputs)),
       runId,
       createdBy,
       vcsCommitSha,

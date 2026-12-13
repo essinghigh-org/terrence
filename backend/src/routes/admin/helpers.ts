@@ -1,7 +1,7 @@
 import { oidcSigningAlgorithms, validateSettings } from "../../lib/settings-contract";
 // Shared admin helpers (split from routes/admin.ts).
 import { db, isPostgres } from "../../db";
-import type { users, organizations, workspaces, runs } from "../../db/schema";
+import type { users, organizations } from "../../db/schema";
 import { registryPartnerships, samlSettings, adminSettings } from "../../db/schema";
 import { eq } from "drizzle-orm";
 import { AvatarService } from "../../lib/avatars";
@@ -73,8 +73,6 @@ export async function operationsSettingsResource(): Promise<Record<string, unkno
 }
 export type UserItem = DeepReadonly<typeof users.$inferSelect>;
 export type OrgItem = DeepReadonly<typeof organizations.$inferSelect>;
-export type WsItem = DeepReadonly<typeof workspaces.$inferSelect>;
-export type RunItem = DeepReadonly<typeof runs.$inferSelect>;
 export type VerItem = Readonly<{
   readonly id: string;
   readonly version: string;
@@ -493,6 +491,7 @@ export function adminOrganizationResource(org: OrgItem): Record<string, unknown>
       // actual setting (Terraform vs OpenTofu) instead of a hardcoded fallback.
       // Keyed "default-iac-binary" to match the public organization resource.
       "default-iac-binary": org.defaultIacBinary ?? "terraform",
+      "default-terraform-version": org.defaultTerraformVersion ?? "latest",
     },
   };
 }

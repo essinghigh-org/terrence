@@ -186,6 +186,7 @@ export type AgentJobDetails = Readonly<{
   workspace: DeepReadonly<typeof workspaces.$inferSelect>;
   organizationName: string;
   configuration: DeepReadonly<typeof configurationVersions.$inferSelect> | null;
+  planJobId?: string | null;
   nativePolicy?: boolean;
 }>;
 
@@ -208,13 +209,14 @@ export async function buildAgentJobPayload(
   const validatedBaseUrl = validateAgentArtifactBaseUrl(baseUrl);
   // Artifact URLs must remain valid for the full one-hour job plus time for
   // final uploads and status callbacks.
-  const artifactUrl = (suffix: string): string => {
-    const url = new URL(
-      signedApiURL({ url: validatedBaseUrl }, `${jobPath}${suffix}`, "*", AGENT_ARTIFACT_URL_TTL_SECONDS),
+  // Sign the lease as part of the path so the credential expires with it.
+  const artifactUrl = (suffix: string): string =>
+    signedApiURL(
+      { url: validatedBaseUrl },
+      `${jobPath}${suffix}?fencing_token=${job.fencingToken}`,
+      "*",
+      AGENT_ARTIFACT_URL_TTL_SECONDS,
     );
-    url.searchParams.set("fencing_token", String(job.fencingToken));
-    return url.toString();
-  };
   const configurationUrl = artifactUrl("/configuration-version");
   const isDestroy = run.isDestroy === true;
 
@@ -223,6 +225,8 @@ export async function buildAgentJobPayload(
     workspace_name: workspace.name,
     operation: phase,
     fencing_token: job.fencingToken,
+    // The saved plan manifest names the job that produced the snapshot.
+    ...(phase === "apply" && details.planJobId != null ? { plan_job_id: details.planJobId } : {}),
     plan_id: run.id,
     run_id: run.id,
     // The binary the agent must execute for this job. tfc-agent ignores it

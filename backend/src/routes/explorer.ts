@@ -103,7 +103,7 @@ function viewType(value: unknown): ViewType | undefined {
 }
 
 function queryObject(value: unknown, fallbackType?: unknown): ExplorerQuery | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
   const raw = value as Record<string, unknown>;
   const type = viewType(raw["type"] ?? fallbackType);
   if (type === undefined) return undefined;
@@ -577,36 +577,33 @@ function savedViewData(body: unknown): Readonly<Record<string, unknown>> | undef
     : undefined;
 }
 
-function parseSavedViewCreate(body: unknown, set: SetObj): { name: string; query: ExplorerQuery } | { error: unknown } {
-  const data = savedViewData(body);
-  if (data !== undefined && data["type"] !== undefined && data["type"] !== "explorer-views") {
+function parseSavedView(
+  body: unknown,
+  set: SetObj,
+  defaultQueryType?: string,
+): { name: string; query: ExplorerQuery } | { error: unknown } {
+  const data = savedViewData(body) ?? {};
+  const type = data["type"];
+  // PATCH also accepts the resource type returned by saved-view reads.
+  if (
+    type !== undefined &&
+    type !== "explorer-views" &&
+    !(defaultQueryType !== undefined && type === "explorer-saved-queries")
+  ) {
     (set as { status: number }).status = 422;
     return { error: error("422", "Unprocessable Entity", "Invalid type") };
   }
-  const name = typeof data?.["name"] === "string" ? data["name"].trim() : "";
+  const name = typeof data["name"] === "string" ? data["name"].trim() : "";
   if (name.length > 255) {
     (set as { status: number }).status = 422;
     return { error: error("422", "Unprocessable Entity", "Name too long") };
   }
-  const query = queryObject(data?.["query"], data?.["query_type"] ?? data?.["query-type"]);
+  const query = queryObject(data["query"], data["query_type"] ?? data["query-type"] ?? defaultQueryType);
   if (name === "" || query === undefined) {
     (set as { status: number }).status = 422;
-    return { error: error("422", "Unprocessable Entity", "name, query_type, and query are required") };
-  }
-  return { name, query };
-}
-
-function parseSavedViewUpdate(
-  body: unknown,
-  defaultQueryType: string,
-  set: SetObj,
-): { name: string; query: ExplorerQuery } | { error: unknown } {
-  const data = savedViewData(body);
-  const name = typeof data?.["name"] === "string" ? data["name"].trim() : "";
-  const query = queryObject(data?.["query"], data?.["query_type"] ?? data?.["query-type"] ?? defaultQueryType);
-  if (name === "" || query === undefined) {
-    (set as { status: number }).status = 422;
-    return { error: error("422", "Unprocessable Entity", "name and query are required") };
+    const detail =
+      defaultQueryType === undefined ? "name, query_type, and query are required" : "name and query are required";
+    return { error: error("422", "Unprocessable Entity", detail) };
   }
   return { name, query };
 }
@@ -1046,19 +1043,43 @@ async function executeQuery(
   return { rows: applyQuery(indexed.rows, { ...query, filter: [], sort: [] }), number, size, total: indexed.total };
 }
 
-function savedQueryResource(saved: typeof explorerSavedQueries.$inferSelect): Record<string, unknown> {
+/** Load only a saved query belonging to the named organization. Read and
+ * write paths share the lookup, but a reader may never change a saved view. */
+async function savedViewFor(
+  { params, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx,
+  access: "read" | "write",
+): Promise<{ view: typeof explorerSavedQueries.$inferSelect; orgName: string } | { error: unknown }> {
+  const [row] = await db
+    .select({ view: explorerSavedQueries, orgName: organizations.name })
+    .from(explorerSavedQueries)
+    .innerJoin(organizations, eq(explorerSavedQueries.orgId, organizations.id))
+    .where(and(eq(explorerSavedQueries.id, params["view_id"] ?? ""), eq(organizations.name, params["org_name"] ?? "")))
+    .limit(1);
+  if (row !== undefined) {
+    const allowed =
+      access === "read"
+        ? await canExplore(row.view.orgId, user?.id, tokenOrgId, tokenTeamId)
+        : await checkOrganizationPermission(row.view.orgId, user?.id, tokenOrgId, tokenTeamId, "manage-workspaces");
+    if (allowed) return row;
+  }
+  (set as { status: number }).status = 404;
+  return { error: error("404", "Not Found") };
+}
+
+function savedQueryResource(saved: typeof explorerSavedQueries.$inferSelect): Record<string, unknown> | undefined {
   const query = queryObject(saved.query, saved.queryType);
-  if (query === undefined) throw new Error(`Corrupt saved query ${saved.id}`);
+  const createdAt = safeIsoDate(saved.createdAt);
+  if (query === undefined || createdAt === null) return undefined;
   return {
     id: saved.id,
     type: "explorer-saved-queries",
-    attributes: {
-      name: saved.name,
-      "created-at": new Date(saved.createdAt).toISOString(),
-      query: { type: query.type, filter: query.filter, fields: query.fields, sort: query.sort },
-      "query-type": saved.queryType,
-    },
+    attributes: { name: saved.name, "created-at": createdAt, query, "query-type": saved.queryType },
   };
+}
+
+function corruptSavedQuery(set: SetObj): Record<string, unknown> {
+  (set as { status: number }).status = 500;
+  return error("500", "Internal Server Error");
 }
 
 function csvFields(query: ExplorerQuery): string[] {
@@ -1386,7 +1407,7 @@ export const explorerRoutes = new Elysia({ name: "explorer" })
       const [views, total] = await Promise.all([
         db.query.explorerSavedQueries.findMany({
           where: eq(explorerSavedQueries.orgId, org.id),
-          orderBy: [desc(explorerSavedQueries.createdAt)],
+          orderBy: [desc(explorerSavedQueries.createdAt), asc(explorerSavedQueries.id)],
           limit: size,
           offset,
         }),
@@ -1396,12 +1417,9 @@ export const explorerRoutes = new Elysia({ name: "explorer" })
           .where(eq(explorerSavedQueries.orgId, org.id))
           .then((rows) => rows[0]?.total ?? 0),
       ]);
-      try {
-        return { data: views.map(savedQueryResource), ...pagination(request, number, size, total) };
-      } catch {
-        (set as { status: number }).status = 500;
-        return error("500", "Internal Server Error");
-      }
+      const data = views.map(savedQueryResource);
+      if (data.includes(undefined)) return corruptSavedQuery(set);
+      return { data, ...pagination(request, number, size, total) };
     },
   )
   .post(
@@ -1415,150 +1433,63 @@ export const explorerRoutes = new Elysia({ name: "explorer" })
         (set as { status: number }).status = 404;
         return error("404", "Not Found");
       }
-      const parsed = parseSavedViewCreate(body, set);
+      const parsed = parseSavedView(body, set);
       if ("error" in parsed) return parsed.error;
-      const saved: typeof explorerSavedQueries.$inferInsert = {
+      const saved = {
         id: newResourceId("sq"),
         orgId: org.id,
         name: parsed.name,
         queryType: parsed.query.type,
-        query: {
-          type: parsed.query.type,
-          filter: parsed.query.filter,
-          fields: parsed.query.fields,
-          sort: parsed.query.sort,
-        },
+        query: parsed.query,
         createdAt: Date.now(),
       };
       await db.insert(explorerSavedQueries).values(saved);
       (set as { status: number }).status = 201;
-      return { data: savedQueryResource(saved as typeof explorerSavedQueries.$inferSelect) };
+      return { data: savedQueryResource(saved) };
     },
   )
-  .get(
-    "/api/v2/organizations/:org_name/explorer/views/:view_id",
-    async ({ params, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
-      const org = await organizationFor(params);
-      const view =
-        org === undefined
-          ? undefined
-          : await db.query.explorerSavedQueries.findFirst({
-              where: eq(explorerSavedQueries.id, params["view_id"] ?? ""),
-            });
-      if (
-        org === undefined ||
-        view === undefined ||
-        view.orgId !== org.id ||
-        !(await canExplore(org.id, user?.id, tokenOrgId, tokenTeamId))
-      ) {
-        (set as { status: number }).status = 404;
-        return error("404", "Not Found");
-      }
-      try {
-        return { data: savedQueryResource(view) };
-      } catch {
-        (set as { status: number }).status = 500;
-        return error("500", "Internal Server Error");
-      }
-    },
-  )
-  .patch(
-    "/api/v2/organizations/:org_name/explorer/views/:view_id",
-    async ({ params, user, body, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
-      const org = await organizationFor(params);
-      const view =
-        org === undefined
-          ? undefined
-          : await db.query.explorerSavedQueries.findFirst({
-              where: eq(explorerSavedQueries.id, params["view_id"] ?? ""),
-            });
-      if (
-        org === undefined ||
-        view === undefined ||
-        view.orgId !== org.id ||
-        !(await checkOrganizationPermission(org.id, user?.id, tokenOrgId, tokenTeamId ?? null, "manage-workspaces"))
-      ) {
-        (set as { status: number }).status = 404;
-        return error("404", "Not Found");
-      }
-      const parsed = parseSavedViewUpdate(body, view.queryType, set);
-      if ("error" in parsed) return parsed.error;
-      await db
-        .update(explorerSavedQueries)
-        .set({
-          name: parsed.name,
-          queryType: parsed.query.type,
-          query: {
-            type: parsed.query.type,
-            filter: parsed.query.filter,
-            fields: parsed.query.fields,
-            sort: parsed.query.sort,
-          },
-        })
-        .where(eq(explorerSavedQueries.id, view.id));
-      const updated = {
-        ...view,
-        name: parsed.name,
-        queryType: parsed.query.type,
-        query: {
-          type: parsed.query.type,
-          filter: parsed.query.filter,
-          fields: parsed.query.fields,
-          sort: parsed.query.sort,
-        },
-      };
-      return { data: savedQueryResource(updated) };
-    },
-  )
-  .delete(
-    "/api/v2/organizations/:org_name/explorer/views/:view_id",
-    async ({ params, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
-      const org = await organizationFor(params);
-      const view =
-        org === undefined
-          ? undefined
-          : await db.query.explorerSavedQueries.findFirst({
-              where: eq(explorerSavedQueries.id, params["view_id"] ?? ""),
-            });
-      if (
-        org === undefined ||
-        view === undefined ||
-        view.orgId !== org.id ||
-        !(await checkOrganizationPermission(org.id, user?.id, tokenOrgId, tokenTeamId ?? null, "manage-workspaces"))
-      ) {
-        (set as { status: number }).status = 404;
-        return error("404", "Not Found");
-      }
-      await db.delete(explorerSavedQueries).where(eq(explorerSavedQueries.id, view.id));
-      return { data: savedQueryResource(view) };
-    },
-  )
+  .get("/api/v2/organizations/:org_name/explorer/views/:view_id", async (context: ParamCtx): Promise<unknown> => {
+    const saved = await savedViewFor(context, "read");
+    if ("error" in saved) return saved.error;
+    const { view } = saved;
+    const { set } = context;
+    const data = savedQueryResource(view);
+    return data === undefined ? corruptSavedQuery(set) : { data };
+  })
+  .patch("/api/v2/organizations/:org_name/explorer/views/:view_id", async (context: ParamCtx): Promise<unknown> => {
+    const saved = await savedViewFor(context, "write");
+    if ("error" in saved) return saved.error;
+    const { view } = saved;
+    const { body, set } = context;
+    const parsed = parseSavedView(body, set, view.queryType);
+    if ("error" in parsed) return parsed.error;
+    const changes = { name: parsed.name, queryType: parsed.query.type, query: parsed.query };
+    const data = savedQueryResource({ ...view, ...changes });
+    if (data === undefined) return corruptSavedQuery(set);
+    await db.update(explorerSavedQueries).set(changes).where(eq(explorerSavedQueries.id, view.id));
+    return { data };
+  })
+  .delete("/api/v2/organizations/:org_name/explorer/views/:view_id", async (context: ParamCtx): Promise<unknown> => {
+    const saved = await savedViewFor(context, "write");
+    if ("error" in saved) return saved.error;
+    const { view } = saved;
+    // Owners must be able to remove a broken saved query. A resource
+    // identifier confirms removal without inventing a substitute query.
+    const data = savedQueryResource(view) ?? { id: view.id, type: "explorer-saved-queries" };
+    await db.delete(explorerSavedQueries).where(eq(explorerSavedQueries.id, view.id));
+    return { data };
+  })
   .get(
     "/api/v2/organizations/:org_name/explorer/views/:view_id/results",
-    async ({ params, user, request, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
-      const org = await organizationFor(params);
-      const view =
-        org === undefined
-          ? undefined
-          : await db.query.explorerSavedQueries.findFirst({
-              where: eq(explorerSavedQueries.id, params["view_id"] ?? ""),
-            });
-      if (
-        org === undefined ||
-        view === undefined ||
-        view.orgId !== org.id ||
-        !(await canExplore(org.id, user?.id, tokenOrgId, tokenTeamId))
-      ) {
-        (set as { status: number }).status = 404;
-        return error("404", "Not Found");
-      }
+    async (context: ParamCtx): Promise<unknown> => {
+      const saved = await savedViewFor(context, "read");
+      if ("error" in saved) return saved.error;
+      const { view, orgName } = saved;
+      const { request, set } = context;
       const query = queryObject(view.query, view.queryType);
-      if (query === undefined) {
-        (set as { status: number }).status = 500;
-        return error("500", "Internal Server Error");
-      }
+      if (query === undefined) return corruptSavedQuery(set);
       try {
-        const result = await executeQuery(org.id, org.name, query, request);
+        const result = await executeQuery(view.orgId, orgName, query, request);
         return { data: result.rows, ...pagination(request, result.number, result.size, result.total) };
       } catch (cause: unknown) {
         const response = queryBudgetError(set, cause);
@@ -1567,36 +1498,18 @@ export const explorerRoutes = new Elysia({ name: "explorer" })
       }
     },
   )
-  .get(
-    "/api/v2/organizations/:org_name/explorer/views/:view_id/csv",
-    async ({ params, user, request, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
-      const org = await organizationFor(params);
-      const view =
-        org === undefined
-          ? undefined
-          : await db.query.explorerSavedQueries.findFirst({
-              where: eq(explorerSavedQueries.id, params["view_id"] ?? ""),
-            });
-      if (
-        org === undefined ||
-        view === undefined ||
-        view.orgId !== org.id ||
-        !(await canExplore(org.id, user?.id, tokenOrgId, tokenTeamId))
-      ) {
-        (set as { status: number }).status = 404;
-        return error("404", "Not Found");
-      }
-      const query = queryObject(view.query, view.queryType);
-      if (query === undefined) {
-        (set as { status: number }).status = 500;
-        return error("500", "Internal Server Error");
-      }
-      try {
-        return await explorerCsvResponse(org.id, org.name, query, view.id, request.signal);
-      } catch (cause: unknown) {
-        const response = queryBudgetError(set, cause);
-        if (response !== undefined) return response;
-        throw cause;
-      }
-    },
-  );
+  .get("/api/v2/organizations/:org_name/explorer/views/:view_id/csv", async (context: ParamCtx): Promise<unknown> => {
+    const saved = await savedViewFor(context, "read");
+    if ("error" in saved) return saved.error;
+    const { view, orgName } = saved;
+    const { request, set } = context;
+    const query = queryObject(view.query, view.queryType);
+    if (query === undefined) return corruptSavedQuery(set);
+    try {
+      return await explorerCsvResponse(view.orgId, orgName, query, view.id, request.signal);
+    } catch (cause: unknown) {
+      const response = queryBudgetError(set, cause);
+      if (response !== undefined) return response;
+      throw cause;
+    }
+  });

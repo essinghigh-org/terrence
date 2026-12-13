@@ -926,26 +926,34 @@ export const runTaskRoutes = new Elysia({ name: "runTasks" })
         return parsed.error;
       }
       const { attrs, status } = parsed;
-      const result = await db.query.runTaskResults.findFirst({ where: eq(runTaskResults.id, resultId) });
-      if (result === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (["passed", "failed"].includes(result.status) && status !== result.status) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict" }] };
-      }
       const parsedUrl = parseCallbackUrl(attrs, set);
       if ("error" in parsedUrl) return parsedUrl.error;
       const resultUrl = parsedUrl.url;
-      await db
+      // A retry of the same verdict is idempotent. Check at write time so a
+      // delayed callback cannot reopen a cancellation or replace a verdict.
+      const updated = await db
         .update(runTaskResults)
         .set({
           status: String(status),
           ...(typeof attrs["message"] === "string" ? { message: attrs["message"] } : {}),
           ...(resultUrl !== undefined ? { url: resultUrl } : {}),
         })
-        .where(eq(runTaskResults.id, resultId));
+        .where(
+          and(eq(runTaskResults.id, resultId), inArray(runTaskResults.status, ["pending", "running", String(status)])),
+        )
+        .returning({ id: runTaskResults.id });
+      if (updated.length === 0) {
+        const result = await db.query.runTaskResults.findFirst({
+          where: eq(runTaskResults.id, resultId),
+          columns: { id: true },
+        });
+        if (result === undefined) {
+          (set as { status: number }).status = 404;
+          return { errors: [{ status: "404", title: "Not Found" }] };
+        }
+        (set as { status: number }).status = 409;
+        return { errors: [{ status: "409", title: "Conflict" }] };
+      }
       (set as { status: number }).status = 200;
       return {};
     },

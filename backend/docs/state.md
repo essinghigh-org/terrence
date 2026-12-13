@@ -26,7 +26,11 @@ Deferred uploads (create a pending version, then `PUT .../upload`) are claimed p
 
 Download the current state or any historical version. The download endpoint issues a signed URL with a limited lifetime (`SIGNED_URL_TTL_SECONDS`).
 
-State downloads are always recorded in the audit trail.
+State downloads are always recorded in the audit trail. Clients can request gzip compression for large raw and JSON downloads with `Accept-Encoding: gzip`. Decompress the response before verifying its checksum.
+
+## Output values
+
+The workspace overview requests `GET /api/v2/workspaces/:id/current-state-version-outputs?redact=true` so sensitive values stay on the server. The same option works on `/api/v2/state-versions/:id/outputs` and the paginated `/api/v2/state-versions/:id/state-version-outputs`. Sensitive outputs keep their names and types and return `null` for the value. Authorized clients that omit this option receive the full values for Terraform compatibility.
 
 ## State locking
 

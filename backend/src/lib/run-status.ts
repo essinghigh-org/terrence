@@ -98,7 +98,7 @@ export function isPlanIncompleteRunStatus(status: string): boolean {
   return PLAN_INCOMPLETE_SET.has(status as RunStatus);
 }
 
-const EDGES: Readonly<Record<string, readonly string[]>> = {
+const EDGES: Readonly<Record<RunStatus, readonly RunStatus[]>> = {
   pending: ["fetching", "errored", "canceled", "discarded", "force_canceled", "unreachable"],
   fetching: ["fetching_completed", "errored", "canceled", "discarded", "force_canceled"],
   fetching_completed: ["pre_plan_running", "errored", "canceled", "discarded", "force_canceled"],
@@ -180,5 +180,6 @@ export function canTransitionRunStatus(from: string, to: string): boolean {
 
 /** All legal `to` statuses for a given `from` status. */
 export function nextRunStatuses(from: string): readonly string[] {
-  return EDGES[from] ?? [];
+  // Arbitrary status strings must never resolve inherited object members.
+  return [...(TRANSITION_SET.get(from) ?? [])];
 }
