@@ -30,6 +30,7 @@ describe("State storage and retention", () => {
   const token = `storage-${suffix}`;
   const orgId = `org-storage-${suffix}`;
   const workspaceId = `ws-storage-${suffix}`;
+  const archiveWorkspaceId = `ws-archive-${suffix}`;
   const membershipId = `membership-storage-${suffix}`;
   const oldConfigurationVersionId = `cv-old-${suffix}`;
   const currentConfigurationVersionId = `cv-current-${suffix}`;
@@ -54,7 +55,7 @@ describe("State storage and retention", () => {
       role: "owner",
     });
     await db.insert(apiTokens).values({ id: tokenId, token: hashAuthenticationToken(token), userId });
-    await db.insert(workspaces).values({ id: workspaceId, name: workspaceId, orgId, locked: false });
+    await db.insert(workspaces).values([workspaceId, archiveWorkspaceId].map((id) => ({ id, name: id, orgId })));
   });
 
   afterAll(async () => {
@@ -62,14 +63,14 @@ describe("State storage and retention", () => {
     await db.delete(logs).where(eq(logs.runId, activeRunId));
     await deleteRunLogArchive(oldRunId);
     await deleteRunLogArchive(activeRunId);
-    await db.delete(runs).where(eq(runs.workspaceId, workspaceId));
+    await db.delete(runs).where(eq(runs.workspaceId, archiveWorkspaceId));
     await db.delete(stateVersions).where(eq(stateVersions.workspaceId, workspaceId));
-    await db.delete(configurationVersions).where(eq(configurationVersions.workspaceId, workspaceId));
-    await db.delete(dataRetentionPolicies).where(eq(dataRetentionPolicies.workspaceId, workspaceId));
+    await db.delete(configurationVersions).where(eq(configurationVersions.workspaceId, archiveWorkspaceId));
+    await db.delete(dataRetentionPolicies).where(eq(dataRetentionPolicies.workspaceId, archiveWorkspaceId));
     await db
       .delete(organizationDataRetentionPolicies)
       .where(eq(organizationDataRetentionPolicies.organizationId, orgId));
-    await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
+    await db.delete(workspaces).where(eq(workspaces.orgId, orgId));
     await db.delete(organizationMemberships).where(eq(organizationMemberships.id, membershipId));
     await db.delete(apiTokens).where(eq(apiTokens.id, tokenId));
     await db.delete(organizations).where(eq(organizations.id, orgId));
@@ -77,7 +78,7 @@ describe("State storage and retention", () => {
     await rm(temporaryDirectory, { recursive: true, force: true });
   });
 
-  test("promotes the latest intermediate snapshot when the workspace unlocks", async () => {
+  test("promotes intermediate state at unlock, then applies inherited retention only to the superseded version", async () => {
     expect(
       (
         await app.handle(
@@ -121,7 +122,8 @@ describe("State storage and retention", () => {
     const currentBeforeUnlock = await app.handle(
       new Request(`http://localhost/api/v2/workspaces/${workspaceId}/current-state-version`, { headers: authHeaders }),
     );
-    expect((await currentBeforeUnlock.json()).data.attributes.serial).toBe(1);
+    const previous = (await currentBeforeUnlock.json()).data;
+    expect(previous.attributes.serial).toBe(1);
 
     expect(
       (
@@ -140,18 +142,12 @@ describe("State storage and retention", () => {
     const current = (await currentAfterUnlock.json()).data;
     expect(current.attributes.serial).toBe(2);
     expect(current.attributes.intermediate).toBe(false);
-  });
 
-  test("inherits an organization retention policy when no workspace override exists", async () => {
-    const oldState = await db.query.stateVersions.findFirst({
-      where: eq(stateVersions.workspaceId, workspaceId),
-      orderBy: [stateVersions.serial],
-    });
-    expect(oldState).toBeDefined();
+    // Age the previous version and leave the promoted snapshot current.
     await db
       .update(stateVersions)
       .set({ createdAt: now - 2 * 86_400_000 })
-      .where(eq(stateVersions.id, oldState!.id));
+      .where(eq(stateVersions.id, previous.id));
 
     const createPolicyResponse = await app.handle(
       new Request(`http://localhost/api/v2/organizations/${orgId}/relationships/data-retention-policy`, {
@@ -179,6 +175,15 @@ describe("State storage and retention", () => {
       policySource: "organization",
     });
 
+    const stateStatus = async (id: string) =>
+      (
+        await db.query.stateVersions.findFirst({
+          columns: { status: true },
+          where: eq(stateVersions.id, id),
+        })
+      )?.status;
+    expect(await stateStatus(previous.id)).toBe("backing_data_soft_deleted");
+    expect(await stateStatus(current.id)).toBe("finalized");
     const getPolicyResponse = await app.handle(
       new Request(`http://localhost/api/v2/organizations/${orgId}/relationships/data-retention-policy`, {
         headers: authHeaders,
@@ -190,13 +195,14 @@ describe("State storage and retention", () => {
     expect(
       (
         await app.handle(
-          new Request(`http://localhost/api/v2/state-versions/${oldState!.id}/actions/restore_backing_data`, {
+          new Request(`http://localhost/api/v2/state-versions/${previous.id}/actions/restore_backing_data`, {
             method: "POST",
             headers: authHeaders,
           }),
         )
       ).status,
     ).toBe(200);
+    expect(await stateStatus(previous.id)).toBe("finalized");
     expect(
       (
         await app.handle(
@@ -218,14 +224,14 @@ describe("State storage and retention", () => {
     await db.insert(configurationVersions).values([
       {
         id: oldConfigurationVersionId,
-        workspaceId,
+        workspaceId: archiveWorkspaceId,
         status: "uploaded",
         archivePath: oldArchivePath,
         createdAt: now - 2 * 86_400_000,
       },
       {
         id: currentConfigurationVersionId,
-        workspaceId,
+        workspaceId: archiveWorkspaceId,
         status: "uploaded",
         archivePath: currentArchivePath,
         createdAt: now,
@@ -234,13 +240,13 @@ describe("State storage and retention", () => {
     await db.insert(runs).values([
       {
         id: oldRunId,
-        workspaceId,
+        workspaceId: archiveWorkspaceId,
         status: "applied",
         createdAt: now - 2 * 86_400_000,
       },
       {
         id: activeRunId,
-        workspaceId,
+        workspaceId: archiveWorkspaceId,
         status: "planning",
         createdAt: now - 2 * 86_400_000,
       },
@@ -251,11 +257,11 @@ describe("State storage and retention", () => {
     ]);
     await db.insert(dataRetentionPolicies).values({
       id: `policy-${suffix}`,
-      workspaceId,
+      workspaceId: archiveWorkspaceId,
       deleteOlderThanNDays: 1,
     });
 
-    const firstPass = await applyDataRetentionGarbageCollection(workspaceId, { now });
+    const firstPass = await applyDataRetentionGarbageCollection(archiveWorkspaceId, { now });
     expect(firstPass).toMatchObject({
       configurationVersions: { softDeleted: 1, permanentlyDeleted: 0, archivesDeleted: 0 },
       runs: { softDeleted: 1, permanentlyDeleted: 0, archivesDeleted: 0 },
@@ -288,7 +294,7 @@ describe("State storage and retention", () => {
         })
       )?.status,
     ).toBe("uploaded");
-    expect(await applyDataRetentionGarbageCollection(workspaceId, { now })).toMatchObject({
+    expect(await applyDataRetentionGarbageCollection(archiveWorkspaceId, { now })).toMatchObject({
       configurationVersions: { softDeleted: 1 },
     });
 
@@ -300,7 +306,7 @@ describe("State storage and retention", () => {
       .update(runs)
       .set({ softDeletedAt: now - 8 * 86_400_000 })
       .where(eq(runs.id, oldRunId));
-    const secondPass = await applyDataRetentionGarbageCollection(workspaceId, { now });
+    const secondPass = await applyDataRetentionGarbageCollection(archiveWorkspaceId, { now });
     expect(secondPass).toMatchObject({
       configurationVersions: { permanentlyDeleted: 1, archivesDeleted: 1 },
       runs: { permanentlyDeleted: 1, archivesDeleted: 1 },

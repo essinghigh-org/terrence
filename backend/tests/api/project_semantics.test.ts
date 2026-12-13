@@ -1,49 +1,25 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq } from "drizzle-orm";
-import { app } from "../../src/app";
 import { db } from "../../src/db";
-import { agentPools, apiTokens, organizationMemberships, organizations, projects, users } from "../../src/db/schema";
+import { agentPools, organizations } from "../../src/db/schema";
+import {
+  cleanupSeed,
+  expectSuccessResponse,
+  jsonHeaders,
+  persistSeed,
+  request as send,
+  seedOrg,
+} from "./compat_contract_helpers";
 
 describe("project defaults and workspace inheritance", () => {
-  const suffix = crypto.randomUUID();
-  const userId = `usr-${suffix}`;
-  const orgId = `org-${suffix}`;
-  const orgName = `project-semantics-${suffix}`;
-  const token = `token-${suffix}`;
+  const seed = seedOrg("project-semantics");
+  const { orgId, orgName, suffix } = seed;
   const poolId = `apool-${suffix}`;
-
   const request = (method: string, path: string, body?: unknown) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      }),
-    );
+    send(path, { method, headers: jsonHeaders(seed.token), body: body === undefined ? null : JSON.stringify(body) });
 
   beforeAll(async () => {
-    await db.insert(users).values({ id: userId, username: userId, passwordHash: "unused" });
-    await db.insert(organizations).values({ id: orgId, name: orgName });
-    await db.insert(projects).values({
-      id: `default-${suffix}`,
-      orgId,
-      name: "Default Project",
-      description: "Default Project for Organization",
-      defaultExecutionMode: "remote",
-      settingOverwrites: { "execution-mode": false },
-      isDefault: true,
-    });
-    await db.insert(organizationMemberships).values({
-      id: `membership-${suffix}`,
-      userId,
-      orgId,
-      role: "owner",
-    });
-    await db.insert(apiTokens).values({ id: `token-${suffix}`, token: hashAuthenticationToken(token), userId });
+    await persistSeed(seed);
     await db.insert(agentPools).values({
       id: poolId,
       orgId,
@@ -53,11 +29,7 @@ describe("project defaults and workspace inheritance", () => {
     });
   });
 
-  afterAll(async () => {
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(apiTokens).where(eq(apiTokens.token, token));
-    await db.delete(users).where(eq(users.id, userId));
-  });
+  afterAll(() => cleanupSeed(seed));
 
   it("round-trips go-tfe project settings and restores organization defaults when cleared", async () => {
     const created = await request("POST", `/api/v2/organizations/${orgName}/projects`, {
@@ -153,14 +125,6 @@ describe("project defaults and workspace inheritance", () => {
   });
 
   it("validates project modes and preserves explicit workspace overrides", async () => {
-    const listed = await request("GET", `/api/v2/organizations/${orgName}/projects`);
-    expect(listed.status).toBe(200);
-    const defaultProject = (await listed.json()).data.find(
-      (project: Readonly<{ attributes: Readonly<{ name: string }> }>): boolean =>
-        project.attributes.name === "Default Project",
-    );
-    expect(defaultProject).toBeDefined();
-
     expect(
       (
         await request("POST", `/api/v2/organizations/${orgName}/projects`, {
@@ -189,6 +153,14 @@ describe("project defaults and workspace inheritance", () => {
     expect(createdProject.status).toBe(201);
     const project = (await createdProject.json()).data;
     expect(project.attributes["setting-overwrites"]["execution-mode"]).toBe(true);
+
+    const listed = await request("GET", `/api/v2/organizations/${orgName}/projects`);
+    expect(listed.status).toBe(200);
+    const defaultProject = (await listed.json()).data.find(
+      (project: Readonly<{ attributes: Readonly<{ name: string }> }>): boolean =>
+        project.attributes.name === "Default Project",
+    );
+    expect(defaultProject).toBeDefined();
 
     const inheritedWorkspaceResponse = await request("POST", `/api/v2/organizations/${orgName}/workspaces`, {
       data: {
@@ -299,93 +271,39 @@ describe("project defaults and workspace inheritance", () => {
     expect((await request("DELETE", `/api/v2/workspaces/${defaultedWorkspace.id}`)).status).toBe(204);
     expect((await request("DELETE", `/api/v2/projects/${project.id}`)).status).toBe(204);
   });
-});
 
-describe("workspace agent-pool validation gates (RUN-021)", () => {
-  // These tests pin the 422 enforcement in src/routes/workspaces.ts:
-  //   - agent execution mode requires a pool id,
-  //   - a pool id is rejected when mode is remote/local,
-  //   - setting-overwrites.agent-pool without execution override inherits
-  //     the project default (no pool -> 422 when project also has none).
-  const suffix = crypto.randomUUID();
-  const userId = `usr-${suffix}`;
-  const orgId = `org-${suffix}`;
-  const orgName = `agent-pool-validation-${suffix}`;
-  const token = `token-${suffix}`;
-
-  const request = (method: string, path: string, body?: unknown) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  it("accepts go-tfe's empty remote pool and rejects incomplete mode changes without saving them", async () => {
+    const remote = { "execution-mode": "remote", "agent-pool-id": "" };
+    const created = await expectSuccessResponse(
+      await request("POST", `/api/v2/organizations/${orgName}/workspaces`, {
+        data: { type: "workspaces", attributes: { name: "provider-remote", ...remote } },
       }),
+      201,
+      "workspaces",
     );
-
-  let workspaceId: string;
-
-  beforeAll(async () => {
-    await db.insert(users).values({ id: userId, username: userId, passwordHash: "unused" });
-    await db.insert(organizations).values({ id: orgId, name: orgName });
-    await db.insert(organizationMemberships).values({ id: `mem-${suffix}`, userId, orgId, role: "owner" });
-    await db.insert(apiTokens).values({ id: `tok-${suffix}`, token: hashAuthenticationToken(token), userId });
-    // Default Project execution-mode defaults to "remote" (no agent pool).
-    const workspaceRes = await request("POST", `/api/v2/organizations/${orgName}/workspaces`, {
-      data: { type: "workspaces", attributes: { name: "pool-validation-ws" } },
+    const path = `/api/v2/workspaces/${created.id}`;
+    const update = (attributes: Record<string, unknown>) =>
+      request("PATCH", path, {
+        data: { type: "workspaces", id: created.id, attributes },
+      });
+    const saved = await expectSuccessResponse(await update(remote), 200, "workspaces");
+    expect(saved.attributes["agent-pool-id"]).toBeNull();
+    for (const [attributes, detail] of [
+      [
+        { "execution-mode": "agent", "setting-overwrites": { "execution-mode": true } },
+        "An agent pool is required for agent execution mode",
+      ],
+      [{ "execution-mode": "remote", "agent-pool-id": poolId }, "agent-pool-id is only valid for agent execution mode"],
+    ] as const) {
+      const response = await update({ ...attributes, description: "invalid mode" });
+      expect(response.status).toBe(422);
+      expect((await response.json()).errors[0].detail).toBe(detail);
+    }
+    const current = await expectSuccessResponse(await request("GET", path), 200, "workspaces");
+    expect(current.attributes).toMatchObject({
+      "execution-mode": "remote",
+      "agent-pool-id": null,
+      description: saved.attributes["description"],
     });
-    workspaceId = (await workspaceRes.json()).data.id;
-  });
-
-  afterAll(async () => {
-    await db.delete(apiTokens).where(eq(apiTokens.token, token));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.id, `mem-${suffix}`));
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(users).where(eq(users.id, userId));
-  });
-
-  it("requires an agent pool when execution mode is agent (422)", async () => {
-    const res = await request("PATCH", `/api/v2/workspaces/${workspaceId}`, {
-      data: {
-        type: "workspaces",
-        attributes: {
-          "execution-mode": "agent",
-          "setting-overwrites": { "execution-mode": true },
-        },
-      },
-    });
-    expect(res.status).toBe(422);
-    const body = await res.json();
-    expect(body.errors[0].detail).toBe("An agent pool is required for agent execution mode");
-  });
-
-  it("accepts the provider's empty agent pool when using remote execution", async () => {
-    const created = await request("POST", `/api/v2/organizations/${orgName}/workspaces`, {
-      data: { attributes: { name: `empty-pool-${suffix}`, "execution-mode": "remote", "agent-pool-id": "" } },
-    });
-    expect(created.status).toBe(201);
-    const workspace = (await created.json()).data;
-    const updated = await request("PATCH", `/api/v2/workspaces/${workspace.id}`, {
-      data: { attributes: { "execution-mode": "remote", "agent-pool-id": "" } },
-    });
-    expect(updated.status).toBe(200);
-    expect((await updated.json()).data.attributes["agent-pool-id"]).toBeNull();
-  });
-
-  it("rejects an agent-pool-id when execution mode is not agent (422)", async () => {
-    const res = await request("PATCH", `/api/v2/workspaces/${workspaceId}`, {
-      data: {
-        type: "workspaces",
-        attributes: {
-          "execution-mode": "remote",
-          "agent-pool-id": `apool-${suffix}`,
-        },
-      },
-    });
-    expect(res.status).toBe(422);
-    const body = await res.json();
-    expect(body.errors[0].detail).toBe("agent-pool-id is only valid for agent execution mode");
   });
 });

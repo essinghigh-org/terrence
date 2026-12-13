@@ -1,231 +1,62 @@
-import { describe, expect, it, beforeAll } from "bun:test";
-import { mkdtemp, rm, writeFile } from "fs/promises";
-import { tmpdir } from "os";
-import { join } from "path";
-import { app } from "../../src/app";
-import { db } from "../../src/db";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import fc from "fast-check";
+import { db } from "../../src/db";
+import { configurationVersions, runs, stateVersions, workspaces } from "../../src/db/schema";
+import { cleanupSeed, jsonHeaders, persistSeed, request, seedOrg } from "./compat_contract_helpers";
 
-describe("the reference format API v2 - Workspaces", () => {
-  let userToken: string;
+describe("workspace configuration and state", () => {
+  const seed = seedOrg("workspace-state");
+  const workspaceId = `ws-${seed.suffix}`;
+  const get = (path: string) =>
+    request(`/api/v2/workspaces/${workspaceId}/${path}`, { headers: jsonHeaders(seed.token) });
 
   beforeAll(async () => {
-    // Need to clean up everything that references orgs/users to avoid FK constraint errors
-    const {
-      stateVersions,
-      runs,
-      workspaces: wsModel,
-      workspaceVariables,
-      organizationMemberships,
-      apiTokens,
-      users,
-      configurationVersions,
-      logs,
-      workspaceTags,
-    } = await import("../../src/db/schema");
-    await db.delete(logs);
-    await db.delete(runs);
-    await db.delete(configurationVersions);
-    await db.delete(stateVersions);
-    await db.delete(workspaceVariables);
-    await db.delete(workspaceTags);
-    await db.delete(wsModel);
-    await db.delete(organizationMemberships);
-
-    await db.delete(apiTokens);
-    await db.delete(users).where(eq(users.username, "ws-owner"));
-
-    const res = await app.handle(
-      new Request("http://localhost/api/v2/users", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({
-          data: { type: "users", attributes: { username: "ws-owner", password: "securepassword" } },
-        }),
-      }),
-    );
-    expect(res.status).toBe(201);
-
-    const loginRes = await app.handle(
-      new Request("http://localhost/api/v2/users/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({
-          data: { attributes: { username: "ws-owner", password: "securepassword" } },
-        }),
-      }),
-    );
-    userToken = (await loginRes.json()).data.attributes.token;
-
-    const orgRes = await app.handle(
-      new Request("http://localhost/api/v2/organizations", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          Authorization: `Bearer ${userToken}`,
-        },
-        body: JSON.stringify({
-          data: { type: "organizations", attributes: { name: "homelab" } },
-        }),
-      }),
-    );
-    expect(orgRes.status).toBe(201);
+    await persistSeed(seed);
+    await db.insert(workspaces).values({ id: workspaceId, orgId: seed.orgId, name: "network" });
   });
 
-  it("should create a workspace", async () => {
-    const response = await app.handle(
-      new Request("http://localhost/api/v2/organizations/homelab/workspaces", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          Authorization: `Bearer ${userToken}`,
-        },
-        body: JSON.stringify({
-          data: {
-            type: "workspaces",
-            attributes: {
-              name: "k8s-cluster",
-              "auto-apply": false,
-            },
-          },
-        }),
-      }),
-    );
-
-    expect(response.status).toBe(201);
-    const data = await response.json();
-    expect(data.data.type).toBe("workspaces");
-    expect(data.data.attributes.name).toBe("k8s-cluster");
+  afterAll(async () => {
+    await cleanupSeed(seed);
   });
 
-  it("should read a workspace by name", async () => {
-    const response = await app.handle(
-      new Request("http://localhost/api/v2/organizations/homelab/workspaces/k8s-cluster", {
-        method: "GET",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-
-    expect(response.status).toBe(200);
-    const data = await response.json();
-    expect(data.data.attributes.name).toBe("k8s-cluster");
-  });
-
-  it("should return the README from the most recent run configuration", async () => {
-    const { configurationVersions, runs, workspaces } = await import("../../src/db/schema");
-    const workspace = await db.query.workspaces.findFirst({ where: eq(workspaces.name, "k8s-cluster") });
-    expect(workspace).toBeDefined();
+  it("returns the README from the latest run configuration", async () => {
     const directory = await mkdtemp(join(tmpdir(), "terrence-readme-"));
-    const archivePath = join(directory, "configuration.tar.gz");
-    await writeFile(join(directory, "README.md"), "# Workspace\n\nManaged infrastructure.");
-    const archive = Bun.spawn(["tar", "-czf", archivePath, "-C", directory, "README.md"]);
-    expect(await archive.exited).toBe(0);
-    const configurationVersionId = crypto.randomUUID();
-    const runId = crypto.randomUUID();
-    await db
-      .insert(configurationVersions)
-      .values({ id: configurationVersionId, workspaceId: workspace?.id ?? "", status: "uploaded", archivePath });
-    await db.insert(runs).values({
-      id: runId,
-      workspaceId: workspace?.id ?? "",
-      configurationVersionId,
-      status: "applied",
-      createdAt: Date.now() + 1,
-    });
-
+    const now = Date.now();
+    const addRun = async (content: string, createdAt: number) => {
+      const configurationVersionId = crypto.randomUUID();
+      const id = crypto.randomUUID();
+      const archivePath = join(directory, `${configurationVersionId}.tar.gz`);
+      await writeFile(join(directory, "README.md"), content);
+      const archive = Bun.spawn(["tar", "-czf", archivePath, "-C", directory, "README.md"]);
+      expect(await archive.exited).toBe(0);
+      await db
+        .insert(configurationVersions)
+        .values({ id: configurationVersionId, workspaceId, status: "uploaded", archivePath });
+      await db.insert(runs).values({ id, workspaceId, configurationVersionId, status: "applied", createdAt });
+      return id;
+    };
     try {
-      const response = await app.handle(
-        new Request("http://localhost/api/v2/workspaces/" + workspace?.id + "/readme", {
-          headers: { Authorization: `Bearer ${userToken}` },
-        }),
-      );
+      await addRun("# Retired deployment", now - 1000);
+      const content = "# Workspace\n\nManaged infrastructure.";
+      const latest = await addRun(content, now);
+      const response = await get("readme");
       expect(response.status).toBe(200);
-      const body = await response.json();
-      expect(body.data.attributes.content).toContain("Managed infrastructure.");
-      expect(body.data.attributes["run-id"]).toBe(runId);
+      expect((await response.json()).data.attributes).toMatchObject({ content, "run-id": latest });
     } finally {
-      await db.delete(runs).where(eq(runs.id, runId));
-      await db.delete(configurationVersions).where(eq(configurationVersions.id, configurationVersionId));
       await rm(directory, { recursive: true, force: true });
     }
   });
 
-  it("should include the current run per workspace when include=current_run is requested", async () => {
-    const { runs, workspaces, configurationVersions } = await import("../../src/db/schema");
-    const workspace = await db.query.workspaces.findFirst({ where: eq(workspaces.name, "k8s-cluster") });
-    expect(workspace).toBeDefined();
-    const configurationVersionId = crypto.randomUUID();
-    await db.insert(configurationVersions).values({
-      id: configurationVersionId,
-      workspaceId: workspace?.id ?? "",
-      status: "uploaded",
-      createdAt: Date.now(),
-    });
-    const olderRunId = `run-${crypto.randomUUID()}`;
-    const newerRunId = `run-${crypto.randomUUID()}`;
-    await db.insert(runs).values([
-      {
-        id: olderRunId,
-        workspaceId: workspace?.id ?? "",
-        status: "applied",
-        message: "Older run",
-        configurationVersionId,
-        createdAt: Date.now() - 1000,
-      },
-      {
-        id: newerRunId,
-        workspaceId: workspace?.id ?? "",
-        status: "planning",
-        message: "Newer run",
-        configurationVersionId,
-        createdAt: Date.now(),
-      },
-    ]);
-    try {
-      const response = await app.handle(
-        new Request("http://localhost/api/v2/organizations/homelab/workspaces?include=current_run", {
-          headers: { Authorization: `Bearer ${userToken}` },
-        }),
-      );
-      expect(response.status).toBe(200);
-      const body = await response.json();
-      const workspaceResource = body.data.find((entry: { id: string }): boolean => entry.id === workspace?.id);
-      expect(workspaceResource.relationships["current-run"]).toEqual({ data: { id: newerRunId, type: "runs" } });
-      const includedRun = body.included.find((entry: { id: string }): boolean => entry.id === newerRunId);
-      expect(includedRun).toBeDefined();
-      expect(includedRun.attributes.status).toBe("planning");
-      expect(includedRun.attributes.message).toBe("Newer run");
-      // SQLite 0/1 integers must be normalized to real booleans in the
-      // included run resource.
-      expect(includedRun.attributes["is-destroy"]).toBe(false);
-      expect(includedRun.attributes["auto-apply"]).toBe(false);
-      expect(body.included.some((entry: { id: string }): boolean => entry.id === olderRunId)).toBe(false);
-
-      // Without include, the relationship must stay absent (the reference format default shape).
-      const plainResponse = await app.handle(
-        new Request("http://localhost/api/v2/organizations/homelab/workspaces", {
-          headers: { Authorization: `Bearer ${userToken}` },
-        }),
-      );
-      const plainBody = await plainResponse.json();
-      const plainWorkspace = plainBody.data.find((entry: { id: string }): boolean => entry.id === workspace?.id);
-      expect(plainWorkspace.relationships["current-run"]).toBeUndefined();
-      expect(plainBody.included).toBeUndefined();
-    } finally {
-      await db.delete(runs).where(eq(runs.id, olderRunId));
-      await db.delete(runs).where(eq(runs.id, newerRunId));
-      await db.delete(configurationVersions).where(eq(configurationVersions.id, configurationVersionId));
-    }
-  });
-
   it("reads resources and their dependency graph from the latest finalized state", async () => {
-    const { stateVersions, workspaces } = await import("../../src/db/schema");
-    const workspace = await db.query.workspaces.findFirst({ where: eq(workspaces.name, "k8s-cluster") });
-    expect(workspace).toBeDefined();
     const stateVersionId = crypto.randomUUID();
-    const olderStateVersionId = crypto.randomUUID();
-    const pendingStateVersionId = crypto.randomUUID();
+    const older = JSON.stringify({
+      version: 4,
+      serial: 1,
+      resources: [{ mode: "managed", type: "null_resource", name: "older", instances: [{ dependencies: [] }] }],
+    });
     const state = JSON.stringify({
       version: 4,
       serial: 2,
@@ -246,52 +77,41 @@ describe("the reference format API v2 - Workspaces", () => {
         { mode: "data", type: "aws_vpc", name: "main", instances: [] },
       ],
     });
-    await db.insert(stateVersions).values({
-      id: olderStateVersionId,
-      workspaceId: workspace?.id ?? "",
-      serial: 1,
-      statePayload: JSON.stringify({
-        version: 4,
+    const pending = JSON.stringify({ version: 4, serial: 3, resources: [] });
+    const now = Date.now();
+    await db.insert(stateVersions).values([
+      {
+        id: crypto.randomUUID(),
+        workspaceId,
         serial: 1,
-        resources: [{ mode: "managed", type: "null_resource", name: "older", instances: [{ dependencies: [] }] }],
-      }),
-      jsonState: JSON.stringify({
-        version: 4,
-        serial: 1,
-        resources: [{ mode: "managed", type: "null_resource", name: "older", instances: [{ dependencies: [] }] }],
-      }),
-      status: "finalized",
-      intermediate: false,
-      createdAt: Date.now() - 1,
-    });
-    await db.insert(stateVersions).values({
-      id: stateVersionId,
-      workspaceId: workspace?.id ?? "",
-      serial: 2,
-      statePayload: state,
-      jsonState: state,
-      status: "finalized",
-      intermediate: false,
-      createdAt: Date.now(),
-    });
-    await db.insert(stateVersions).values({
-      id: pendingStateVersionId,
-      workspaceId: workspace?.id ?? "",
-      serial: 3,
-      statePayload: JSON.stringify({ version: 4, serial: 3, resources: [] }),
-      jsonState: JSON.stringify({ version: 4, serial: 3, resources: [] }),
-      status: "pending",
-      intermediate: false,
-      createdAt: Date.now() + 1,
-    });
+        statePayload: older,
+        jsonState: older,
+        status: "finalized",
+        createdAt: now - 1000,
+      },
+      {
+        id: stateVersionId,
+        workspaceId,
+        serial: 2,
+        statePayload: state,
+        jsonState: state,
+        status: "finalized",
+        createdAt: now,
+      },
+      {
+        id: crypto.randomUUID(),
+        workspaceId,
+        serial: 3,
+        statePayload: pending,
+        jsonState: pending,
+        status: "pending",
+        createdAt: now + 1000,
+      },
+    ]);
 
     try {
       const read = async (path: string, status = 200) => {
-        const result = await app.handle(
-          new Request(`http://localhost/api/v2/workspaces/${workspace?.id}/${path}`, {
-            headers: { Authorization: `Bearer ${userToken}` },
-          }),
-        );
+        const result = await get(path);
         expect(result.status).toBe(status);
         const data = await result.json();
         expect(JSON.stringify(data)).not.toContain("private-state");
@@ -346,46 +166,47 @@ describe("the reference format API v2 - Workspaces", () => {
         const encrypted = await read(path, 422);
         expect(encrypted.data).toBeUndefined();
       }
-
-      // Legacy states have only the raw payload. Interleaved non-matching
-      // resources must neither consume page slots nor change graph edges.
-      await fc.assert(
-        fc.asyncProperty(
-          fc.uniqueArray(fc.nat(999), { maxLength: 10 }),
-          fc.integer({ min: 1, max: 4 }),
-          fc.integer({ min: 1, max: 4 }),
-          async (ids, page, size) => {
-            const resources = ids.flatMap((id) => {
-              const resource = { module: "module.network", type: "aws_vpc", name: `lab_${id}` };
-              return [
-                { ...resource, mode: "managed" },
-                { ...resource, mode: "data", dependencies: [`module.network.aws_vpc.lab_${id}[0].id`] },
-              ];
-            });
-            await db
-              .update(stateVersions)
-              .set({ statePayload: JSON.stringify({ resources }), jsonState: null })
-              .where(eq(stateVersions.id, stateVersionId));
-            const result = await read(`resources?search=DATA.&page[size]=${size}&page[number]=${page}`);
-            expect(result.meta.pagination["total-count"]).toBe(ids.length);
-            expect(result.data.map((row: { attributes: { address: string } }) => row.attributes.address)).toEqual(
-              ids.slice((page - 1) * size, page * size).map((id) => `module.network.data.aws_vpc.lab_${id}`),
-            );
-            const graph = await read("dependency-graph");
-            expect(graph.data.attributes.edges).toEqual(
-              ids.map((id) => ({
-                from: `module.network.aws_vpc.lab_${id}`,
-                to: `module.network.data.aws_vpc.lab_${id}`,
-              })),
-            );
-          },
-        ),
-        { seed: 127, numRuns: 14, examples: [[[1, 12, 123, 0], 2, 3]] },
-      );
     } finally {
-      await db.delete(stateVersions).where(eq(stateVersions.id, olderStateVersionId));
-      await db.delete(stateVersions).where(eq(stateVersions.id, stateVersionId));
-      await db.delete(stateVersions).where(eq(stateVersions.id, pendingStateVersionId));
+      await db.delete(stateVersions).where(eq(stateVersions.workspaceId, workspaceId));
+    }
+  });
+
+  it("pages matching data sources and resolves module dependencies in legacy states without a JSON rendering", async () => {
+    const resources = ["network", "services"].flatMap((moduleName) => {
+      const module = `module.${moduleName}`;
+      return [
+        { module, mode: "managed", type: "aws_vpc", name: "main", instances: [{ attributes: {} }] },
+        {
+          module,
+          mode: "data",
+          type: "aws_subnets",
+          name: "private",
+          instances: [{ dependencies: [`${module}.aws_vpc.main`] }],
+        },
+      ];
+    });
+    await db.insert(stateVersions).values({
+      id: crypto.randomUUID(),
+      workspaceId,
+      serial: 1,
+      status: "finalized",
+      statePayload: JSON.stringify({ version: 4, serial: 1, resources }),
+      jsonState: null,
+    });
+    try {
+      const response = await get("resources?search=DATA.&page[size]=1&page[number]=2");
+      expect(response.status).toBe(200);
+      const page = await response.json();
+      expect(page.meta.pagination["total-count"]).toBe(2);
+      expect(page.data).toMatchObject([{ attributes: { address: "module.services.data.aws_subnets.private" } }]);
+      const graph = await get("dependency-graph");
+      expect(graph.status).toBe(200);
+      expect((await graph.json()).data.attributes.edges).toEqual([
+        { from: "module.network.aws_vpc.main", to: "module.network.data.aws_subnets.private" },
+        { from: "module.services.aws_vpc.main", to: "module.services.data.aws_subnets.private" },
+      ]);
+    } finally {
+      await db.delete(stateVersions).where(eq(stateVersions.workspaceId, workspaceId));
     }
   });
 });

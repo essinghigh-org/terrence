@@ -1,228 +1,155 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq, inArray } from "drizzle-orm";
-
-import { app } from "../../src/app";
 import { db } from "../../src/db";
 import {
   apiTokens,
   organizationMemberships,
-  organizations,
   projects,
   users,
   workspaces,
   workspaceTransfers,
 } from "../../src/db/schema";
+import { hashAuthenticationToken } from "../../src/lib/token-service";
+import {
+  cleanupSeed,
+  expectErrorResponse,
+  expectSuccessResponse,
+  jsonHeaders,
+  persistSeed,
+  request,
+  seedOrg,
+} from "./compat_contract_helpers";
 
-// Workspace transfers move configuration, state, variables, and policy sets
-// between organizations. The API must never let an unprivileged caller stage,
-// read, or mutate a transfer: creation requires admin over the source
-// workspace AND org-owner of the destination (or site admin); reads and
-// lifecycle actions are scoped to the orgs a transfer touches.
 describe("workspace transfer authorization", () => {
-  const suffix = crypto.randomUUID();
-  const adminId = `wt-admin-${suffix}`;
-  const ownerId = `wt-owner-${suffix}`;
-  const outsiderId = `wt-outsider-${suffix}`;
-  const memberOnlyId = `wt-member-${suffix}`;
-  const srcOrgId = `wt-src-org-${suffix}`;
-  const dstOrgId = `wt-dst-org-${suffix}`;
-  const wsId = `wt-ws-${suffix}`;
-  const projectId = `wt-project-${suffix}`;
-  const adminToken = `wt-tok-admin-${suffix}`;
-  const ownerToken = `wt-tok-owner-${suffix}`;
-  const outsiderToken = `wt-tok-out-${suffix}`;
-  const memberToken = `wt-tok-member-${suffix}`;
+  const source = seedOrg("transfer-from");
+  const destination = seedOrg("transfer-to");
+  const workspaceId = `ws-${source.suffix}`;
+  const sourceProject = `prj-${source.suffix}`;
+  const targetProject = `prj-${destination.suffix}`;
+  const collection = "/api/v2/workspace-transfers";
+  const principal = (name: string) => ({ id: `${name}-${source.suffix}`, token: crypto.randomUUID() });
+  const admin = principal("admin");
+  const owner = principal("owner");
+  const member = principal("member");
+  const outsider = principal("outsider");
+  const principals = [admin, owner, member, outsider];
 
-  const request = (path: string, method = "GET", body?: unknown, token?: string): Promise<Response> =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          ...(token !== undefined ? { Authorization: `Bearer ${token}` } : {}),
-          ...(body !== undefined ? { "Content-Type": "application/vnd.api+json" } : {}),
+  const get = (token: string, path = collection) => request(path, { headers: jsonHeaders(token) });
+  const create = (token?: string, project?: string, workspace = workspaceId, org = destination.orgId) =>
+    request(collection, {
+      method: "POST",
+      headers: token ? jsonHeaders(token) : { "Content-Type": "application/vnd.api+json" },
+      body: JSON.stringify({
+        data: {
+          type: "workspace-transfers",
+          attributes: {},
+          relationships: {
+            "source-workspace": { data: { id: workspace, type: "workspaces" } },
+            "destination-organization": { data: { id: org, type: "organizations" } },
+            ...(project && { "destination-project": { data: { id: project, type: "projects" } } }),
+          },
         },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       }),
-    );
-
-  const createTransferBody = (sourceWorkspaceId: string, destinationOrgId: string): unknown => ({
-    data: {
-      type: "workspace-transfers",
-      attributes: {},
-      relationships: {
-        "source-workspace": { data: { id: sourceWorkspaceId, type: "workspaces" } },
-        "destination-organization": { data: { id: destinationOrgId, type: "organizations" } },
-      },
-    },
-  });
+    });
 
   beforeAll(async () => {
-    await db.insert(users).values([
-      { id: adminId, username: `wt-admin-${suffix}@test`, passwordHash: "unused", isSiteAdmin: true },
-      { id: ownerId, username: `wt-owner-${suffix}@test`, passwordHash: "unused" },
-      { id: outsiderId, username: `wt-out-${suffix}@test`, passwordHash: "unused" },
-      { id: memberOnlyId, username: `wt-mem-${suffix}@test`, passwordHash: "unused" },
+    await persistSeed(source);
+    await persistSeed(destination);
+    await db.insert(users).values(
+      principals.map(({ id }) => ({
+        id,
+        username: id,
+        passwordHash: "unused",
+        isSiteAdmin: id === admin.id,
+      })),
+    );
+    await db.insert(apiTokens).values(
+      principals.map(({ id, token }) => ({
+        id: crypto.randomUUID(),
+        token: hashAuthenticationToken(token),
+        userId: id,
+      })),
+    );
+    await db.insert(organizationMemberships).values(
+      [source, destination].flatMap(({ orgId }) => [
+        { id: crypto.randomUUID(), orgId, userId: owner.id, role: "owner" },
+        { id: crypto.randomUUID(), orgId, userId: member.id, role: "member" },
+      ]),
+    );
+    await db.insert(projects).values([
+      { id: sourceProject, orgId: source.orgId, name: "Platform" },
+      { id: targetProject, orgId: destination.orgId, name: "Platform" },
     ]);
-    await db.insert(organizations).values([
-      { id: srcOrgId, name: `wt-src-${suffix}` },
-      { id: dstOrgId, name: `wt-dst-${suffix}` },
-    ]);
-    await db.insert(organizationMemberships).values([
-      // Source org: owned by ownerId; destination org: also owned by ownerId.
-      { id: `wt-mem-src-${suffix}`, userId: ownerId, orgId: srcOrgId, role: "owner" },
-      { id: `wt-mem-dst-${suffix}`, userId: ownerId, orgId: dstOrgId, role: "owner" },
-      // Member (non-owner) of both orgs: must NOT be able to create transfers.
-      { id: `wt-mem-m-${suffix}`, userId: memberOnlyId, orgId: srcOrgId, role: "member" },
-      { id: `wt-mem-d2-${suffix}`, userId: memberOnlyId, orgId: dstOrgId, role: "member" },
-    ]);
-    await db.insert(apiTokens).values([
-      { id: `wt-id-a-${suffix}`, token: hashAuthenticationToken(adminToken), userId: adminId },
-      { id: `wt-id-o-${suffix}`, token: hashAuthenticationToken(ownerToken), userId: ownerId },
-      { id: `wt-id-x-${suffix}`, token: hashAuthenticationToken(outsiderToken), userId: outsiderId },
-      { id: `wt-id-m-${suffix}`, token: hashAuthenticationToken(memberToken), userId: memberOnlyId },
-    ]);
-    await db.insert(workspaces).values({ id: wsId, name: `wt-ws-${suffix}`, orgId: srcOrgId });
-    await db.insert(projects).values({ id: projectId, orgId: dstOrgId, name: `wt-proj-${suffix}` });
+    await db
+      .insert(workspaces)
+      .values({ id: workspaceId, name: "network", orgId: source.orgId, projectId: sourceProject });
   });
-
-  const createdTransferIds: string[] = [];
 
   afterAll(async () => {
-    await db.delete(workspaceTransfers).where(inArray(workspaceTransfers.id, createdTransferIds));
-    await db.delete(workspaces).where(eq(workspaces.id, wsId));
-    await db.delete(projects).where(eq(projects.id, projectId));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, srcOrgId));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, dstOrgId));
-    await db.delete(organizations).where(eq(organizations.id, srcOrgId));
-    await db.delete(organizations).where(eq(organizations.id, dstOrgId));
-    await db.delete(apiTokens).where(eq(apiTokens.token, adminToken));
-    await db.delete(apiTokens).where(eq(apiTokens.token, ownerToken));
-    await db.delete(apiTokens).where(eq(apiTokens.token, outsiderToken));
-    await db.delete(apiTokens).where(eq(apiTokens.token, memberToken));
-    await db.delete(users).where(eq(users.id, adminId));
-    await db.delete(users).where(eq(users.id, ownerId));
-    await db.delete(users).where(eq(users.id, outsiderId));
-    await db.delete(users).where(eq(users.id, memberOnlyId));
-  });
-
-  it("404s when the source workspace or destination org is missing", async () => {
-    const noWs = await request(
-      "/api/v2/workspace-transfers",
-      "POST",
-      createTransferBody("does-not-exist", dstOrgId),
-      ownerToken,
+    await db.delete(workspaceTransfers).where(eq(workspaceTransfers.sourceWorkspaceId, workspaceId));
+    await cleanupSeed(source);
+    await cleanupSeed(destination);
+    await db.delete(users).where(
+      inArray(
+        users.id,
+        principals.map(({ id }) => id),
+      ),
     );
-    expect(noWs.status).toBe(404);
-    const noOrg = await request(
-      "/api/v2/workspace-transfers",
-      "POST",
-      createTransferBody(wsId, "org-never"),
-      ownerToken,
-    );
-    expect(noOrg.status).toBe(404);
   });
 
-  // Regression: 7d0d35c
-  it("creates transfers only for authorized owners and site admins", async () => {
-    for (const [token, status] of [
-      [undefined, 401],
-      [outsiderToken, 404],
-      [memberToken, 404],
-      [ownerToken, 201],
-      [adminToken, 201],
-    ] as const) {
-      const response = await request("/api/v2/workspace-transfers", "POST", createTransferBody(wsId, dstOrgId), token);
-      expect(response.status).toBe(status);
-      if (status === 201) {
-        const body = (await response.json()) as { data: { id: string } };
-        expect(body.data.id).toStartWith("wt-");
-        createdTransferIds.push(body.data.id);
-      }
-    }
+  it("validates both organizations and the destination project even for a site admin", async () => {
+    await expectErrorResponse(await create(admin.token, undefined, "missing"), 404);
+    await expectErrorResponse(await create(admin.token, undefined, workspaceId, "missing"), 404);
+    await expectErrorResponse(await create(admin.token, sourceProject, workspaceId, source.orgId), 422);
+    await expectErrorResponse(await create(admin.token, sourceProject), 422);
+
+    const created = await expectSuccessResponse(await create(admin.token, targetProject), 201, "workspace-transfers");
+    expect(created.id).toStartWith("wt-");
+    expect(created.relationships).toMatchObject({
+      "source-workspace": { data: { type: "workspaces", id: workspaceId } },
+      "destination-organization": { data: { type: "organizations", id: destination.orgName } },
+      "destination-project": { data: { type: "projects", id: targetProject } },
+    });
   });
 
-  it("422s when the destination project belongs to another organization", async () => {
-    const body = {
-      data: {
-        type: "workspace-transfers",
-        attributes: {},
-        relationships: {
-          "source-workspace": { data: { id: wsId, type: "workspaces" } },
-          "destination-organization": { data: { id: dstOrgId, type: "organizations" } },
-          "destination-project": { data: { id: "project-of-other-org", type: "projects" } },
-        },
-      },
-    };
-    const res = await request("/api/v2/workspace-transfers", "POST", body, ownerToken);
-    expect(res.status).toBe(422);
-  });
+  it("requires authority over both sides to create, cancel or resume a transfer", async () => {
+    await expectErrorResponse(await create(), 401);
+    const denied = [outsider.token, member.token, source.token, destination.token];
+    for (const token of denied) await expectErrorResponse(await create(token), 404);
+    const created = await expectSuccessResponse(await create(owner.token), 201, "workspace-transfers");
+    const path = `${collection}/${created.id}`;
 
-  it("hides transfers in list and detail views from unrelated users", async () => {
-    const createRes = await request(
-      "/api/v2/workspace-transfers",
-      "POST",
-      createTransferBody(wsId, dstOrgId),
-      ownerToken,
-    );
-    expect(createRes.status).toBe(201);
-    const created = ((await createRes.json()) as { data: { id: string } }).data.id;
-    createdTransferIds.push(created);
-
-    // Outsider: hidden everywhere.
-    const outsiderList = await request("/api/v2/workspace-transfers", "GET", undefined, outsiderToken);
-    const outsiderBody = (await outsiderList.json()) as { data: { id: string }[] };
-    expect(outsiderBody.data.some((t): boolean => t.id === created)).toBeFalse();
-    const outsiderGet = await request(`/api/v2/workspace-transfers/${created}`, "GET", undefined, outsiderToken);
-    expect(outsiderGet.status).toBe(404);
-
-    // Destination-org owner: visible.
-    const ownerList = await request("/api/v2/workspace-transfers", "GET", undefined, ownerToken);
-    const ownerBody = (await ownerList.json()) as { data: { id: string }[] };
-    expect(ownerBody.data.some((t): boolean => t.id === created)).toBeTrue();
-    const ownerGet = await request(`/api/v2/workspace-transfers/${created}`, "GET", undefined, ownerToken);
-    expect(ownerGet.status).toBe(200);
-  });
-
-  it("lets only authorized users cancel or resume a transfer", async () => {
-    const createRes = await request(
-      "/api/v2/workspace-transfers",
-      "POST",
-      createTransferBody(wsId, dstOrgId),
-      ownerToken,
-    );
-    expect(createRes.status).toBe(201);
-    const created = ((await createRes.json()) as { data: { id: string } }).data.id;
-    createdTransferIds.push(created);
-
-    const paused = await request("/api/v2/workspace-transfers", "POST", createTransferBody(wsId, dstOrgId), ownerToken);
-    expect(paused.status).toBe(201);
-    const pausedId = ((await paused.json()) as { data: { id: string } }).data.id;
-    createdTransferIds.push(pausedId);
-
-    // Regression: 7d0d35c 4c8ba0f
-    // Membership permits viewing the transfer but does not grant lifecycle actions.
-    for (const [caller, readStatus] of [
-      [outsiderToken, 404],
-      [memberToken, 200],
-    ] as const) {
-      expect((await request(`/api/v2/workspace-transfers/${created}`, "GET", undefined, caller)).status).toBe(
-        readStatus,
-      );
-      for (const [id, action] of [
-        [created, "cancel"],
-        [pausedId, "resume"],
-      ] as const) {
-        const denied = await request(`/api/v2/workspace-transfers/${id}/actions/${action}`, "POST", {}, caller);
-        expect(denied.status).toBe(404);
+    for (const token of [source.token, destination.token, member.token, outsider.token]) {
+      const list = await get(token);
+      expect(list.status).toBe(200);
+      const page = await list.json();
+      if (token === outsider.token) {
+        expect(page.data).toEqual([]);
+        expect(page.meta.pagination["total-count"]).toBe(0);
+        await expectErrorResponse(await get(token, path), 404);
+      } else {
+        expect(page.data).toContainEqual(created);
+        expect(await expectSuccessResponse(await get(token, path), 200, "workspace-transfers")).toEqual(created);
       }
     }
 
-    const resume = await request(`/api/v2/workspace-transfers/${pausedId}/actions/resume`, "POST", {}, ownerToken);
-    expect(resume.status).toBe(200);
-    const cancel = await request(`/api/v2/workspace-transfers/${created}/actions/cancel`, "POST", {}, ownerToken);
-    expect(cancel.status).toBe(200);
-    const canceled = ((await cancel.json()) as { data: { attributes: { status: string } } }).data;
-    expect(canceled.attributes.status).toBe("canceled");
+    await db
+      .update(workspaceTransfers)
+      .set({ status: "paused", pauseReason: "Awaiting approval" })
+      .where(eq(workspaceTransfers.id, created.id));
+    for (const [action, before, after] of [
+      ["resume", "paused", "running"],
+      ["cancel", "running", "canceled"],
+    ] as const) {
+      const act = (token: string) =>
+        request(`${path}/actions/${action}`, { method: "POST", headers: jsonHeaders(token), body: "{}" });
+      for (const token of denied) await expectErrorResponse(await act(token), 404);
+      const unchanged = await expectSuccessResponse(await get(owner.token, path), 200, "workspace-transfers");
+      expect(unchanged.attributes["status"]).toBe(before);
+      const updated = await expectSuccessResponse(await act(owner.token), 200, "workspace-transfers");
+      expect(updated.attributes).toMatchObject({ status: after, "pause-reason": null });
+    }
+    const persisted = await expectSuccessResponse(await get(owner.token, path), 200, "workspace-transfers");
+    expect(persisted.attributes["status"]).toBe("canceled");
   });
 });

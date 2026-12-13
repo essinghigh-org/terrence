@@ -1,80 +1,54 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { createHash } from "node:crypto";
-import { eq } from "drizzle-orm";
-
-import { app } from "../../src/app";
+import { expect, test } from "bun:test";
 import { db } from "../../src/db";
-import { apiTokens, organizations, users } from "../../src/db/schema";
+import { workspaces, workspaceVariables } from "../../src/db/schema";
+import {
+  cleanupSeed,
+  expectErrorResponse,
+  jsonHeaders,
+  persistSeed,
+  request,
+  seedOrg,
+} from "./compat_contract_helpers";
 
-const suffix = crypto.randomUUID();
-const userId = `preflight-user-${suffix}`;
-const token = `preflight-token-${suffix}`;
-const orgName = `preflight-org-${suffix}`;
-let orgId = "";
-let workspaceId = "";
-
-function request(path: string, method = "GET", body?: unknown): Promise<Response> {
-  return app.handle(
-    new Request(`http://terrence.test${path}`, {
-      method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-      },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    }),
-  );
-}
-
-beforeAll(async () => {
-  await db.insert(users).values({
-    id: userId,
-    username: userId,
-    email: `${userId}@example.com`,
-    passwordHash: "unused",
-  });
-  await db.insert(apiTokens).values({
-    id: `${userId}-api-token`,
-    token: createHash("sha256").update(token).digest("hex"),
-    userId,
-  });
-  const organization = await request("/api/v2/organizations", "POST", {
-    data: { type: "organizations", attributes: { name: orgName } },
-  });
-  expect(organization.status).toBe(201);
-  orgId = (await db.query.organizations.findFirst({ where: eq(organizations.name, orgName) }))?.id ?? "";
-  const workspace = await request(`/api/v2/organizations/${orgName}/workspaces`, "POST", {
-    data: { type: "workspaces", attributes: { name: `workspace-${suffix}` } },
-  });
-  expect(workspace.status).toBe(201);
-  workspaceId = ((await workspace.json()) as { data: { id: string } }).data.id;
-});
-
-afterAll(async () => {
-  if (orgId !== "") await db.delete(organizations).where(eq(organizations.id, orgId));
-  await db.delete(apiTokens).where(eq(apiTokens.userId, userId));
-  await db.delete(users).where(eq(users.id, userId));
-});
-
-describe("workspace preflight", () => {
-  it("reports a direct blocker without exposing configuration values", async () => {
-    const response = await request(`/api/v2/workspaces/${workspaceId}/actions/preflight`, "POST", {
-      data: { type: "preflight-assessments", attributes: {} },
+test("workspace preflight explains missing uploads, withholds variable values and rejects unknown probes", async () => {
+  const seed = seedOrg("preflight");
+  const workspaceId = `ws-${seed.suffix}`;
+  const value = `private-${seed.suffix}`;
+  const assess = (path: string, probes: string[]) =>
+    request(`/api/v2/workspaces/${workspaceId}/${path}`, {
+      method: "POST",
+      headers: jsonHeaders(seed.token),
+      body: JSON.stringify({ data: { type: "preflight-assessments", attributes: { probes } } }),
     });
+
+  try {
+    await persistSeed(seed);
+    await db
+      .insert(workspaces)
+      .values({ id: workspaceId, orgId: seed.orgId, name: "preflight", executionMode: "remote" });
+    await db
+      .insert(workspaceVariables)
+      .values({ id: crypto.randomUUID(), workspaceId, key: "DEPLOY_ENV", value, category: "env" });
+    const response = await assess("actions/preflight", ["connectivity"]);
     expect(response.status).toBe(200);
-    const document = (await response.json()) as {
-      data: { attributes: { status: string; checks: { id: string; status: string; fix?: string }[] } };
-    };
+    const document = await response.json();
+    expect(JSON.stringify(document)).not.toContain(value);
     expect(document.data.attributes.status).toBe("blocked");
-    const configuration = document.data.attributes.checks.find((check) => check.id === "configuration");
-    expect(configuration?.status).toBe("failed");
-    expect(configuration?.fix).toContain("Upload");
-  });
-
-  it("rejects unvalidated optional probes", async () => {
-    const response = await request(`/api/v2/workspaces/${workspaceId}/preflight`, "POST", {
-      data: { type: "preflight-assessments", attributes: { probes: ["https://example.com"] } },
-    });
-    expect(response.status).toBe(422);
-  });
+    expect(document.data.attributes.checks).toContainEqual(
+      expect.objectContaining({
+        id: "configuration",
+        status: "failed",
+        fix: expect.stringContaining("Upload"),
+      }),
+    );
+    expect(document.data.attributes.checks).toContainEqual(
+      expect.objectContaining({
+        id: "probe-connectivity",
+        status: "unknown",
+      }),
+    );
+    await expectErrorResponse(await assess("preflight", ["https://example.invalid"]), 422);
+  } finally {
+    await cleanupSeed(seed);
+  }
 });

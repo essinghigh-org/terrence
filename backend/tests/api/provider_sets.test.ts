@@ -309,10 +309,20 @@ describe("provider sets", () => {
     // configuration. Otherwise it must no longer be able to edit the set.
     if (edit.status === 200) expect((await edit.json()).data.attributes).toMatchObject(attributes);
     else await expectErrorResponse(edit, 404);
-    expect((await read(url)).relationships?.["workspaces"]).toEqual(workspaceRefs(second));
+    const moved = await read(url);
+    expect(moved.attributes["configuration-hcl"]).toBe("replacement");
+    expect(moved.relationships?.["workspaces"]).toEqual(workspaceRefs(second));
+    await expectErrorResponse(await request(url, "GET", undefined, restricted), 404);
     await patch(item.id, { relationships: original });
     const [move, remove] = await Promise.all([reassign(), request(url, "DELETE", undefined, restricted)]);
-    expect([move.status, remove.status]).toEqual(move.status === 200 ? [200, 404] : [404, 204]);
+    if (move.status === 200) {
+      await expectErrorResponse(remove, 404);
+      expect((await read(url)).relationships?.["workspaces"]).toEqual(workspaceRefs(second));
+    } else {
+      await expectErrorResponse(move, 404);
+      await expectNoContent(remove);
+      await expectErrorResponse(await request(url), 404);
+    }
   });
 
   it("keeps independent concurrent edits and never combines global and explicit scope", async () => {
@@ -331,9 +341,9 @@ describe("provider sets", () => {
     ]);
     expect(competing.map((response) => response.status).sort()).toEqual([200, 422]);
     const stored = await read(path(item.id));
-    expect(stored.relationships?.["projects"]).toEqual(
-      stored.attributes["global"] ? projectRefs() : projectRefs(project),
-    );
+    const globalWon = competing[0].status === 200;
+    expect(stored.attributes["global"]).toBe(globalWon);
+    expect(stored.relationships?.["projects"]).toEqual(globalWon ? projectRefs() : projectRefs(project));
   });
 
   it("paginates by name and batches both relationship queries across a page", async () => {

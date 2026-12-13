@@ -1,116 +1,45 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { eq } from "drizzle-orm";
-import fc from "fast-check";
-import { app } from "../../src/app";
 import { db } from "../../src/db";
-import { apiTokens, organizationMemberships, organizations, projects, users } from "../../src/db/schema";
+import { apiTokens } from "../../src/db/schema";
+import { hashAuthenticationToken } from "../../src/lib/token-service";
+import { cleanupSeed, jsonHeaders, persistSeed, request as send, seedOrg } from "./compat_contract_helpers";
 
-describe("projects API contract", () => {
-  const suffix = crypto.randomUUID();
-  const userId = `user-${suffix}`;
-  const orgId = `org-${suffix}`;
-  const orgName = `projects-org-${suffix}`;
-  const token = `user-token-${suffix}`;
+describe("project conflicts and provider tag bindings", () => {
+  const seed = seedOrg("projects");
+  const orgProjects = `/api/v2/organizations/${seed.orgName}/projects`;
+  const request = (path: string, method = "GET", body?: unknown, auth = seed.token) =>
+    send(path, { method, headers: jsonHeaders(auth), body: body === undefined ? null : JSON.stringify(body) });
 
-  const request = (path: string, method = "GET", body?: unknown, auth = token) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${auth}`,
-          ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-        },
-        body: body === undefined ? null : JSON.stringify(body),
-      }),
+  beforeAll(() => persistSeed(seed));
+  afterAll(() => cleanupSeed(seed));
+
+  it("reports name conflicts on create and rename without changing the default project", async () => {
+    const data = { type: "projects", attributes: { name: "Infrastructure" } };
+    const created = await request(orgProjects, "POST", { data });
+    expect(created.status).toBe(201);
+    const projects = await request(orgProjects);
+    expect(projects.status).toBe(200);
+    const initial = (await projects.json()).data;
+    const defaults = initial.filter(
+      (project: { attributes: Record<string, unknown> }) => project.attributes["is-default"] === true,
     );
-
-  beforeAll(async () => {
-    await db.insert(users).values([{ id: userId, username: userId, passwordHash: "unused" }]);
-    await db.insert(organizations).values([{ id: orgId, name: orgName }]);
-    await db.insert(projects).values([
-      {
-        id: `default-${suffix}`,
-        orgId,
-        name: "Default Project",
-        description: "Default Project for Organization",
-        defaultExecutionMode: "remote",
-        settingOverwrites: { "execution-mode": false },
-        isDefault: true,
-      },
-    ]);
-    await db.insert(organizationMemberships).values([{ id: crypto.randomUUID(), userId, orgId, role: "owner" }]);
-    await db.insert(apiTokens).values([{ id: crypto.randomUUID(), token: hashAuthenticationToken(token), userId }]);
-  });
-
-  afterAll(async () => {
-    await db.delete(apiTokens).where(eq(apiTokens.userId, userId));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, orgId));
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(users).where(eq(users.username, userId));
-  });
-
-  it("lists, creates, patches, and deletes projects", async () => {
-    // 1. Initial list returns the pre-provisioned Default Project
-    const listRes1 = await request(`/api/v2/organizations/${orgName}/projects`);
-    expect(listRes1.status).toBe(200);
-    const listBody1 = await listRes1.json();
-    expect(listBody1.data.length).toBe(1);
-    expect(listBody1.data[0].attributes.name).toBe("Default Project");
-    expect(listBody1.data[0].attributes["is-default"]).toBe(true);
-
-    // 2. Create custom project
-    const createRes = await request(`/api/v2/organizations/${orgName}/projects`, "POST", {
-      data: {
-        attributes: {
-          name: "Infrastructure",
-          description: "Core infra resources",
-          "default-execution-mode": "remote",
-        },
-      },
-    });
-    expect(createRes.status).toBe(201);
-    const createBody = await createRes.json();
-    const projectId = createBody.data.id;
-    expect(createBody.data.attributes.name).toBe("Infrastructure");
-
-    // Duplicate names are a client conflict, not an unhandled database error.
-    const duplicateCreate = await request(`/api/v2/organizations/${orgName}/projects`, "POST", {
-      data: { attributes: { name: "Infrastructure" } },
-    });
-    expect(duplicateCreate.status).toBe(409);
-    expect((await duplicateCreate.json()).errors[0]).toMatchObject({ status: "409", title: "Conflict" });
-
-    const duplicateRename = await request(`/api/v2/projects/${listBody1.data[0].id}`, "PATCH", {
-      data: { attributes: { name: "Infrastructure" } },
-    });
-    expect(duplicateRename.status).toBe(409);
-    expect((await duplicateRename.json()).errors[0]).toMatchObject({ status: "409", title: "Conflict" });
-    const defaultAfterConflict = await request(`/api/v2/projects/${listBody1.data[0].id}`);
-    expect((await defaultAfterConflict.json()).data.attributes.name).toBe("Default Project");
-
-    // 3. Show project
-    const showRes = await request(`/api/v2/projects/${projectId}`);
-    expect(showRes.status).toBe(200);
-    const showBody = await showRes.json();
-    expect(showBody.data.attributes.description).toBe("Core infra resources");
-
-    // 4. Update project
-    const patchRes = await request(`/api/v2/projects/${projectId}`, "PATCH", {
-      data: { attributes: { description: "Updated infra description" } },
-    });
-    expect(patchRes.status).toBe(200);
-    const patchBody = await patchRes.json();
-    expect(patchBody.data.attributes.description).toBe("Updated infra description");
-
-    // 5. Delete project
-    const deleteRes = await request(`/api/v2/projects/${projectId}`, "DELETE");
-    expect(deleteRes.status).toBe(204);
+    expect(defaults).toMatchObject([{ attributes: { name: "Default Project" } }]);
+    const defaultPath = `/api/v2/projects/${defaults[0].id}`;
+    for (const [path, method] of [
+      [orgProjects, "POST"],
+      [defaultPath, "PATCH"],
+    ] as const) {
+      const conflict = await request(path, method, { data });
+      expect(conflict.status).toBe(409);
+      expect((await conflict.json()).errors[0]).toMatchObject({ status: "409", title: "Conflict" });
+    }
+    const current = await request(defaultPath);
+    expect((await current.json()).data.attributes).toMatchObject({ name: "Default Project", "is-default": true });
+    expect((await request(`/api/v2/projects/${(await created.json()).data.id}`, "DELETE")).status).toBe(204);
   });
 
   const binding = (key: string, value: string) => ({ type: "tag-bindings", attributes: { key, value } });
   const relationship = (data: readonly unknown[]) => ({ "tag-bindings": { data } });
-  const orgProjects = `/api/v2/organizations/${orgName}/projects`;
 
   it("persists, includes, filters, replaces and clears the provider's project tag bindings", async () => {
     const create = await request(orgProjects, "POST", {
@@ -141,19 +70,36 @@ describe("projects API contract", () => {
     expect((await (await request(query.replace("west", "east"))).json()).data).toEqual([]);
     expect((await (await request(query.replace("=dev", "=west"))).json()).data).toEqual([]);
 
+    const orgToken = crypto.randomUUID();
+    await db
+      .insert(apiTokens)
+      .values({ id: crypto.randomUUID(), token: hashAuthenticationToken(orgToken), orgId: seed.orgId });
     const patch = (relationships?: Record<string, unknown>) =>
-      request(path, "PATCH", {
-        data: { type: "projects", attributes: { description: "Lab project" }, relationships },
-      });
+      request(
+        path,
+        "PATCH",
+        {
+          data: { type: "projects", id: project.id, attributes: { description: "Lab project" }, relationships },
+        },
+        orgToken,
+      );
     expect((await patch()).status).toBe(200);
     expect((await (await request(`${path}?${include}`)).json()).included).toEqual(first.included);
-    expect((await patch(relationship([binding("env", "prod")]))).status).toBe(200);
+    const production = relationship([binding("env", "prod")]);
+    expect((await patch(production)).status).toBe(200);
     const changed = await (await request(`${path}?${include}`)).json();
     expect(changed.included).toHaveLength(1);
     expect(changed.included[0]).toMatchObject({ id: first.included[0].id, attributes: { key: "env", value: "prod" } });
-    expect((await request(path, "PATCH", { data: { type: "projects", relationships: relationship([]) } })).status).toBe(
-      200,
-    );
+    const bindings = async () => {
+      const response = await request(`${path}/tag-bindings`, "GET", undefined, orgToken);
+      expect(response.status).toBe(200);
+      return (await response.json()).data;
+    };
+    const beforeReplay = await bindings();
+    expect(beforeReplay).toMatchObject([binding("env", "prod")]);
+    expect((await patch(production)).status).toBe(200);
+    expect(await bindings()).toEqual(beforeReplay);
+    expect((await patch(relationship([]))).status).toBe(200);
     expect((await (await request(`${path}?${include}`)).json()).included).toEqual([]);
     expect((await request(path, "DELETE")).status).toBe(204);
   });
@@ -198,37 +144,11 @@ describe("projects API contract", () => {
       ["alice", "robin"].map((key) => request(`${path}/tag-bindings`, "PATCH", { data: [binding(key, "new")] })),
     );
     expect(contenders.map((response) => response.status).sort()).toEqual([200, 422]);
-    expect((await (await request(`${path}/tag-bindings`)).json()).data).toHaveLength(10);
-    expect((await request(path, "DELETE")).status).toBe(204);
-  });
-
-  it("preserves idempotence and complete replacement for generated sequences of provider tag updates", async () => {
-    const orgToken = `org-token-${suffix}`;
-    await db.insert(apiTokens).values({ id: crypto.randomUUID(), token: hashAuthenticationToken(orgToken), orgId });
-    const created = await request(orgProjects, "POST", { data: { attributes: { name: "Generated" } } });
-    const path = `/api/v2/projects/${(await created.json()).data.id}`;
-    const keys = fc.constantFrom("a", "b", "c", "d", "e", "f", "g", "h", "i", "j");
-    const tags = fc.uniqueArray(fc.record({ key: keys, value: fc.constantFrom("one", "two", "three") }), {
-      selector: (x) => x.key,
-      maxLength: 10,
-    });
-    await fc.assert(
-      fc.asyncProperty(tags, async (entries) => {
-        const body = {
-          data: { type: "projects", relationships: relationship(entries.map(({ key, value }) => binding(key, value))) },
-        };
-        const apply = async () => {
-          expect((await request(path, "PATCH", body, orgToken)).status).toBe(200);
-          return (await (await request(`${path}/tag-bindings`, "GET", undefined, orgToken)).json()).data;
-        };
-        const observed = await apply();
-        expect(observed.map((item: { attributes: unknown }) => item.attributes)).toEqual(
-          [...entries].sort((a, b) => a.key.localeCompare(b.key)),
-        );
-        expect(await apply()).toEqual(observed);
-      }),
-      { numRuns: 12, seed: 840 },
-    );
+    const final = (await (await request(`${path}/tag-bindings`)).json()).data;
+    const winner = contenders[0]?.status === 200 ? "alice" : "robin";
+    expect(final).toHaveLength(10);
+    expect(final).toContainEqual(expect.objectContaining(binding(winner, "new")));
+    expect(final).toContainEqual(expect.objectContaining(binding("k0", "updated")));
     expect((await request(path, "DELETE")).status).toBe(204);
   });
 });

@@ -1,150 +1,82 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { eq } from "drizzle-orm";
-import { app } from "../../src/app";
+import { expect, test } from "bun:test";
 import { db } from "../../src/db";
+import { githubAppInstallations, oauthClients, oauthTokens } from "../../src/db/schema";
 import {
-  apiTokens,
-  githubAppInstallations,
-  organizationMemberships,
-  organizations,
-  users,
-  workspaces,
-} from "../../src/db/schema";
+  cleanupSeed,
+  expectSuccessResponse,
+  jsonHeaders,
+  persistSeed,
+  request,
+  seedOrg,
+} from "./compat_contract_helpers";
 
-/**
- * VCS-001 / VCS-002 / VCS-003: Workspace VCS repository normalization.
- *
- * `normalizeVcsRepo` (src/routes/workspaces.ts:239) enforces the the reference format VCS contract:
- *   - identifier is required,
- *   - at least one of github-app-installation-id or oauth-token-id is required,
- *   - githubAppInstallations must be registered in the org,
- *   - oauthTokens must be registered in the org,
- *   - tags-regex must be <=256 chars and non-pathological.
- * These tests pin each rejection path and the happy-path acceptance so the
- * serializer (kebab-case) stays aligned with the the reference format API shape.
- */
-describe("Workspace VCS repo normalization (VCS-001/002/003)", () => {
-  const suffix = crypto.randomUUID();
-  const userId = `usr-${suffix}`;
-  const orgId = `org-${suffix}`;
-  const orgName = `vcs-${suffix}`;
-  const token = `token-${suffix}`;
-
-  const request = (path: string, method = "GET", body?: unknown) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      }),
-    );
-
-  const ghInstallationId = `ghain-${suffix}`;
-
-  beforeAll(async () => {
-    await db.insert(users).values({ id: userId, username: userId, passwordHash: "unused" });
-    await db.insert(organizations).values({ id: orgId, name: orgName });
-    await db.insert(organizationMemberships).values({
-      id: `mem-${suffix}`,
-      userId,
-      orgId,
-      role: "owner",
-      status: "active",
+test("workspace VCS settings accept an organization installation and reject foreign credentials", async () => {
+  const seed = seedOrg("vcs");
+  const other = seedOrg("vcs-other");
+  const installation = `ghain-${seed.suffix}`;
+  const foreign = `ghain-${other.suffix}`;
+  const foreignClient = `oc-${other.suffix}`;
+  const foreignToken = `ot-${other.suffix}`;
+  const headers = jsonHeaders(seed.token);
+  const collection = `/api/v2/organizations/${seed.orgName}/workspaces`;
+  const identifier = "acme/infrastructure";
+  const repo = { identifier, branch: "main", "github-app-installation-id": installation };
+  const create = (vcs: Record<string, unknown>) =>
+    request(collection, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ data: { type: "workspaces", attributes: { name: "network", "vcs-repo": vcs } } }),
     });
-    await db.insert(apiTokens).values({ id: `tok-${suffix}`, token: hashAuthenticationToken(token), userId });
-    await db.insert(githubAppInstallations).values({
-      id: ghInstallationId,
-      orgId,
-      name: "Test App",
-      installationId: 1,
-    });
-  });
 
-  afterAll(async () => {
-    await db.delete(githubAppInstallations).where(eq(githubAppInstallations.id, ghInstallationId));
-    await db.delete(workspaces).where(eq(workspaces.orgId, orgId));
-    await db.delete(apiTokens).where(eq(apiTokens.token, token));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.id, `mem-${suffix}`));
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(users).where(eq(users.id, userId));
-  });
-
-  it("rejects a vcs-repo without an identifier", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/workspaces`, "POST", {
-      data: {
-        type: "workspaces",
-        attributes: { name: "no-id-ws", "vcs-repo": { "github-app-installation-id": ghInstallationId } },
-      },
+  try {
+    await persistSeed(seed);
+    await persistSeed(other);
+    await db.insert(githubAppInstallations).values([
+      { id: installation, orgId: seed.orgId, name: "Main", installationId: 1 },
+      { id: foreign, orgId: other.orgId, name: "External", installationId: 2 },
+    ]);
+    await db.insert(oauthClients).values({
+      id: foreignClient,
+      orgId: other.orgId,
+      name: "External",
+      serviceProvider: "github",
+      createdAt: Date.now(),
     });
-    expect(res.status).toBe(422);
-    expect((await res.json()).errors[0].detail).toBe("Repository identifier is required");
-  });
-
-  it("rejects a vcs-repo without any credential (installation or oauth-token)", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/workspaces`, "POST", {
-      data: {
-        type: "workspaces",
-        attributes: { name: "no-creds-ws", "vcs-repo": { identifier: "hashicorp/terraform" } },
-      },
+    await db.insert(oauthTokens).values({
+      id: foreignToken,
+      oauthClientId: foreignClient,
+      token: "example-token",
+      createdAt: Date.now(),
     });
-    expect(res.status).toBe(422);
-    expect((await res.json()).errors[0].detail).toBe("A GitHub App installation or OAuth token is required");
-  });
 
-  it("rejects a github-app-installation-id not registered in the org", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/workspaces`, "POST", {
-      data: {
-        type: "workspaces",
-        attributes: {
-          name: "unknown-install-ws",
-          "vcs-repo": { identifier: "hashicorp/terraform", "github-app-installation-id": "ghain-nope" },
-        },
-      },
-    });
-    expect(res.status).toBe(422);
-    expect((await res.json()).errors[0].detail).toBe("GitHub App installation is not registered in this organization");
-  });
+    for (const [vcs, detail] of [
+      [{ "github-app-installation-id": installation }, "Repository identifier is required"],
+      [{ identifier }, "A GitHub App installation or OAuth token is required"],
+      [
+        { identifier, "github-app-installation-id": foreign },
+        "GitHub App installation is not registered in this organization",
+      ],
+      [{ identifier, "oauth-token-id": foreignToken }, "OAuth token is not registered in this organization"],
+      [{ ...repo, "tags-regex": "(a+)+$" }, "tags-regex must be a valid, non-pathological regular expression"],
+    ] as const) {
+      const response = await create(vcs);
+      expect(response.status).toBe(422);
+      expect((await response.json()).errors[0].detail).toBe(detail);
+    }
 
-  it("rejects a pathological (catastrophic backtracking) tags-regex", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/workspaces`, "POST", {
-      data: {
-        type: "workspaces",
-        attributes: {
-          name: "evil-regex-ws",
-          "vcs-repo": {
-            identifier: "hashicorp/terraform",
-            "github-app-installation-id": ghInstallationId,
-            "tags-regex": "(a+)+$",
-          },
-        },
-      },
+    const created = await expectSuccessResponse(await create(repo), 201, "workspaces");
+    expect(created.attributes["vcs-repo"]).toMatchObject(repo);
+    const path = `/api/v2/workspaces/${created.id}`;
+    const update = await request(path, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ data: { type: "workspaces", attributes: { "vcs-repo": { branch: "release" } } } }),
     });
-    expect(res.status).toBe(422);
-    expect((await res.json()).errors[0].detail).toBe("tags-regex must be a valid, non-pathological regular expression");
-  });
-
-  it("accepts a valid vcs-repo with a registered github-app-installation-id", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/workspaces`, "POST", {
-      data: {
-        type: "workspaces",
-        attributes: {
-          name: "valid-vcs-ws",
-          "vcs-repo": {
-            identifier: "hashicorp/terraform",
-            branch: "main",
-            "github-app-installation-id": ghInstallationId,
-          },
-        },
-      },
-    });
-    expect(res.status).toBe(201);
-    const body = await res.json();
-    expect(body.data.attributes["vcs-repo"].identifier).toBe("hashicorp/terraform");
-    expect(body.data.attributes["vcs-repo"]["github-app-installation-id"]).toBe(ghInstallationId);
-    expect(body.data.attributes["vcs-repo"].branch).toBe("main");
-  });
+    expect(update.status).toBe(200);
+    const read = await expectSuccessResponse(await request(path, { headers }), 200, "workspaces");
+    expect(read.attributes["vcs-repo"]).toMatchObject({ ...repo, branch: "release" });
+  } finally {
+    await cleanupSeed(seed);
+    await cleanupSeed(other);
+  }
 });

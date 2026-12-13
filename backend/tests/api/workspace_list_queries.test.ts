@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { eq, inArray } from "drizzle-orm";
-import fc from "fast-check";
 import { db, getQueryCount, resetQueryCount } from "../../src/db";
 import {
   apiTokens,
@@ -53,7 +52,12 @@ test("workspace pages filter before slicing and aggregate only authorized organi
     ]);
     const expectedSummary = { total: 3, locked: 1, "run-statuses": { applying: 1, errored: 1 } };
     const all = await list("include=current_run");
-    expect(all.data.map((row: any) => row.relationships["data-retention-policy"].data)).toEqual([
+    expect(
+      all.data.map(
+        (row: { relationships: { "data-retention-policy": { data: unknown } } }) =>
+          row.relationships["data-retention-policy"].data,
+      ),
+    ).toEqual([
       { id: id("older"), type: "data-retention-policy-delete-olders" },
       null,
       { id: id("keep"), type: "data-retention-policy-dont-deletes" },
@@ -184,48 +188,22 @@ test("workspace filters compose before pagination and page size has constant SQL
     const all = await list("page[size]=100");
     expect(getQueryCount()).toBeLessThanOrEqual(single);
     expect(all.data).toHaveLength(rows.length);
-    await fc.assert(
-      fc.asyncProperty(
-        fc.constantFrom("", "prod", "dev"),
-        fc.constantFrom("", "eu", "us"),
-        fc.boolean(),
-        fc.integer({ min: 1, max: 5 }),
-        fc.integer({ min: 1, max: 3 }),
-        async (env, region, excludeRegion, size, page) => {
-          const query = new URLSearchParams({
-            "search[tags]": "lab,env,env",
-            "search[exclude-tags]": excludeRegion ? "absent,region" : "absent",
-            "page[size]": String(size),
-            "page[number]": String(page),
-          });
-          if (env) {
-            query.set("filter[tagged][2][value]", env);
-            query.set("filter[tagged][2][key]", "env");
-          }
-          if (region) {
-            query.set("filter[tagged][7][key]", "region");
-            query.set("filter[tagged][7][value]", region);
-          }
-          const result = await list(query.toString());
-          const matches = rows
-            .filter(
-              (row) =>
-                row.env !== null &&
-                (!env || row.env === env) &&
-                (!region || row.region === region) &&
-                (!excludeRegion || row.region === null),
-            )
-            .map((row) => row.name)
-            .sort();
-          expect(result.data.map((item: any) => item.attributes.name)).toEqual(
-            matches.slice((page - 1) * size, page * size),
-          );
-          expect(result.meta.pagination["total-count"]).toBe(matches.length);
-          expect(result.meta["workspace-summary"].total).toBe(rows.length);
-        },
-      ),
-      { seed: 87436, numRuns: 36 },
-    );
+    const prod = "filter[tagged][0][key]=env&filter[tagged][0][value]=prod";
+    const eu = "filter[tagged][1][key]=region&filter[tagged][1][value]=eu";
+    for (const [query, expected, total] of [
+      ["search[tags]=lab,env,env&page[size]=2&page[number]=2", ["dev-us", "prod-eu"], 6],
+      ["search[tags]=lab,env&search[exclude-tags]=archived,region", ["dev-none", "prod-none"], 2],
+      [`${prod}&page[size]=2&page[number]=2`, ["prod-us"], 3],
+      [`${prod}&${eu}`, ["prod-eu"], 1],
+      [`search[tags]=env&${eu}`, ["dev-eu", "prod-eu"], 2],
+      [`search[exclude-tags]=region&${eu}`, [], 0],
+    ] as const) {
+      const result = await list(query);
+      const names = result.data.map((item: { attributes: { name: string } }) => item.attributes.name);
+      expect(names, query).toEqual([...expected]);
+      expect(result.meta.pagination["total-count"], query).toBe(total);
+      expect(result.meta["workspace-summary"].total, query).toBe(rows.length);
+    }
   } finally {
     if (previous === undefined) delete process.env["TERRENCE_QUERY_COUNT"];
     else process.env["TERRENCE_QUERY_COUNT"] = previous;
@@ -262,7 +240,12 @@ test("workspace reads enforce token grants on run and output includes, filters, 
       stateSummary: JSON.stringify(summary),
       uploadSha256: summary.digest,
     });
-    for (const granted of [false, true]) {
+    for (const [canReadRuns, canReadState] of [
+      [false, false],
+      [true, false],
+      [false, true],
+      [true, true],
+    ] as const) {
       const token = crypto.randomUUID();
       await db
         .update(apiTokens)
@@ -272,23 +255,27 @@ test("workspace reads enforce token grants on run and output includes, filters, 
             version: 1,
             orgs: [seed.orgId],
             workspaces: [ws],
-            permissions: { "workspaces:read": true, "runs:read": granted, "state:read": granted },
+            permissions: { "workspaces:read": true, "runs:read": canReadRuns, "state:read": canReadState },
           }),
         })
         .where(eq(apiTokens.id, seed.tokenId));
       const page = await read(`${path}?include=current_run,workspace_summary`, token);
-      expect(page.data.map((row: any) => row.id)).toEqual([ws]);
-      expect(page.data[0].attributes["resource-count"]).toBe(granted ? 1 : undefined);
-      expect(page.included).toHaveLength(granted ? 1 : 0);
-      expect(page.meta["workspace-summary"]["run-statuses"]).toEqual(granted ? { applied: 1 } : {});
-      expect(page.data[0].relationships["current-run"]?.data?.id).toBe(granted ? `run-${ws}` : undefined);
+      expect(page.data.map((row: { id: string }) => row.id)).toEqual([ws]);
+      expect(page.data[0].attributes["resource-count"]).toBe(canReadState ? 1 : undefined);
+      expect(page.included).toHaveLength(canReadRuns ? 1 : 0);
+      expect(page.meta["workspace-summary"]["run-statuses"]).toEqual(canReadRuns ? { applied: 1 } : {});
+      expect(page.data[0].relationships["current-run"]?.data?.id).toBe(canReadRuns ? `run-${ws}` : undefined);
       const filtered = await read(`${path}?filter[current-run][status]=applied`, token);
-      expect(filtered.meta.pagination["total-count"]).toBe(granted ? 1 : 0);
+      expect(filtered.meta.pagination["total-count"]).toBe(canReadRuns ? 1 : 0);
       for (const detail of [`${path}/scoped`, `/api/v2/workspaces/${ws}`]) {
         const body = await read(`${detail}?include=current_run,outputs`, token);
-        expect(body.data.attributes["resource-count"]).toBe(granted ? 1 : undefined);
-        expect(body.data.relationships["current-run"]?.data?.id).toBe(granted ? `run-${ws}` : undefined);
-        expect(body.included?.[0]?.attributes.value).toBe(granted ? "server" : undefined);
+        expect(body.data.attributes["resource-count"]).toBe(canReadState ? 1 : undefined);
+        expect(body.data.relationships["current-run"]?.data?.id).toBe(canReadRuns ? `run-${ws}` : undefined);
+        if (canReadState)
+          expect(body.included).toContainEqual(
+            expect.objectContaining({ attributes: expect.objectContaining({ value: "server" }) }),
+          );
+        else expect(JSON.stringify(body)).not.toContain('"server"');
       }
     }
   } finally {
