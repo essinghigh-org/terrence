@@ -64,7 +64,8 @@ export type BenchContext = {
 
 export const BENCH_ORG = "bench-org";
 export const WORKSPACE_COUNT = 50;
-export const RUNS_PER_WORKSPACE = 3;
+// Select 60,000 runs for the workspace dashboard's long-history workload.
+export const RUNS_PER_WORKSPACE = process.argv.includes("--long-history") ? 1200 : 3;
 export const PROJECT_COUNT = 5;
 export const MODULE_COUNT = 5;
 export const POLICY_SET_COUNT = 3;
@@ -228,7 +229,7 @@ export async function seedBenchmark(): Promise<BenchContext> {
     })),
   );
 
-  // Runs: 3 per workspace, newest first per workspace, terminal statuses so a
+  // Runs: newest first per workspace, terminal statuses so a
   // (disabled) worker would have nothing to do. Latest run gets an "applied"
   // status; earlier ones "planned_and_finished".
   const runIds: string[] = [];

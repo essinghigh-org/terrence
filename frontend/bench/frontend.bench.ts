@@ -3,7 +3,8 @@
  * Run: bun run bench/frontend.bench.ts [--json bench/baseline-frontend.json]
  */
 import { suite, report } from "../../backend/bench/harness";
-import { cn } from "../src/lib/utils";
+import { highestUsableRegistryVersion, registryModuleFromResource } from "../src/lib/registry";
+import { cn, formatDate, formatDateTime } from "../src/lib/utils";
 
 // --- cn() (clsx + tailwind-merge; the most-called function in the app) ---
 
@@ -50,6 +51,33 @@ await suite("cn", {
       for (const args of buttonShapes) cn(...args);
     }
   },
+});
+
+// List views receive ISO timestamps and render the operator's timezone.
+const timestamps = Array.from({ length: 100 }, (_, i) => new Date(Date.UTC(2026, 9, 24, i)).toISOString());
+await suite("timestamps", {
+  "100 local audit rows": () => timestamps.map((timestamp) => formatDateTime(timestamp)),
+  "100 UTC audit rows": () => timestamps.map((timestamp) => formatDateTime(timestamp, "", "UTC")),
+  "100 UTC date cells": () => timestamps.map((timestamp) => formatDate(timestamp, "", "UTC")),
+});
+
+// A full page with long histories in the registry API's descending order.
+const modules = Array.from({ length: 20 }, (_, i) => ({
+  id: `module-${i}`,
+  attributes: {
+    name: "dns",
+    namespace: "org",
+    provider: "acme",
+    "version-statuses": Array.from({ length: 1000 }, (_, j) => ({
+      version: `${Math.floor(j / 100)}.${Math.floor(j / 10) % 10}.${j % 10}`,
+      status: j % 9 === 0 ? "pending" : "ok",
+      revoked: j % 13 === 0,
+    })).reverse(),
+  },
+}));
+await suite("registry", {
+  "decode 20 modules and select releases from 1,000 versions each": () =>
+    modules.map((resource) => highestUsableRegistryVersion(registryModuleFromResource(resource).versions)),
 });
 
 report();

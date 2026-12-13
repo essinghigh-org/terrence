@@ -50,11 +50,23 @@ export function buildScenarios(): BenchScenario[] {
 
     // --- Workspaces: list variants ---
     read("/api/v2/organizations/bench-org/workspaces?page[size]=20"),
+    {
+      name: "workspace.names",
+      path: (): string => "/api/v2/organizations/bench-org/workspaces?page[size]=100&fields[workspaces]=name",
+    },
     read("/api/v2/organizations/bench-org/workspaces?page[size]=50"),
     read("/api/v2/organizations/bench-org/workspaces?page[size]=100"),
     read("/api/v2/organizations/bench-org/workspaces?page[size]=50&page[number]=2"),
     read("/api/v2/organizations/bench-org/workspaces?search[name]=workspace-"),
-    read("/api/v2/organizations/bench-org/workspaces?search[tags]=env:dev&page[size]=50"),
+    read("/api/v2/organizations/bench-org/workspaces?search[tags]=env,team&page[size]=50"),
+    read("/api/v2/organizations/bench-org/workspaces?filter[tagged][0][key]=env&filter[tagged][0][value]=dev"),
+    read("/api/v2/organizations/bench-org/workspaces?include=current_run,workspace_summary&page[size]=50"),
+    {
+      name: "workspace.dashboard",
+      path: (): string =>
+        "/api/v2/organizations/bench-org/workspaces?include=current_run,workspace_summary&page[size]=50" +
+        "&fields[workspaces]=name,locked,permissions,tag-names,vcs-repo,project,current-run&fields[runs]=created-at,message,status",
+    },
     read("/api/v2/organizations/bench-org/workspaces?filter[current-run][status]=applied&page[size]=50"),
     {
       name: "/api/v2/organizations/bench-org/workspaces?filter[project][id]=<project-0>",
@@ -124,8 +136,8 @@ export function buildScenarios(): BenchScenario[] {
       path: (ctx): string => `/api/v2/workspaces/${ctx.workspaceIds[0]}/run-triggers`,
     },
     {
-      name: "workspace.change-requests",
-      path: (ctx): string => `/api/v2/workspaces/${ctx.workspaceIds[0]}/change-requests`,
+      name: "workspace.current-run",
+      path: (ctx): string => `/api/v2/workspaces/${ctx.workspaceIds[0]}?include=current_run`,
     },
 
     // --- Runs ---
@@ -256,7 +268,7 @@ export function buildScenarios(): BenchScenario[] {
     },
 
     // --- Explorer (UI dashboard view) ---
-    read("/api/v2/organizations/bench-org/explorer?type=workspaces&page[size]=50"),
+    read("/api/v2/organizations/bench-org/explorer?type=workspaces&page[size]=50", (ctx): string => ctx.ownerToken),
 
     // --- Write paths (owner token; unique names per iteration) ---
     {

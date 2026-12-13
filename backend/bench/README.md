@@ -14,7 +14,128 @@ benches boot their own temp database.
 | `db-queries.ts` | The three hottest runs-table queries (queue scan, workspace run list, scheduled apply) at 60k rows, before/after index creation |
 | `pure.bench.ts` | Security headers, url-safety, plan-json counts, notification rendering, runResource serialization, request helpers |
 | `http-routes.bench.ts` | Real end-to-end HTTP: boot the app against a temp DB, time authed/unauth requests |
+| `run-history.bench.ts` | Authenticated run history with 10,000 additional runs, configuration versions, variables and policy diagnostics. Reports SQLite allocation, SQL count, response bytes and CPU time. |
+| `state.bench.ts` | Encrypted state writes, authenticated history, downloads, resources, dependency graph, outputs and MCP reads. |
+| `varsets.bench.ts` | Authenticated workspace variable set refresh with 100 sets and 1,600 variables. |
 | `frontend/bench/frontend.bench.ts` | cn() patterns |
+| `frontend/bench/diagnostics.bench.ts` | Extract errors and warnings from long engine logs |
+| `frontend/bench/run-output.bench.ts` | Render and filter large plan and apply results in jsdom |
+| `maintenance.bench.ts` | Compute scheduled maintenance windows |
+| `scim-groups.bench.ts` | Change group membership through authenticated SCIM requests |
+| `variables.bench.ts` | Read workspace variables through the API |
+
+## Additional request workloads (2026-12-13)
+
+These comparisons use Bun 1.4.5 on a shared host. Each script exercises a
+specific operation with synthetic inputs. Run it from `backend` with
+`bun run bench/<file>`. Copy the same script to `250f830` to measure the old
+handler. For the overview, use `--legacy-only` on the old revision or run
+both request sequences on the current server. Times are medians and
+exclude network latency and browser rendering.
+
+| Script | Workload | Before | After | Other changes |
+|---|---|---:|---:|---|
+| `admin-overview.ts --users 10` | 10 users, 20 audit entries | 3.78 ms | 0.55 ms | 8 requests → 1 |
+| `admin-overview.ts --users 5000` | 5,000 users, 20 audit entries | 95.62 ms | 0.69 ms | 57 requests → 1, response bodies 1,537,159 → 913 bytes |
+| `admin-queue.ts` | 200 runs, 64 KiB inputs | 124.6 ms | 5.65 ms | 556 SQL statements → 11 |
+| `agent-logs.bench.ts` | Signed 64 KiB upload, 4 MiB state | 8.66 ms | 1.02 ms | 26 SQL statements → 3 |
+| `project-updates.bench.ts` | Update metadata on a project with 5,000 workspaces | 26.75 ms | 1.44 ms | Changing the execution mode took 27.39 → 5.76 ms |
+| `vcs-status.bench.ts` | Aggregate GitHub status across 10,010 runs with offline transport | 62.5 ms | 4.95 ms | 9 SQL statements → 4 |
+| `syslog.bench.ts` | Format a 512-field message | 44.26 ms | 0.43 ms | CPU-only formatting |
+
+The database workloads use temporary SQLite files. The overview replaces
+full account, audit and provider lists with counts and a short event list.
+The detailed collections are still available on their own pages.
+
+### Sign-in traffic
+
+Build each revision with `bun run build` and serve the production assets
+through the backend. In a clean Chromium profile open `/login`, wait for
+the fonts and form, then open it again in the same profile. Count static
+HTTP responses including headers and 304s, excluding API requests.
+
+In a loopback replay with Chromium 159, the initial visit transferred
+about 253 KB, down from 853 KB. The warm visit transferred 1,339 bytes,
+down from 2,808. The new font accounts for 37 KB on first load. Keeping
+gzip copies beside the assets adds about 695 KB on disk. Bundle hashes
+and exact totals vary by build.
+
+## Workspace variable sets (2026-12-13)
+
+Run `bun run bench/varsets.bench.ts` from `backend`. For the baseline, copy
+the benchmark to revision `250f830`. It requests `include=vars`, falls back
+to one read per set when the response contains only IDs, and verifies all
+1,600 values. It measures in-process HTTP handlers and JSON decoding on a
+temporary SQLite database. Network latency and browser rendering are excluded.
+
+| Metric | Baseline | Updated |
+|---|---:|---:|
+| Median refresh time | 43.60 ms | 5.37 ms |
+| Requests per refresh | 101 | 1 |
+| SQL statements per refresh | 906 | 10 |
+| Response body bytes per refresh | 699,916 | 590,106 |
+| Process CPU per trial | 1,633 ms | 254 ms |
+
+These are medians across three alternating trials on Bun 1.4.5. Each trial
+ran 20 refreshes after three warmups. CPU time includes warmups. The fixture
+used an organization owner and raised the test rate limit for the baseline's
+101 requests.
+
+## Run history (2026-12-13)
+
+Run `bun run bench/run-history.bench.ts` from `backend`. For the baseline,
+copy just that benchmark file into a checkout of `250f830`. Both versions use
+the same temporary SQLite fixture and real request handling. The benchmark
+creates synthetic data and never invokes an IaC engine.
+
+Each cell below shows the median across three alternating trials on the same
+host using Bun 1.4.5. Each trial measures 20 requests after three warmups.
+The CPU totals include warmups. All requests return 50 runs.
+
+| Request | Median before → after | CPU before → after | SQL statements before → after |
+|---|---|---|---|
+| Workspace, first page | 21.08 → 5.17 ms | 541 → 168 ms | 19 → 18 |
+| Workspace, page 150 | 69.25 → 4.67 ms | 1,672 → 161 ms | 17 → 16 |
+| Organization, first page | 23.39 → 4.78 ms | 597 → 166 ms | 18 → 17 |
+| Organization with includes | 23.73 → 5.13 ms | 577 → 172 ms | 21 → 17 |
+
+The workspace history index covers the default sort across statuses,
+including the run ID tie-breaker. The fixture used about 824 KiB more
+SQLite space (+4%, excluding WAL). Response sizes stayed the same.
+These numbers describe this workload on a shared host. PostgreSQL has
+the same index and API contract tests, but these timings cover SQLite only.
+
+## Encrypted state (2026-12-13)
+
+Run `bun run bench/state.bench.ts` from `backend`. The benchmark uses temporary
+SQLite storage and real request handlers with 20 synthetic state versions.
+Each contains 128 subnets, 4,096 interfaces and one output. For baseline
+`250f830`, copy the benchmark over and use that revision's `encryptStatePayload`
+separately on the raw state, identical JSON state and serialized outputs.
+
+These are medians across five alternating pairs of runs on Bun 1.4.5,
+with both processes restricted to the same four performance cores of an
+i9-13900K. Each request has three warmups and nine timed samples per run.
+Write times are means per version within each run and include serialization,
+encryption and indexing. The host was shared.
+
+| Operation | Wall time before → after (ms) | CPU before → after (ms) |
+|---|---|---|
+| Write a state version | 40.11 → 13.56 | 42.34 → 14.58 |
+| List 20 versions | 29.41 → 12.21 | 30.93 → 13.85 |
+| Read current version | 28.51 → 14.51 | 34.86 → 18.87 |
+| List outputs | 14.14 → 5.01 | 15.80 → 5.95 |
+| Look up an indexed output | 8.54 → 5.72 | 8.63 → 6.19 |
+| Look up a missing output ID | 180.95 → 0.47 | 181.33 → 1.14 |
+| Download with gzip accepted | 6.93 → 8.57 | 9.10 → 9.46 |
+| Read state over MCP | 22.81 → 10.33 | 25.52 → 10.78 |
+
+An output miss used to decrypt each candidate. This fixture has an index
+for every version. Older installations may still need the bounded legacy
+probe. Gzip reduced the download from 1,392,064 to 69,045 bytes at a cost
+of 1.64 ms per request. The database after checkpoint went from 80,080,896
+to 76,369,920 bytes. Peak process RSS including setup went from 460,612 to
+342,968 KiB. PostgreSQL has separate functional tests and query plans.
 
 ## Results (2026-08-15)
 
@@ -57,3 +178,29 @@ and variant-heavy class lists.
   site in `frontend/src/lib/utils.ts`.
 - runResource, pagination, privateHostReason, notification rendering were all
   measured at microseconds and left untouched.
+
+## Workspace lists (2026-12-13)
+
+From `backend`, run the following on the current source and on `250f830` with the
+same `bench/run.ts`, `bench/seed.ts` and `bench/scenarios.ts`.
+
+```sh
+bun run bench/run.ts --scenario workspace.dashboard --long-history --memory --iterations 30 --warmup 5
+bun run bench/run.ts --scenario workspace.names --memory --iterations 150 --warmup 20
+```
+
+Each number is the median of three alternating trials on the same shared host with
+Bun 1.4.5 and a fresh SQLite database. Both scenarios exercise authenticated
+requests for a team member with access to 50 synthetic workspaces. The dashboard
+includes current runs and summary counts across 60,000 runs. The picker requests
+only names in an organization with 150 runs. The old server ignores sparse fields.
+HTTP status mismatches stop the benchmark.
+
+| Scenario | Median ms | p95 ms | Process CPU ms per request | SQL per request | Uncompressed bytes |
+|---|---|---|---|---|---|
+| Dashboard | 63.62 → 2.64 | 102.16 → 3.63 | 81.99 → 5.05 | 63 → 12 | 135,526 → 49,676 |
+| Picker | 4.03 → 1.08 | 6.32 → 2.03 | 6.57 → 2.53 | 61 → 10 | 115,244 → 9,744 |
+
+The dashboard benefits from the same additional run index as run history.
+Memory sampled after seeding includes the fixture and runtime. Peak RSS
+was 353 → 346 MiB on the dashboard and 186 → 178 MiB on the picker.

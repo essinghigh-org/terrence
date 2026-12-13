@@ -8,9 +8,8 @@
 </h1>
 
 <p align="center">
-  <strong>Big plans. Steady hands.</strong><br/>
-  A self-hosted Terraform and OpenTofu run platform.<br/>
-  Manage plans, applies, state, and policies on infrastructure you control.
+  <strong>Run Terraform and OpenTofu on your own hardware.</strong><br/>
+  Review plans, apply changes and keep state in one place.
 </p>
 
 <p align="center">
@@ -42,6 +41,7 @@
 - Run tasks and notifications
 - Agent pools and cloud workload identity
 - Team and role-based access control
+- [Read-only AI assistant integration](backend/docs/ai-assistants.md) for workspace and run status over MCP
 
 ## Azure DevOps Services
 
@@ -114,7 +114,7 @@ Full documentation is available in [`backend/docs/`](backend/docs/) or inside a 
 
 Terrence supports the official `hashicorp/tfe` Terraform provider and the Terraform/OpenTofu remote workflows it implements. The provider surface is tracked against an explicit released provider version and continuously exercised by end-to-end tests.
 
-General Terraform Enterprise or HCP Terraform API and feature parity is not a goal. An endpoint documented by TFE is not automatically part of Terrence.
+We’re expanding Terraform Enterprise compatibility one workflow at a time. Before migrating, check the [tested versions](backend/docs/compatibility-version.md) and [current limits](backend/docs/compatibility.md). Some Terraform Enterprise features still require additional setup or are unavailable.
 
 ## Meet Terrence
 
