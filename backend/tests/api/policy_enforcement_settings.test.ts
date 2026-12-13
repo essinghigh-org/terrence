@@ -149,10 +149,13 @@ describe("site-admin policy enforcement", () => {
 
   test("fresh gate reads observe other replicas and reject invalid persisted bypass values", async () => {
     await getSettings(group);
-    await db
-      .update(adminSettings)
-      .set({ values: { revision: 1, opa: false, sentinel: true } })
-      .where(eq(adminSettings.id, group));
+    // The first read must not persist defaults. A different replica then
+    // records a change without invalidating this instance's local cache.
+    await db.insert(adminSettings).values({
+      id: group,
+      values: { revision: 1, opa: false, sentinel: true },
+      updatedAt: Date.now(),
+    });
     expect(await getPolicyEnforcementSettings()).toEqual({ revision: 1, opa: false, sentinel: true });
     expect((await (await request()).json()).data.attributes).toEqual({ revision: 1, opa: false, sentinel: true });
     await db
@@ -164,7 +167,6 @@ describe("site-admin policy enforcement", () => {
   });
 
   test("rolls back bypass and revision when mandatory audit persistence fails", async () => {
-    await getSettings(group);
     if (isPostgres) {
       await rawQueryAll(
         sql.raw(
