@@ -1,5 +1,5 @@
 import { createWriteStream } from "node:fs";
-import { chmod, lstat, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { sha256File } from "./file-hash";
@@ -7,13 +7,13 @@ import { log } from "./log";
 
 const storage = resolve(process.env["STORAGE_DIR"] ?? join(import.meta.dir, "../../storage"));
 const configuredCache = process.env["TERRENCE_BINARY_CACHE_DIR"];
-const cache =
+export const managedToolCacheDir =
   configuredCache === undefined || configuredCache === "" ? join(storage, "binaries") : resolve(configuredCache);
 const integrityFile = ".integrity.json";
 const lockStaleMs = 10 * 60_000;
 const lockWaitMs = 5 * 60_000;
 
-type Tool = "opa" | "infracost";
+type Tool = "opa" | "infracost" | "tofu" | "terraform";
 type Installed = { binaryPath: string; version: string };
 type ToolSpec = Readonly<{
   tool: Tool;
@@ -54,19 +54,52 @@ export async function downloadVerifiedTool(
   }
 }
 
-async function validInstall(dir: string, binary: Readonly<Installed>, tool: Tool): Promise<boolean> {
+type CacheStatus = "absent" | "invalid" | "verified" | "legacy";
+
+function isEngine(tool: Tool): boolean {
+  return tool === "terraform" || tool === "tofu";
+}
+
+function missing(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+function expectedDigest(raw: string, tool: Tool, version: string): string | undefined {
+  const metadata = JSON.parse(raw) as Partial<ToolIntegrity> | null;
+  return metadata?.tool === tool &&
+    metadata.version === version &&
+    typeof metadata.binarySha256 === "string" &&
+    /^[0-9a-f]{64}$/i.test(metadata.binarySha256)
+    ? metadata.binarySha256.toLowerCase()
+    : undefined;
+}
+
+/** Keep manually provisioned engines that predate digest files. The other
+ * managed tools have always required metadata. */
+async function inspectInstall(dir: string, binary: Readonly<Installed>, tool: Tool): Promise<CacheStatus> {
   try {
-    const metadata = (await Bun.file(join(dir, integrityFile)).json()) as Partial<ToolIntegrity> | null;
-    return (
-      metadata?.tool === tool &&
-      metadata.version === binary.version &&
-      typeof metadata.binarySha256 === "string" &&
-      /^[0-9a-f]{64}$/.test(metadata.binarySha256) &&
-      (await lstat(binary.binaryPath)).isFile() &&
-      (await sha256File(binary.binaryPath)) === metadata.binarySha256
-    );
-  } catch {
-    return false;
+    const file = await lstat(binary.binaryPath);
+    let raw: string;
+    try {
+      raw = await readFile(join(dir, integrityFile), "utf8");
+    } catch (error) {
+      if (
+        isEngine(tool) &&
+        missing(error) &&
+        (file.isFile() || (file.isSymbolicLink() && (await stat(binary.binaryPath)).isFile()))
+      ) {
+        log.warn(
+          `[terrence] Unverified cached ${tool} v${binary.version} at ${binary.binaryPath} (no integrity metadata)`,
+        );
+        return "legacy";
+      }
+      return "invalid";
+    }
+    const digest = expectedDigest(raw, tool, binary.version);
+    if (!file.isFile() || digest === undefined) return "invalid";
+    return (await sha256File(binary.binaryPath)) === digest ? "verified" : "invalid";
+  } catch (error) {
+    return missing(error) ? "absent" : "invalid";
   }
 }
 
@@ -95,8 +128,8 @@ async function acquireLock(path: string): Promise<void> {
 }
 
 async function publish(spec: ToolSpec, version: string, target: string): Promise<void> {
-  const staging = join(cache, spec.tool, `.${spec.tool}-${version}.staging-${crypto.randomUUID()}`);
-  await mkdir(staging);
+  const staging = join(managedToolCacheDir, spec.tool, `.${spec.tool}-${version}.staging-${crypto.randomUUID()}`);
+  await mkdir(staging, { mode: 0o700 });
   try {
     const binarySha256 = await spec.install(version, staging);
     const path = join(staging, spec.executable);
@@ -113,29 +146,80 @@ async function publish(spec: ToolSpec, version: string, target: string): Promise
   }
 }
 
-/** Both tools accept exact versions with at most one leading v. */
+async function withInstallLock<T>(root: string, tool: Tool, version: string, operation: () => Promise<T>): Promise<T> {
+  const lock = join(root, `.${tool}-${version}.lock`);
+  await acquireLock(lock);
+  try {
+    return await operation();
+  } finally {
+    await rm(lock, { recursive: true, force: true });
+  }
+}
+
+/** Validate only published engine versions. A fresh install has no cache yet. */
+export async function revalidateInstalledBinaries(baseDir: string = managedToolCacheDir): Promise<string[]> {
+  const removed: string[] = [];
+  for (const tool of ["tofu", "terraform"] as const) {
+    const root = join(baseDir, tool);
+    try {
+      for (const entry of await readdir(root, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+        const version = entry.name;
+        const target = join(root, version);
+        const binary = { binaryPath: join(target, tool), version };
+        if ((await inspectInstall(target, binary, tool)) !== "invalid") continue;
+        await withInstallLock(root, tool, version, async () => {
+          // A concurrent installer could have repaired the cache already.
+          if ((await inspectInstall(target, binary, tool)) !== "invalid") return;
+          await rm(target, { recursive: true, force: true });
+          removed.push(`${tool}/${version}`);
+        });
+      }
+    } catch (error) {
+      if (!missing(error)) log.warn(`[terrence] ${tool} integrity sweep failed: ${String(error)}`);
+    }
+  }
+  return removed;
+}
+
 export async function resolveManagedTool(spec: ToolSpec): Promise<Installed | null> {
   const { tool } = spec;
-  const version = /^v?([0-9]+\.[0-9]+\.[0-9]+)$/.exec(spec.version.trim())?.[1];
-  if (version === undefined) {
+  const version = /^v?([0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?)$/.exec(spec.version.trim())?.[1];
+  if (version === undefined || (!isEngine(tool) && version.includes("-"))) {
     log.warn(`[terrence] Invalid ${tool.toUpperCase()}_VERSION "${spec.version}"`);
     return null;
   }
-  const root = join(cache, tool);
+  const key = `${tool}:${version}`;
+  const pending = installs.get(key);
+  if (pending !== undefined) return pending;
+  const current = resolveInstall(spec, version).finally((): void => {
+    installs.delete(key);
+  });
+  installs.set(key, current);
+  return current;
+}
+
+// The filesystem lock coordinates separate processes. Within this process,
+// share only active work so simultaneous runs hash a large executable once.
+const installs = new Map<string, Promise<Installed | null>>();
+
+async function resolveInstall(spec: ToolSpec, version: string): Promise<Installed | null> {
+  const { tool } = spec;
+  const root = join(managedToolCacheDir, tool);
   const target = join(root, version);
   const binary = { binaryPath: join(target, spec.executable), version };
-  if (await validInstall(target, binary, tool)) return binary;
-  const lock = join(root, `.${tool}-${version}.lock`);
+  const first = await inspectInstall(target, binary, tool);
+  if (first === "verified" || first === "legacy") return binary;
   try {
     await mkdir(root, { recursive: true });
-    await acquireLock(lock);
-    try {
-      // A concurrent installer may have finished while we waited.
-      if (!(await validInstall(target, binary, tool))) await publish(spec, version, target);
+    return await withInstallLock(root, tool, version, async () => {
+      const status = await inspectInstall(target, binary, tool);
+      if (status === "invalid") {
+        log.warn(`[terrence] Cached ${tool} v${version} failed integrity check. Fetching a replacement.`);
+      }
+      if (status === "absent" || status === "invalid") await publish(spec, version, target);
       return binary;
-    } finally {
-      await rm(lock, { recursive: true, force: true });
-    }
+    });
   } catch (error) {
     log.warn(`[terrence] Could not install ${tool} v${version}: ${String(error)}`);
     return null;

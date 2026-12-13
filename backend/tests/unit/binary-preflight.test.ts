@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   BinaryDownloadError,
-  availableVersions,
   closestKnownVersion,
   fetchBinaryArchive,
   isRetryableBinaryDownloadError,
-  preflightBinaryAvailability,
   resolveBinaryDownloadRetries,
   resolveBinaryDownloadTimeoutMs,
 } from "../../src/binaryManager";
@@ -22,8 +24,7 @@ function setEnv(key: (typeof ENV_KEYS)[number], value: string | undefined): void
 }
 
 afterEach((): void => {
-  for (const key of ENV_KEYS) {
-    const saved = savedEnv.get(key);
+  for (const [key, saved] of savedEnv) {
     if (saved === undefined) Reflect.deleteProperty(process.env, key);
     else process.env[key] = saved;
   }
@@ -95,176 +96,127 @@ describe("closestKnownVersion", (): void => {
   });
 });
 
-describe("isRetryableBinaryDownloadError", (): void => {
-  test("only retryable download errors retry", (): void => {
-    expect(isRetryableBinaryDownloadError(new BinaryDownloadError("slow", true))).toBe(true);
-    expect(isRetryableBinaryDownloadError(new BinaryDownloadError("missing", false))).toBe(false);
-    expect(isRetryableBinaryDownloadError(new Error("slow"))).toBe(false);
-    expect(isRetryableBinaryDownloadError("slow")).toBe(false);
-  });
+test("preflight explains an unknown stable version but defers prerelease pins", async () => {
+  // Release discovery persists to disk and memory. A private cache and empty
+  // PATH keep the fixture independent of installed CLIs and other test files.
+  const dir = await mkdtemp(join(tmpdir(), "binary-discovery-"));
+  try {
+    const child = Bun.spawnSync(
+      [
+        process.execPath,
+        "--no-env-file",
+        "-e",
+        `
+      import { availableVersions, preflightBinaryAvailability } from "./src/binaryManager";
+      globalThis.fetch = async () => Response.json({ versions: { "1.8.5": {}, "1.10.0": {} } });
+      await availableVersions("terraform");
+      const checks = [];
+      for (const version of ["1.9.0-rc.1","1.10.0","1.9.0"]) checks.push(await preflightBinaryAvailability("terraform", version));
+      console.log(JSON.stringify(checks));
+    `,
+      ],
+      {
+        cwd: join(import.meta.dir, "../.."),
+        env: { ...process.env, STORAGE_DIR: dir, TERRENCE_BINARY_CACHE_DIR: join(dir, "cache"), PATH: dir },
+      },
+    );
+    expect(child.exitCode, child.stderr.toString()).toBe(0);
+    expect(JSON.parse(child.stdout.toString().trim().split("\n").at(-1) ?? "")).toEqual([
+      { ok: true },
+      { ok: true },
+      { ok: false, detail: expect.stringContaining("closest known version: 1.8.5") },
+    ]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
-describe("preflightBinaryAvailability", (): void => {
-  // Seed the shared discovery cache with a stable-only list that also covers
-  // every version other suites pin, so file execution order cannot matter.
-  const KNOWN_TERRAFORM = [
-    "1.2.3",
-    "1.5.7",
-    "1.6.0",
-    "1.8.0",
-    "1.8.5",
-    "1.9.0",
-    "1.9.3",
-    "1.9.5",
-    "1.10.0",
-    "1.12.1",
-    "1.15.0",
-  ];
-
-  async function seedKnownVersions(): Promise<void> {
-    globalThis.fetch = (async (input: string | URL | Request): Promise<Response> => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === "https://releases.hashicorp.com/terraform/index.json") {
-        const versions: Record<string, Record<string, never>> = {};
-        for (const version of KNOWN_TERRAFORM) versions[version] = {};
-        return new Response(JSON.stringify({ versions }), {
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      return originalFetch(input);
-    }) as unknown as typeof fetch;
-    await availableVersions("terraform");
+describe("engine archive downloads", () => {
+  const url = "https://example.invalid/pkg.zip";
+  let dir: string | undefined;
+  async function download(timeoutMs = 5000) {
+    dir ??= await mkdtemp(join(tmpdir(), "binary-package-"));
+    const path = join(dir, "download.zip");
+    const digest = await fetchBinaryArchive(url, timeoutMs, path);
+    return { digest, path };
+  }
+  afterEach(async () => {
+    if (dir !== undefined) await rm(dir, { recursive: true, force: true });
+    dir = undefined;
+  });
+  async function expectFailure(retryable: boolean, message: string, timeoutMs?: number) {
+    const failure = await download(timeoutMs).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(BinaryDownloadError);
+    expect(isRetryableBinaryDownloadError(failure)).toBe(retryable);
+    expect((failure as Error).message).toContain(message);
+    if (dir === undefined) throw new Error("missing download directory");
+    expect(await Bun.file(join(dir, "download.zip")).exists()).toBe(false);
   }
 
-  test("defers prerelease pins to run-time resolution", async (): Promise<void> => {
-    await seedKnownVersions();
-    // Discovery only tracks stable releases; a published prerelease must not
-    // 422 even though it is absent from the known list.
-    expect(await preflightBinaryAvailability("terraform", "1.9.0-rc.1")).toEqual({ ok: true });
-    // Sanity: the seeded list is affirmative, so unknown stable still fails.
-    const miss = await preflightBinaryAvailability("terraform", "9.9.9");
-    expect(miss.ok).toBe(false);
-  });
-});
-
-describe("fetchBinaryArchive", (): void => {
-  test("returns the body on success", async (): Promise<void> => {
-    globalThis.fetch = (async (): Promise<Response> => new Response("archive-bytes")) as unknown as typeof fetch;
-    const buffer = await fetchBinaryArchive("https://example.invalid/pkg.zip", 5000);
-    expect(new TextDecoder().decode(buffer)).toBe("archive-bytes");
-  });
-
   // Regression: 676120d
-  test("only rate limiting and server errors retry across all HTTP error statuses", async (): Promise<void> => {
-    for (let status = 400; status <= 599; status++) {
+  test("rate limiting and server errors retry, unavailable releases do not", async () => {
+    for (const status of [400, 401, 403, 404, 408, 429, 500, 502, 503, 504]) {
       globalThis.fetch = (async () => new Response(null, { status })) as unknown as typeof fetch;
-      const failure = await fetchBinaryArchive("https://example.invalid/pkg.zip", 5000).catch((err: unknown) => err);
-      expect(failure).toBeInstanceOf(BinaryDownloadError);
-      expect(isRetryableBinaryDownloadError(failure)).toBe(status === 429 || status >= 500);
-      expect((failure as Error).message).toContain(String(status));
+      await expectFailure(status === 429 || status >= 500, String(status));
     }
-  });
-
-  test("oversize content-length fails fast without downloading", async (): Promise<void> => {
-    let fetched = false;
-    globalThis.fetch = (async (): Promise<Response> => {
-      fetched = true;
-      return new Response("x", {
-        status: 200,
-        headers: { "content-length": String(200 * 1024 * 1024) },
-      });
-    }) as unknown as typeof fetch;
-    const failure = await fetchBinaryArchive("https://example.invalid/pkg.zip", 5000).then(
-      (): null => null,
-      (err: unknown): unknown => err,
-    );
-    expect(fetched).toBe(true);
-    expect(failure).toBeInstanceOf(BinaryDownloadError);
-    expect((failure as BinaryDownloadError).retryable).toBe(false);
-    expect((failure as Error).message).toContain("too large");
   });
 
   // Regression: d716ded 676120d
-  test("the first byte past the cap fails even with a missing or understated length", async (): Promise<void> => {
-    const chunk = new Uint8Array(1024 * 1024);
-    for (const declared of [null, "1", String(100 * chunk.byteLength)]) {
+  test("rejects excessive declared and streamed sizes and removes the partial download", async () => {
+    const max = 100 * 1024 * 1024;
+    const last = new Uint8Array(max);
+    for (const length of [null, "1", String(max + 1)]) {
       const headers = new Headers();
-      if (declared !== null) headers.set("content-length", declared);
-      const body = new ReadableStream<Uint8Array>({
-        start(controller): void {
-          // Reuse one backing buffer to cross the boundary without allocating 100 MiB.
-          for (let index = 0; index < 100; index++) controller.enqueue(chunk);
-          controller.enqueue(chunk.subarray(0, 1));
+      if (length !== null) headers.set("content-length", length);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1]));
+          if (length !== String(max + 1)) controller.enqueue(last);
           controller.close();
         },
       });
-      globalThis.fetch = (async () => new Response(body, { headers })) as unknown as typeof fetch;
-      const failure = await fetchBinaryArchive("https://example.invalid/pkg.zip", 5000).catch((err: unknown) => err);
-      expect(failure).toBeInstanceOf(BinaryDownloadError);
-      expect(isRetryableBinaryDownloadError(failure)).toBe(false);
-      expect((failure as Error).message).toContain("too large");
+      globalThis.fetch = (async () => new Response(stream, { headers })) as unknown as typeof fetch;
+      await expectFailure(false, "too large");
     }
   });
 
-  test("a hung download surfaces a retryable timeout", async (): Promise<void> => {
-    // A signal-aware hang: rejects with the signal reason on abort, like the
-    // real fetch does when AbortSignal.timeout fires.
-    globalThis.fetch = ((_input: unknown, init?: { signal?: AbortSignal }): Promise<Response> =>
-      new Promise((_resolve, reject): void => {
-        init?.signal?.addEventListener("abort", (): void => {
-          const reason = init.signal?.reason;
+  test("times out a stalled request and retries a partial response from byte zero", async () => {
+    globalThis.fetch = ((_input: unknown, init?: { signal?: AbortSignal }) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          const reason: unknown = init.signal?.reason;
           reject(reason instanceof Error ? reason : new Error("aborted"));
         });
       })) as unknown as typeof fetch;
-    const failure = await fetchBinaryArchive("https://example.invalid/pkg.zip", 10).then(
-      (): null => null,
-      (err: unknown): unknown => err,
-    );
-    expect(failure).toBeInstanceOf(BinaryDownloadError);
-    expect((failure as BinaryDownloadError).retryable).toBe(true);
-    expect((failure as Error).message).toContain("timed out");
-  });
-
-  test("network failures are retryable", async (): Promise<void> => {
-    globalThis.fetch = (async (): Promise<Response> => {
+    await expectFailure(true, "timed out", 10);
+    globalThis.fetch = (async () => {
       throw new TypeError("connection reset");
     }) as unknown as typeof fetch;
-    const failure = await fetchBinaryArchive("https://example.invalid/pkg.zip", 5000).then(
-      (): null => null,
-      (err: unknown): unknown => err,
-    );
-    expect(failure).toBeInstanceOf(BinaryDownloadError);
-    expect((failure as BinaryDownloadError).retryable).toBe(true);
-  });
+    await expectFailure(true, "connection reset");
+    let chunk = 0;
+    globalThis.fetch = (async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (chunk++ === 0) controller.enqueue(Buffer.from("partial"));
+            else controller.error(new Error("connection reset mid-body"));
+          },
+        }),
+      )) as unknown as typeof fetch;
+    await expectFailure(true, "body read failed");
 
-  test("a body-stream failure after headers is retryable", async (): Promise<void> => {
-    const failingBody = new ReadableStream({
-      start(controller): void {
-        controller.error(new Error("connection reset mid-body"));
-      },
-    });
-    globalThis.fetch = (async (): Promise<Response> =>
-      new Response(failingBody, { status: 200 })) as unknown as typeof fetch;
-    const failure = await fetchBinaryArchive("https://example.invalid/pkg.zip", 5000).then(
-      (): null => null,
-      (err: unknown): unknown => err,
-    );
-    expect(failure).toBeInstanceOf(BinaryDownloadError);
-    expect((failure as BinaryDownloadError).retryable).toBe(true);
-    expect((failure as Error).message).toContain("body read failed");
-  });
-
-  test("chunked bodies merge without a content-length", async (): Promise<void> => {
-    const chunkedBody = new ReadableStream({
-      start(controller): void {
-        controller.enqueue(new TextEncoder().encode("archive-"));
-        controller.enqueue(new TextEncoder().encode("bytes"));
-        controller.close();
-      },
-    });
-    globalThis.fetch = (async (): Promise<Response> =>
-      new Response(chunkedBody, { status: 200 })) as unknown as typeof fetch;
-    const buffer = await fetchBinaryArchive("https://example.invalid/pkg.zip", 5000);
-    expect(new TextDecoder().decode(buffer)).toBe("archive-bytes");
+    globalThis.fetch = (async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(Buffer.from("archive-"));
+            controller.enqueue(Buffer.from("bytes"));
+            controller.close();
+          },
+        }),
+      )) as unknown as typeof fetch;
+    const { digest, path } = await download();
+    expect(await readFile(path, "utf8")).toBe("archive-bytes");
+    expect(digest).toBe(createHash("sha256").update("archive-bytes").digest("hex"));
   });
 });

@@ -1,6 +1,8 @@
 import { integerSetting } from "./lib/runtime-config";
 import { isAbsolute, join, relative, resolve, sep } from "path";
-import { mkdir, exists, chmod, unlink, readdir, rm, readFile, writeFile } from "fs/promises";
+import { exists, open, readdir, rm, unlink, lstat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { managedToolCacheDir, resolveManagedTool } from "./lib/managed-tool";
 import { spawn } from "bun";
 import { envFlag } from "./lib/env";
 import { log } from "./lib/log";
@@ -9,15 +11,6 @@ import { isVersionCacheFresh, loadVersionCacheFile, saveVersionCacheFile } from 
 import type { DeepReadonly } from "./lib/types";
 
 const STORAGE_DIR = resolve(process.env["STORAGE_DIR"] ?? join(import.meta.dir, "../storage"));
-// TERRENCE_BINARY_CACHE_DIR lets tests share one disk-backed binary cache
-// across the test worker and every spawned backend instead of re-downloading
-// into each per-test tmpfs storage dir (which is charged to cgroup RAM).
-const BINARY_BASE_DIR = resolve(
-  process.env["TERRENCE_BINARY_CACHE_DIR"] !== undefined && process.env["TERRENCE_BINARY_CACHE_DIR"] !== ""
-    ? process.env["TERRENCE_BINARY_CACHE_DIR"]
-    : join(STORAGE_DIR, "binaries"),
-);
-
 /** Reject a single archive entry whose normalized path escapes the extraction
  * root via an absolute path, a drive letter, or a `..` traversal segment. */
 export function zipEntryEscapes(entry: string): boolean {
@@ -53,130 +46,7 @@ async function listZipEntries(zipPath: string): Promise<string[] | null> {
     .filter((entry): boolean => entry !== "");
 }
 
-// ---------------------------------------------------------------------------
-// Installed-binary integrity (kanban 6.5)
-//
-// Every dynamically installed binary records the SHA-256 of the on-disk
-// executable in a per-installation `.integrity.json`. `ensureBinary` re-checks
-// the digest before returning a cached binary and re-installs on mismatch;
-// `revalidateInstalledBinaries` sweeps the whole cache at startup.
-// ---------------------------------------------------------------------------
-
-export type BinaryIntegrity = Readonly<{
-  tool: "tofu" | "terraform";
-  version: string;
-  /** SHA-256 hex digest of the installed executable file, not the archive. */
-  binarySha256: string;
-}>;
-
-export function integrityFilePath(targetDir: string): string {
-  return join(targetDir, ".integrity.json");
-}
-
-/** Result of reading an installation's integrity sidecar.
- * - `ok`: the file parsed and its tool/version/digest fields are well-formed.
- * - `missing`: no sidecar exists (installation predates integrity tracking).
- * - `invalid`: the sidecar exists but is unreadable, malformed, or describes
- *   the wrong tool/version — the installation must not be trusted.
- */
-export type IntegrityRead =
-  | { status: "ok"; integrity: BinaryIntegrity }
-  | { status: "missing" }
-  | { status: "invalid" };
-
-/** Read and validate the integrity file for an installation directory. */
-export async function readBinaryIntegrity(targetDir: string): Promise<IntegrityRead> {
-  let raw: string;
-  try {
-    raw = await readFile(integrityFilePath(targetDir), "utf8");
-  } catch (error: unknown) {
-    const code = error instanceof Error && "code" in error ? String((error as { code?: unknown }).code) : "";
-    return { status: code === "ENOENT" ? "missing" : "invalid" };
-  }
-  let parsed: Partial<BinaryIntegrity>;
-  try {
-    parsed = JSON.parse(raw) as Partial<BinaryIntegrity>;
-  } catch {
-    return { status: "invalid" };
-  }
-  if (
-    (parsed.tool === "tofu" || parsed.tool === "terraform") &&
-    typeof parsed.version === "string" &&
-    typeof parsed.binarySha256 === "string" &&
-    /^[0-9a-f]{64}$/.test(parsed.binarySha256)
-  ) {
-    return {
-      status: "ok",
-      integrity: { tool: parsed.tool, version: parsed.version, binarySha256: parsed.binarySha256 },
-    };
-  }
-  return { status: "invalid" };
-}
-
-/** True when the on-disk binary matches the persisted digest. */
-export async function verifyBinaryIntegrity(binaryPath: string, integrity: BinaryIntegrity): Promise<boolean> {
-  try {
-    return (await sha256File(binaryPath)) === integrity.binarySha256.toLowerCase();
-  } catch {
-    return false;
-  }
-}
-
-async function writeBinaryIntegrity(targetDir: string, integrity: BinaryIntegrity): Promise<void> {
-  const file = integrityFilePath(targetDir);
-  await writeFile(file, JSON.stringify(integrity, null, 2), "utf8");
-  try {
-    await chmod(file, 0o600);
-  } catch {
-    // Best-effort; ownership/permissions of the storage dir are the operator's.
-  }
-}
-
-/** Sweep the binary cache, deleting any installation whose executable no
- * longer matches its persisted digest, or whose integrity sidecar exists but
- * is malformed or describes a different tool/version. Returns the removed
- * version dirs. Installations without a sidecar are left in place and logged
- * once (they predate integrity tracking). */
-export async function revalidateInstalledBinaries(baseDir: string = BINARY_BASE_DIR): Promise<string[]> {
-  const removed: string[] = [];
-  let toolDir: string;
-  try {
-    for (toolDir of await readdir(baseDir)) {
-      if (toolDir !== "tofu" && toolDir !== "terraform") continue;
-      const versionsDir = join(baseDir, toolDir);
-      for (const version of await readdir(versionsDir)) {
-        const targetDir = join(versionsDir, version);
-        const binaryPath = join(targetDir, toolDir);
-        if (!(await exists(binaryPath))) continue;
-        const integrity = await readBinaryIntegrity(targetDir);
-        if (integrity.status === "missing") {
-          log.warn(
-            `[terrence] Installed ${toolDir} v${version} has no integrity metadata; ` +
-              "it will be re-verified on next use",
-          );
-          continue;
-        }
-        if (integrity.status === "invalid") {
-          log.warn(
-            `[terrence] Installed ${toolDir} v${version} has malformed integrity metadata; removing for re-download`,
-          );
-          await rm(targetDir, { recursive: true, force: true });
-          removed.push(`${toolDir}/${version}`);
-          continue;
-        }
-        if (!(await verifyBinaryIntegrity(binaryPath, integrity.integrity))) {
-          log.warn(`[terrence] Installed ${toolDir} v${version} failed integrity check; removing for re-download`);
-          await rm(targetDir, { recursive: true, force: true });
-          removed.push(`${toolDir}/${version}`);
-        }
-      }
-    }
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
-    log.warn(`[terrence] Binary integrity sweep failed: ${message}`);
-  }
-  return removed;
-}
+export { revalidateInstalledBinaries } from "./lib/managed-tool";
 
 // ---------------------------------------------------------------------------
 // Upstream rate-limit awareness (kanban 6.11)
@@ -367,11 +237,7 @@ function highestRelease(versions: readonly string[]): string | undefined {
 async function lastKnownGoodVersion(tool: "tofu" | "terraform"): Promise<string | undefined> {
   const cached = highestRelease(versionCache.get(tool)?.versions ?? []);
   if (cached !== undefined) return cached;
-  try {
-    return highestRelease(await readdir(join(BINARY_BASE_DIR, tool)));
-  } catch {
-    return undefined;
-  }
+  return highestRelease(await installedBinaryVersions(tool));
 }
 
 // Available-versions cache. Persistent across restarts (kanban 6.10): the
@@ -500,57 +366,48 @@ export function isRetryableBinaryDownloadError(error: unknown): boolean {
 
 const MAX_BINARY_SIZE = 100 * 1024 * 1024;
 
-/** Read a response body with a running byte cap so a lying content-length or
- * an unbounded chunked response cannot allocate past the limit before the
- * size check runs. Stream failures become retryable download errors. */
+/** Hash each chunk on its way to private staging. Awaiting each write
+ * bounds memory even if the sender omits or understates Content-Length. */
 // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types
-async function readBoundedBody(res: Response): Promise<ArrayBuffer> {
+async function saveBinaryArchive(res: Response, path: string): Promise<string> {
   const reader = res.body?.getReader();
-  if (reader === undefined) {
-    const arrayBuffer = await res.arrayBuffer().catch((err: unknown): never => {
-      const message = err instanceof Error ? err.message : String(err);
-      throw new BinaryDownloadError(`Binary download body read failed: ${message}`, true);
-    });
-    if (arrayBuffer.byteLength > MAX_BINARY_SIZE) {
-      throw new BinaryDownloadError(
-        `Binary package too large: ${arrayBuffer.byteLength} bytes exceeds ${MAX_BINARY_SIZE} limit`,
-        false,
-      );
-    }
-    return arrayBuffer;
-  }
-  const chunks: Uint8Array[] = [];
-  let total = 0;
+  if (reader === undefined) throw new BinaryDownloadError("Binary download body is empty", true);
+  const hash = createHash("sha256");
+  let bytes = 0;
+  const file = await open(path, "wx", 0o600).catch(async (error: unknown): Promise<never> => {
+    await reader.cancel().catch((): void => undefined);
+    reader.releaseLock();
+    throw error;
+  });
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await reader.read().catch((error: unknown): never => {
+        throw new BinaryDownloadError(`Binary download body read failed: ${String(error)}`, true);
+      });
       if (done) break;
-      total += value.byteLength;
-      if (total > MAX_BINARY_SIZE) {
+      bytes += value.byteLength;
+      if (bytes > MAX_BINARY_SIZE) {
         throw new BinaryDownloadError(`Binary package too large: response exceeds ${MAX_BINARY_SIZE} limit`, false);
       }
-      chunks.push(value);
+      hash.update(value);
+      await file.writeFile(value);
     }
-  } catch (err: unknown) {
-    if (err instanceof BinaryDownloadError) throw err;
-    const message = err instanceof Error ? err.message : String(err);
-    throw new BinaryDownloadError(`Binary download body read failed: ${message}`, true);
+    if (bytes === 0) throw new BinaryDownloadError("Binary download body is empty", true);
+    return hash.digest("hex");
+  } catch (error) {
+    await reader.cancel().catch((): void => undefined);
+    await rm(path, { force: true });
+    throw error;
   } finally {
     reader.releaseLock();
+    await file.close();
   }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged.buffer;
 }
 
 /** Fetch one binary archive with a bounded timeout. Throws
  * BinaryDownloadError: retryable for timeouts, network failures, and
  * 429/5xx; fail-fast for 404/4xx and oversize archives. */
-export async function fetchBinaryArchive(downloadUrl: string, timeoutMs: number): Promise<ArrayBuffer> {
+export async function fetchBinaryArchive(downloadUrl: string, timeoutMs: number, path: string): Promise<string> {
   let res: Response;
   try {
     res = await fetch(downloadUrl, { signal: AbortSignal.timeout(timeoutMs) });
@@ -564,6 +421,7 @@ export async function fetchBinaryArchive(downloadUrl: string, timeoutMs: number)
     const message = err instanceof Error ? err.message : String(err);
     throw new BinaryDownloadError(`Binary download failed: ${message}`, true);
   }
+  if (!res.ok) await res.body?.cancel().catch((): void => undefined);
   if (res.status === 404) {
     throw new BinaryDownloadError(
       `Binary archive not found at ${downloadUrl} (HTTP 404): the requested version was never published for this OS/arch`,
@@ -578,14 +436,14 @@ export async function fetchBinaryArchive(downloadUrl: string, timeoutMs: number)
   if (contentLength !== null) {
     const parsed = Number.parseInt(contentLength, 10);
     if (Number.isFinite(parsed) && parsed > MAX_BINARY_SIZE) {
+      await res.body?.cancel().catch((): void => undefined);
       throw new BinaryDownloadError(
         `Binary package too large: ${parsed} bytes exceeds ${MAX_BINARY_SIZE} limit`,
         false,
       );
     }
   }
-  const arrayBuffer = await readBoundedBody(res);
-  return arrayBuffer;
+  return saveBinaryArchive(res, path);
 }
 
 // ---------------------------------------------------------------------------
@@ -595,11 +453,16 @@ export async function fetchBinaryArchive(downloadUrl: string, timeoutMs: number)
 // download keeps working.
 // ---------------------------------------------------------------------------
 
-/** Exact versions with a directory in the on-disk binary cache. */
+/** Ignore lock directories and incomplete downloads from older releases. */
 export async function installedBinaryVersions(tool: "tofu" | "terraform"): Promise<string[]> {
   try {
-    const entries = await readdir(join(BINARY_BASE_DIR, tool));
-    return entries.filter((entry): boolean => /^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$/.test(entry));
+    const root = join(managedToolCacheDir, tool);
+    const versions: string[] = [];
+    for (const entry of await readdir(root)) {
+      if (/^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$/.test(entry) && (await exists(join(root, entry, tool))))
+        versions.push(entry);
+    }
+    return versions;
   } catch {
     return [];
   }
@@ -656,7 +519,7 @@ export async function preflightBinaryAvailability(
   // never be confirmed from the known list; defer it to run-time resolution
   // (unchanged behavior) rather than 422ing a published prerelease.
   if (exact.includes("-")) return { ok: true };
-  if (await exists(join(BINARY_BASE_DIR, tool, exact, tool))) return { ok: true };
+  if (await exists(join(managedToolCacheDir, tool, exact, tool))) return { ok: true };
   if ((await systemBinaryFallback(tool, exact)) !== null) return { ok: true };
   const known = knownAvailableVersions(tool);
   if (known.length === 0) return { ok: true };
@@ -697,17 +560,11 @@ async function resolveVersionConstraint(tool: "tofu" | "terraform", constraintEx
   throw new Error(`No ${tool} version matching "${constraintExpr}" found`);
 }
 
-async function calculateSha256(buffer: Readonly<ArrayBuffer>): Promise<string> {
-  const hashBuffer = await crypto.subtle.digest("SHA-256", buffer);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map((b: number): string => b.toString(16).padStart(2, "0")).join("");
-}
-
 async function verifySha256(
   tool: "tofu" | "terraform",
   version: string,
   filename: string,
-  buffer: Readonly<ArrayBuffer>,
+  actualHash: string,
 ): Promise<boolean> {
   const allowBypass = envFlag("ALLOW_UNVERIFIED_CHECKSUMS");
   try {
@@ -725,7 +582,6 @@ async function verifySha256(
     }
 
     const text = await res.text();
-    const actualHash = await calculateSha256(buffer);
 
     for (const line of text.split("\n")) {
       const parts = line.trim().split(/\s+/);
@@ -803,23 +659,6 @@ async function systemBinaryFallback(
 }
 
 type BinaryResolution = { binaryPath: string; tool: string; version: string };
-const binaryInstallLocks = new Map<string, Promise<void>>();
-
-async function withBinaryInstallLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
-  const previous = binaryInstallLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolve): void => {
-    release = resolve;
-  });
-  binaryInstallLocks.set(key, current);
-  await previous;
-  try {
-    return await operation();
-  } finally {
-    release();
-    if (binaryInstallLocks.get(key) === current) binaryInstallLocks.delete(key);
-  }
-}
 
 export async function ensureBinary(
   toolInput?: string | null,
@@ -852,42 +691,12 @@ export async function ensureBinary(
   // whose managed cache disappeared during a restart, including exact-version
   // runs; ALLOW_TOOL_FALLBACK remains reserved for alternate-tool fallback.
 
-  async function checkCachedBinary(
-    tool: "tofu" | "terraform",
-    version: string,
-    targetDir: string,
-    binaryPath: string,
-  ): Promise<BinaryResolution | "stale" | "absent"> {
-    if (!(await exists(binaryPath))) return "absent";
-    // Cached binary: re-validate against the persisted digest before use so a
-    // tampered or partially-written executable is never trusted "because it
-    // exists" (kanban 6.5). A missing sidecar is a pre-integrity install:
-    // used as-is with a warning (the startup sweep keeps those too); malformed
-    // metadata or a digest mismatch deletes the install and falls through to
-    // a fresh download.
-    const integrity = await readBinaryIntegrity(targetDir);
-    if (integrity.status === "missing") {
-      log.warn(`[terrence] Using unverified cached ${tool} v${version} at ${binaryPath} (no integrity metadata)`);
-      return { binaryPath, tool, version };
-    }
-    if (integrity.status === "invalid") {
-      log.warn(`[terrence] Cached ${tool} v${version} has malformed integrity metadata; re-downloading`);
-      await rm(targetDir, { recursive: true, force: true });
-      return "stale";
-    }
-    if (!(await verifyBinaryIntegrity(binaryPath, integrity.integrity))) {
-      log.warn(`[terrence] Cached ${tool} v${version} failed integrity check; re-downloading`);
-      await rm(targetDir, { recursive: true, force: true });
-      return "stale";
-    }
-    return { binaryPath, tool, version };
-  }
-
   async function fetchBinaryWithRetries(
     tool: "tofu" | "terraform",
     version: string,
     downloadUrl: string,
-  ): Promise<ArrayBuffer> {
+    zipPath: string,
+  ): Promise<string> {
     // Issue #602: retry slow-link timeouts and transient upstream failures
     // with backoff; unpublished versions and rejected archives fail fast.
     const downloadTimeoutMs = resolveBinaryDownloadTimeoutMs();
@@ -901,7 +710,7 @@ export async function ensureBinary(
         });
       }
       try {
-        return await fetchBinaryArchive(downloadUrl, downloadTimeoutMs);
+        return await fetchBinaryArchive(downloadUrl, downloadTimeoutMs, zipPath);
       } catch (downloadErr: unknown) {
         if (attempt >= downloadRetries || !isRetryableBinaryDownloadError(downloadErr)) throw downloadErr;
       }
@@ -912,8 +721,7 @@ export async function ensureBinary(
     tool: "tofu" | "terraform",
     version: string,
     targetDir: string,
-  ): Promise<{ zipPath: string; zipFilename: string }> {
-    await mkdir(targetDir, { recursive: true });
+  ): Promise<string> {
     const zipPath = join(targetDir, "download.zip");
 
     const arch = process.arch === "arm64" ? "arm64" : "amd64";
@@ -928,28 +736,18 @@ export async function ensureBinary(
         : `https://releases.hashicorp.com/terraform/${version}/${zipFilename}`;
 
     log.info(`Downloading ${tool} v${version} from ${downloadUrl}`);
-    const arrayBuffer = await fetchBinaryWithRetries(tool, version, downloadUrl);
-    // The loop only exits via return (arrayBuffer just assigned) or throw.
-
-    const isValidHash = await verifySha256(tool, version, zipFilename, arrayBuffer);
-    if (!isValidHash) {
+    const digest = await fetchBinaryWithRetries(tool, version, downloadUrl, zipPath);
+    if (!(await verifySha256(tool, version, zipFilename, digest))) {
       throw new Error(`SHA256 verification failed for ${zipFilename}`);
     }
-
-    await Bun.write(zipPath, arrayBuffer);
-    return { zipPath, zipFilename };
+    return zipPath;
   }
 
-  async function assertSafeZipMembers(
-    tool: "tofu" | "terraform",
-    targetDir: string,
-    zipPath: string,
-  ): Promise<string[]> {
+  async function assertSafeZipMembers(tool: "tofu" | "terraform", zipPath: string): Promise<void> {
     // Zip Slip protection: verify the archive's member list BEFORE extraction
     // so a malicious entry can never be written outside the target directory.
     const zipEntries = await listZipEntries(zipPath);
     if (zipEntries === null || zipEntries.some(zipEntryEscapes)) {
-      await rm(targetDir, { recursive: true, force: true });
       throw new Error("Zip Slip detected: archive contains a path that escapes the target directory");
     }
 
@@ -960,10 +758,8 @@ export async function ensureBinary(
       (entry): boolean => !ALLOWED_EXTRAS.has(entry.replaceAll("\\", "/").replace(/^\.\//, "")),
     );
     if (unexpected.length > 0) {
-      await rm(targetDir, { recursive: true, force: true });
       throw new Error(`Archive contains unexpected members (${unexpected.join(", ")}); refusing to extract`);
     }
-    return zipEntries;
   }
 
   async function extractionEscaped(targetDir: string): Promise<boolean> {
@@ -977,123 +773,53 @@ export async function ensureBinary(
     });
   }
 
-  async function extractVerifiedArchive(targetDir: string, zipPath: string): Promise<number> {
-    let exitCode = -1;
-    try {
-      const unzipProc = spawn(["unzip", "-o", zipPath, "-d", targetDir]);
-      exitCode = await unzipProc.exited;
-      if (exitCode === 0 && (await extractionEscaped(targetDir))) {
-        exitCode = -1;
-        try {
-          await rm(targetDir, { recursive: true, force: true });
-        } catch {
-          // Cleanup failure is secondary — Zip Slip error is primary
-        }
-      }
-    } catch (spawnErr: unknown) {
-      exitCode = -1;
-      const spawnMsg = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
-      console.error(`[terrence] Failed to spawn unzip process: ${spawnMsg}`);
-    }
-
-    try {
+  const installed = await resolveManagedTool({
+    tool,
+    version,
+    executable: tool,
+    install: async (release, stagingDir): Promise<string> => {
+      const zipPath = await downloadBinaryArchive(tool, release, stagingDir);
+      await assertSafeZipMembers(tool, zipPath);
+      const unzip = spawn(["unzip", "-o", zipPath, "-d", stagingDir], { stdout: "ignore", stderr: "ignore" });
+      const exitCode = await unzip.exited;
+      if (exitCode !== 0) throw new Error(`Unzip failed with exit code ${exitCode}`);
       await unlink(zipPath);
-    } catch {}
-
-    return exitCode;
-  }
-
-  async function finalizeInstalledBinary(
-    tool: "tofu" | "terraform",
-    version: string,
-    targetDir: string,
-    binaryPath: string,
-    exitCode: number,
-  ): Promise<BinaryResolution | null> {
-    if (exitCode === 0 && (await exists(binaryPath))) {
-      try {
-        await chmod(binaryPath, 0o755);
-        // Record the on-disk digest so future runs can re-validate the cache
-        // without re-downloading (kanban 6.5).
-        await writeBinaryIntegrity(targetDir, {
-          tool,
-          version,
-          binarySha256: await sha256File(binaryPath),
-        });
-        log.info(`Successfully installed ${tool} v${version} to ${binaryPath}`);
-        return { binaryPath, tool, version };
-      } catch (integrityErr: unknown) {
-        // Extraction succeeded but the install cannot be trusted (integrity
-        // metadata unreadable/unwritable); remove the whole directory so the
-        // next attempt starts clean and nothing half-recorded is reused.
-        try {
-          await rm(targetDir, { recursive: true, force: true });
-        } catch {
-          // Cleanup failure is secondary — install error is primary.
-        }
-        throw integrityErr;
-      }
-    }
-    console.error(`[terrence] Unzip failed with exit code ${exitCode}`);
-    // A partial extraction is never trusted: remove whatever was unpacked
-    // so the cache cannot contain a half-written binary.
-    try {
-      await rm(targetDir, { recursive: true, force: true });
-    } catch {
-      // Cleanup failure is secondary — the unzip error is already reported.
-    }
-    return null;
-  }
-
-  async function installBinary(
-    tool: "tofu" | "terraform",
-    version: string,
-    targetDir: string,
-    binaryPath: string,
-  ): Promise<BinaryResolution | null> {
-    const { zipPath } = await downloadBinaryArchive(tool, version, targetDir);
-    await assertSafeZipMembers(tool, targetDir, zipPath);
-    const exitCode = await extractVerifiedArchive(targetDir, zipPath);
-    return finalizeInstalledBinary(tool, version, targetDir, binaryPath, exitCode);
-  }
-
-  return withBinaryInstallLock(`${tool}:${version}`, async (): Promise<BinaryResolution | null> => {
-    const targetDir = join(BINARY_BASE_DIR, tool, version);
-    const binaryPath = join(targetDir, tool);
-
-    const cached = await checkCachedBinary(tool, version, targetDir, binaryPath);
-    if (cached !== "stale" && cached !== "absent") return cached;
-
-    try {
-      return await installBinary(tool, version, targetDir, binaryPath);
-    } catch (err: unknown) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      console.warn(`[terrence] Dynamic download failed for ${tool} v${version}: ${errMsg}`);
-    }
-
-    const fallback = await systemBinaryFallback(tool, version);
-    if (fallback !== null) {
-      log.info(
-        `System-installed ${tool} v${fallback.version} satisfies constraint "${version}" at ${fallback.binaryPath}`,
-      );
-      return fallback;
-    }
-
-    // Alternate-tool fallback ONLY if opt-in via environment flag
-    if (envFlag("ALLOW_TOOL_FALLBACK")) {
-      const fallbackTool = tool === "tofu" ? "terraform" : "tofu";
-      try {
-        const sysAlt = spawn(["which", fallbackTool]);
-        if ((await sysAlt.exited) === 0) {
-          const sysPath = (await new Response(sysAlt.stdout).text()).trim();
-          if (sysPath !== "") {
-            console.warn(`[terrence] ALLOW_TOOL_FALLBACK: using alternative tool ${fallbackTool} at ${sysPath}`);
-            return { binaryPath: sysPath, tool: fallbackTool, version: "system-fallback" };
-          }
-        }
-      } catch {}
-    }
-
-    return null;
+      if (await extractionEscaped(stagingDir)) throw new Error("Archive escaped the staging directory");
+      const path = join(stagingDir, tool);
+      if (!(await lstat(path)).isFile()) throw new Error("Missing regular executable in downloaded release");
+      return sha256File(path);
+    },
   });
+  if (installed !== null) return { ...installed, tool };
+  return fallbackAfterInstallFailure(tool, version);
+}
+
+async function fallbackAfterInstallFailure(
+  tool: "tofu" | "terraform",
+  version: string,
+): Promise<BinaryResolution | null> {
+  const fallback = await systemBinaryFallback(tool, version);
+  if (fallback !== null) {
+    log.info(
+      `System-installed ${tool} v${fallback.version} satisfies constraint "${version}" at ${fallback.binaryPath}`,
+    );
+    return fallback;
+  }
+
+  // Alternate-tool fallback ONLY if opt-in via environment flag
+  if (envFlag("ALLOW_TOOL_FALLBACK")) {
+    const fallbackTool = tool === "tofu" ? "terraform" : "tofu";
+    try {
+      const sysAlt = spawn(["which", fallbackTool]);
+      if ((await sysAlt.exited) === 0) {
+        const sysPath = (await new Response(sysAlt.stdout).text()).trim();
+        if (sysPath !== "") {
+          console.warn(`[terrence] ALLOW_TOOL_FALLBACK: using alternative tool ${fallbackTool} at ${sysPath}`);
+          return { binaryPath: sysPath, tool: fallbackTool, version: "system-fallback" };
+        }
+      }
+    } catch {}
+  }
+
+  return null;
 }

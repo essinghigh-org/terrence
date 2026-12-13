@@ -6,7 +6,7 @@ import { join } from "path";
 // Kanban 6.9: "latest" version discovery must never fall back to hard-coded
 // versions that go stale. The resolver runs in a fresh `bun -e` subprocess
 // with an isolated STORAGE_DIR so module-level caches (version-cache file,
-// BINARY_BASE_DIR) are deterministic.
+// managedToolCacheDir) are deterministic.
 let dirs: string[] = [];
 
 async function tempDir(): Promise<string> {
@@ -41,6 +41,8 @@ try {
 const installedDir = join(process.env.TERRENCE_BINARY_CACHE_DIR, "tofu", "1.9.3");
 await mkdir(installedDir, { recursive: true });
 await writeFile(join(installedDir, "tofu"), "x");
+// A previous failed downloader could leave a newer directory without an executable.
+await mkdir(join(process.env.TERRENCE_BINARY_CACHE_DIR, "tofu", "2.0.0"), { recursive: true });
 out.installedFallback = (await resolveLatestVersion("tofu")) === "1.9.3";
 
 // Upstream reachable: remote tag wins as before.

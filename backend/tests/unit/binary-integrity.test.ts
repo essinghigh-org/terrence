@@ -1,17 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile, open } from "fs/promises";
+import { mkdtemp, rm, writeFile, open, symlink } from "fs/promises";
 import { join } from "path";
 import { tmpdir } from "os";
 import { createHash } from "node:crypto";
 import { sha256File } from "../../src/lib/file-hash";
 
-import {
-  type BinaryIntegrity,
-  integrityFilePath,
-  readBinaryIntegrity,
-  revalidateInstalledBinaries,
-  verifyBinaryIntegrity,
-} from "../../src/binaryManager";
+import { azureDevOpsZipFixture as zip } from "../fixtures/ado-zip";
+import { revalidateInstalledBinaries } from "../../src/binaryManager";
 
 let dirs: string[] = [];
 
@@ -26,85 +21,104 @@ afterEach(async (): Promise<void> => {
   dirs = [];
 });
 
-test("readBinaryIntegrity distinguishes ok/missing/invalid sidecars (kanban 6.5)", async (): Promise<void> => {
-  const dir = await tempDir();
-
-  await writeFile(
-    integrityFilePath(dir),
-    JSON.stringify({ tool: "tofu", version: "1.9.3", binarySha256: "a".repeat(64) }),
-    "utf8",
-  );
-  const valid = await readBinaryIntegrity(dir);
-  expect(valid.status).toBe("ok");
-  if (valid.status === "ok") {
-    expect(valid.integrity.tool).toBe("tofu");
-    expect(valid.integrity.version).toBe("1.9.3");
-    expect(valid.integrity.binarySha256).toBe("a".repeat(64));
+test("a cache sweep removes damaged or misplaced installs and leaves legacy binaries intact", async () => {
+  const base = join(await tempDir(), "binaries");
+  expect(await revalidateInstalledBinaries(base)).toEqual([]);
+  const binary = "verified binary";
+  const metadata = { tool: "tofu", version: "1.9.3", binarySha256: createHash("sha256").update(binary).digest("hex") };
+  const installs = [
+    ["tofu", "1.9.3", binary, JSON.stringify(metadata), true],
+    ["tofu", "1.9.2", binary, JSON.stringify(metadata), false],
+    ["terraform", "1.9.3", binary, JSON.stringify(metadata), false],
+    ["tofu", "1.9.1", "modified", JSON.stringify({ ...metadata, version: "1.9.1" }), false],
+    ["tofu", "1.9.0", binary, "{", false],
+    ["terraform", "1.5.1", binary, "null", false],
+    ["tofu", "1.7.2", binary, null, true],
+  ] as const;
+  for (const [tool, version, content, sidecar] of installs) {
+    const dir = join(base, tool, version);
+    await Bun.write(join(dir, tool), content);
+    if (sidecar !== null) await writeFile(join(dir, ".integrity.json"), sidecar);
   }
-
-  await writeFile(integrityFilePath(dir), "{not json", "utf8");
-  expect((await readBinaryIntegrity(dir)).status).toBe("invalid");
-
-  await writeFile(
-    integrityFilePath(dir),
-    JSON.stringify({ tool: "tofu", version: "1.9.3", binarySha256: "not-a-hex-digest" }),
-    "utf8",
-  );
-  expect((await readBinaryIntegrity(dir)).status).toBe("invalid");
-
-  await rm(integrityFilePath(dir), { force: true });
-  expect((await readBinaryIntegrity(dir)).status).toBe("missing");
-});
-
-test("verifyBinaryIntegrity compares the on-disk file digest (kanban 6.5)", async (): Promise<void> => {
-  const dir = await tempDir();
-  const binaryPath = join(dir, "tofu");
-  const original = "original binary";
-  await writeFile(binaryPath, original);
-
-  const integrity: BinaryIntegrity = {
-    tool: "tofu",
-    version: "1.9.3",
-    binarySha256: createHash("sha256").update(original).digest("hex"),
-  };
-  expect(await verifyBinaryIntegrity(binaryPath, integrity)).toBe(true);
-  await writeFile(binaryPath, "modified binary");
-  expect(await verifyBinaryIntegrity(binaryPath, integrity)).toBe(false);
-});
-
-test("revalidateInstalledBinaries removes tampered installs and keeps intact ones (kanban 6.5)", async (): Promise<void> => {
-  const base = await tempDir();
-
-  // Intact install: binary digest matches the integrity file.
-  const goodDir = join(base, "tofu", "1.9.3");
-  const original = "verified binary";
-  await Bun.write(join(goodDir, "tofu"), original);
-  const goodDigest = createHash("sha256").update(original).digest("hex");
-  await writeFile(
-    join(goodDir, ".integrity.json"),
-    JSON.stringify({ tool: "tofu", version: "1.9.3", binarySha256: goodDigest }),
-    "utf8",
-  );
-
-  // Tampered install: file changed after the digest was recorded.
-  const badDir = join(base, "terraform", "1.9.3");
-  await Bun.write(join(badDir, "terraform"), "modified binary");
-  await writeFile(
-    join(badDir, ".integrity.json"),
-    JSON.stringify({ tool: "terraform", version: "1.9.3", binarySha256: goodDigest }),
-    "utf8",
-  );
-
-  // Unverified install: no integrity file, left in place.
-  const legacyDir = join(base, "tofu", "1.7.2");
-  await Bun.write(join(legacyDir, "tofu"), "legacy binary");
-
   const removed = await revalidateInstalledBinaries(base);
-  expect(removed).toEqual(["terraform/1.9.3"]);
+  for (const [tool, version, , , keeps] of installs) {
+    expect(removed.includes(`${tool}/${version}`)).toBe(!keeps);
+    expect(await Bun.file(join(base, tool, version, tool)).exists()).toBe(keeps);
+  }
+});
 
-  expect(await Bun.file(join(goodDir, "tofu")).exists()).toBe(true);
-  expect(await Bun.file(join(legacyDir, "tofu")).exists()).toBe(true);
-  expect(await Bun.file(join(badDir, "terraform")).exists()).toBe(false);
+test("concurrent engine installs publish only a verified archive and repair a misplaced release", async () => {
+  const dir = await tempDir();
+  const unzip = Bun.which("unzip");
+  if (unzip === null) throw new Error("Unzip is required for the engine installer");
+  await symlink(unzip, join(dir, "unzip"));
+  // Use an inert ZIP and a cache owned by this subprocess. No engine runs.
+  const archive = zip([
+    { name: "tofu", data: "sample executable" },
+    { name: "LICENSE.txt", data: "sample license" },
+  ]);
+  await writeFile(join(dir, "release.zip"), archive);
+  const script = `
+    import { join } from "node:path";
+    import { readdir, readFile, writeFile } from "node:fs/promises";
+    import { ensureBinary } from "./src/binaryManager";
+    const cache = process.env.TERRENCE_BINARY_CACHE_DIR;
+    const root = join(cache, "tofu");
+    const version = "1.9.3-rc.1";
+    const target = join(root, version);
+    const metadataPath = join(target, ".integrity.json");
+    const archive = await readFile(join(cache,"release.zip"));
+    const sha = new Bun.CryptoHasher("sha256").update(archive).digest("hex");
+    let requests = 0;
+    let filename;
+    const visible = [];
+    globalThis.fetch = async (url) => {
+      if (url.endsWith("SHA256SUMS")) return new Response(sha + "  " + filename);
+      requests++;
+      visible.push((await readdir(root)).includes(version));
+      filename = url.split("/").at(-1);
+      return new Response(archive);
+    };
+    const install = () => ensureBinary("tofu", version);
+    const results = await Promise.all(Array.from({ length: 8 }, install));
+    if (results.some(item => item?.binaryPath !== join(target, "tofu"))) throw Error("missing install");
+    const metadata = await Bun.file(metadataPath).json();
+    await writeFile(metadataPath, JSON.stringify({...metadata, tool:"terraform"}));
+    const c = await install();
+    const repaired = await Bun.file(metadataPath).json();
+    globalThis.fetch = async (url) => {
+      if (url.endsWith("SHA256SUMS")) return new Response("0".repeat(64) + "  " + filename);
+      filename = url.split("/").at(-1);
+      return new Response(archive);
+    };
+    const rejected = await ensureBinary("tofu", "1.10.0");
+    console.log(JSON.stringify({ requests, visible, repaired, rejected, binary: await Bun.file(c.binaryPath).text(), files: await readdir(root) }));
+  `;
+  const child = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
+    cwd: join(import.meta.dir, "../.."),
+    env: {
+      ...process.env,
+      PATH: dir,
+      STORAGE_DIR: dir,
+      TERRENCE_BINARY_CACHE_DIR: dir,
+      TERRENCE_BINARY_DOWNLOAD_RETRIES: "0",
+      ALLOW_UNVERIFIED_CHECKSUMS: "0",
+      ALLOW_TOOL_FALLBACK: "0",
+    },
+  });
+  expect(child.exitCode, child.stderr.toString().slice(0, 800)).toBe(0);
+  expect(JSON.parse(child.stdout.toString().trim().split("\n").at(-1) ?? "")).toEqual({
+    requests: 2,
+    rejected: null,
+    visible: [false, true],
+    files: ["1.9.3-rc.1"],
+    binary: "sample executable",
+    repaired: {
+      tool: "tofu",
+      version: "1.9.3-rc.1",
+      binarySha256: createHash("sha256").update("sample executable").digest("hex"),
+    },
+  });
 });
 
 test("streamed binary hashes cover chunk boundaries and reject missing files", async (): Promise<void> => {
@@ -122,7 +136,5 @@ test("streamed binary hashes cover chunk boundaries and reject missing files", a
   }
   expect(await sha256File(path)).toBe(expected.digest("hex"));
   await rm(path);
-  expect(await verifyBinaryIntegrity(path, { tool: "tofu", version: "1.9.3", binarySha256: "0".repeat(64) })).toBe(
-    false,
-  );
+  expect(sha256File(path)).rejects.toThrow();
 });

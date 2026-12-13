@@ -1733,13 +1733,14 @@ describe("tfe provider e2e", () => {
         /* ignore races */
       }
     }
-    const { ensureBinary, readBinaryIntegrity, verifyBinaryIntegrity } = await import("../../src/binaryManager");
+    const { ensureBinary } = await import("../../src/binaryManager");
+    const { sha256File } = await import("../../src/lib/file-hash");
     if (["1", "true"].includes(process.env["ALLOW_UNVERIFIED_CHECKSUMS"]?.toLowerCase() ?? ""))
       throw new Error("Compatibility tests require verified CLI checksums");
     // Upstream registry lookups are occasionally transient (CI runners share
     // egress); retry each download before giving the whole file up.
-    const ensureWithRetry = async (tool: "terraform" | "tofu"): Promise<{ binaryPath: string } | null> => {
-      let last: { binaryPath: string } | null = null;
+    const ensureWithRetry = async (tool: "terraform" | "tofu"): Promise<Awaited<ReturnType<typeof ensureBinary>>> => {
+      let last: Awaited<ReturnType<typeof ensureBinary>> = null;
       for (let attempt = 0; attempt < 3; attempt++) {
         if (attempt > 0) await sleep(5_000 * attempt);
         try {
@@ -1764,10 +1765,20 @@ describe("tfe provider e2e", () => {
       if (e2eCliFilter !== null && e2eCliFilter !== tool) continue;
       const binary = await ensureWithRetry(tool);
       if (binary === null) throw new Error(`Could not obtain ${tool} binary`);
-      const integrity = await readBinaryIntegrity(dirname(binary.binaryPath));
-      if (integrity.status !== "ok" || !(await verifyBinaryIntegrity(binary.binaryPath, integrity.integrity)))
+      const integrity = JSON.parse(await readFile(join(dirname(binary.binaryPath), ".integrity.json"), "utf8")) as {
+        tool: string;
+        version: string;
+        binarySha256: string;
+      };
+      const digest = await sha256File(binary.binaryPath);
+      if (
+        binary.tool !== tool ||
+        integrity.tool !== tool ||
+        integrity.version !== binary.version ||
+        integrity.binarySha256 !== digest
+      )
         throw new Error(`Compatibility tests require a verified managed ${tool} binary`);
-      binaryDigests.set(binary.binaryPath, integrity.integrity.binarySha256);
+      binaryDigests.set(binary.binaryPath, digest);
       if (tool === "terraform") terraformBin = binary.binaryPath;
       else tofuBin = binary.binaryPath;
     }

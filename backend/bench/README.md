@@ -26,6 +26,7 @@ benches boot their own temp database.
 | `maintenance.bench.ts` | Compute scheduled maintenance windows |
 | `scim-groups.bench.ts` | Change group membership through authenticated SCIM requests |
 | `variables.bench.ts` | Prepare plan inputs and resolve workspace variables with overlapping sets. |
+| `engine-install.bench.ts` | Install a 64 MiB inert engine ZIP, then serve eight simultaneous requests for that version. |
 | `migration-digest.bench.ts` | Verify the SQLite source digest for a 128 MiB table of run-sized text values. |
 
 ## Additional request workloads (2026-12-13)
@@ -85,6 +86,28 @@ from 161.2 to 86.3 ms, process CPU time from 179.2 to 114.9 ms, and peak
 process RSS from 313,064 to 69,364 KiB. RSS includes Bun startup and the
 mock. Both revisions verify the digest. The new installer streams to a
 staging file and verifies it before publication. Network time is excluded.
+
+For engine installs, run `bun --no-env-file bench/engine-install.bench.ts`
+in a fresh process under `backend`. It needs `zip` and `unzip`. Copy the
+script to `b09761f` to repeat the comparison. The fixture streams an
+uncompressed ZIP from a local file in 64 KiB chunks, verifies the release
+checksum, unpacks the file and checks the installed bytes. It uses an empty
+private cache and never runs the fixture.
+
+Five paired Linux trials with Bun 1.4.5 gave the following medians.
+
+| Engine operation | Before | After |
+|---|---:|---:|
+| Cold install | 348.4 ms | 289.1 ms |
+| Bun process CPU during install | 184.8 ms | 120.5 ms |
+| Peak Bun RSS through installation | 322,028 KiB | 82,440 KiB |
+| Eight simultaneous requests for the installed version | 315.6 ms | 41.1 ms |
+
+Wall time includes extraction. Process CPU and RSS exclude the external
+ZIP utilities. Overlapping requests share the same verification. A later
+request checks the file again. The installer now writes the ZIP to private
+staging while hashing it, so a rejected response can use temporary disk
+space up to the 100 MiB download limit.
 
 ### SQLite migration verification
 
