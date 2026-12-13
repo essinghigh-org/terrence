@@ -1,30 +1,13 @@
 import { expect, test } from "bun:test";
 import { createBrowser } from "./helpers/browser";
 import { startTestServer } from "./helpers/server";
-import { authInitStorage } from "./helpers/auth";
-import { TEST_PATHS } from "./helpers/fixture";
+import { runFixture, workspaceList, TEST_PATHS } from "./helpers/fixture";
 
 test("confirmation sidebar keeps text readable and scrolls with its context", async () => {
-  const server = await startTestServer();
+  const server = await startTestServer((path) => runFixture(path, "planned"));
   const page = await createBrowser({ width: 1440, height: 900 });
   try {
-    await page.addInitScript(() => {
-      const original = window.fetch.bind(window);
-      window.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
-        const response = await original(...args);
-        const url = new URL(args[0] instanceof Request ? args[0].url : args[0], window.location.origin);
-        if (!/^\/api\/v2\/runs\/[^/]+$/.test(url.pathname)) return response;
-        const body = await response.clone().json();
-        body.data.attributes.status = "planned";
-        body.data.attributes.actions["is-confirmable"] = true;
-        body.data.attributes.actions["is-discardable"] = true;
-        return new Response(JSON.stringify(body), { headers: response.headers });
-      }, original);
-    });
-    await page.goto(`${server.baseUrl}${TEST_PATHS.runDetail}`, {
-      initStorage: authInitStorage(),
-      waitUntil: "networkidle",
-    });
+    await page.goto(`${server.baseUrl}${TEST_PATHS.runDetail}`);
     await page.waitForSelector("[data-decision-rail]");
     const layout = await page.evaluate<{
       textWidth: number;
@@ -47,7 +30,6 @@ test("confirmation sidebar keeps text readable and scrolls with its context", as
     expect(layout.buttonsBelow).toBe(true);
     expect(layout.sticky).toBe(false);
     expect(layout.overflows).toBe(false);
-    await Bun.write("/tmp/terrence-run-layout.png", await page.screenshot());
   } finally {
     page.close();
     await server.close();
@@ -55,27 +37,46 @@ test("confirmation sidebar keeps text readable and scrolls with its context", as
 }, 30000);
 
 test("workspace status and the search shortcut fit their controls at each layout", async () => {
-  const server = await startTestServer();
+  const server = await startTestServer((path) =>
+    path.endsWith("/workspaces")
+      ? workspaceList([
+          { status: "planned_and_finished" },
+          { status: "planning" },
+          { status: "planned" },
+          { status: "errored" },
+          {},
+        ])
+      : undefined,
+  );
   try {
     for (const width of [320, 768, 1202, 1440]) {
       const page = await createBrowser({ width, height: 900 });
       try {
-        await page.goto(`${server.baseUrl}${TEST_PATHS.orgWorkspaces}`, {
-          initStorage: authInitStorage(),
-          waitUntil: "networkidle",
-        });
+        await page.goto(`${server.baseUrl}${TEST_PATHS.orgWorkspaces}`);
         await page.waitForSelector('table[aria-label="Workspaces"] tbody tr');
         const measurements = await page.evaluate<{
-          label: string;
+          labels: string[];
           fits: boolean;
+          correctColors: boolean;
           shortcutFits: boolean;
           shortcutAligned: boolean;
         }>(`(async () => {
           await document.fonts.ready;
-          const cell = document.querySelector('table[aria-label="Workspaces"] tbody tr').cells[1];
-          const label = cell.querySelector('span.truncate');
-          const rect = label.getBoundingClientRect();
-          const badge = label.parentElement.getBoundingClientRect();
+          const cells = Array.from(document.querySelectorAll('table[aria-label="Workspaces"] tbody tr'),row=>row.cells[1]);
+          const fits = cells.every(cell => {
+            const label = cell.querySelector('span span');
+            if (!label) return cell.innerText === 'No runs';
+            return label.scrollWidth <= label.clientWidth &&
+              label.getBoundingClientRect().height <= parseFloat(getComputedStyle(label).lineHeight) + 1 &&
+              label.parentElement.getBoundingClientRect().right <= cell.getBoundingClientRect().right;
+          });
+          const sample = document.body.appendChild(document.createElement('span'));
+          const roles = ['var(--success-text)', 'hsl(var(--info-foreground))', 'var(--warning-text)', 'hsl(var(--destructive))'];
+          const correctColors = roles.every((color, index) => {
+            sample.style.color = color;
+            return getComputedStyle(cells[index].querySelector('span span')).color === getComputedStyle(sample).color;
+          });
+          sample.remove();
           const search = document.querySelector('button[aria-keyshortcuts]');
           const shortcut = search.querySelector('kbd');
           const prompt = search.querySelector('span');
@@ -85,10 +86,8 @@ test("workspace status and the search shortcut fit their controls at each layout
             return range.getBoundingClientRect().bottom;
           };
           return {
-            label: label.textContent,
-            fits: label.scrollWidth <= label.clientWidth &&
-              rect.height <= parseFloat(getComputedStyle(label).lineHeight) + 1 &&
-              badge.right <= cell.getBoundingClientRect().right,
+            labels: cells.map(cell => cell.innerText.trim()),
+            fits, correctColors,
             shortcutFits: shortcut.offsetWidth === 0 ? prompt.offsetWidth === 1 :
               shortcut.getBoundingClientRect().right <= search.getBoundingClientRect().right &&
               prompt.scrollWidth <= prompt.clientWidth + 1,
@@ -96,7 +95,8 @@ test("workspace status and the search shortcut fit their controls at each layout
           };
         })()`);
         expect(measurements, `viewport width ${width}`).toEqual({
-          label: "Plan complete",
+          labels: ["Plan complete", "Planning", "Needs confirmation", "Failed", "No runs"],
+          correctColors: true,
           fits: true,
           shortcutFits: true,
           shortcutAligned: true,
@@ -111,34 +111,10 @@ test("workspace status and the search shortcut fit their controls at each layout
 }, 30000);
 
 test("apply labels and durations share a baseline and stay centered on the icon", async () => {
-  const server = await startTestServer();
+  const server = await startTestServer((path) => runFixture(path, "applying"));
   const page = await createBrowser({ width: 1440, height: 900 });
   try {
-    await page.addInitScript(() => {
-      const original = window.fetch.bind(window);
-      window.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
-        const url = new URL(args[0] instanceof Request ? args[0].url : args[0], window.location.origin);
-        if (url.pathname.endsWith("/json-output")) {
-          return Response.json({
-            resource_changes: ["dns", "proxy"].map((name) => ({
-              type: "terraform_data",
-              address: `terraform_data.${name}`,
-              change: { actions: ["create"], before: null, after: {} },
-            })),
-          });
-        }
-        if (url.pathname.endsWith("/apply/log")) {
-          return new Response(
-            "terraform_data.dns: Creation complete after 1s [id=dns]\nterraform_data.proxy: Still creating... [1m10s elapsed]\n",
-          );
-        }
-        return original(...args);
-      }, original);
-    });
-    await page.goto(`${server.baseUrl}${TEST_PATHS.runDetail}`, {
-      initStorage: authInitStorage(),
-      waitUntil: "networkidle",
-    });
+    await page.goto(`${server.baseUrl}${TEST_PATHS.runDetail}`);
     await page.waitForSelector('[aria-label^="Apply details for"] svg');
     const result = await page.evaluate<string[]>(`(async () => {
       await document.fonts.ready;
@@ -159,7 +135,7 @@ test("apply labels and durations share a baseline and stay centered on the icon"
         return badge.textContent;
       });
     })()`);
-    expect(result).toEqual(["created (1s)", "creating… [1m10s]"]);
+    expect(result).toEqual(["created (1s)", "creating… [1m10s]", "Pending"]);
   } finally {
     page.close();
     await server.close();
@@ -167,36 +143,19 @@ test("apply labels and durations share a baseline and stay centered on the icon"
 }, 30000);
 
 test("workspace tags stay on one line and the entire row highlights when a preview opens", async () => {
-  const server = await startTestServer();
+  const tags = [
+    [],
+    ["dns"],
+    ["home", "monitoring"],
+    ["a".repeat(100), "tag", "core", "backend"],
+    Array.from({ length: 126 }, (_, index) => "tag-" + index),
+  ];
+  const server = await startTestServer((path) =>
+    path.endsWith("/workspaces") ? workspaceList(tags.map((names) => ({ status: "applied", tags: names }))) : undefined,
+  );
   const page = await createBrowser({ width: 1440, height: 900 });
   try {
-    await page.addInitScript(() => {
-      const original = window.fetch.bind(window);
-      window.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
-        const response = await original(...args);
-        const url = new URL(args[0] instanceof Request ? args[0].url : args[0], window.location.origin);
-        if (!url.pathname.endsWith("/workspaces")) return response;
-        const body = await response.json();
-        const tags = [
-          [],
-          ["dns"],
-          ["home", "monitoring"],
-          ["a".repeat(100), "tag", "core", "backend"],
-          Array.from({ length: 126 }, (_, index) => "tag-" + index),
-        ];
-        body.data = tags.map((names, index) => ({
-          ...body.data[0],
-          id: "ws-" + index,
-          attributes: { ...body.data[0].attributes, name: "lab-" + index, "tag-names": names },
-        }));
-        body.included[0].attributes["created-at"] = "2026-01-01T00:00:00.000Z";
-        return Response.json(body);
-      }, original);
-    });
-    await page.goto(`${server.baseUrl}${TEST_PATHS.orgWorkspaces}`, {
-      initStorage: authInitStorage(),
-      waitUntil: "networkidle",
-    });
+    await page.goto(`${server.baseUrl}${TEST_PATHS.orgWorkspaces}`);
     const trigger = 'button[aria-label="Tags for lab-4"]';
     await page.waitForSelector(trigger);
     await page.click(trigger);

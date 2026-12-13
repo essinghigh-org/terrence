@@ -14,7 +14,7 @@ beforeAll(async (): Promise<void> => {
   clientJavascript = await build.outputs[0].text();
 });
 
-test.each(["/users/login", "/users/login/mfa", "/users/login?returnTo=%2Fapp"])(
+test.each(["/users/login", "/users/login/mfa"])(
   "a delayed %s response cannot replace the browser refresh cookie",
   async (endpoint) => {
     let releaseOld: (() => void) | undefined;

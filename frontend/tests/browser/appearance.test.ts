@@ -1,37 +1,38 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { createBrowser, type BrowserPage } from "./helpers/browser";
 import { startTestServer, type TestServer } from "./helpers/server";
-import { authInitStorage } from "./helpers/auth";
 import { expectNoA11yViolations } from "./helpers/axe";
 
 let server: TestServer;
 let page: BrowserPage;
 beforeAll(async () => {
-  server = await startTestServer();
-  page = await createBrowser();
-  await page.addInitScript(`(() => {
-    const originalFetch = window.fetch.bind(window);
-    let banner = null;
-    let customization = { footer: 'Instance footer', 'login-help': 'Contact your administrator', 'avatar-sources': [{ source: 'gravatar', enabled: false }] };
-    window.fetch = async (input, options = {}) => {
-      const path = new URL(typeof input === 'string' ? input : input.url, location.origin).pathname;
-      const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/vnd.api+json' } });
-      if (path === '/api/v2/site-presentation') return json({ data: { attributes: { ...customization, 'gravatar-enabled': false, banner } } });
-      if (path === '/api/v2/admin/customization-settings') {
-        if (options.method === 'PATCH') customization = JSON.parse(options.body).data.attributes;
-        return json({ data: { attributes: customization } });
-      }
-      if (path.startsWith('/api/v2/admin/banners')) {
-        if (options.method === 'POST' || options.method === 'PATCH') {
-          banner = { id: 'banner-browser', attributes: JSON.parse(options.body).data.attributes };
-          return json({ data: banner });
-        }
-        if (options.method === 'DELETE') { banner = null; return new Response(null, { status: 204 }); }
-        return json({ data: banner === null ? [] : [banner] });
-      }
-      return originalFetch(input, options);
+  let banner: Record<string, unknown> | null = null;
+  let customization: Record<string, unknown> = {
+    footer: "Instance footer",
+    "login-help": "Contact your administrator",
+    "avatar-sources": [{ source: "gravatar", enabled: false }],
+  };
+  server = await startTestServer(async (path, req) => {
+    const readAttributes = async (): Promise<Record<string, unknown>> => {
+      const body = (await req.json()) as { data: { attributes: Record<string, unknown> } };
+      return body.data.attributes;
     };
-  })()`);
+    if (path === "/api/v2/site-presentation")
+      return Response.json({ data: { attributes: { ...customization, "gravatar-enabled": false, banner } } });
+    if (path === "/api/v2/admin/customization-settings") {
+      if (req.method === "PATCH") customization = await readAttributes();
+      return Response.json({ data: { attributes: customization } });
+    }
+    if (path.startsWith("/api/v2/admin/banners")) {
+      if (req.method === "POST" || req.method === "PATCH") {
+        banner = { id: "banner-browser", attributes: await readAttributes() };
+        return Response.json({ data: banner });
+      }
+      return Response.json({ data: banner === null ? [] : [banner] });
+    }
+    return undefined;
+  });
+  page = await createBrowser();
 }, 25_000);
 afterAll(async () => {
   page?.close();
@@ -67,10 +68,11 @@ test("account and menu retain initials for failed or disabled photos and replace
   try {
     for (state of ["broken", "loaded", "disabled"]) {
       imageReads = 0;
-      await client.goto(fixture.baseUrl + "/app/account", { initStorage: authInitStorage(), waitUntil: "networkidle" });
+      await client.goto(fixture.baseUrl + "/app/account");
       const loaded = state === "loaded";
       const slot = loaded ? "avatar-image" : "avatar-fallback";
       await client.waitForSelector(`#profile [data-slot="${slot}"]`);
+      await client.waitForSelector(`[data-slot="avatar"]:has([data-slot="${slot}"])`);
       expect(
         await client.evaluate<string[]>(`[...document.querySelectorAll('[data-slot="avatar"]')].map(element =>
           element.querySelector('img')?.naturalWidth ? 'photo' : element.textContent.trim()
@@ -88,15 +90,11 @@ test("account and menu retain initials for failed or disabled photos and replace
 }, 45_000);
 
 test("appearance changes render in the built application with accessible controls", async () => {
-  await page.goto(`${server.baseUrl}/app/admin/appearance`, {
-    initStorage: authInitStorage(),
-    waitUntil: "networkidle",
-    timeout: 15000,
-  });
+  await page.goto(`${server.baseUrl}/app/admin/appearance`);
   await page.waitForSelector("#banner-title");
   await page.fill("#banner-title", "Maintenance notice");
   await page.fill("#banner-body", "<strong>Saved announcement</strong>");
-  await expectNoA11yViolations(page, { filterInputPlaceholderContrast: true });
+  await expectNoA11yViolations(page);
   await page.evaluate(
     `Array.from(document.querySelectorAll('button')).find(button => button.textContent === 'Save announcement').click()`,
   );

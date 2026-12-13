@@ -273,8 +273,8 @@ These variables belong to the browser test harness, not the application deployme
 | Variable | Default | Purpose |
 |---|---|---|
 | `BUN_CHROME_PATH` | executable search path | Optional Chrome executable for the browser test runner. CI selects its installed Chrome explicitly. |
-| `TERRENCE_TEST_BROWSER_ROOT` | system temporary directory | Internal parent-owned root for unique nested browser profiles. The runner sets it for child tests so cancellation also removes nested profiles. |
-| `TERRENCE_TEST_CHROME_URL` | assigned by the runner | Internal DevTools endpoint passed to child WebViews. Each cold-start probe creates its own Chrome process and endpoint. |
+| `TERRENCE_TEST_BROWSER_ROOT` | system temporary directory | Parent directory for the browser test runner’s temporary Chrome profile. |
+| `TERRENCE_TEST_CHROME_URL` | assigned by the runner | Internal DevTools endpoint for the Chrome process the test runner starts and stops. |
 
 ## Operator scripts
 
@@ -293,6 +293,7 @@ Environment for the helper scripts under `backend/scripts` and `frontend/scripts
 | `TERRAFORM_BIN` | `terraform` | Alternate IaC CLI for `refresh-provider-surface`. |
 | `COVERAGE_THRESHOLD` | `60` | Coverage floor for `coverage-report --fail`. |
 | `BACKEND_URL` | `http://127.0.0.1:3000` | Backend proxied by the frontend dev server. |
+| `HOST` | `127.0.0.1` | Bind address for the frontend preview server. The `--host` option takes precedence. |
 | `TERRENCE_E2E_SEED` | `eng21` | Stable fixture seed used by the named operational CLI profiles. |
 | `TERRENCE_E2E_RESULTS_DIR` | temporary | Redacted result directory for operational profile artifacts. |
 | `TERRENCE_E2E_SECURITY_PROFILE` | `default` | Named security profile for operational profile runs. |
