@@ -1,10 +1,5 @@
 import { databaseConstraint } from "./database-errors";
-import {
-  PERSISTED_JSON_SCHEMA_VERSION,
-  PersistedJsonValidationError,
-  readVersionedJson,
-  versionedJson,
-} from "./db-json";
+import { PERSISTED_JSON_SCHEMA_VERSION, PersistedJsonValidationError } from "./db-json";
 import { decryptSecretSync, encryptSecret, isEncryptedSecret, openSecretSync } from "./secrets";
 import { join } from "node:path";
 
@@ -16,8 +11,6 @@ import { join } from "node:path";
  * adapter and deliberately ignores unknown fields during execution while
  * retaining them in `extensions` for round trips.
  */
-export const PERSISTED_RUN_INPUT_SCHEMA_VERSION = PERSISTED_JSON_SCHEMA_VERSION;
-export const PERSISTED_ARTIFACT_SCHEMA_VERSION = PERSISTED_JSON_SCHEMA_VERSION;
 export const PERSISTED_JOB_PAYLOAD_SCHEMA_VERSION = PERSISTED_JSON_SCHEMA_VERSION;
 
 export type PersistedRunVariable = Readonly<{
@@ -202,32 +195,6 @@ export function parsePersistedRunInputs(raw: unknown, schemaVersion = 0, rowId?:
   };
 }
 
-export function encodePersistedRunInputs(
-  value: PersistedRunInputs,
-  extensions?: Readonly<Record<string, unknown>>,
-): ReturnType<typeof versionedJson<PersistedRunInputs>> {
-  return versionedJson(value, extensions);
-}
-
-export function decodePersistedRunInputs(
-  raw: unknown,
-  rowId?: string,
-): Readonly<{ value: PersistedRunInputs; schemaVersion: number; extensions: Readonly<Record<string, unknown>> }> {
-  const decoded = readVersionedJson<PersistedRunInputs>(
-    raw,
-    "runs.inputs",
-    (value, context) => parsePersistedRunInputs(value, PERSISTED_RUN_INPUT_SCHEMA_VERSION, context.rowId),
-    { rowId },
-  );
-  if (decoded.value === null)
-    persistedFailure(
-      persistedContext("runs.inputs", rowId, decoded.schemaVersion),
-      "null",
-      "run inputs cannot be null",
-    );
-  return { value: decoded.value, schemaVersion: decoded.schemaVersion, extensions: decoded.extensions };
-}
-
 /** Validate status metadata once when it is read from a persisted row. */
 export function parsePersistedStatusMetadata(
   raw: unknown,
@@ -260,35 +227,6 @@ export function parsePersistedArtifact(
   const version = persistedVersion(schemaVersion, "assessmentResults.artifact", rowId);
   if (raw === null && nullable) return null;
   return persistedRecord(raw, persistedContext("assessmentResults.artifact", rowId, version));
-}
-
-export function encodePersistedArtifact(
-  value: PersistedArtifact,
-  extensions?: Readonly<Record<string, unknown>>,
-): ReturnType<typeof versionedJson<PersistedArtifact>> {
-  return versionedJson(value, extensions);
-}
-
-export function decodePersistedArtifact(
-  raw: unknown,
-  rowId?: string,
-): Readonly<{ value: PersistedArtifact | null; schemaVersion: number; extensions: Readonly<Record<string, unknown>> }> {
-  const decoded = readVersionedJson<PersistedArtifact>(
-    raw,
-    "assessmentResults.artifact",
-    (value, context) => {
-      const parsed = parsePersistedArtifact(value, PERSISTED_ARTIFACT_SCHEMA_VERSION, context.rowId);
-      if (parsed === null)
-        persistedFailure(
-          persistedContext("assessmentResults.artifact", context.rowId),
-          "null",
-          "artifact envelope cannot contain null data",
-        );
-      return parsed;
-    },
-    { rowId, nullable: true },
-  );
-  return { value: decoded.value, schemaVersion: decoded.schemaVersion, extensions: decoded.extensions };
 }
 
 type JobPayloadReaders = Readonly<{
@@ -429,33 +367,6 @@ export function parsePersistedJobPayload(
     context,
   );
   return { ...known, ...(Object.keys(extensions).length === 0 ? {} : { extensions }) };
-}
-
-export function encodePersistedJobPayload(
-  value: PersistedJobPayload,
-  extensions?: Readonly<Record<string, unknown>>,
-): ReturnType<typeof versionedJson<PersistedJobPayload>> {
-  return versionedJson(value, extensions);
-}
-
-export function decodePersistedJobPayload(
-  kind: string,
-  raw: unknown,
-  rowId?: string,
-): Readonly<{ value: PersistedJobPayload; schemaVersion: number; extensions: Readonly<Record<string, unknown>> }> {
-  const decoded = readVersionedJson<PersistedJobPayload>(
-    raw,
-    `durableJobs.${kind}.payload`,
-    (value, context) => parsePersistedJobPayload(kind, value, PERSISTED_JOB_PAYLOAD_SCHEMA_VERSION, context.rowId),
-    { rowId },
-  );
-  if (decoded.value === null)
-    persistedFailure(
-      persistedContext(`durableJobs.${kind}.payload`, rowId, decoded.schemaVersion),
-      "null",
-      "job payload cannot be null",
-    );
-  return { value: decoded.value, schemaVersion: decoded.schemaVersion, extensions: decoded.extensions };
 }
 
 function stateStorageDir(): string {

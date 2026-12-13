@@ -1,69 +1,45 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { createSocket, type Socket } from "node:dgram";
+import { createSocket } from "node:dgram";
+import { once } from "node:events";
 import { createServer } from "node:net";
-
 import { closeSyslogTransports, parseSyslogTarget, sendSyslogFrame } from "../../src/lib/syslog-transport";
 import { formatSyslogMessage, UDP_JSON_BODY_BUDGET } from "../../src/lib/syslog-format";
 
-describe("syslog UDP transport end to end", (): void => {
-  let probe: Socket | null = null;
+const timestamp = "2026-08-26T03:00:00.000Z";
+const identity = { hostname: "test-host", appName: "terrence", procId: "7" };
 
-  afterEach((): void => {
-    closeSyslogTransports();
-    try {
-      probe?.close();
-    } catch {
-      /* already closed */
-    }
-    probe = null;
+async function receiveUdp(frame: string, { ipv6 = false, jsonBody = false } = {}): Promise<Buffer> {
+  const socket = createSocket(ipv6 ? "udp6" : "udp4");
+  try {
+    const ready = once(socket, "listening");
+    socket.bind(0, ipv6 ? "::1" : "127.0.0.1");
+    await ready;
+    const target = parseSyslogTarget(`udp://${ipv6 ? "[::1]" : "127.0.0.1"}:${socket.address().port}`);
+    if (target === null) throw new Error("Invalid collector address");
+    const received = once(socket, "message", { signal: AbortSignal.timeout(3000) });
+    sendSyslogFrame(target, frame, { jsonBody });
+    const [payload] = await received;
+    if (!Buffer.isBuffer(payload)) throw new Error("Missing UDP payload");
+    return payload;
+  } finally {
+    socket.close();
+  }
+}
+
+describe("syslog transport", () => {
+  afterEach(closeSyslogTransports);
+
+  // Regression: fb4cfbe
+  it("delivers bare JSON on IPv4 and an RFC 5424 frame on IPv6 without changing either payload", async () => {
+    const entry = { timestamp, level: "warn" as const, message: "hello syslog", meta: { requestId: "r-9" } };
+    const json = formatSyslogMessage(entry, identity, { format: "json" });
+    const received = await receiveUdp(json, { jsonBody: true });
+    expect(received.toString()).toBe(json);
+    expect(JSON.parse(received.toString())).toMatchObject({ requestId: "r-9" });
+
+    const rfc = formatSyslogMessage(entry, identity);
+    expect((await receiveUdp(rfc, { ipv6: true })).toString()).toBe(rfc);
   });
-
-  it("delivers an RFC 5424 frame to a real UDP collector", async (): Promise<void> => {
-    const port = await new Promise<number>((resolve, reject): void => {
-      const socket = createSocket("udp4");
-      probe = socket;
-      socket.on("error", reject);
-      socket.bind(0, "127.0.0.1", (): void => {
-        resolve((socket.address() as { port: number }).port);
-      });
-    });
-
-    const target = parseSyslogTarget(`udp://127.0.0.1:${port}`);
-    expect(target).not.toBeNull();
-
-    const received = new Promise<string>((resolve): void => {
-      probe?.once("message", (msg: Buffer): void => {
-        resolve(msg.toString("utf8"));
-      });
-    });
-
-    const frame = formatSyslogMessage(
-      {
-        timestamp: "2026-08-26T03:00:00.000Z",
-        level: "warn",
-        message: "hello syslog",
-        meta: { requestId: "r-9" },
-      },
-      { hostname: "test-host", appName: "terrence", procId: "7" },
-      { format: "json" },
-    );
-    expect(frame.startsWith("{")).toBeTrue();
-    const delivered = JSON.parse(frame) as Record<string, unknown>;
-    expect(delivered["requestId"]).toBe("r-9");
-
-    if (target === null) throw new Error("unreachable");
-    sendSyslogFrame(target, frame, { jsonBody: true });
-
-    const got = await Promise.race([
-      received,
-      new Promise<string>((_, reject): void => {
-        setTimeout((): void => {
-          reject(new Error("collector never received the frame"));
-        }, 3_000);
-      }),
-    ]);
-    expect(got).toBe(frame);
-  }, 5_000);
 
   it("frames bare JSON newline-delimited over TCP", async (): Promise<void> => {
     const chunks: Buffer[] = [];
@@ -82,12 +58,12 @@ describe("syslog UDP transport end to end", (): void => {
       expect(target).not.toBeNull();
       const frame = formatSyslogMessage(
         {
-          timestamp: "2026-08-26T03:00:00.000Z",
+          timestamp,
           level: "info",
           message: "tcp json",
           meta: { requestId: "r-tcp" },
         },
-        { hostname: "test-host", appName: "terrence", procId: "7" },
+        identity,
         { format: "json" },
       );
       expect(frame.startsWith("{")).toBeTrue();
@@ -106,197 +82,51 @@ describe("syslog UDP transport end to end", (): void => {
     }
   }, 5_000);
 
-  it("delivers an IPv6 target through a UDP6 socket", async (): Promise<void> => {
-    const port = await new Promise<number>((resolve, reject): void => {
-      const socket = createSocket("udp6");
-      probe = socket;
-      socket.on("error", reject);
-      socket.bind(0, "::1", (): void => {
-        resolve((socket.address() as { port: number }).port);
-      });
-    });
-    const target = parseSyslogTarget(`udp://[::1]:${port}`);
-    if (target === null) throw new Error("unreachable");
-    const received = new Promise<string>((resolve): void => {
-      probe?.once("message", (message: Buffer): void => {
-        resolve(message.toString("utf8"));
-      });
-    });
-    const frame = formatSyslogMessage(
-      { timestamp: "2026-08-26T03:00:00.000Z", level: "info", message: "ipv6 syslog" },
-      { hostname: "test-host", appName: "terrence", procId: "7" },
-    );
-    sendSyslogFrame(target, frame);
-    const got = await Promise.race([
-      received,
-      new Promise<string>((_, reject): void => {
-        setTimeout((): void => {
-          reject(new Error("IPv6 collector never received the frame"));
-        }, 3_000);
-      }),
-    ]);
-    expect(got).toBe(frame);
-  }, 5_000);
-
-  it("truncates oversized UDP payloads at 1024 bytes (RFC 5426)", (): void => {
-    // Transport-level contract; verified via formatter + frame size math
-    // without needing a second collector assertion.
-    const bigFrame = formatSyslogMessage(
-      { timestamp: "2026-08-26T03:00:00.000Z", level: "info", message: "x".repeat(2_048) },
-      { hostname: "h", appName: "terrence", procId: "1" },
-    );
-    expect(bigFrame.length).toBeGreaterThan(1024);
-    // The transport truncates to exactly 1024 bytes of UTF-8 payload.
-    expect(Buffer.byteLength(bigFrame.slice(0, 1024), "utf8")).toBeLessThanOrEqual(1024);
+  // Regression: 01ea597
+  it("keeps the complete NILVALUE message prefix and cuts only between UTF-8 characters", async () => {
+    const prefix = formatSyslogMessage({ timestamp, level: "info", message: "🙂" }, identity);
+    expect(prefix.endsWith(" - 🙂")).toBeTrue();
+    for (const remaining of [0, 1, 2, 3, 4]) {
+      const padded = prefix + "x".repeat(1024 - Buffer.byteLength(prefix) - remaining);
+      const datagram = await receiveUdp(padded + "🙂tail");
+      expect(datagram).toEqual(Buffer.from(remaining === 4 ? padded + "🙂" : padded));
+    }
   });
 
-  it("delivers oversized UDP frames as valid JSON within the datagram cap", async (): Promise<void> => {
-    const port = await new Promise<number>((resolve, reject): void => {
-      const socket = createSocket("udp4");
-      probe = socket;
-      socket.on("error", reject);
-      socket.bind(0, "127.0.0.1", (): void => {
-        resolve((socket.address() as { port: number }).port);
-      });
-    });
+  // Regression: 01ea597
+  it("replaces an oversized structured data block with NILVALUE and retains the message", async () => {
+    const entry = { timestamp, level: "info" as const, message: "🙂still here" };
+    const frame = formatSyslogMessage({ ...entry, meta: { detail: "x".repeat(2048) } }, identity);
+    expect(Buffer.byteLength(frame)).toBeGreaterThan(1024);
+    expect((await receiveUdp(frame)).toString()).toBe(formatSyslogMessage(entry, identity));
+  });
 
-    const target = parseSyslogTarget(`udp://127.0.0.1:${port}`);
-    if (target === null) throw new Error("unreachable");
-    const received = new Promise<Buffer>((resolve): void => {
-      probe?.once("message", (message: Buffer): void => {
-        resolve(message);
-      });
-    });
+  it("delivers budgeted JSON without cutting its message or truncation flag again", async () => {
     const frame = formatSyslogMessage(
-      {
-        timestamp: "2026-08-26T03:00:00.000Z",
-        level: "info",
-        message: "🙂".repeat(1_000),
-        meta: { detail: "é".repeat(1_000) },
-      },
-      { hostname: "test-host", appName: "terrence", procId: "7" },
+      { timestamp, level: "info", message: "🙂".repeat(1000), meta: { detail: "é".repeat(1000) } },
+      identity,
       { maxBodyBytes: UDP_JSON_BODY_BUDGET, format: "json" },
     );
-
-    sendSyslogFrame(target, frame, { jsonBody: true });
-
-    const message = await Promise.race([
-      received,
-      new Promise<Buffer>((_, reject): void => {
-        setTimeout((): void => {
-          reject(new Error("collector never received the frame"));
-        }, 3_000);
-      }),
-    ]);
-    const decoded = message.toString("utf8");
+    const message = await receiveUdp(frame, { jsonBody: true });
     expect(message.byteLength).toBeLessThanOrEqual(1024);
-    expect(Buffer.from(decoded, "utf8").equals(message)).toBeTrue();
-    expect(decoded.startsWith("{")).toBeTrue();
-    // The received payload parses: collectors extract fields from oversized
-    // entries instead of choking on a truncated blob.
-    const receivedBody = JSON.parse(decoded) as Record<string, unknown>;
-    expect(receivedBody["truncated"]).toBe(true);
-    expect(typeof receivedBody["message"]).toBe("string");
-    expect((receivedBody["message"] as string).startsWith("🙂")).toBeTrue();
-  }, 5_000);
+    expect(message).toEqual(Buffer.from(frame));
+    expect(JSON.parse(message.toString())).toMatchObject({ truncated: true, message: expect.stringMatching(/^🙂/) });
+  });
 
-  it("repairs JSON bodies cut by the transport-level fallback into parseable objects", async (): Promise<void> => {
-    const port = await new Promise<number>((resolve, reject): void => {
-      const socket = createSocket("udp4");
-      probe = socket;
-      socket.on("error", reject);
-      socket.bind(0, "127.0.0.1", (): void => {
-        resolve((socket.address() as { port: number }).port);
-      });
-    });
-
-    const target = parseSyslogTarget(`udp://127.0.0.1:${port}`);
-    if (target === null) throw new Error("unreachable");
-    const received = new Promise<Buffer>((resolve): void => {
-      probe?.once("message", (message: Buffer): void => {
-        resolve(message);
-      });
-    });
-    // No maxBodyBytes: the frame exceeds the datagram cap, so the transport
-    // fallback (not the formatter budget) shortens it. jsonBody tells the
-    // fallback to repair the cut into a parseable object.
+  it("repairs unbudgeted JSON on the wire when it exceeds the datagram cap", async () => {
     const frame = formatSyslogMessage(
       {
-        timestamp: "2026-08-26T03:00:00.000Z",
+        timestamp,
         level: "info",
         message: "fallback repair",
         meta: { first: "a".repeat(300), second: "b".repeat(300), third: "c".repeat(300) },
       },
-      { hostname: "test-host", appName: "terrence", procId: "7" },
+      identity,
       { format: "json" },
     );
-    expect(Buffer.byteLength(frame, "utf8")).toBeGreaterThan(1024);
-
-    sendSyslogFrame(target, frame, { jsonBody: true });
-
-    const message = await Promise.race([
-      received,
-      new Promise<Buffer>((_, reject): void => {
-        setTimeout((): void => {
-          reject(new Error("collector never received the frame"));
-        }, 3_000);
-      }),
-    ]);
-    const decoded = message.toString("utf8");
-    expect(message.byteLength).toBeLessThanOrEqual(1024);
-    const repaired = JSON.parse(decoded) as Record<string, unknown>;
-    expect(repaired["truncated"]).toBe(true);
-    expect(repaired["timestamp"]).toBe("2026-08-26T03:00:00.000Z");
-    expect(repaired["level"]).toBe("info");
-  }, 5_000);
-
-  it("preserves the first emoji when truncating a NILVALUE UDP frame", async (): Promise<void> => {
-    const port = await new Promise<number>((resolve, reject): void => {
-      const socket = createSocket("udp4");
-      probe = socket;
-      socket.on("error", reject);
-      socket.bind(0, "127.0.0.1", (): void => {
-        resolve((socket.address() as { port: number }).port);
-      });
-    });
-
-    const target = parseSyslogTarget(`udp://127.0.0.1:${port}`);
-    if (target === null) throw new Error("unreachable");
-    const received = new Promise<Buffer>((resolve): void => {
-      probe?.once("message", (message: Buffer): void => {
-        resolve(message);
-      });
-    });
-    const frame = formatSyslogMessage(
-      {
-        timestamp: "2026-08-26T03:00:00.000Z",
-        level: "info",
-        message: `🙂${"x".repeat(2_048)}`,
-      },
-      { hostname: "test-host", appName: "terrence", procId: "7" },
-      { format: "json" },
-    );
-
-    expect(frame.startsWith("{")).toBeTrue();
-    const emojiBody = JSON.parse(frame) as Record<string, unknown>;
-    expect(typeof emojiBody["message"]).toBe("string");
-    expect((emojiBody["message"] as string).startsWith("🙂")).toBeTrue();
-    // The untruncated frame parses; the transport may cut the JSON tail on
-    // oversized frames, but the message prefix (and its emoji) always lands
-    // before the cut because message serializes first.
-    sendSyslogFrame(target, frame);
-
-    const message = await Promise.race([
-      received,
-      new Promise<Buffer>((_, reject): void => {
-        setTimeout((): void => {
-          reject(new Error("collector never received the frame"));
-        }, 3_000);
-      }),
-    ]);
-    const decoded = message.toString("utf8");
-    expect(message.byteLength).toBeLessThanOrEqual(1024);
-    expect(Buffer.from(decoded, "utf8").equals(message)).toBeTrue();
-    expect(decoded.startsWith("{")).toBeTrue();
-  }, 5_000);
+    expect(Buffer.byteLength(frame)).toBeGreaterThan(1024);
+    const datagram = await receiveUdp(frame, { jsonBody: true });
+    expect(datagram.byteLength).toBeLessThanOrEqual(1024);
+    expect(JSON.parse(datagram.toString())).toMatchObject({ truncated: true, timestamp, level: "info" });
+  });
 });

@@ -90,12 +90,3 @@ export function checkPasswordPolicy(
   }
   return { ok: errors.length === 0, errors };
 }
-
-export const defaultPasswordPolicy: PasswordPolicyRules = {
-  minLength: 10,
-  requireUpper: false,
-  requireLower: false,
-  requireDigit: false,
-  requireSymbol: false,
-  disallowUsername: false,
-};

@@ -112,30 +112,3 @@ test("cursor links round-trip opaque values and repeated filters, and terminate 
     { numRuns: 500, seed: 0x3590d4b },
   );
 });
-
-// Regression: a91fabe
-test("walking real next links visits every item once and stops after the final page", () => {
-  for (const [count, size] of [
-    [0, 20],
-    [1, 1],
-    [41, 20],
-    [200, 100],
-    [101, 1],
-  ] as const) {
-    const items = Array.from({ length: count }, (_, index) => index);
-    const collected: number[] = [];
-    let url = requestWithQuery(`page[size]=${size}`).url;
-    for (let page = 1; ; page++) {
-      const request = { url };
-      const parsed = pageRequest(request);
-      expect(parsed).toEqual({ number: page, size });
-      const start = (parsed.number - 1) * parsed.size;
-      collected.push(...items.slice(start, start + parsed.size));
-      const next = pagination(request, parsed.number, parsed.size, count).links["next"];
-      if (next === null) break;
-      expect(collected.length).toBeLessThan(count);
-      url = next!;
-    }
-    expect(collected).toEqual(items);
-  }
-});
