@@ -1,6 +1,14 @@
-import { and, asc, eq, inArray, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, count, eq, inArray, lte, sql } from "drizzle-orm";
 import { db } from "../db";
-import { agentJobs, agentPools, agents, runs, workspaces } from "../db/schema";
+import {
+  agentJobs,
+  type agentPools,
+  agentPoolAllowedProjects,
+  agentPoolAllowedWorkspaces,
+  type agents,
+  runs,
+  workspaces,
+} from "../db/schema";
 import { agentPoolAllowsWorkspace } from "./agent-pool-scope";
 import { configuredHeartbeatTimeoutMs, isAgentLiveForClaim } from "./agent-jobs";
 import { applyGateBlockReason } from "./operations";
@@ -9,9 +17,9 @@ import { storageDegradedReason } from "./storage-health";
 import { FINAL_RUN_STATUSES, WORKSPACE_BLOCKING_RUN_STATUSES, type DeepReadonly } from "./utils";
 
 /** A queue explanation is a point-in-time diagnostic, never a scheduling lock. */
-export type QueueInspectionState = "ready" | "waiting" | "blocked" | "running" | "unknown";
+type QueueInspectionState = "ready" | "waiting" | "blocked" | "running" | "unknown";
 
-export type QueueInspection = Readonly<{
+type QueueInspection = Readonly<{
   state: QueueInspectionState;
   reasonCode: string;
   reason: string;
@@ -43,18 +51,36 @@ export type QueueInspection = Readonly<{
   }>;
 }>;
 
-export type QueueInspectorContext = Readonly<{
-  now?: number;
+type QueueInspectorContext = Readonly<{
+  now: number;
   workerDraining?: boolean;
   localConcurrencyLimit?: number;
   localExecuting?: number;
-  applyGateReason?: string | null;
 }>;
 
-type RunRow = DeepReadonly<typeof runs.$inferSelect>;
-type WorkspaceRow = DeepReadonly<typeof workspaces.$inferSelect>;
+type RunRow = Readonly<
+  Pick<typeof runs.$inferSelect, "id" | "workspaceId" | "status" | "scheduledAt" | "planOnly" | "savePlan">
+>;
+type WorkspaceRow = Readonly<
+  Pick<
+    typeof workspaces.$inferSelect,
+    "id" | "name" | "locked" | "lockedReason" | "executionMode" | "agentPoolId" | "projectId" | "orgId" | "iacBinary"
+  >
+>;
 type PoolRow = DeepReadonly<typeof agentPools.$inferSelect>;
-type AgentRow = DeepReadonly<typeof agents.$inferSelect>;
+type AgentRow = DeepReadonly<
+  Pick<typeof agents.$inferSelect, "id" | "agentPoolId" | "status" | "lastPingAt" | "iacBinaries">
+>;
+type QueuedJob = Readonly<{ phase: string; iacBinary: string; position: number }>;
+type QueueSnapshot = QueueInspectorContext &
+  Readonly<{
+    workspace: (id: string) => WorkspaceRow | undefined;
+    job: (run: RunRow) => QueuedJob | undefined;
+    position: (id: string) => number | null;
+    blocker: (run: RunRow) => string | undefined;
+    pool: (workspace: WorkspaceRow, binary: string) => Promise<PoolInspection>;
+    applyGate: () => Promise<string | null>;
+  }>;
 
 const POSITION_NOTE =
   "Estimate from the scheduler order at this snapshot; new claims, cancellations, locks and worker heartbeats can change it.";
@@ -80,11 +106,7 @@ function queuePhase(run: RunRow): "plan" | "apply" | null {
   return null;
 }
 
-function baseInspection(
-  run: RunRow,
-  workspace: WorkspaceRow,
-  context: Required<Pick<QueueInspectorContext, "now">>,
-): QueueInspection {
+function baseInspection(run: RunRow, workspace: WorkspaceRow, context: QueueInspectorContext): QueueInspection {
   return {
     state: "unknown",
     reasonCode: "not-queueable",
@@ -118,34 +140,82 @@ function withPosition(inspection: QueueInspection, position: number | null, qual
   };
 }
 
-async function pendingPosition(run: RunRow): Promise<number | null> {
-  const rows = await db
-    .select({ count: sql<number>`count(*)` })
+// Rank before filtering to the displayed page. A queuing row gets the
+// insertion position it would have among pending runs without counting itself.
+async function pendingPositions(rows: readonly RunRow[]): Promise<QueueSnapshot["position"]> {
+  const ids = rows.filter((run) => run.status === "pending" || run.status === "queuing").map(({ id }) => id);
+  if (ids.length === 0) return () => null;
+  const ranked = db
+    .select({
+      id: runs.id,
+      position: sql<number>`1 + count(case when ${runs.status} = 'pending' then 1 end)
+      over (order by ${runs.createdAt}, ${runs.id} rows between unbounded preceding and 1 preceding)`
+        .mapWith(Number)
+        .as("queue_position"),
+    })
+    .from(runs)
+    .where(inArray(runs.status, ["pending", "queuing"]))
+    .as("ranked");
+  const positions = await db.select().from(ranked).where(inArray(ranked.id, ids));
+  const byId = new Map(positions.map(({ id, position }) => [id, position]));
+  return (id): number | null => byId.get(id) ?? null;
+}
+
+async function queuedJobs(rows: readonly RunRow[]): Promise<QueueSnapshot["job"]> {
+  const ids = rows.filter((run) => run.status === "plan_queued" || run.status === "apply_queued").map(({ id }) => id);
+  if (ids.length === 0) return () => undefined;
+  const ranked = db
+    .select({
+      runId: agentJobs.runId,
+      phase: agentJobs.phase,
+      iacBinary: agentJobs.iacBinary,
+      position:
+        sql<number>`row_number() over (partition by ${agentJobs.agentPoolId}, ${agentJobs.iacBinary} order by ${agentJobs.createdAt}, ${agentJobs.id})`
+          .mapWith(Number)
+          .as("queue_position"),
+    })
+    .from(agentJobs)
+    .where(eq(agentJobs.status, "queued"))
+    .as("ranked");
+  const jobs = await db.select().from(ranked).where(inArray(ranked.runId, ids));
+  const byRun = Map.groupBy(jobs, (job) => job.runId);
+  return (run): QueuedJob | undefined => byRun.get(run.id)?.find((job) => job.phase === queuePhase(run));
+}
+
+async function serializationBlockers(rows: readonly RunRow[]): Promise<QueueSnapshot["blocker"]> {
+  const ids = [
+    ...new Set(
+      rows
+        .filter((r) => (r.status === "pending" || r.status === "queuing") && !r.planOnly && !r.savePlan)
+        .map((r) => r.workspaceId),
+    ),
+  ];
+  if (ids.length === 0) return () => undefined;
+  // Only the first two blockers can matter. If the first is the run itself,
+  // use the second, even when it falls outside the visible queue page.
+  const ranked = db
+    .select({
+      id: runs.id,
+      workspaceId: runs.workspaceId,
+      status: runs.status,
+      rank: sql<number>`row_number() over (partition by ${runs.workspaceId} order by ${runs.createdAt}, ${runs.id})`.as(
+        "queue_rank",
+      ),
+    })
     .from(runs)
     .where(
       and(
-        eq(runs.status, "pending"),
-        or(lt(runs.createdAt, run.createdAt), and(eq(runs.createdAt, run.createdAt), lt(runs.id, run.id))),
+        inArray(runs.workspaceId, ids),
+        inArray(runs.status, WORKSPACE_BLOCKING_RUN_STATUSES),
+        eq(runs.planOnly, false),
+        eq(runs.savePlan, false),
       ),
-    );
-  const count = rows[0]?.count;
-  return typeof count === "number" && Number.isSafeInteger(count) ? count + 1 : null;
-}
-
-async function workspaceSerializationBlocker(run: RunRow): Promise<{ blocked: boolean; status: string | null }> {
-  if (run.planOnly === true || run.savePlan === true) return { blocked: false, status: null };
-  const blocker = await db.query.runs.findFirst({
-    where: and(
-      eq(runs.workspaceId, run.workspaceId),
-      inArray(runs.status, WORKSPACE_BLOCKING_RUN_STATUSES),
-      eq(runs.planOnly, false),
-      eq(runs.savePlan, false),
-      notInArray(runs.id, [run.id]),
-    ),
-    orderBy: [asc(runs.createdAt), asc(runs.id)],
-    columns: { status: true },
-  });
-  return { blocked: blocker !== undefined, status: blocker?.status ?? null };
+    )
+    .as("ranked");
+  const blockers = await db.select().from(ranked).where(lte(ranked.rank, 2)).orderBy(asc(ranked.rank));
+  const byWorkspace = Map.groupBy(blockers, (b) => b.workspaceId);
+  return (run): string | undefined =>
+    run.planOnly || run.savePlan ? undefined : byWorkspace.get(run.workspaceId)?.find((b) => b.id !== run.id)?.status;
 }
 
 function binaryFor(workspace: WorkspaceRow): string {
@@ -154,42 +224,38 @@ function binaryFor(workspace: WorkspaceRow): string {
 
 function poolSummary(
   pool: PoolRow,
-  agentsInPool: readonly AgentRow[],
+  live: readonly AgentRow[],
+  totalAgents: number,
   claimedAgentIds: Readonly<ReadonlySet<string>>,
   requiredBinary: string,
-  now: number,
 ): QueueInspection["agentPool"] {
-  const live = agentsInPool.filter((agent): boolean => isAgentLiveForClaim(agent, now));
   const matching = live.filter((agent): boolean => (agent.iacBinaries ?? ["terraform"]).includes(requiredBinary));
-  const available = matching.filter((agent): boolean => !claimedAgentIds.has(agent.id));
-  const stale = agentsInPool.filter((agent): boolean => !isAgentLiveForClaim(agent, now)).length;
+  const busy = matching.reduce((n, agent) => n + Number(claimedAgentIds.has(agent.id)), 0);
   return {
     id: pool.id,
     name: pool.name,
-    totalAgents: agentsInPool.length,
+    totalAgents,
     liveAgents: live.length,
     matchingAgents: matching.length,
-    availableAgents: available.length,
-    busyAgents: matching.length - available.length,
-    staleAgents: stale,
+    availableAgents: matching.length - busy,
+    busyAgents: busy,
+    staleAgents: totalAgents - live.length,
   };
 }
+
+type PoolInspection = Readonly<{
+  pool: QueueInspection["agentPool"];
+  reasonCode: string | null;
+  reason: string | null;
+  constraints: readonly string[];
+}>;
 
 async function inspectPool(
   workspace: WorkspaceRow,
   requiredBinary: string,
-  now: number,
-): Promise<{
-  pool: QueueInspection["agentPool"];
-  reasonCode: string | null;
-  reason: string | null;
-  constraints: string[];
-}> {
-  const pool =
-    workspace.agentPoolId === null
-      ? undefined
-      : await db.query.agentPools.findFirst({ where: eq(agentPools.id, workspace.agentPoolId) });
-  if (pool === undefined || pool.orgId !== workspace.orgId) {
+  snapshot: PoolSnapshot | undefined,
+): Promise<PoolInspection> {
+  if (snapshot === undefined || snapshot.pool.orgId !== workspace.orgId) {
     return {
       pool: NO_POOL,
       reasonCode: "agent-pool-missing",
@@ -197,18 +263,14 @@ async function inspectPool(
       constraints: ["agent-pool must exist and belong to the workspace organization"],
     };
   }
-  const [agentsInPool, claimedJobs] = await Promise.all([
-    db.query.agents.findMany({ where: eq(agents.agentPoolId, pool.id) }),
-    db.query.agentJobs.findMany({
-      where: and(eq(agentJobs.agentPoolId, pool.id), eq(agentJobs.status, "claimed")),
-      columns: { agentId: true },
-    }),
-  ]);
-  const claimedAgentIds = new Set(
-    claimedJobs.map((job): string | null => job.agentId).filter((id): id is string => id !== null),
+  const summary = snapshot.summary(requiredBinary);
+  const allowed = await agentPoolAllowsWorkspace(
+    snapshot.pool,
+    workspace.id,
+    workspace.projectId,
+    snapshot.workspaces,
+    snapshot.projects,
   );
-  const summary = poolSummary(pool, agentsInPool, claimedAgentIds, requiredBinary, now);
-  const allowed = await agentPoolAllowsWorkspace(pool, workspace.id, workspace.projectId);
   if (!allowed) {
     return {
       pool: summary,
@@ -241,37 +303,16 @@ async function inspectPool(
   };
 }
 
-async function agentJobPosition(
-  job: Readonly<{ id: string; agentPoolId: string; iacBinary: string; createdAt: number }>,
-): Promise<number | null> {
-  const rows = await db
-    .select({ count: sql<number>`count(*)` })
-    .from(agentJobs)
-    .where(
-      and(
-        eq(agentJobs.agentPoolId, job.agentPoolId),
-        eq(agentJobs.status, "queued"),
-        eq(agentJobs.iacBinary, job.iacBinary),
-        or(
-          lt(agentJobs.createdAt, job.createdAt),
-          and(eq(agentJobs.createdAt, job.createdAt), lt(agentJobs.id, job.id)),
-        ),
-      ),
-    );
-  const count = rows[0]?.count;
-  return typeof count === "number" && Number.isSafeInteger(count) ? count + 1 : null;
-}
-
 async function inspectQueuedAgentJob(
   run: RunRow,
   workspace: WorkspaceRow,
-  job: DeepReadonly<typeof agentJobs.$inferSelect>,
-  context: Required<Pick<QueueInspectorContext, "now">>,
+  job: QueuedJob,
+  context: QueueSnapshot,
 ): Promise<QueueInspection> {
   const requiredBinary = job.iacBinary || binaryFor(workspace);
   const base = baseInspection(run, workspace, context);
-  const poolInspection = await inspectPool(workspace, requiredBinary, context.now);
-  const position = await agentJobPosition(job);
+  const poolInspection = await context.pool(workspace, requiredBinary);
+  const position = job.position;
   const constraints = [...poolInspection.constraints];
   if (job.phase === "apply") constraints.push("workspace must be unlocked before an apply claim");
   if (job.phase === "plan") constraints.push("run must remain in plan_queued while waiting");
@@ -342,13 +383,11 @@ async function inspectQueuedAgentJob(
   );
 }
 
-type PoolInspection = Awaited<ReturnType<typeof inspectPool>>;
-
 function pendingEarlyBlock(
   base: QueueInspection,
   position: number | null,
   workspace: WorkspaceRow,
-  context: Required<Pick<QueueInspectorContext, "now">> & QueueInspectorContext,
+  context: QueueSnapshot,
 ): QueueInspection | null {
   const phase = "plan" as const;
   const maintenance = maintenanceSnapshot();
@@ -456,7 +495,7 @@ function pendingLocalInspection(
   base: QueueInspection,
   position: number | null,
   workspace: WorkspaceRow,
-  context: Required<Pick<QueueInspectorContext, "now">> & QueueInspectorContext,
+  context: QueueSnapshot,
 ): QueueInspection {
   const phase = "plan" as const;
   if (workspace.executionMode === "local") {
@@ -503,20 +542,20 @@ function pendingLocalInspection(
 async function inspectPendingRun(
   run: RunRow,
   workspace: WorkspaceRow,
-  context: Required<Pick<QueueInspectorContext, "now">> & QueueInspectorContext,
+  context: QueueSnapshot,
 ): Promise<QueueInspection> {
   const base = baseInspection(run, workspace, context);
-  const position = await pendingPosition(run);
+  const position = context.position(run.id);
   const early = pendingEarlyBlock(base, position, workspace, context);
   if (early !== null) return early;
-  const serialization = await workspaceSerializationBlocker(run);
-  if (serialization.blocked) {
+  const blocker = context.blocker(run);
+  if (blocker !== undefined) {
     return withPosition(
       {
         ...base,
         state: "waiting",
         reasonCode: "workspace-serialization",
-        reason: `Another ${serialization.status ?? "active"} run is using this workspace.`,
+        reason: `Another ${blocker} run is using this workspace.`,
         phase: "plan",
         constraints: ["workspace serialization permits one blocking run"],
         workspace: { ...base.workspace, serializationBlocked: true },
@@ -526,7 +565,7 @@ async function inspectPendingRun(
   }
   if (workspace.executionMode === "agent") {
     const requiredBinary = binaryFor(workspace);
-    const poolInspection = await inspectPool(workspace, requiredBinary, context.now);
+    const poolInspection = await context.pool(workspace, requiredBinary);
     return pendingAgentInspection(base, position, requiredBinary, poolInspection);
   }
   return pendingLocalInspection(base, position, workspace, context);
@@ -596,10 +635,7 @@ function confirmedAgentApply(
   };
 }
 
-function confirmedLocalApply(
-  base: QueueInspection,
-  context: Required<Pick<QueueInspectorContext, "now">> & QueueInspectorContext,
-): QueueInspection {
+function confirmedLocalApply(base: QueueInspection, context: QueueSnapshot): QueueInspection {
   if (
     context.localConcurrencyLimit !== undefined &&
     context.localExecuting !== undefined &&
@@ -629,15 +665,14 @@ function confirmedLocalApply(
 async function inspectConfirmedRun(
   run: RunRow,
   workspace: WorkspaceRow,
-  context: Required<Pick<QueueInspectorContext, "now">> & QueueInspectorContext,
+  context: QueueSnapshot,
 ): Promise<QueueInspection> {
   const base = baseInspection(run, workspace, context);
   const scheduled = confirmedScheduleBlock(base, run, context.now);
   if (scheduled !== null) return scheduled;
   const locked = confirmedLockBlock(base, workspace);
   if (locked !== null) return locked;
-  const gateReason =
-    context.applyGateReason === undefined ? await applyGateBlockReason(new Date(context.now)) : context.applyGateReason;
+  const gateReason = await context.applyGate();
   if (gateReason !== null) {
     return {
       ...base,
@@ -660,17 +695,15 @@ async function inspectConfirmedRun(
   }
   if (workspace.executionMode === "agent") {
     const requiredBinary = binaryFor(workspace);
-    const poolInspection = await inspectPool(workspace, requiredBinary, context.now);
+    const poolInspection = await context.pool(workspace, requiredBinary);
     return confirmedAgentApply(base, requiredBinary, poolInspection);
   }
   return confirmedLocalApply(base, context);
 }
 
-/** Inspect one run using the same pool, lock and serialization constraints used by workers. */
-export async function inspectRunQueue(run: RunRow, options: QueueInspectorContext = {}): Promise<QueueInspection> {
-  const now = options.now ?? Date.now();
-  const context = { ...options, now } as Required<Pick<QueueInspectorContext, "now">> & QueueInspectorContext;
-  const workspace = await db.query.workspaces.findFirst({ where: eq(workspaces.id, run.workspaceId) });
+async function inspectRunQueue(run: RunRow, context: QueueSnapshot): Promise<QueueInspection> {
+  const now = context.now;
+  const workspace = context.workspace(run.workspaceId);
   if (workspace === undefined) {
     return {
       state: "unknown",
@@ -699,13 +732,7 @@ export async function inspectRunQueue(run: RunRow, options: QueueInspectorContex
   if (run.status === "pending" || run.status === "queuing") return inspectPendingRun(run, workspace, context);
   if (run.status === "confirmed") return inspectConfirmedRun(run, workspace, context);
   if (run.status === "plan_queued" || run.status === "apply_queued") {
-    const job = await db.query.agentJobs.findFirst({
-      where: and(
-        eq(agentJobs.runId, run.id),
-        eq(agentJobs.phase, run.status === "plan_queued" ? "plan" : "apply"),
-        eq(agentJobs.status, "queued"),
-      ),
-    });
+    const job = context.job(run);
     if (job === undefined) {
       return {
         ...baseInspection(run, workspace, context),
@@ -727,7 +754,7 @@ export async function inspectRunQueue(run: RunRow, options: QueueInspectorContex
 }
 
 /** Convert internal names to the JSON:API field names used by admin clients. */
-export function queueInspectionResource(value: QueueInspection): Record<string, unknown> {
+function queueInspectionResource(value: QueueInspection): Record<string, unknown> {
   return {
     state: value.state,
     "reason-code": value.reasonCode,
@@ -761,37 +788,137 @@ export function queueInspectionResource(value: QueueInspection): Record<string, 
   };
 }
 
-export async function queueInspectorCapacity(now = Date.now()): Promise<Record<string, unknown>> {
-  const [poolRows, agentRows, queuedRows, claimedRows] = await Promise.all([
-    db.query.agentPools.findMany({ columns: { id: true, name: true } }),
+type PoolSnapshot = Readonly<{
+  pool: PoolRow;
+  summary: (binary: string) => QueueInspection["agentPool"];
+  workspaces: Readonly<ReadonlySet<string>>;
+  projects: Readonly<ReadonlySet<string>>;
+}>;
+
+// Both per-run eligibility and the capacity panel use the same agents and claims.
+// Fetch grants only for workspaces and projects on the inspected page.
+async function loadPools(page: readonly WorkspaceRow[], now: number) {
+  const scoped = page.filter((w) => w.agentPoolId !== null);
+  const projectIds = [...new Set(scoped.flatMap((w) => (w.projectId === null ? [] : [w.projectId])))];
+  const [pools, agentsInService, queued, claimed, wsGrants, projectGrants] = await Promise.all([
+    db.query.agentPools.findMany(),
     db.query.agents.findMany({
       columns: { id: true, agentPoolId: true, status: true, lastPingAt: true, iacBinaries: true },
     }),
-    db.query.agentJobs.findMany({ where: eq(agentJobs.status, "queued"), columns: { agentPoolId: true } }),
+    db
+      .select({ poolId: agentJobs.agentPoolId, total: count() })
+      .from(agentJobs)
+      .where(eq(agentJobs.status, "queued"))
+      .groupBy(agentJobs.agentPoolId),
     db.query.agentJobs.findMany({
       where: eq(agentJobs.status, "claimed"),
       columns: { agentPoolId: true, agentId: true },
     }),
+    scoped.length === 0
+      ? []
+      : db.query.agentPoolAllowedWorkspaces.findMany({
+          where: inArray(
+            agentPoolAllowedWorkspaces.workspaceId,
+            scoped.map((w) => w.id),
+          ),
+          columns: { agentPoolId: true, workspaceId: true },
+        }),
+    projectIds.length === 0
+      ? []
+      : db.query.agentPoolAllowedProjects.findMany({
+          where: inArray(agentPoolAllowedProjects.projectId, projectIds),
+          columns: { agentPoolId: true, projectId: true },
+        }),
   ]);
-  const claimedByAgent = new Set(
-    claimedRows.map((row): string | null => row.agentId).filter((id): id is string => id !== null),
-  );
-  const pools = poolRows.map((pool): Record<string, unknown> => {
-    const poolAgents = agentRows.filter((agent): boolean => agent.agentPoolId === pool.id);
-    const live = poolAgents.filter((agent): boolean => isAgentLiveForClaim(agent, now));
+  const groupedAgents = Map.groupBy(agentsInService, (a) => a.agentPoolId);
+  const groupedClaims = Map.groupBy(claimed, (a) => a.agentPoolId);
+  const groupedWorkspaces = Map.groupBy(wsGrants, (a) => a.agentPoolId);
+  const groupedProjects = Map.groupBy(projectGrants, (a) => a.agentPoolId);
+  const jobs = new Map(queued.map(({ poolId, total }) => [poolId, total]));
+  const snapshots = new Map<string, PoolSnapshot>();
+  const capacity = pools.map((pool) => {
+    const poolAgents = groupedAgents.get(pool.id) ?? [];
+    const claims = groupedClaims.get(pool.id) ?? [];
+    const busy = new Set(claims.flatMap((row) => (row.agentId === null ? [] : [row.agentId])));
+    const live = poolAgents.filter((agent) => isAgentLiveForClaim(agent, now));
+    const summaries = new Map<string, QueueInspection["agentPool"]>();
+    snapshots.set(pool.id, {
+      pool,
+      workspaces: new Set(groupedWorkspaces.get(pool.id)?.map((r) => r.workspaceId)),
+      projects: new Set(groupedProjects.get(pool.id)?.map((r) => r.projectId)),
+      summary(binary) {
+        const cached = summaries.get(binary);
+        if (cached !== undefined) return cached;
+        const summary = poolSummary(pool, live, poolAgents.length, busy, binary);
+        summaries.set(binary, summary);
+        return summary;
+      },
+    });
     return {
       id: pool.id,
       name: pool.name,
       agents: poolAgents.length,
       "live-agents": live.length,
-      "available-agents": live.filter((agent): boolean => !claimedByAgent.has(agent.id)).length,
-      "queued-jobs": queuedRows.filter((job): boolean => job.agentPoolId === pool.id).length,
-      "claimed-jobs": claimedRows.filter((job): boolean => job.agentPoolId === pool.id).length,
+      "available-agents": live.filter((a) => !busy.has(a.id)).length,
+      "queued-jobs": jobs.get(pool.id) ?? 0,
+      "claimed-jobs": claims.length,
     };
   });
   return {
-    "snapshot-at": new Date(now).toISOString(),
-    "heartbeat-timeout-ms": configuredHeartbeatTimeoutMs(),
-    pools,
+    capacity: {
+      "snapshot-at": new Date(now).toISOString(),
+      "heartbeat-timeout-ms": configuredHeartbeatTimeoutMs(),
+      pools: capacity,
+    },
+    pool: async (workspace: WorkspaceRow, binary: string): Promise<PoolInspection> =>
+      inspectPool(workspace, binary, workspace.agentPoolId === null ? undefined : snapshots.get(workspace.agentPoolId)),
   };
+}
+
+/** Read one bounded page of diagnostics. The number of reads is independent of queue length. */
+export async function inspectRunQueues(
+  rows: readonly RunRow[],
+  options: QueueInspectorContext,
+): Promise<{
+  capacity: Record<string, unknown>;
+  inspections: Record<string, unknown>[];
+}> {
+  const ids = [...new Set(rows.map((r) => r.workspaceId))];
+  const [page, position, blocker, job] = await Promise.all([
+    ids.length === 0
+      ? []
+      : db.query.workspaces.findMany({
+          where: inArray(workspaces.id, ids),
+          columns: {
+            id: true,
+            name: true,
+            orgId: true,
+            projectId: true,
+            locked: true,
+            lockedReason: true,
+            agentPoolId: true,
+            iacBinary: true,
+            executionMode: true,
+          },
+        }),
+    pendingPositions(rows),
+    serializationBlockers(rows),
+    queuedJobs(rows),
+  ]);
+  const byId = new Map(page.map((w) => [w.id, w]));
+  const { capacity, pool } = await loadPools(page, options.now);
+  let gate: Promise<string | null> | undefined;
+  const context: QueueSnapshot = {
+    ...options,
+    pool,
+    position,
+    blocker,
+    job,
+    workspace: (id) => byId.get(id),
+    applyGate: async () => (gate ??= applyGateBlockReason(new Date(options.now))),
+  };
+  const inspections = await Promise.all(
+    rows.map(async (run) => queueInspectionResource(await inspectRunQueue(run, context))),
+  );
+  return { capacity, inspections };
 }

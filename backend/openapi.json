@@ -54881,6 +54881,76 @@
           }
         }
       }
+    },
+    "/api/v2/projects/{project_id}/varsets": {
+      "get": {
+        "operationId": "get-api-v2-projects-project-id-varsets",
+        "tags": [
+          "projects"
+        ],
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "summary": "GET /api/v2/projects/{project_id}/varsets",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/vnd.api+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "415": {
+            "description": "Unsupported Media Type"
+          }
+        }
+      }
+    },
+    "/api/v2/admin/overview": {
+      "get": {
+        "operationId": "get-api-v2-admin-overview",
+        "tags": [
+          "admin"
+        ],
+        "summary": "GET /api/v2/admin/overview",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/vnd.api+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "415": {
+            "description": "Unsupported Media Type"
+          }
+        }
+      }
     }
   },
   "components": {

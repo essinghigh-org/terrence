@@ -24,70 +24,74 @@ export type MaintenanceWindow = Readonly<{
   timezone?: unknown;
 }>;
 
-function windowDayNumbers(window: MaintenanceWindow): number[] {
-  if (!Array.isArray(window.days)) return [];
-  return window.days
-    .filter((day): day is number => typeof day === "number" && Number.isInteger(day) && day >= 0 && day <= 6)
-    .sort((a: number, b: number): number => a - b);
-}
+const DAY_MINUTES = 24 * 60;
+const WEEK_MINUTES = 7 * DAY_MINUTES;
+const MINUTE_MS = 60_000;
+
+type WindowTiming = Readonly<{ days: readonly number[]; start: number; duration: number }>;
 
 function windowMinutes(value: unknown): number | undefined {
-  if (typeof value !== "string" || !/^\d{1,2}:\d{2}$/.test(value)) return undefined;
+  if (typeof value !== "string") return undefined;
   const match = /^(\d{1,2}):(\d{2})$/.exec(value);
   if (match === null) return undefined;
-  const hours = Number.parseInt(match[1] ?? "0", 10);
-  const minutes = Number.parseInt(match[2] ?? "0", 10);
-  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return undefined;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (hours > 23 || minutes > 59) return undefined;
   return hours * 60 + minutes;
 }
 
-function localDayAndMinutes(
-  window: MaintenanceWindow,
-  now: DeepReadonly<Date>,
-): { day: number; minutes: number } | undefined {
-  const timezone = typeof window.timezone === "string" && window.timezone !== "" ? window.timezone : "UTC";
+function windowTiming(window: MaintenanceWindow | null | undefined): WindowTiming | undefined {
+  if (!Array.isArray(window?.days)) return undefined;
+  const days = window.days.filter(
+    (day): day is number => typeof day === "number" && Number.isInteger(day) && day >= 0 && day <= 6,
+  );
+  const start = windowMinutes(window["start-time"]);
+  const end = windowMinutes(window["end-time"]);
+  if (days.length === 0 || start === undefined || end === undefined) return undefined;
+  // An equal start/end denotes a full day, beginning on the listed day.
+  return { days, start, duration: (end > start ? end : end + DAY_MINUTES) - start };
+}
+
+function windowZone(window: MaintenanceWindow): string {
+  const timeZone = window.timezone;
+  if (typeof timeZone !== "string" || timeZone === "" || timeZone === "UTC") return "UTC";
   try {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone: timezone,
-      weekday: "short",
-      hour: "2-digit",
-      minute: "2-digit",
-      hourCycle: "h23",
-    }).formatToParts(now);
-    const dayName = parts.find((part): boolean => part.type === "weekday")?.value;
-    const hour = Number(parts.find((part): boolean => part.type === "hour")?.value ?? "0");
-    const minute = Number(parts.find((part): boolean => part.type === "minute")?.value ?? "0");
-    if (dayName === undefined || Number.isNaN(hour) || Number.isNaN(minute)) return undefined;
-    const dayByShortName: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-    return { day: dayByShortName[dayName] ?? 0, minutes: hour * 60 + minute };
+    // Validate with Intl as before. Temporal would also accept entire ISO
+    // timestamps as zone identifiers, changing the fallback for stored settings.
+    return new Intl.DateTimeFormat("en-US", { timeZone }).resolvedOptions().timeZone;
   } catch {
-    // Invalid timezone identifier: treat as UTC (same as the default above).
-    return { day: now.getUTCDay(), minutes: now.getUTCHours() * 60 + now.getUTCMinutes() };
+    return "UTC";
   }
 }
 
+/** Wall-clock distance, ignoring offset changes. Zero exactly while the gate is open. */
+function minutesUntilWindow(
+  timing: WindowTiming,
+  local: Pick<Temporal.ZonedDateTime, "dayOfWeek" | "hour" | "minute">,
+): number {
+  // ISO weekdays start on Monday (1), with Sunday (7) wrapping to site day 0.
+  const now = (local.dayOfWeek % 7) * DAY_MINUTES + local.hour * 60 + local.minute;
+  let wait = WEEK_MINUTES;
+  for (const day of timing.days) {
+    const start = day * DAY_MINUTES + timing.start;
+    const elapsed = (now - start + WEEK_MINUTES) % WEEK_MINUTES;
+    if (elapsed < timing.duration) return 0;
+    wait = Math.min(wait, WEEK_MINUTES - elapsed);
+  }
+  return wait;
+}
+
 export function inMaintenanceWindow(window: MaintenanceWindow, now: DeepReadonly<Date>): boolean {
-  const days = windowDayNumbers(window);
-  const start = windowMinutes(window["start-time"]);
-  const end = windowMinutes(window["end-time"]);
-  if (days.length === 0 || start === undefined || end === undefined) return false;
-  const local = localDayAndMinutes(window, now);
-  if (local === undefined) return false;
-  if (end > start) return days.includes(local.day) && local.minutes >= start && local.minutes < end;
-  // Overnight window: [start, 24:00) on a listed day, plus [00:00, end)
-  // on the day AFTER a listed day.
-  if (days.includes(local.day) && local.minutes >= start) return true;
-  return days.includes((local.day + 6) % 7) && local.minutes < end;
+  const timing = windowTiming(window);
+  if (timing === undefined || !Number.isFinite(now.getTime())) return false;
+  const local = Temporal.Instant.fromEpochMilliseconds(now.getTime()).toZonedDateTimeISO(windowZone(window));
+  return minutesUntilWindow(timing, local) === 0;
 }
 
 /** True when the window entry is structurally usable (has days and a
  * parseable start/end clock). Used to warn about misconfigured windows. */
 export function isValidMaintenanceWindow(window: MaintenanceWindow): boolean {
-  return (
-    windowDayNumbers(window).length > 0 &&
-    windowMinutes(window["start-time"]) !== undefined &&
-    windowMinutes(window["end-time"]) !== undefined
-  );
+  return windowTiming(window) !== undefined;
 }
 
 /** True when an apply must be blocked because the site has maintenance
@@ -118,35 +122,46 @@ export type MaintenanceSchedule = Readonly<{
 }>;
 
 /**
- * Find the next minute at which an apply is eligible. The scan is deliberately
- * bounded: maintenance configuration is an operator convenience, not a reason
- * to let a request spend unbounded time doing calendar arithmetic. The
- * minute-by-minute walk also makes DST gaps/folds deterministic because it
- * evaluates the same `Intl` conversion used by the gate.
+ * Between two offset transitions, local minutes advance exactly with UTC.
+ * Only a listed start or the transition itself can open a closed window.
+ * Re-evaluate at the transition to handle skipped and repeated wall times.
  */
 export function nextMaintenanceWindowStart(settings: Readonly<Settings>, now = new Date()): Date | null {
-  if (settings["enabled"] !== true || !Array.isArray(settings["windows"])) return null;
-  const windows = settings["windows"] as MaintenanceWindow[];
-  if (windows.length === 0 || windows.every((window): boolean => !isValidMaintenanceWindow(window))) return null;
-  if (windows.some((window): boolean => inMaintenanceWindow(window, now))) return now;
-  const minute = 60_000;
-  const rounded = Math.floor(now.getTime() / minute) * minute + minute;
-  // Eight days covers every weekly schedule, including a Sunday overnight
-  // window and the longest possible DST offset transition.
-  for (let offset = 0; offset <= 8 * 24 * 60; offset += 1) {
-    const candidate = new Date(rounded + offset * minute);
-    if (windows.some((window): boolean => inMaintenanceWindow(window, candidate))) return candidate;
+  if (settings["enabled"] !== true || !Array.isArray(settings["windows"]) || !Number.isFinite(now.getTime()))
+    return null;
+  const instant = Temporal.Instant.fromEpochMilliseconds(now.getTime());
+  const first = (Math.floor(now.getTime() / MINUTE_MS) + 1) * MINUTE_MS;
+  // Preserve the eight-day preview bound, including its final minute.
+  const limit = Math.min(first + 8 * DAY_MINUTES * MINUTE_MS, 8.64e15);
+  let earliest = Infinity;
+  for (const window of settings["windows"] as MaintenanceWindow[]) {
+    const timing = windowTiming(window);
+    if (timing === undefined) continue;
+    const zone = windowZone(window);
+    if (minutesUntilWindow(timing, instant.toZonedDateTimeISO(zone)) === 0) return now;
+    let cursor = first;
+    while (cursor <= limit && cursor < earliest) {
+      const local = Temporal.Instant.fromEpochMilliseconds(cursor).toZonedDateTimeISO(zone);
+      const start = cursor + minutesUntilWindow(timing, local) * MINUTE_MS;
+      const transition = local.getTimeZoneTransition("next");
+      if (transition === null || start < transition.epochMilliseconds) {
+        if (start <= limit) earliest = Math.min(earliest, start);
+        break;
+      }
+      cursor = Math.ceil(transition.epochMilliseconds / MINUTE_MS) * MINUTE_MS;
+    }
   }
-  return null;
+  return earliest === Infinity ? null : new Date(earliest);
 }
 
 /** Return a safe operator-facing schedule snapshot for admin previews. */
 export function maintenanceSchedule(settings: Readonly<Settings>, now = new Date()): MaintenanceSchedule {
   const windows = Array.isArray(settings["windows"]) ? (settings["windows"] as MaintenanceWindow[]) : [];
-  const active = settings["enabled"] === true && windows.some((window): boolean => inMaintenanceWindow(window, now));
-  const next = active ? now : nextMaintenanceWindowStart(settings, now);
+  const next = nextMaintenanceWindowStart(settings, now);
+  const active = next?.getTime() === now.getTime();
   const timezone = windows.find(
-    (window): boolean => typeof window.timezone === "string" && window.timezone !== "",
+    (window: MaintenanceWindow | null | undefined): boolean =>
+      typeof window?.timezone === "string" && window.timezone !== "",
   )?.timezone;
   return {
     active,

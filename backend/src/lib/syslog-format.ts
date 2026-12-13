@@ -131,15 +131,15 @@ export const UDP_JSON_BODY_BUDGET = 896;
 /** Marker appended to shortened strings; counted in byte budgets. */
 const TRUNCATION_MARKER = "[truncated]";
 
-const SEVERITY_BY_LEVEL: Readonly<Record<string, SyslogSeverity>> = {
-  error: 3, // Error
-  warn: 4, // Warning
-  info: 6, // Informational
-  debug: 7, // Debug
-};
+const SEVERITY_BY_LEVEL = new Map<string, SyslogSeverity>([
+  ["error", 3],
+  ["warn", 4],
+  ["info", 6],
+  ["debug", 7],
+]);
 
 export function severityForLevel(level: string): SyslogSeverity {
-  return SEVERITY_BY_LEVEL[level] ?? 6;
+  return SEVERITY_BY_LEVEL.get(level) ?? 6;
 }
 
 /** Bump a PRI by facility << 3 | severity. Facility 1 = user-level. */
@@ -203,11 +203,6 @@ function stringifySyslogBody(value: Readonly<Record<string, unknown>>): string {
   }
 }
 
-/** Byte length of a JSON-encoded string value including its quotes. */
-function jsonStringBytes(value: string): number {
-  return Buffer.byteLength(JSON.stringify(value), "utf8");
-}
-
 /** Return the smallest useful JSON value that fits an unusually small cap.
  * A valid object is impossible below two bytes, so the final scalar/empty
  * fallback is only used for pathological caller-supplied limits. */
@@ -218,62 +213,60 @@ function fallbackJsonBody(maxBytes: number): string {
   return "";
 }
 
-/** Shorten body to fit maxBytes while staying valid JSON: the largest
- * non-envelope meta fields are dropped first, then the remaining budget is
- * filled with the longest message prefix (plus marker) that fits. Envelope keys always
- * survive when the requested budget permits them. */
+const ENVELOPE = new Set(["timestamp", "level", "message", "hostname", "app"]);
+
+/** Decode oversized frames once so custom serializers are never run again.
+ * Removing a non-envelope field saves its quoted key, colon, encoded value
+ * and one comma. The envelope guarantees at least one field always remains. */
 function fitJsonBody(body: Readonly<Record<string, unknown>>, maxBytes: number): string {
-  const full = stringifySyslogBody(body);
-  if (Buffer.byteLength(full, "utf8") <= maxBytes) return full;
-  const shortened: Record<string, unknown> = { ...body, truncated: true };
-  const sizeOf = (candidate: Readonly<Record<string, unknown>>): number =>
-    Buffer.byteLength(stringifySyslogBody(candidate), "utf8");
-  // 1. Drop the largest non-envelope meta fields until the fixed overhead
-  // (everything except the resizable message) fits the budget.
-  const droppable = Object.keys(shortened)
-    .filter((key): boolean => !["timestamp", "level", "message", "hostname", "app", "truncated"].includes(key))
-    .map((key): readonly [string, number] => [
-      key,
-      Buffer.byteLength(stringifySyslogBody({ [key]: shortened[key] }), "utf8"),
-    ])
-    .sort((a, b): number => b[1] - a[1]);
-  const dropped = new Set<string>();
-  // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- Set has no rule-verifiable readonly form; drop is only read here
-  const baseFor = (drop: ReadonlySet<string>): Record<string, unknown> =>
-    Object.fromEntries(Object.entries({ ...shortened, message: "" }).filter(([key]): boolean => !drop.has(key)));
-  for (const [key] of droppable) {
-    if (sizeOf(baseFor(dropped)) <= maxBytes) break;
-    dropped.add(key);
+  const message = typeof body["message"] === "string" ? body["message"] : "";
+  // A code unit costs at least one byte. Never serialize an entire large
+  // diagnostic when only a short prefix could possibly fit in the datagram.
+  const tooLong = message.length > maxBytes;
+  const encoded = stringifySyslogBody(tooLong ? { ...body, message: "" } : body);
+  if (!tooLong && Buffer.byteLength(encoded) <= maxBytes) return encoded;
+  const shortened = JSON.parse(encoded) as Record<string, unknown>;
+  shortened["message"] = "";
+  shortened["truncated"] = true;
+  let bytes = Buffer.byteLength(JSON.stringify(shortened));
+  if (bytes > maxBytes) {
+    const fields = Object.keys(shortened)
+      .filter((key): boolean => !ENVELOPE.has(key) && key !== "truncated")
+      .map((key): readonly [string, number] => [
+        key,
+        Buffer.byteLength(JSON.stringify(key)) + Buffer.byteLength(JSON.stringify(shortened[key])) + 2,
+      ])
+      .sort((a, b): number => b[1] - a[1]);
+    for (const [key, cost] of fields) {
+      Reflect.deleteProperty(shortened, key);
+      bytes -= cost;
+      if (bytes <= maxBytes) break;
+    }
   }
-  const base = baseFor(dropped);
-  const baseBytes = sizeOf(base);
-  if (baseBytes > maxBytes) return fallbackJsonBody(maxBytes);
-  const budget = maxBytes - baseBytes;
-  // 2. Binary-search the longest message prefix (plus marker) that fits.
-  const message = typeof shortened["message"] === "string" ? shortened["message"] : "";
-  let lo = 0;
-  let hi = message.length;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    const candidate = mid < message.length ? `${message.slice(0, mid)}${TRUNCATION_MARKER}` : message;
-    if (jsonStringBytes(candidate) <= budget) lo = mid;
-    else hi = mid - 1;
-  }
-  const final: Record<string, unknown> = {
-    ...base,
-    message: messageForBudget(message, lo, budget),
-  };
-  const fitted = stringifySyslogBody(final);
-  return Buffer.byteLength(fitted, "utf8") <= maxBytes ? fitted : fallbackJsonBody(maxBytes);
+  if (bytes > maxBytes) return fallbackJsonBody(maxBytes);
+  shortened["message"] = messageForBudget(message, maxBytes - bytes);
+  return JSON.stringify(shortened);
 }
 
-/** Message value for a fitted body: the full text when it fits, else the
- * longest prefix plus marker — or "" when even the marker exceeds the
- * remaining budget (the truncated flag still signals the shortening). */
-function messageForBudget(message: string, prefixLength: number, budget: number): string {
-  if (prefixLength >= message.length || message === "") return message;
-  if (budget >= jsonStringBytes(TRUNCATION_MARKER)) return `${message.slice(0, prefixLength)}${TRUNCATION_MARKER}`;
-  return "";
+/** The empty message's two quotes are already counted. Check the unmarked
+ * message separately so marked-prefix costs increase monotonically. */
+function messageForBudget(message: string, budget: number): string {
+  const fits = (text: string): boolean => Buffer.byteLength(JSON.stringify(text)) - 2 <= budget;
+  if (message.length <= budget && fits(message)) return message;
+  if (budget < TRUNCATION_MARKER.length) return "";
+  const prefix = (length: number): string => {
+    // codePointAt sees both halves only when length lands inside a pair.
+    const end = (message.codePointAt(length - 1) ?? 0) > 0xffff ? length - 1 : length;
+    return message.slice(0, end) + TRUNCATION_MARKER;
+  };
+  let lo = 0;
+  let hi = Math.min(message.length, budget - TRUNCATION_MARKER.length);
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(prefix(mid))) lo = mid;
+    else hi = mid - 1;
+  }
+  return prefix(lo);
 }
 
 export type SyslogEntryInput = Readonly<{
@@ -307,18 +300,18 @@ function jsonSyslogBody(entry: SyslogEntryInput, identity: SyslogIdentity): Reco
   // Envelope keys come first so last-resort transport truncation keeps
   // timestamp/level/message; colliding meta keys are dropped so the
   // envelope always wins (same precedence as before, just ordered).
-  const extra: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(entry.meta ?? {})) {
-    if (!["timestamp", "level", "message", "hostname", "app"].includes(key)) extra[key] = value;
-  }
-  return {
+  const body: Record<string, unknown> = {
     timestamp: rfc3339Timestamp(entry.timestamp),
     level: entry.level,
     message: entry.message,
     hostname: identity.hostname || NIL,
     app: identity.appName || NIL,
-    ...extra,
   };
+  for (const [key, value] of Object.entries(entry.meta ?? {})) {
+    if (ENVELOPE.has(key) || key === "__proto__" || (key === "toJSON" && typeof value === "function")) continue;
+    body[key] = value;
+  }
+  return body;
 }
 
 function rfc5424SyslogMessage(entry: SyslogEntryInput, header: string): string {
@@ -345,7 +338,6 @@ export function formatSyslogMessage(
   identity: SyslogIdentity,
   options?: SyslogFormatOptions,
 ): string {
-  const header = syslogHeader(entry, identity);
   if ((options?.format ?? "rfc5424") === "json") {
     const body = jsonSyslogBody(entry, identity);
     const maxBytes = options?.maxBodyBytes;
@@ -353,7 +345,7 @@ export function formatSyslogMessage(
     // collectors parse the datagram with no extra configuration.
     return maxBytes === undefined ? stringifySyslogBody(body) : fitJsonBody(body, maxBytes);
   }
-  return rfc5424SyslogMessage(entry, header);
+  return rfc5424SyslogMessage(entry, syslogHeader(entry, identity));
 }
 
 /** Deterministic default hostname: container id hash when /etc/hostname is

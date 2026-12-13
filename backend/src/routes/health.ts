@@ -1456,6 +1456,49 @@ export const systemHealthRoutes = new Elysia({ name: "system-health" })
     },
   );
 
+type RunSandboxMetadata = {
+  enabled: boolean;
+  available: boolean;
+  abi: number;
+  reason: string | null;
+  "extra-rw-allowed": boolean;
+  "net-policy": "allow" | "deny" | "invalid";
+  "net-scope": "tcp-bind-connect" | null;
+  docs: string;
+};
+
+export function runSandboxMetadata(): RunSandboxMetadata {
+  const sandboxRequired = runSandboxRequired();
+  const abi = probeLandlockAbi();
+  let reason: string | null = null;
+  if (abi < 1) {
+    reason = process.env["TERRENCE_LANDLOCK_RUNNER"]
+      ? "landlock-runner missing or Landlock not enabled in the kernel"
+      : "Landlock is not available on this kernel (needs Linux >= 5.13 with CONFIG_SECURITY_LANDLOCK)";
+  }
+  const extraRwAllowed = envFlag("TERRENCE_SANDBOX_EXTRA_RW_ALLOWED");
+  // SEC-10: expose the effective run network policy and its enforcement
+  // scope. `deny` restricts TCP bind/connect only (Landlock ABI >= 4);
+  // UDP, DNS and other families are unaffected. Never throw here: an
+  // invalid value is rejected at startup, but meta must stay servable.
+  let netPolicy: "allow" | "deny" | "invalid" = "invalid";
+  try {
+    netPolicy = runNetPolicy();
+  } catch {
+    netPolicy = "invalid";
+  }
+  return {
+    enabled: sandboxRequired,
+    available: abi >= 1,
+    abi,
+    reason,
+    "extra-rw-allowed": extraRwAllowed,
+    "net-policy": netPolicy,
+    "net-scope": netPolicy === "deny" ? "tcp-bind-connect" : null,
+    docs: "https://docs.kernel.org/userspace-api/landlock.html",
+  };
+}
+
 export const healthRoutes = new Elysia({ name: "health" })
   .use(authPlugin)
   // 459/460: programmatic capabilities + version-negotiation endpoint (TFE parity, also satisfies 463 docs premise).
@@ -1559,16 +1602,7 @@ export const healthRoutes = new Elysia({ name: "health" })
             id: string;
             type: "meta";
             attributes: {
-              "run-sandbox": {
-                enabled: boolean;
-                available: boolean;
-                abi: number;
-                reason: string | null;
-                "extra-rw-allowed": boolean;
-                "net-policy": "allow" | "deny" | "invalid";
-                "net-scope": "tcp-bind-connect" | null;
-                docs: string;
-              };
+              "run-sandbox": RunSandboxMetadata;
             };
           };
         }
@@ -1577,40 +1611,12 @@ export const healthRoutes = new Elysia({ name: "health" })
         (set as { status: number }).status = 401;
         return { errors: [{ status: "401", title: "Unauthorized" }] };
       }
-      const sandboxRequired = runSandboxRequired();
-      const abi = probeLandlockAbi();
-      let reason: string | null = null;
-      if (abi < 1) {
-        reason = process.env["TERRENCE_LANDLOCK_RUNNER"]
-          ? "landlock-runner missing or Landlock not enabled in the kernel"
-          : "Landlock is not available on this kernel (needs Linux >= 5.13 with CONFIG_SECURITY_LANDLOCK)";
-      }
-      const extraRwAllowed = envFlag("TERRENCE_SANDBOX_EXTRA_RW_ALLOWED");
-      // SEC-10: expose the effective run network policy and its enforcement
-      // scope. `deny` restricts TCP bind/connect only (Landlock ABI >= 4);
-      // UDP, DNS and other families are unaffected. Never throw here: an
-      // invalid value is rejected at startup, but meta must stay servable.
-      let netPolicy: "allow" | "deny" | "invalid" = "invalid";
-      try {
-        netPolicy = runNetPolicy();
-      } catch {
-        netPolicy = "invalid";
-      }
       return {
         data: {
           id: "meta",
           type: "meta",
           attributes: {
-            "run-sandbox": {
-              enabled: sandboxRequired,
-              available: abi >= 1,
-              abi,
-              reason,
-              "extra-rw-allowed": extraRwAllowed,
-              "net-policy": netPolicy,
-              "net-scope": netPolicy === "deny" ? "tcp-bind-connect" : null,
-              docs: "https://docs.kernel.org/userspace-api/landlock.html",
-            },
+            "run-sandbox": runSandboxMetadata(),
           },
         },
       };

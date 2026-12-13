@@ -4,6 +4,7 @@ import {
   formatSyslogMessage,
   resolveHostname,
   resolveSyslogFormat,
+  type SyslogEntryInput,
   type SyslogFormat,
   UDP_JSON_BODY_BUDGET,
 } from "./syslog-format";
@@ -60,6 +61,7 @@ function environmentConfiguration(): LoggingConfiguration {
 }
 
 let loggingConfiguration: LoggingConfiguration = environmentConfiguration();
+let syslogHostname: string | undefined;
 
 function settingString(settings: Readonly<Record<string, unknown>>, key: string): string | undefined {
   const value = settings[key];
@@ -122,6 +124,7 @@ export function applyLoggingSettings(settings: Readonly<Record<string, unknown>>
   )
     closeSyslogTransports();
   loggingConfiguration = next;
+  syslogHostname = undefined;
 }
 
 function isLogLevelEnabled(level: LogLevel, configured: LogLevel): boolean {
@@ -208,7 +211,7 @@ function redactLogObject(
   // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- recursion adds and removes objects from the shared cycle-detection set
   ancestors: WeakSet<object>,
 ): unknown {
-  const output: Record<string, unknown> = {};
+  const output = Object.create(null) as Record<string, unknown>;
   for (const [childKey, childValue] of Object.entries(value)) {
     if (childKey === "toJSON") continue;
     try {
@@ -255,6 +258,10 @@ function safeErrorScalar(value: unknown, limit: number): SafeErrorScalar | undef
   return undefined;
 }
 
+function safeErrorName(error: Readonly<Error>): string {
+  return truncateLogString(redactSensitiveString(error.name), MAX_ERROR_STRING_LENGTH);
+}
+
 function serializeNestedError(
   value: unknown,
   depth: number,
@@ -262,10 +269,10 @@ function serializeNestedError(
   active: Set<Error>,
 ): unknown {
   if (value instanceof Error) {
-    if (active.has(value)) return { name: value.name, message: "[Circular error cause]" };
+    if (active.has(value)) return { name: safeErrorName(value), message: "[Circular error cause]" };
     if (depth >= MAX_ERROR_CAUSE_DEPTH) {
       return {
-        name: truncateLogString(value.name, MAX_ERROR_STRING_LENGTH),
+        name: safeErrorName(value),
         message: "[Nested error omitted]",
       };
     }
@@ -285,12 +292,12 @@ function serializeLogErrorInternal(
   // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- active tracks the in-progress error-cause chain via add by design
   active: Set<Error>,
 ): Readonly<Record<string, unknown>> {
-  if (active.has(error)) return { name: error.name, message: "[Circular error cause]" };
+  if (active.has(error)) return { name: safeErrorName(error), message: "[Circular error cause]" };
   active.add(error);
   try {
     const value = error as ErrorWithOptionalCause;
     const serialized: Record<string, unknown> = {
-      name: truncateLogString(redactSensitiveString(value.name), MAX_ERROR_STRING_LENGTH),
+      name: safeErrorName(value),
       message: truncateLogString(redactSensitiveString(value.message), MAX_ERROR_STRING_LENGTH),
     };
     if (value.stack !== undefined)
@@ -355,76 +362,57 @@ export function safeJsonStringify(value: unknown): string {
   }
 }
 
-function sendSyslogEntry(
-  level: LogLevel,
-  safeMessage: string,
-  safeMeta: Readonly<Record<string, unknown>> | undefined,
-  configuration: typeof loggingConfiguration,
-): void {
-  // Format per destination: datagram transports (UDP) need a byte-budgeted
-  // body so oversized entries stay valid JSON; streams take the full body.
-  // The "json" format ships the bare JSON object (no syslog envelope) so
-  // JSON-detecting collectors auto-extract every field.
+function sendSyslogEntry(entry: SyslogEntryInput, configuration: LoggingConfiguration): void {
+  // One formatted frame per transport, independent of collector count.
+  const identity = {
+    hostname: (syslogHostname ??= resolveHostname(process.env, configuration.syslogHostname)),
+    appName: configuration.syslogApp,
+    procId: String(process.pid),
+  };
+  const format = configuration.syslogFormat;
+  let datagram: string | undefined;
+  let stream: string | undefined;
   for (const target of configuration.syslogTargets) {
     try {
-      const frame = formatSyslogMessage(
-        safeMeta !== undefined
-          ? { timestamp: new Date().toISOString(), level, message: safeMessage, meta: safeMeta }
-          : { timestamp: new Date().toISOString(), level, message: safeMessage },
-        {
-          hostname: resolveHostname(process.env, configuration.syslogHostname),
-          appName: configuration.syslogApp,
-          procId: String(process.pid),
-        },
+      const frame =
         target.transport === "udp"
-          ? { maxBodyBytes: UDP_JSON_BODY_BUDGET, format: configuration.syslogFormat }
-          : { format: configuration.syslogFormat },
-      );
-      try {
-        sendSyslogFrame(target, frame, { jsonBody: configuration.syslogFormat === "json" });
-      } catch {
-        // A single destination must never suppress the remaining fan-out.
-      }
+          ? (datagram ??= formatSyslogMessage(entry, identity, { maxBodyBytes: UDP_JSON_BODY_BUDGET, format }))
+          : (stream ??= formatSyslogMessage(entry, identity, { format }));
+      sendSyslogFrame(target, frame, { jsonBody: format === "json" });
     } catch {
-      // Formatting and transport are best-effort diagnostics.
+      // A single destination must never suppress the remaining fan-out.
     }
   }
 }
 
-function writeConsoleEntry(
-  level: LogLevel,
-  safeMessage: string,
-  safeMeta: Readonly<Record<string, unknown>> | undefined,
-): void {
+function structuredLog(level: LogLevel, message: string, meta?: Readonly<Record<string, unknown>>): void {
+  const configuration = loggingConfiguration;
+  const local = isLogLevelEnabled(level, configuration.logLevel);
+  const remote =
+    configuration.enabled &&
+    configuration.syslogTargets.length > 0 &&
+    isLogLevelEnabled(level, configuration.syslogLevel);
+  if (!local && !remote) return;
+
+  // Redact once before either sink. Reapplying string redaction to an
+  // already masked field can consume the delimiter that follows it.
   try {
-    const entry: Record<string, unknown> = {
+    const safeMeta = meta === undefined ? undefined : (redactLogValue(meta) as Readonly<Record<string, unknown>>);
+    const entry = {
       timestamp: new Date().toISOString(),
       level,
-      message: safeMessage,
+      message: redactSensitiveString(message),
+      ...(safeMeta !== undefined && Object.keys(safeMeta).length > 0 ? { meta: safeMeta } : {}),
     };
-    if (safeMeta !== undefined && Object.keys(safeMeta).length > 0) entry["meta"] = safeMeta;
-    const output = safeJsonStringify(entry);
+    if (remote) sendSyslogEntry(entry, configuration);
+    if (!local) return;
+    const output = JSON.stringify(entry);
     if (level === "error") console.error(output);
     else if (level === "warn") console.warn(output);
     else console.log(output);
   } catch {
     // Logging failures must never propagate to the caller.
   }
-}
-
-function structuredLog(level: LogLevel, message: string, meta?: Readonly<Record<string, unknown>>): void {
-  const configuration = loggingConfiguration;
-  const safeMessage = redactSensitiveString(message);
-  const safeMeta = meta === undefined ? undefined : (redactLogValue(meta) as Readonly<Record<string, unknown>>);
-  if (
-    configuration.enabled &&
-    configuration.syslogTargets.length > 0 &&
-    isLogLevelEnabled(level, configuration.syslogLevel)
-  ) {
-    sendSyslogEntry(level, safeMessage, safeMeta, configuration);
-  }
-  if (!isLogLevelEnabled(level, configuration.logLevel)) return;
-  writeConsoleEntry(level, safeMessage, safeMeta);
 }
 
 export const log = {

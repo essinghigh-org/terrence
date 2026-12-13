@@ -221,22 +221,22 @@ async function enqueueExistingDurableJob(
   return requeueExistingDurableJob(existing, payload, options, runAfter);
 }
 
-export async function enqueueDurableJob(
+/** Build a validated row for a new job, including when the owning change
+ * and its work must commit in one transaction. Existing jobs still use the
+ * normal enqueue path for admission, deduplication and rescheduling. */
+export function newDurableJob(
   kind: DurableJobKind,
   payload: Readonly<Record<string, unknown>>,
-  options: EnqueueDurableJobOptions = {},
-): Promise<DurableJob> {
-  const durablePayload = payloadWithBudgetMetadata(payload, options.budget);
-  parsePersistedJobPayload(kind, durablePayload, PERSISTED_JOB_PAYLOAD_SCHEMA_VERSION);
-  const existing = await enqueueExistingDurableJob(kind, durablePayload, options);
-  if (existing !== NO_EXISTING_DURABLE_JOB) return existing;
+  options: Pick<EnqueueDurableJobOptions, "dedupeKey" | "runAfter">,
+): typeof durableJobs.$inferSelect {
+  parsePersistedJobPayload(kind, payload, PERSISTED_JOB_PAYLOAD_SCHEMA_VERSION);
   const now = Date.now();
-  const row: typeof durableJobs.$inferInsert = {
+  return {
     id: newResourceId("job"),
     kind,
     dedupeKey: options.dedupeKey ?? null,
     status: "queued",
-    payload: durablePayload,
+    payload: { ...payload },
     payloadSchemaVersion: PERSISTED_JOB_PAYLOAD_SCHEMA_VERSION,
     attempts: 0,
     runAfter: options.runAfter ?? now,
@@ -248,20 +248,20 @@ export async function enqueueDurableJob(
     createdAt: now,
     updatedAt: now,
   };
-  if (options.budget !== undefined) {
-    await assertDurableJobBudget(
-      resourceBudgetJobFromInsert({
-        id: row.id,
-        kind: row.kind,
-        payload: durablePayload,
-        runAfter: row.runAfter ?? now,
-        createdAt: row.createdAt ?? now,
-      }),
-    );
-  }
+}
+
+export async function enqueueDurableJob(
+  kind: DurableJobKind,
+  payload: Readonly<Record<string, unknown>>,
+  options: EnqueueDurableJobOptions = {},
+): Promise<DurableJob> {
+  const row = newDurableJob(kind, payloadWithBudgetMetadata(payload, options.budget), options);
+  const existing = await enqueueExistingDurableJob(kind, row.payload, options);
+  if (existing !== NO_EXISTING_DURABLE_JOB) return existing;
+  if (options.budget !== undefined) await assertDurableJobBudget(resourceBudgetJobFromInsert(row));
   try {
     await db.insert(durableJobs).values(row);
-    return row as DurableJob;
+    return row;
   } catch (error: unknown) {
     if (options.dedupeKey === undefined) throw error;
     const existing = await db.query.durableJobs.findFirst({

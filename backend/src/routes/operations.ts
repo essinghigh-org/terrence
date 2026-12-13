@@ -22,6 +22,7 @@ import {
   type ExplainSource,
 } from "../lib/run-explanations";
 import { authPlugin } from "../auth";
+import { createSecretRedactor } from "../lib/explain-secrets";
 import { log } from "../lib/log";
 import { DurableJobBudgetError, enqueueDurableJob } from "../lib/durable-jobs";
 import { requestOperationContext } from "../lib/secure-request";
@@ -687,37 +688,37 @@ async function streamExplainResponse(
           }
           const content: string[] = [];
           let scrubbedDeltas = 0;
+          const channels = {
+            content: createSecretRedactor(source.secrets),
+            thinking: createSecretRedactor(source.secrets),
+          };
+          const relay = (channel: "thinking" | "content", text: string, final = false): void => {
+            if (clientSignal.aborted) return;
+            const safe = channels[channel](text, final);
+            if (channel === "content") {
+              scrubbedDeltas += safe.hits;
+              if (safe.text !== "") content.push(safe.text);
+            }
+            if (safe.text !== "") send(controller, channel, { text: safe.text });
+          };
           await forEachUpstreamDelta(
             upstream,
-            (channel, text) => {
-              if (clientSignal.aborted) return;
-              if (channel === "thinking") {
-                // Thinking is transient and never persisted, but it is
-                // still served: scrub whole occurrences live. A secret
-                // split across two thinking deltas is a documented
-                // residual (content has the joined scrub + reset).
-                const scrubbedThinking = scrubExplanationContent(text, source.secrets);
-                send(controller, channel, { text: scrubbedThinking.content });
-                return;
-              }
-              // Scrub each delta live; a secret split across two deltas is
-              // caught by the joined scrub below with a content-reset.
-              const scrubbedDelta = scrubExplanationContent(text, source.secrets);
-              scrubbedDeltas += scrubbedDelta.scrubbed;
-              content.push(scrubbedDelta.content);
-              send(controller, channel, { text: scrubbedDelta.content });
-            },
+            relay,
             // Keep the idle deadline alive while deltas keep arriving.
             // An upstream that answers headers and then stalls is aborted
             // by fetchUpstream after EXPLAIN_TIMEOUT_MS of silence.
             tick,
           );
           if (clientSignal.aborted) return;
+          relay("thinking", "", true);
+          relay("content", "", true);
           let contentText = content.join("");
           if (contentText === "") throw new Error("Plan explainer returned no explanation");
           const split = splitInlineThinking(contentText);
           if (split.thinking !== "") {
-            contentText = split.content;
+            const safe = scrubExplanationContent(split.content, source.secrets);
+            contentText = safe.content;
+            scrubbedDeltas += safe.scrubbed;
             send(controller, "content-reset", { text: contentText });
             send(controller, "thinking", { text: scrubExplanationContent(split.thinking, source.secrets).content });
           }
