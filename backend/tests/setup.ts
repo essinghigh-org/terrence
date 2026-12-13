@@ -98,35 +98,47 @@ process.env["TERRENCE_BINARY_CACHE_DIR"] ??= join(import.meta.dir, "..", "storag
 // file's tests complete. Orphaned databases (crashed workers) can be listed
 // with `SELECT datname FROM pg_database WHERE datname LIKE 'terrence_test_%'`.
 const testDbUrl = process.env["DATABASE_URL"] ?? "";
-if (testDbUrl.startsWith("postgres")) {
-  const { SQL } = await import("bun");
-  const dbName = makeTestDbName("terrence_test");
-  const admin = new SQL(testDbUrl);
+export async function createTestPostgresDatabase(template?: string) {
+  if (!testDbUrl.startsWith("postgres")) throw new Error("PostgreSQL is not configured");
+  if (template !== undefined && !/^terrence_test_[0-9a-f]{12}$/.test(template))
+    throw new Error("Invalid test template");
+  const name = makeTestDbName("terrence_test");
+  const url = new URL(testDbUrl);
+  url.pathname = "/" + name;
+  const admin = new Bun.SQL(testDbUrl);
   try {
-    await admin.unsafe(`CREATE DATABASE "${dbName}"`);
+    const source = template === undefined ? "" : ` TEMPLATE "${template}"`;
+    await admin.unsafe(`CREATE DATABASE "${name}"` + source);
   } finally {
     await admin.close();
   }
-  const fileUrl = new URL(testDbUrl);
-  fileUrl.pathname = `/${dbName}`;
-  process.env["DATABASE_URL"] = fileUrl.toString();
-  const { applyPgMigrations } = await import("../src/db");
-  await applyPgMigrations();
+  return {
+    name,
+    url: url.href,
+    async drop(): Promise<void> {
+      const cleanup = new Bun.SQL(testDbUrl);
+      try {
+        await cleanup.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+      } finally {
+        await cleanup.close();
+      }
+    },
+  };
+}
+
+if (testDbUrl.startsWith("postgres")) {
+  const database = await createTestPostgresDatabase();
+  process.env["DATABASE_URL"] = database.url;
   afterAll(async (): Promise<void> => {
     try {
       const { closeDatabase } = await import("../src/db");
       await closeDatabase();
-    } catch {}
-    const cleanup = new SQL(testDbUrl);
-    try {
-      await cleanup`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ${dbName} AND pid <> pg_backend_pid()`;
-      await cleanup.unsafe(`DROP DATABASE IF EXISTS "${dbName}"`);
-    } catch {
-      // Best-effort cleanup: a failed drop must never mask test results.
     } finally {
-      await cleanup.close();
+      await database.drop();
     }
   }, 30_000);
+  const { applyPgMigrations } = await import("../src/db");
+  await applyPgMigrations();
 }
 
 // Bun mock auto-restore between files: any test using the bun:test mock API

@@ -1,39 +1,11 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { agentFixture } from "../fixtures/agent-process";
 
-async function runAgentProtocolScript(script: string): Promise<Record<string, unknown>> {
-  const testDir = await mkdtemp(join(tmpdir(), "terrence-agent-recovery-race-"));
-  try {
-    const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: {
-        ...Bun.env,
-        DATABASE_URL: "file:" + join(testDir, "terrence.db"),
-        STORAGE_DIR: join(testDir, "storage"),
-        TERRENCE_BINARY_CACHE_DIR: join(testDir, "binaries"),
-        TERRENCE_DISABLE_WORKER: "1",
-        NODE_ENV: "test",
-        AGENT_HEARTBEAT_TIMEOUT_MS: "1000",
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
-    if (exitCode !== 0) throw new Error(stderr || stdout);
-    return JSON.parse(stdout.trim().split("\n").at(-1)!) as Record<string, unknown>;
-  } finally {
-    await rm(testDir, { recursive: true, force: true });
-  }
-}
+const runAgentProcess = agentFixture();
 
 test("stale-agent recovery never exposes a claimable job before its run is queued (#929)", async () => {
-  const result = await runAgentProtocolScript(`
+  const result = await runAgentProcess(`
+    process.env.AGENT_HEARTBEAT_TIMEOUT_MS = "1000";
     const { eq } = await import("drizzle-orm");
     const { db } = await import("./src/db/index.ts");
     const { agentJobs, agentPools, agents, organizations, runs, workspaces } =

@@ -1,36 +1,7 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "fs/promises";
-import { tmpdir } from "os";
-import { join } from "path";
+import { agentFixture } from "../fixtures/agent-process";
 
-async function runAgentProtocolScript(script: string): Promise<Record<string, unknown>> {
-  const testDir = await mkdtemp(join(tmpdir(), "terrence-agent-jobs-"));
-  try {
-    const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: {
-        ...Bun.env,
-        DATABASE_URL: `file:${join(testDir, "terrence.db")}`,
-        STORAGE_DIR: join(testDir, "storage"),
-        TEST_DIR: testDir,
-        TERRENCE_BINARY_CACHE_DIR: join(testDir, "binaries"),
-        TERRENCE_DISABLE_WORKER: "1",
-        NODE_ENV: "test",
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
-    if (exitCode !== 0) throw new Error(stderr || stdout);
-    return JSON.parse(stdout.trim().split("\n").at(-1)!) as Record<string, unknown>;
-  } finally {
-    await rm(testDir, { recursive: true, force: true });
-  }
-}
+const runAgentProtocolScript = agentFixture();
 
 test("agent handoff refuses legacy PR configuration before releasing execution credentials", async () => {
   const result = await runAgentProtocolScript(`
@@ -983,7 +954,7 @@ test("evaluates agent-enabled Sentinel policies in the claimed plan job", async 
       containsCostData: JSON.stringify(policyEvaluation).includes("cost-estimate"),
       completionStatus: completionResponse.status,
       completedRunStatus: completedRun?.status,
-      statusKeys: Object.keys(completedRun?.statusTimestamps ?? {}),
+      timestamps: completedRun?.statusTimestamps,
       completedJobs: completedJobs.map(job => [job.phase, job.status]),
       checks: checks.filter(check => !check.result?.["policy-evaluation-checkpoint"]).map(check => { const { policyEvaluationId, ...result } = check.result ?? {}; return [check.policyId, check.status, result]; }),
       checkpointStatus: checks.find(check => check.result?.["policy-evaluation-checkpoint"])?.status,
@@ -993,7 +964,15 @@ test("evaluates agent-enabled Sentinel policies in the claimed plan job", async 
     process.exit(0);
   `);
 
-  expect(result).toEqual({
+  const { timestamps, ...outcome } = result;
+  const stages = ["planning-at", "planned-at", "policy-checking-at", "policy-override-at", "policy-soft-failed-at"];
+  // PostgreSQL JSONB sorts object keys. Check the recorded times in phase order.
+  expect(timestamps).toEqual(Object.fromEntries(stages.map((name) => [name, expect.any(String)])));
+  const times = stages.map((name) => Date.parse((timestamps as Record<string, string>)[name]!));
+  expect(times.every((value, index) => Number.isFinite(value) && (index === 0 || value >= times[index - 1]!))).toBe(
+    true,
+  );
+  expect(outcome).toEqual({
     claimStatus: 200,
     claimedRun: ["planning", "agent"],
     policySetIds: ["agent-set"],
@@ -1011,7 +990,6 @@ test("evaluates agent-enabled Sentinel policies in the claimed plan job", async 
     containsCostData: false,
     completionStatus: 200,
     completedRunStatus: "policy_soft_failed",
-    statusKeys: ["planning-at", "planned-at", "policy-checking-at", "policy-override-at", "policy-soft-failed-at"],
     completedJobs: [["plan", "completed"]],
     checks: [
       ["hard-policy", "soft_failed", { passed: false, reason: "denied by agent" }],
@@ -1802,9 +1780,10 @@ test("stale recovery observes admission committed after its scan and skips repla
     }
     // Commit admission and a replacement lease on a second connection after
     // the candidate scan and just before the first recovery transaction.
-    const { Database } = await import("bun:sqlite");
-    const { drizzle } = await import("drizzle-orm/bun-sqlite");
-    const peer = new Database(process.env.DATABASE_URL.slice("file:".length), {readwrite:true});
+    const { isPostgres } = await import("./src/db/index.ts");
+    const { drizzle } = isPostgres ? await import("drizzle-orm/bun-sql") : await import("drizzle-orm/bun-sqlite");
+    const peer = isPostgres ? new Bun.SQL(process.env.DATABASE_URL)
+      : new (await import("bun:sqlite")).Database(process.env.DATABASE_URL.slice("file:".length), {readwrite:true});
     const other = drizzle(peer);
     const { spyOn } = await import("bun:test");
     const transaction = db.transaction.bind(db);

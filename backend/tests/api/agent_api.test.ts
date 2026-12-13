@@ -1,21 +1,12 @@
 import { expect, test } from "bun:test";
-import { chmod, readdir, mkdtemp, rm } from "fs/promises";
-import { tmpdir } from "os";
-import { join } from "path";
+import { agentFixture } from "../fixtures/agent-process";
 
-async function thawTestDirectories(path: string): Promise<void> {
-  await chmod(path, 0o700);
-  for (const entry of await readdir(path, { withFileTypes: true })) {
-    if (entry.isDirectory()) await thawTestDirectories(join(path, entry.name));
-  }
-}
+const runAgentProcess = agentFixture();
 
-async function runAgentApiScript(script: string): Promise<Record<string, unknown>> {
-  const testDir = await mkdtemp(join(tmpdir(), "terrence-agent-api-"));
-  try {
-    // Claims resolve release checksums, even when no engine is launched.
-    // Keep requests deterministic and fail closed on other external URLs.
-    const releases = String.raw`
+function runAgentApiScript(script: string): Promise<Record<string, unknown>> {
+  // Claims resolve release checksums, even when no engine is launched.
+  // Keep requests deterministic and fail closed on other external URLs.
+  const releases = String.raw`
       globalThis.fetch = async input => {
         const url = new URL(input instanceof Request ? input.url : input);
         const version = url.pathname.split("/")[2];
@@ -24,31 +15,7 @@ async function runAgentApiScript(script: string): Promise<Record<string, unknown
         return new Response(["amd64","arm64"].map(arch => "a".repeat(64) + "  terraform_" + version + "_linux_" + arch + ".zip").join("\n"));
       };
     `;
-    const child = Bun.spawn([process.execPath, "--no-env-file", "-e", releases + script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: {
-        ...Bun.env,
-        DATABASE_URL: `file:${join(testDir, "terrence.db")}`,
-        STORAGE_DIR: join(testDir, "storage"),
-        TEST_DIR: testDir,
-        TERRENCE_BINARY_CACHE_DIR: join(testDir, "binaries"),
-        TERRENCE_DISABLE_WORKER: "1",
-        NODE_ENV: "test",
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
-    if (exitCode !== 0) throw new Error(stderr || stdout);
-    return JSON.parse(stdout.trim().split("\n").at(-1)!) as Record<string, unknown>;
-  } finally {
-    await thawTestDirectories(testDir);
-    await rm(testDir, { recursive: true, force: true });
-  }
+  return runAgentProcess(releases + script);
 }
 
 test("modern agent protocol: register, status, claim, artifacts, completion", async () => {
