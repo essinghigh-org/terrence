@@ -309,3 +309,70 @@ test("offers Azure Services PAT connections to workspace selectors while hiding 
   ]);
   expect(requests.some((url): boolean => url.includes("oc-server"))).toBeFalse();
 });
+
+// Regression: 7a9c237
+test("Azure workspace saves preserve the selected submodule behavior after connection discovery", async () => {
+  const patches: unknown[] = [];
+  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = requestUrl(input);
+    if (url.endsWith("/github-app/installations") || url.endsWith("/repositories")) return json({ data: [] });
+    if (url.endsWith("/oauth-clients")) {
+      return json({
+        data: [
+          {
+            id: "oc-ado",
+            attributes: {
+              name: "Lab",
+              "service-provider": "ado_services",
+              "service-provider-display-name": "Azure DevOps Services",
+            },
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/oc-ado/oauth-tokens")) return json({ data: [{ id: "ot-ado", attributes: {} }] });
+    if (url === "/api/v2/workspaces/ws-ado" && init?.method === "PATCH" && isString(init.body)) {
+      patches.push(JSON.parse(init.body));
+      return json({ data: { id: "ws-ado", attributes: { name: "dns" } } });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }) as unknown as typeof fetch;
+
+  const repo = { identifier: "lab/Network/_git/dns", branch: "main", "oauth-token-id": "ot-ado" };
+  for (const initial of [true, false]) {
+    const workspace = {
+      id: "ws-ado",
+      attributes: {
+        name: "dns",
+        permissions: { "can-update": true },
+        "vcs-repo": { ...repo, "ingress-submodules": initial },
+      },
+    };
+    const view = render(
+      <MemoryRouter initialEntries={["/app/acme"]}>
+        <Routes>
+          <Route path="/app/:orgName" element={<WorkspaceVcs workspace={workspace} onSaved={mock()} />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await view.findByRole("option", { name: /Lab — Azure DevOps Services/ });
+    const box = view.getByRole("checkbox", { name: "Include Azure DevOps Git submodules" });
+    for (const [step, enabled] of [initial, !initial, initial].entries()) {
+      if (step > 0) fireEvent.click(box);
+      expect(box.getAttribute("aria-checked")).toBe(String(enabled));
+      const previous = patches.length;
+      await act(async (): Promise<void> => {
+        fireEvent.click(view.getByRole("button", { name: "Save VCS settings" }));
+      });
+      expect(patches).toHaveLength(previous + 1);
+      expect(patches.at(-1)).toMatchObject({
+        data: {
+          attributes: {
+            "vcs-repo": { ...repo, "ingress-submodules": enabled },
+          },
+        },
+      });
+    }
+    view.unmount();
+  }
+});
