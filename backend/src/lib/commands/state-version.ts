@@ -1,3 +1,4 @@
+import { matchesStateMd5 } from "../state-checksum";
 import { createHash } from "node:crypto";
 import { and, desc, eq, isNull, or } from "drizzle-orm";
 import { db } from "../../db";
@@ -55,11 +56,6 @@ function sha256(payload: string): string {
   return createHash("sha256").update(payload).digest("hex");
 }
 
-function md5Matches(rawState: string, expected: string): boolean {
-  const digest = createHash("md5").update(rawState).digest();
-  return expected === digest.toString("base64") || expected.toLowerCase() === digest.toString("hex");
-}
-
 function conflict(
   reason: "reservation-obsolete" | "content-already-uploaded" | "workspace-changed",
   detail: string,
@@ -96,7 +92,7 @@ function validateReservationPayload(reservation: StateVersion, rawState: string)
   }
   if (
     (reservation.expectedLineage !== null && parsedTerraformState["lineage"] !== reservation.expectedLineage) ||
-    (reservation.expectedMd5 !== null && !md5Matches(rawState, reservation.expectedMd5))
+    (reservation.expectedMd5 !== null && !matchesStateMd5(rawState, reservation.expectedMd5))
   ) {
     return {
       ok: false,

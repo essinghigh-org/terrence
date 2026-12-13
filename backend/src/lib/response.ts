@@ -8,7 +8,7 @@ import {
 } from "./run-status";
 import { outputResourceId } from "./state-output-index";
 import { readStateSummary, type StateSummary } from "./state-summary";
-import { createHash } from "node:crypto";
+import { stateContentMd5 } from "./state-checksum";
 import { db, isPostgres } from "../db";
 import { AvatarService } from "./avatars";
 import type {
@@ -1415,7 +1415,7 @@ function buildStateCoreAttributes(
   return {
     ...(includeState ? { state: payload } : {}),
     serial: state.serial,
-    md5: rawStateAvailable ? createHash("md5").update(payload).digest("hex") : null,
+    md5: rawStateAvailable ? stateContentMd5(payload) : null,
     lineage:
       typeof (parsed as Record<string, unknown> | null)?.["lineage"] === "string"
         ? (parsed as Record<string, unknown>)["lineage"]

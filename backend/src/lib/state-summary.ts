@@ -1,3 +1,4 @@
+import { stateContentMd5 } from "./state-checksum";
 import { createHash } from "node:crypto";
 import { isEncryptedStateEnvelope, readStateDocument } from "./validation";
 
@@ -83,7 +84,7 @@ export function buildStateSummary(payload: string | ReturnType<typeof readStateD
     digest,
     generation: `1:${digest}`,
     status: opaque ? "opaque" : ready ? "ready" : "invalid",
-    md5: createHash("md5").update(canonical).digest("hex"),
+    md5: stateContentMd5(canonical),
     size: Buffer.byteLength(canonical),
     lineage: null,
     terraformVersion: null,

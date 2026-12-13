@@ -28,6 +28,7 @@ import {
   type users,
 } from "../db/schema";
 import { eq, and, desc, count, inArray, notInArray, ne, or, isNull, sql } from "drizzle-orm";
+import { matchesStateMd5, stateContentMd5 } from "../lib/state-checksum";
 import { readStateSummary } from "../lib/state-summary";
 import { stateVersionResource, stateOutputById, stateOutputPage, stateVersionSummaryResource } from "../lib/response";
 import {
@@ -894,8 +895,7 @@ function assertStatePayloadMd5(statePayload: string | null, md5Attribute: unknow
       errors: [{ status: "400", title: "Bad Request", detail: "md5 is required when state is supplied" }],
     });
   }
-  const expected = createHash("md5").update(statePayload).digest();
-  if (md5Attribute !== expected.toString("base64") && md5Attribute.toLowerCase() !== expected.toString("hex")) {
+  if (!matchesStateMd5(statePayload, md5Attribute)) {
     throw new StateVersionRejected(422, {
       errors: [{ status: "422", title: "Unprocessable Entity", detail: "md5 does not match the state payload" }],
     });
@@ -1456,7 +1456,7 @@ function parseUploadState(rawState: string): {
 
 function assertUploadMd5(request: Request, rawState: string): void {
   const contentMd5 = request.headers.get("content-md5");
-  if (contentMd5 !== null && contentMd5 !== createHash("md5").update(rawState).digest("base64")) {
+  if (contentMd5 !== null && contentMd5 !== stateContentMd5(rawState, "base64")) {
     throw new StateVersionRejected(422, {
       errors: [
         { status: "422", title: "Unprocessable Entity", detail: "Content-MD5 does not match the state payload" },

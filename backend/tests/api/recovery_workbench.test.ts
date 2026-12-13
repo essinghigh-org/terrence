@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { createHash } from "node:crypto";
+import { stateContentMd5 } from "../../src/lib/state-checksum";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
@@ -60,7 +60,7 @@ describe("recovery workbench", () => {
         body: JSON.stringify({
           data: {
             type: "state-versions",
-            attributes: { serial: 1, state: baseline, md5: createHash("md5").update(baseline).digest("hex") },
+            attributes: { serial: 1, state: baseline, md5: stateContentMd5(baseline) },
           },
         }),
       }),
