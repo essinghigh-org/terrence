@@ -487,6 +487,7 @@ test("bootstrapAuth returns null when no refresh session exists", async () => {
   expect(calls).toEqual([refreshUrl]);
 });
 
+// Regression: 2eb50d4
 test.each([
   { refreshable: true, offset: 60_000 },
   { refreshable: false, offset: 60_000 },

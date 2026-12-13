@@ -89,6 +89,7 @@ describe("authorized operations search candidates", () => {
     await cleanupSeed(seed);
   });
 
+  // Regression: 7349f18
   it("limits candidates to readable workspaces without checking each foreign tenant", async () => {
     const limited = [projectId, runId, workspaceId].sort();
     const full = [...limited, hiddenWorkspaceId].sort();

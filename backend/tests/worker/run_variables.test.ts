@@ -9,7 +9,8 @@ it("preserves legacy Terraform inputs while skipping malformed stored entries", 
   expect(normalizeRunVariables(undefined)).toEqual([]);
 });
 
-// Issues #577, #607 and #608. Regression: 2a8774a 26ced77 4b99ac8
+// Issues #577, #607 and #608.
+// Regression: 2a8774a 26ced77 4b99ac8
 it("keeps per-run variables and category precedence through encryption, plan and apply", async () => {
   await fc.assert(
     fc.asyncProperty(

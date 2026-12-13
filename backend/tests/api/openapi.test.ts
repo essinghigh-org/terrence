@@ -252,6 +252,7 @@ describe("openapi contract", () => {
     expect(create.responses?.["422"]).toBeDefined();
   });
 
+  // Regression: b14800a
   it("derives route-specific success and error responses", () => {
     for (const action of ["apply", "discard", "cancel", "force-cancel"]) {
       const operation = paths[`/api/v2/runs/{run_id}/actions/${action}`]?.["post"] as
@@ -422,6 +423,7 @@ describe("openapi contract", () => {
     expect(operation?.responses?.["200"]?.content?.["application/vnd.api+json"]).toBeUndefined();
   });
 
+  // Regression: e079796
   it("keeps the frontend shell and built assets out of the API contract", () => {
     const staticPath = /^\/(?:app|assets|brand|fonts|login|register)(?:\/|$)|^\/favicon\./;
     expect(Object.keys(paths).filter((path) => ["*", "/", "/*"].includes(path) || staticPath.test(path))).toEqual([]);

@@ -236,6 +236,7 @@ function organization(attributes: JsonObject) {
   };
 }
 
+// Regression: 41aad43
 test("saves only changed team grants and invites and removes a member of that team", async () => {
   const memberships = [
     { id: "membership-owner", attributes: { email: "owner@example.com", role: "owner", status: "active" } },
