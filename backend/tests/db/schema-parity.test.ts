@@ -4,6 +4,8 @@
 // paths; this test pins them to structural equality so a change to either
 // derivation is caught immediately.
 import { describe, expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { getTableConfig as sqliteTableConfig, type SQLiteTable } from "drizzle-orm/sqlite-core";
 import { getTableConfig as pgTableConfig, type PgTable } from "drizzle-orm/pg-core";
 import * as sqliteSchema from "../../src/db/schema-sqlite";
@@ -27,6 +29,7 @@ const REQUIRED_INDEXES: Readonly<
     { name: "audit_logs_resource_idx", unique: false, columns: ["resource_type", "resource_id", "created_at", "id"] },
   ],
   runComments: [{ name: "run_comments_run_created_idx", unique: false, columns: ["run_id", "created_at", "id"] }],
+  runs: [{ name: "runs_workspace_created_id_idx", unique: false, columns: ["workspace_id", "created_at", "id"] }],
   workspaceVariables: [
     { name: "workspace_variables_workspace_key_idx", unique: true, columns: ["workspace_id", "category", "key"] },
   ],
@@ -54,9 +57,7 @@ function columnFingerprint(table: object): Readonly<Record<string, Col>> {
       ...((column as unknown as Record<string, unknown>)["hasDefault"] === true
         ? { hasDefault: true as const, default: (column as unknown as Record<string, unknown>)["default"] }
         : {}),
-      ...((column as unknown as Record<string, unknown>)["hasDefaultFn"] === true
-        ? { hasDefaultFn: true as const }
-        : {}),
+      ...(typeof column.defaultFn === "function" ? { hasDefaultFn: true as const } : {}),
     } as Col;
   }
   return out;
@@ -99,7 +100,8 @@ describe("pg schema parity", () => {
     expect([...runtimeNames].sort()).toEqual([...staticNames].sort());
   });
 
-  test("columns are identical per table", () => {
+  // Regression: b863910
+  test("column contracts, including default factories, are identical per table", () => {
     const runtime = buildPgSchema(sqliteSchema);
     for (const [exportName, sqliteTable] of Object.entries(sqliteSchema)) {
       if (
@@ -171,7 +173,8 @@ describe("pg schema parity", () => {
     }
   });
 
-  test("foreign key counts agree between both mirrors and the sqlite schema", () => {
+  // Regression: b863910
+  test("foreign key targets and actions agree between both mirrors and the sqlite schema", () => {
     const runtime = buildPgSchema(sqliteSchema);
     for (const [exportName, sqliteTable] of Object.entries(sqliteSchema)) {
       if (
@@ -212,4 +215,39 @@ describe("pg schema parity", () => {
       expect(fkDetails(staticFks), `static FK details mismatch on ${name}`).toEqual(fkDetails(sqliteFks));
     }
   });
+});
+
+// Regression: 2fe5245 2dccdc0 d866043
+test("both migration snapshots retain leading lookup columns on frequently joined keys", () => {
+  type Index = { columns: readonly (string | { expression: string })[] };
+  type Snapshot = { tables: Record<string, { indexes: Record<string, Index> }> };
+  const lookups = {
+    runs: ["configuration_version_id"],
+    organization_memberships: ["user_id"],
+    team_memberships: ["user_id"],
+    state_output_index: ["workspace_id", "state_version_id"],
+    audit_logs: ["created_at", "org_id", "resource_type"],
+    run_comments: ["run_id"],
+    policy_checks: ["run_id"],
+    policy_evaluations: ["run_id"],
+    run_task_results: ["run_id"],
+    state_versions: ["run_id"],
+    task_stages: ["run_id"],
+  };
+  for (const dialect of ["", "pg"]) {
+    const directory = join(import.meta.dir, "../../drizzle", dialect, "meta");
+    const latest = readdirSync(directory)
+      .filter((path) => path.endsWith("_snapshot.json"))
+      .sort()
+      .at(-1);
+    if (latest === undefined) throw new Error(`Missing migration snapshot in ${directory}`);
+    const { tables } = JSON.parse(readFileSync(join(directory, latest), "utf8")) as Snapshot;
+    for (const [name, columns] of Object.entries(lookups)) {
+      const table = dialect === "pg" ? `public.${name}` : name;
+      const leading = Object.values(tables[table]?.indexes ?? {}).map(({ columns: [first] }) =>
+        typeof first === "string" ? first : first?.expression,
+      );
+      for (const column of columns) expect(leading, `${latest}: ${table}.${column}`).toContain(column);
+    }
+  }
 });

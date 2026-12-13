@@ -139,6 +139,21 @@ for (const count of new Set([1, Math.max(1, journal.entries.length - 2), Math.ma
         [configurationVersionId, workspaceId, "uploaded", archivePath, Date.now()],
       );
 
+      const legacyProjectId = `prior-project-${crypto.randomUUID()}`;
+      const legacySetId = `prior-set-${crypto.randomUUID()}`;
+      await execute("INSERT INTO projects (id, org_id, name, created_at) VALUES ($1,$2,$3,$4)", [
+        legacyProjectId,
+        organizationId,
+        "Prior project",
+        Date.now(),
+      ]);
+      await execute("INSERT INTO variable_sets (id, org_id, parent_project_id, name) VALUES ($1,$2,$3,$4)", [
+        legacySetId,
+        organizationId,
+        legacyProjectId,
+        "Prior project set",
+      ]);
+
       const hasEncryptedVariable = await hasColumn(execute, "workspace_variables", "value_encrypted");
       if (hasEncryptedVariable) {
         const valueEnvelope = await encryptSecret(sensitiveValue);
@@ -193,6 +208,11 @@ for (const count of new Set([1, Math.max(1, journal.entries.length - 2), Math.ma
       }
 
       await migrate(bundled);
+      expect(
+        await execute("SELECT parent_project_id, implicit_project_assignment FROM variable_sets WHERE id = $1", [
+          legacySetId,
+        ]),
+      ).toEqual([{ parent_project_id: legacyProjectId, implicit_project_assignment: postgres ? true : 1 }]);
       expect(await execute("SELECT hyok_enabled FROM workspaces WHERE id = $1", [workspaceId])).toEqual([
         { hyok_enabled: postgres ? false : 0 },
       ]);

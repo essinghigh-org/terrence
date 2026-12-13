@@ -1,0 +1,1 @@
+CREATE INDEX `runs_workspace_created_id_idx` ON `runs` (`workspace_id`,`created_at`,`id`);

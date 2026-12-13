@@ -2269,6 +2269,7 @@ export const runs = pgTable(
     createdAt: bigint("created_at", { mode: "number" }).notNull(),
   },
   (table) => [
+    index("runs_workspace_created_id_idx").on(table["workspaceId"], table["createdAt"], table["id"]),
     index("runs_workspace_status_created_idx").on(table["workspaceId"], table["status"], table["createdAt"]),
     index("runs_status_created_idx").on(table["status"], table["createdAt"]),
     index("runs_status_scheduled_idx").on(table["status"], table["scheduledAt"]),
@@ -2922,6 +2923,7 @@ export const variableSets = pgTable("variable_sets", {
     .notNull()
     .references(() => pgSchema["organizations"]!["id"], { onDelete: "cascade" }),
   parentProjectId: text("parent_project_id").references(() => pgSchema["projects"]!["id"], { onDelete: "cascade" }),
+  implicitProjectAssignment: boolean("implicit_project_assignment").notNull().default(true),
   name: text("name").notNull(),
   description: text("description"),
   global: boolean("global").default(false),

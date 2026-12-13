@@ -1,0 +1,1 @@
+ALTER TABLE `variable_sets` ADD `implicit_project_assignment` integer DEFAULT true NOT NULL;

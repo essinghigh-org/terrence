@@ -1,0 +1,1 @@
+ALTER TABLE "variable_sets" ADD COLUMN "implicit_project_assignment" boolean DEFAULT true NOT NULL;

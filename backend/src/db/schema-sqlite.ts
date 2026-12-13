@@ -820,6 +820,9 @@ export const runs = sqliteTable(
     // Hot access paths (benchmarked, kanban perf work): the queue scan is
     // status-first; workspace run lists are workspace-first; scheduled-applies
     // polls are a status+range scan.
+    // Unfiltered history is ordered by (createdAt, id) within a workspace.
+    // The adjacent status index cannot satisfy that ordering across statuses.
+    index("runs_workspace_created_id_idx").on(table.workspaceId, table.createdAt, table.id),
     index("runs_workspace_status_created_idx").on(table.workspaceId, table.status, table.createdAt),
     index("runs_status_created_idx").on(table.status, table.createdAt),
     index("runs_status_scheduled_idx").on(table.status, table.scheduledAt),
@@ -1188,6 +1191,9 @@ export const variableSets = sqliteTable("variable_sets", {
     .notNull()
     .references(() => organizations.id, { onDelete: "cascade" }),
   parentProjectId: text("parent_project_id").references(() => projects.id, { onDelete: "cascade" }),
+  // Existing project-owned sets apply to their entire project. A JSON:API
+  // parent relationship only establishes ownership and requires explicit links.
+  implicitProjectAssignment: integer("implicit_project_assignment", { mode: "boolean" }).notNull().default(true),
   name: text("name").notNull(),
   description: text("description"),
   global: integer("global", { mode: "boolean" }).default(false),
