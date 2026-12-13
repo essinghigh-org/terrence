@@ -1,15 +1,14 @@
 import { seedOverridablePolicyCheck } from "./policy_override_fixture";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { createHash } from "node:crypto";
+import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq, inArray } from "drizzle-orm";
-import { app } from "../../src/app";
+import { cleanupSeed, jsonHeaders, persistSeed, request, seedOrg } from "./compat_contract_helpers";
 import { db } from "../../src/db";
 import {
   apiTokens,
   githubAppInstallations,
   oauthClients,
   oauthTokens,
-  organizationMemberships,
   organizations,
   policyChecks,
   projects,
@@ -42,16 +41,14 @@ const permissionByRole = {
 type Role = keyof typeof permissionByRole;
 
 describe("granular organization permissions", () => {
-  const suffix = crypto.randomUUID();
-  const orgId = `org-permissions-${suffix}`;
-  const orgName = `permissions-${suffix}`;
+  const owner = seedOrg("permissions");
+  const { suffix, orgId, orgName } = owner;
+  const org = `/api/v2/organizations/${orgName}`;
   const otherOrgId = `org-permissions-other-${suffix}`;
   const projectId = `prj-permissions-${suffix}`;
   const workspaceId = `ws-permissions-${suffix}`;
   const otherWorkspaceId = `ws-permissions-other-${suffix}`;
-  const ownerId = `usr-permissions-owner-${suffix}`;
   const memberId = `usr-permissions-member-${suffix}`;
-  const ownerToken = `owner-permissions-${suffix}`;
   const organizationToken = `organization-permissions-${suffix}`;
   const vcsInstallationId = `ghain-permissions-${suffix}`;
   const otherVcsInstallationId = `ghain-permissions-other-${suffix}`;
@@ -78,44 +75,35 @@ describe("granular organization permissions", () => {
     unassigned: `check-permissions-unassigned-${suffix}`,
   };
 
-  const request = (path: string, auth: string, method = "GET", body?: unknown): Promise<Response> =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${auth}`,
-          ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      }),
-    );
-
-  const resource = (type: string, attributes: Record<string, unknown>): Record<string, unknown> => ({
-    data: { type, attributes },
-  });
-  const workspaceVariable = (key: string): Record<string, unknown> => ({
-    data: {
-      type: "vars",
-      attributes: { key, value: "value", category: "terraform" },
-      relationships: { workspace: { data: { id: workspaceId, type: "workspaces" } } },
-    },
-  });
+  const call = (token: string, path: string, method = "GET", body?: unknown) =>
+    request(path, { method, headers: jsonHeaders(token), body: body === undefined ? null : JSON.stringify(body) });
+  const resource = (type: string, attributes: Record<string, unknown>) => ({ data: { type, attributes } });
+  const create = (token: string, type: string, attributes: Record<string, unknown>) =>
+    call(token, `${org}/${type}`, "POST", resource(type, attributes));
+  const variable = (token: string, key: string) =>
+    call(token, "/api/v2/vars", "POST", {
+      data: {
+        type: "vars",
+        attributes: { key, value: "value", category: "terraform" },
+        relationships: { workspace: { data: { id: workspaceId, type: "workspaces" } } },
+      },
+    });
+  const triggers = (token: string) =>
+    call(token, `/api/v2/workspaces/${workspaceId}/relationships/run-triggers`, "POST", { data: [] });
+  const override = (token: string, checkId: string) =>
+    call(token, `/api/v2/policy-checks/${checkId}/actions/override`, "POST");
+  const read = async (token: string, path: string) => {
+    const response = await call(token, path);
+    expect(response.status, path).toBe(200);
+    return (await response.json()).data;
+  };
 
   beforeAll(async () => {
-    await db.insert(users).values([
-      { id: ownerId, username: ownerId, passwordHash: "unused" },
-      { id: memberId, username: memberId, email: `${memberId}@example.test`, passwordHash: "unused" },
-    ]);
-    await db.insert(organizations).values([
-      { id: orgId, name: orgName },
-      { id: otherOrgId, name: `other-${orgName}` },
-    ]);
-    await db.insert(organizationMemberships).values({
-      id: `membership-owner-${suffix}`,
-      userId: ownerId,
-      orgId,
-      role: "owner",
-    });
+    await persistSeed(owner);
+    await db
+      .insert(users)
+      .values({ id: memberId, username: memberId, email: `${memberId}@example.test`, passwordHash: "unused" });
+    await db.insert(organizations).values({ id: otherOrgId, name: `other-${orgName}` });
     await db.insert(projects).values({ id: projectId, orgId, name: `seed-${suffix}` });
     await db.insert(githubAppInstallations).values([
       { id: vcsInstallationId, orgId, name: `installation-${suffix}`, installationId: 101 },
@@ -141,642 +129,265 @@ describe("granular organization permissions", () => {
         organizationAccess,
       })),
     );
-    await db.insert(teamWorkspaces).values([
-      {
-        id: `tw-permissions-none-${suffix}`,
-        teamId: teamIds.none,
+    await db.insert(teamWorkspaces).values(
+      [teamIds.none, teamIds.delegateOverrides].map((teamId) => ({
+        id: crypto.randomUUID(),
+        teamId,
         workspaceId,
         access: "custom",
         permissions: { runs: "read", "policy-overrides": true },
-      },
-      {
-        id: `tw-permissions-delegate-${suffix}`,
-        teamId: teamIds.delegateOverrides,
-        workspaceId,
-        access: "custom",
-        permissions: { runs: "read", "policy-overrides": true },
-      },
-    ]);
-    await db.insert(runs).values([
-      { id: runIds.global, workspaceId, status: "policy_override", createdAt: Date.now() },
-      { id: runIds.direct, workspaceId, status: "policy_override", createdAt: Date.now() + 1 },
-      { id: runIds.soft, workspaceId, status: "policy_soft_failed", createdAt: Date.now() + 2 },
-      { id: runIds.unassigned, workspaceId: otherWorkspaceId, status: "policy_override", createdAt: Date.now() + 3 },
-    ]);
-    await db.insert(policyChecks).values([
-      { id: checkIds.global, runId: runIds.global, status: "soft_failed" },
-      { id: checkIds.direct, runId: runIds.direct, status: "soft_failed" },
-      { id: checkIds.soft, runId: runIds.soft, status: "soft_failed" },
-      { id: checkIds.unassigned, runId: runIds.unassigned, status: "soft_failed" },
-    ]);
+      })),
+    );
+    const cases = Object.keys(runIds) as (keyof typeof runIds)[];
+    await db.insert(runs).values(
+      cases.map((key, index) => ({
+        id: runIds[key],
+        workspaceId: key === "unassigned" ? otherWorkspaceId : workspaceId,
+        status: key === "soft" ? "policy_soft_failed" : "policy_override",
+        createdAt: Date.now() + index,
+      })),
+    );
+    await db
+      .insert(policyChecks)
+      .values(cases.map((key) => ({ id: checkIds[key], runId: runIds[key], status: "soft_failed" })));
     await db.insert(apiTokens).values([
       ...Object.entries(tokens).map(([role, token]) => ({
-        id: `api-permissions-${role}-${suffix}`,
-        token: createHash("sha256").update(token).digest("hex"),
+        id: crypto.randomUUID(),
+        token: hashAuthenticationToken(token),
         teamId: teamIds[role as Role],
       })),
-      {
-        id: `api-permissions-owner-${suffix}`,
-        token: createHash("sha256").update(ownerToken).digest("hex"),
-        userId: ownerId,
-      },
-      {
-        id: `api-permissions-organization-${suffix}`,
-        token: createHash("sha256").update(organizationToken).digest("hex"),
-        orgId,
-      },
+      { id: crypto.randomUUID(), token: hashAuthenticationToken(organizationToken), orgId },
     ]);
   });
 
   afterAll(async () => {
-    // Delete in dependency order, one pass per table:
-    // policyChecks -> runs -> teamWorkspaces -> apiTokens -> workspaces
-    // (workspaces/policy_sets reference installations via vcs_repo JSON, so they
-    // must go before the installation or the reference-check trigger aborts)
-    // -> githubAppInstallations -> oauthTokens -> oauthClients -> projects
-    // -> organizationMemberships -> teams -> organizations -> users.
-    await db.delete(policyChecks).where(inArray(policyChecks.runId, Object.values(runIds)));
-    await db.delete(teamWorkspaces).where(inArray(teamWorkspaces.workspaceId, [workspaceId, otherWorkspaceId]));
-    await db.delete(runs).where(inArray(runs.workspaceId, [workspaceId, otherWorkspaceId]));
-    await db.delete(apiTokens).where(eq(apiTokens.orgId, orgId));
-    await db.delete(apiTokens).where(inArray(apiTokens.teamId, Object.values(teamIds)));
-    await db.delete(apiTokens).where(inArray(apiTokens.userId, [ownerId, memberId]));
-    await db.delete(workspaces).where(eq(workspaces.orgId, orgId));
-    await db.delete(workspaces).where(eq(workspaces.orgId, otherOrgId));
-    await db.delete(githubAppInstallations).where(eq(githubAppInstallations.orgId, orgId));
-    await db.delete(oauthTokens).where(inArray(oauthTokens.oauthClientId, [oauthClientId, otherOauthClientId]));
-    await db.delete(oauthClients).where(inArray(oauthClients.id, [oauthClientId, otherOauthClientId]));
-    await db.delete(projects).where(eq(projects.id, projectId));
-    await db.delete(organizationMemberships).where(inArray(organizationMemberships.orgId, [orgId, otherOrgId]));
-    await db.delete(teams).where(inArray(teams.orgId, [orgId, otherOrgId]));
-    await db.delete(organizations).where(inArray(organizations.id, [orgId, otherOrgId]));
-    await db.delete(users).where(inArray(users.id, [ownerId, memberId]));
+    // The VCS reference trigger checks workspace JSON before permitting an installation deletion.
+    await db.delete(workspaces).where(inArray(workspaces.orgId, [orgId, otherOrgId]));
+    await db.delete(organizations).where(eq(organizations.id, otherOrgId));
+    await cleanupSeed(owner);
+    await db.delete(users).where(eq(users.id, memberId));
   });
 
-  it("denies management APIs to a team without organization permissions", async () => {
-    const responses = await Promise.all([
-      request(
-        `/api/v2/organizations/${orgName}/teams`,
-        tokens.none,
-        "POST",
-        resource("teams", { name: "denied-team" }),
-      ),
-      request(
-        `/api/v2/organizations/${orgName}/organization-memberships`,
-        tokens.none,
-        "POST",
-        resource("organization-memberships", { username: memberId }),
-      ),
-      request(
-        `/api/v2/organizations/${orgName}/projects`,
-        tokens.none,
-        "POST",
-        resource("projects", { name: "denied-project" }),
-      ),
-      request(
-        `/api/v2/organizations/${orgName}/ssh-keys`,
-        tokens.none,
-        "POST",
-        resource("ssh-keys", { name: "denied-key", value: "secret" }),
-      ),
-      request(
-        `/api/v2/organizations/${orgName}/policy-sets`,
-        tokens.none,
-        "POST",
-        resource("policy-sets", { name: "denied-policies" }),
-      ),
-      request(
-        `/api/v2/organizations/${orgName}/run-tasks`,
-        tokens.none,
-        "POST",
-        resource("run-tasks", { name: "denied-task", url: "https://example.test/task" }),
-      ),
-      request(`/api/v2/organizations/${orgName}/varsets`, tokens.none),
-      request(
-        `/api/v2/organizations/${orgName}/varsets`,
-        tokens.none,
-        "POST",
-        resource("varsets", { name: "denied-varset" }),
-      ),
-      request("/api/v2/vars", tokens.none, "POST", workspaceVariable(`denied-variable-${suffix}`)),
-      request(`/api/v2/workspaces/${workspaceId}/relationships/run-triggers`, tokens.none, "POST", { data: [] }),
-      request(`/api/v2/organizations/${orgName}/agent-pools`, tokens.none),
-      request(
-        `/api/v2/organizations/${orgName}/agent-pools`,
-        tokens.none,
-        "POST",
-        resource("agent-pools", { name: "denied-pool" }),
-      ),
-      request(
-        `/api/v2/organizations/${orgName}/registry-providers`,
-        tokens.none,
-        "POST",
-        resource("registry-providers", { name: "denied-provider", namespace: orgName }),
-      ),
-      request(
-        `/api/v2/organizations/${orgName}/registry-modules`,
-        tokens.none,
-        "POST",
-        resource("registry-modules", { name: "denied-module", provider: "aws", namespace: orgName }),
-      ),
-      request(`/api/v2/policy-checks/${checkIds.global}/actions/override`, tokens.none, "POST"),
-    ]);
-    expect(responses.map(({ status }) => status)).toEqual(Array(15).fill(404));
-
-    const workspace = await request(
-      `/api/v2/organizations/${orgName}/workspaces`,
-      tokens.none,
-      "POST",
-      resource("workspaces", { name: "denied-workspace" }),
-    );
-    expect(workspace.status).toBe(403);
+  it("denies management requests from an unprivileged team", async () => {
+    const token = tokens.none;
+    for (const [type, attributes] of [
+      ["teams", { name: "denied-team" }],
+      ["organization-memberships", { username: memberId }],
+      ["projects", { name: "denied-project" }],
+      ["ssh-keys", { name: "denied-key", value: "secret" }],
+      ["policy-sets", { name: "denied-policies" }],
+      ["run-tasks", { name: "denied-task", url: "https://example.test/task" }],
+      ["varsets", { name: "denied-varset" }],
+      ["agent-pools", { name: "denied-pool" }],
+      ["registry-providers", { name: "denied-provider", namespace: orgName }],
+      ["registry-modules", { name: "denied-module", provider: "aws", namespace: orgName }],
+    ] as const) {
+      expect((await create(token, type, attributes)).status, type).toBe(404);
+    }
+    for (const path of ["varsets", "agent-pools"]) {
+      expect((await call(token, `${org}/${path}`)).status, path).toBe(404);
+    }
+    expect((await variable(token, "DENIED")).status).toBe(404);
+    expect((await triggers(token)).status).toBe(404);
+    expect((await override(token, checkIds.global)).status).toBe(404);
+    expect((await create(token, "workspaces", { name: "denied-workspace" })).status).toBe(403);
   });
 
-  it("reports organization management permissions for the current principal", async () => {
-    type Permissions = Readonly<{
-      "can-update": boolean;
-      "can-destroy": boolean;
-      "can-create-team": boolean;
-      "can-manage-users": boolean;
-      "can-update-organization-access": boolean;
-      "can-manage-workspaces": boolean;
-      "can-read-projects": boolean;
-      "can-manage-projects": boolean;
-      "can-manage-vcs-settings": boolean;
-      "can-manage-agent-pools": boolean;
-      "can-manage-policies": boolean;
-      "can-read-policies": boolean;
-      "can-manage-auditing": boolean;
-      "can-manage-modules": boolean;
-      "can-manage-providers": boolean;
-      "can-manage-organization-access": boolean;
-    }>;
-    const permissionsFor = async (auth: string): Promise<Permissions> => {
-      const response = await request(`/api/v2/organizations/${orgName}`, auth);
-      expect(response.status).toBe(200);
-      const document = (await response.json()) as {
-        data: { attributes: { permissions: Permissions } };
-      };
-      return document.data.attributes.permissions;
+  it("exposes every organization permission flag with only the intended grants enabled", async () => {
+    const flags = [
+      "can-update",
+      "can-destroy",
+      "can-create-team",
+      "can-manage-users",
+      "can-update-organization-access",
+      "can-manage-workspaces",
+      "can-read-projects",
+      "can-manage-projects",
+      "can-manage-vcs-settings",
+      "can-manage-agent-pools",
+      "can-manage-policies",
+      "can-read-policies",
+      "can-manage-auditing",
+      "can-manage-modules",
+      "can-manage-providers",
+      "can-manage-organization-access",
+    ] as const;
+    const grants: Record<Role | "owner", readonly (typeof flags)[number][]> = {
+      none: [],
+      membership: ["can-manage-users"],
+      teams: ["can-create-team", "can-manage-users"],
+      organizationAccess: [
+        "can-create-team",
+        "can-manage-users",
+        "can-update-organization-access",
+        "can-manage-organization-access",
+      ],
+      readProjects: ["can-read-projects"],
+      readWorkspaces: [],
+      manageProjects: ["can-manage-workspaces", "can-read-projects", "can-manage-projects"],
+      manageWorkspaces: ["can-manage-workspaces"],
+      vcs: ["can-manage-vcs-settings"],
+      policies: ["can-manage-policies", "can-read-policies"],
+      overrides: [],
+      delegateOverrides: [],
+      runTasks: [],
+      agentPools: ["can-manage-agent-pools", "can-read-projects"],
+      providers: ["can-manage-providers"],
+      modules: ["can-manage-modules"],
+      owner: flags,
     };
-
-    expect(await permissionsFor(tokens.none)).toEqual({
-      "can-update": false,
-      "can-destroy": false,
-      "can-create-team": false,
-      "can-manage-users": false,
-      "can-update-organization-access": false,
-      "can-manage-workspaces": false,
-      "can-read-projects": false,
-      "can-manage-projects": false,
-      "can-manage-vcs-settings": false,
-      "can-manage-agent-pools": false,
-      "can-manage-policies": false,
-      "can-read-policies": false,
-      "can-manage-auditing": false,
-      "can-manage-modules": false,
-      "can-manage-providers": false,
-      "can-manage-organization-access": false,
-    });
-    expect(await permissionsFor(tokens.manageWorkspaces)).toMatchObject({
-      "can-update": false,
-      "can-manage-workspaces": true,
-    });
-    expect(await permissionsFor(tokens.readProjects)).toMatchObject({
-      "can-read-projects": true,
-      "can-manage-projects": false,
-    });
-    expect(await permissionsFor(tokens.manageProjects)).toMatchObject({
-      "can-manage-workspaces": true,
-      "can-read-projects": true,
-      "can-manage-projects": true,
-    });
-    expect(await permissionsFor(tokens.vcs)).toMatchObject({
-      "can-update": false,
-      "can-manage-vcs-settings": true,
-    });
-    expect(await permissionsFor(tokens.agentPools)).toMatchObject({
-      "can-update": false,
-      "can-manage-agent-pools": true,
-    });
-    expect(await permissionsFor(tokens.membership)).toMatchObject({
-      "can-create-team": false,
-      "can-manage-users": true,
-      "can-update-organization-access": false,
-    });
-    expect(await permissionsFor(tokens.teams)).toMatchObject({
-      "can-create-team": true,
-      "can-manage-users": true,
-      "can-update-organization-access": false,
-    });
-    expect(await permissionsFor(tokens.organizationAccess)).toMatchObject({
-      "can-create-team": true,
-      "can-manage-users": true,
-      "can-update-organization-access": true,
-    });
-    expect(await permissionsFor(ownerToken)).toEqual({
-      "can-update": true,
-      "can-destroy": true,
-      "can-create-team": true,
-      "can-manage-users": true,
-      "can-update-organization-access": true,
-      "can-manage-workspaces": true,
-      "can-read-projects": true,
-      "can-manage-projects": true,
-      "can-manage-vcs-settings": true,
-      "can-manage-agent-pools": true,
-      "can-manage-policies": true,
-      "can-read-policies": true,
-      "can-manage-auditing": true,
-      "can-manage-modules": true,
-      "can-manage-providers": true,
-      "can-manage-organization-access": true,
-    });
+    for (const [role, token] of Object.entries({ ...tokens, owner: owner.token })) {
+      const enabled = grants[role as keyof typeof grants];
+      const expected = Object.fromEntries(flags.map((flag) => [flag, enabled.includes(flag)]));
+      expect((await read(token, org)).attributes.permissions, role).toEqual(expected);
+    }
   });
 
-  it("lets workspace managers enumerate same-organization VCS choices without managing them", async () => {
-    const [installationsResponse, clientsResponse, tokensResponse] = await Promise.all([
-      request(`/api/v2/organizations/${orgName}/github-app/installations`, tokens.manageWorkspaces),
-      request(`/api/v2/organizations/${orgName}/oauth-clients`, tokens.manageWorkspaces),
-      request(`/api/v2/oauth-clients/${oauthClientId}/oauth-tokens`, tokens.manageWorkspaces),
-    ]);
-    expect([installationsResponse.status, clientsResponse.status, tokensResponse.status]).toEqual([200, 200, 200]);
-    const installations = (await installationsResponse.json()) as { data: { id: string }[] };
-    const clients = (await clientsResponse.json()) as { data: { id: string }[] };
-    const listedTokens = (await tokensResponse.json()) as { data: { id: string }[] };
-    expect(installations.data.map(({ id }): string => id)).toEqual([vcsInstallationId]);
-    expect(clients.data.map(({ id }): string => id)).toEqual([oauthClientId]);
-    expect(listedTokens.data.map(({ id }): string => id)).toEqual([oauthTokenId]);
-
-    const restricted = await Promise.all([
-      request(
-        `/api/v2/organizations/${orgName}/github-app/installations`,
-        tokens.manageWorkspaces,
-        "POST",
-        resource("github-app-installations", { name: "denied", "installation-id": 303 }),
-      ),
-      request(`/api/v2/organizations/${orgName}/github-app/installations/setup`, tokens.manageWorkspaces),
-      request(
-        `/api/v2/organizations/${orgName}/oauth-clients`,
-        tokens.manageWorkspaces,
-        "POST",
-        resource("oauth-clients", { name: "denied", "service-provider": "github" }),
-      ),
-      request(
-        `/api/v2/oauth-clients/${oauthClientId}`,
-        tokens.manageWorkspaces,
-        "PATCH",
-        resource("oauth-clients", { name: "denied" }),
-      ),
-      request(`/api/v2/oauth-tokens/${oauthTokenId}`, tokens.manageWorkspaces),
-      request(`/api/v2/oauth-tokens/${oauthTokenId}`, tokens.manageWorkspaces, "DELETE"),
-    ]);
-    expect(restricted.map(({ status }): number => status)).toEqual(Array(6).fill(404));
-    const readableClient = await request(`/api/v2/oauth-clients/${oauthClientId}`, tokens.manageWorkspaces);
-    expect(readableClient.status).toBe(200);
-    expect(((await readableClient.json()) as { data: { id: string } }).data.id).toBe(oauthClientId);
-
-    const sameOrg = await request(
-      `/api/v2/organizations/${orgName}/workspaces`,
-      tokens.manageWorkspaces,
-      "POST",
-      resource("workspaces", {
-        name: `same-org-vcs-${suffix}`,
-        "vcs-repo": {
-          identifier: "acme/infrastructure",
-          "github-app-installation-id": vcsInstallationId,
-        },
-      }),
+  it("lets workspace managers choose local VCS credentials without granting management or cross-organization use", async () => {
+    const token = tokens.manageWorkspaces;
+    const installations = `${org}/github-app/installations`;
+    const clients = `${org}/oauth-clients`;
+    const client = `/api/v2/oauth-clients/${oauthClientId}`;
+    const credentials = `/api/v2/oauth-tokens/${oauthTokenId}`;
+    for (const [path, onlyId] of [
+      [installations, vcsInstallationId],
+      [clients, oauthClientId],
+      [`${client}/oauth-tokens`, oauthTokenId],
+    ] as const) {
+      const data = await read(token, path);
+      expect(
+        data.map(({ id }: { id: string }) => id),
+        path,
+      ).toEqual([onlyId]);
+      expect(JSON.stringify(data)).not.toContain(`oauth-secret-${suffix}`);
+    }
+    expect((await read(token, client)).id).toBe(oauthClientId);
+    for (const [method, path, body] of [
+      ["POST", installations, resource("github-app-installations", { name: "denied", "installation-id": 303 })],
+      ["GET", `${installations}/setup`],
+      ["POST", clients, resource("oauth-clients", { name: "denied", "service-provider": "github" })],
+      ["PATCH", client, resource("oauth-clients", { name: "denied" })],
+      ["GET", credentials],
+      ["DELETE", credentials],
+    ] as const) {
+      expect((await call(token, path, method, body)).status, `${method} ${path}`).toBe(404);
+    }
+    const link = (name: string, reference: Record<string, string>) =>
+      create(token, "workspaces", { name, "vcs-repo": { identifier: "acme/infrastructure", ...reference } });
+    expect((await link("local-installation", { "github-app-installation-id": vcsInstallationId })).status).toBe(201);
+    expect((await link("foreign-installation", { "github-app-installation-id": otherVcsInstallationId })).status).toBe(
+      422,
     );
-    expect(sameOrg.status).toBe(201);
+    expect((await link("foreign-token", { "oauth-token-id": otherOauthTokenId })).status).toBe(422);
+    const saved = await db.query.workspaces.findMany({ where: eq(workspaces.orgId, orgId) });
+    const names = saved.map(({ name }) => name);
+    expect(names).toContain("local-installation");
+    expect(names).not.toContain("foreign-installation");
+    expect(names).not.toContain("foreign-token");
 
-    const crossOrgReferences = await Promise.all([
-      request(
-        `/api/v2/organizations/${orgName}/workspaces`,
-        tokens.manageWorkspaces,
-        "POST",
-        resource("workspaces", {
-          name: `cross-org-installation-${suffix}`,
-          "vcs-repo": {
-            identifier: "acme/infrastructure",
-            "github-app-installation-id": otherVcsInstallationId,
-          },
-        }),
-      ),
-      request(
-        `/api/v2/organizations/${orgName}/workspaces`,
-        tokens.manageWorkspaces,
-        "POST",
-        resource("workspaces", {
-          name: `cross-org-token-${suffix}`,
-          "vcs-repo": {
-            identifier: "acme/infrastructure",
-            "oauth-token-id": otherOauthTokenId,
-          },
-        }),
-      ),
-    ]);
-    expect(crossOrgReferences.map(({ status }): number => status)).toEqual([422, 422]);
+    expect((await create(tokens.vcs, "ssh-keys", { name: "managed-key", value: "private-key" })).status).toBe(201);
+    expect(
+      (await create(tokens.vcs, "oauth-clients", { name: "managed-vcs", "service-provider": "github" })).status,
+    ).toBe(201);
   });
 
-  it("enforces membership, team, and organization-access delegation", async () => {
-    const invite = await request(
-      `/api/v2/organizations/${orgName}/organization-memberships`,
-      tokens.membership,
-      "POST",
-      resource("organization-memberships", { username: memberId }),
-    );
-    expect(invite.status).toBe(201);
-    expect(
-      (
-        await request(`/api/v2/teams/${teamIds.none}/relationships/users`, tokens.membership, "POST", {
-          data: [{ id: memberId, type: "users" }],
-        })
-      ).status,
-    ).toBe(204);
-    expect(
-      (
-        await request(
-          `/api/v2/organizations/${orgName}/teams`,
-          tokens.membership,
-          "POST",
-          resource("teams", { name: `membership-cannot-create-${suffix}` }),
-        )
-      ).status,
-    ).toBe(404);
+  it("separates membership management, team creation and delegation of organization access", async () => {
+    const addMember = (token: string, teamId: string) =>
+      call(token, `/api/v2/teams/${teamId}/relationships/users`, "POST", { data: [{ id: memberId, type: "users" }] });
+    expect((await create(tokens.membership, "organization-memberships", { username: memberId })).status).toBe(201);
+    expect((await addMember(tokens.membership, teamIds.none)).status).toBe(204);
+    expect((await create(tokens.membership, "teams", { name: "not-permitted" })).status).toBe(404);
 
-    const plainTeam = await request(
-      `/api/v2/organizations/${orgName}/teams`,
-      tokens.teams,
-      "POST",
-      resource("teams", { name: `managed-team-${suffix}` }),
-    );
-    expect(plainTeam.status).toBe(201);
-    const plainTeamId = ((await plainTeam.json()) as { data: { id: string } }).data.id;
-    expect(
-      (
-        await request(`/api/v2/teams/${plainTeamId}/relationships/users`, tokens.teams, "POST", {
-          data: [{ id: memberId, type: "users" }],
-        })
-      ).status,
-    ).toBe(204);
-    expect(
-      (
-        await request(
-          `/api/v2/organizations/${orgName}/teams`,
-          tokens.teams,
-          "POST",
-          resource("teams", {
-            name: `team-cannot-delegate-${suffix}`,
-            "organization-access": { "manage-policies": true },
-          }),
-        )
-      ).status,
-    ).toBe(404);
-
-    const delegatedTeam = await request(
-      `/api/v2/organizations/${orgName}/teams`,
-      tokens.organizationAccess,
-      "POST",
-      resource("teams", {
-        name: `delegated-team-${suffix}`,
-        "organization-access": { "manage-run-tasks": true },
-      }),
-    );
-    expect(delegatedTeam.status).toBe(201);
-    expect(
-      (
-        await request(
-          `/api/v2/teams/${plainTeamId}`,
-          tokens.organizationAccess,
-          "PATCH",
-          resource("teams", { "organization-access": { "manage-vcs-settings": true } }),
-        )
-      ).status,
-    ).toBe(200);
+    const team = await create(tokens.teams, "teams", { name: "managed-team" });
+    expect(team.status).toBe(201);
+    const teamId = (await team.json()).data.id;
+    expect((await addMember(tokens.teams, teamId)).status).toBe(204);
+    const delegated = { name: "delegated-team", "organization-access": { "manage-run-tasks": true } };
+    expect((await create(tokens.teams, "teams", delegated)).status).toBe(404);
+    expect((await create(tokens.organizationAccess, "teams", delegated)).status).toBe(201);
+    const access = resource("teams", { "organization-access": { "manage-vcs-settings": true } });
+    const path = `/api/v2/teams/${teamId}`;
+    expect((await call(tokens.teams, path, "PATCH", access)).status).toBe(404);
+    expect((await call(tokens.organizationAccess, path, "PATCH", access)).status).toBe(200);
+    expect((await read(owner.token, path)).attributes["organization-access"]["manage-vcs-settings"]).toBe(true);
   });
 
-  it("applies documented project and workspace permission cascades", async () => {
-    expect((await request(`/api/v2/organizations/${orgName}/projects`, tokens.readProjects)).status).toBe(200);
-    expect((await request(`/api/v2/workspaces/${workspaceId}`, tokens.readProjects)).status).toBe(200);
-    expect((await request(`/api/v2/organizations/${orgName}/varsets`, tokens.readWorkspaces)).status).toBe(200);
-    expect(
-      (
-        await request(
-          `/api/v2/organizations/${orgName}/projects`,
-          tokens.readProjects,
-          "POST",
-          resource("projects", { name: `read-only-${suffix}` }),
-        )
-      ).status,
-    ).toBe(404);
-
-    const project = await request(
-      `/api/v2/organizations/${orgName}/projects`,
-      tokens.manageProjects,
-      "POST",
-      resource("projects", { name: `managed-project-${suffix}` }),
+  it("applies project and workspace permission cascades", async () => {
+    const workspace = `/api/v2/workspaces/${workspaceId}`;
+    const project = `/api/v2/projects/${projectId}`;
+    expect((await read(tokens.readProjects, `${org}/projects`)).map(({ id }: { id: string }) => id)).toContain(
+      projectId,
     );
-    expect(project.status).toBe(201);
-    expect(
-      (
-        await request(
-          `/api/v2/organizations/${orgName}/workspaces`,
-          tokens.manageProjects,
-          "POST",
-          resource("workspaces", { name: `project-managed-workspace-${suffix}` }),
-        )
-      ).status,
-    ).toBe(201);
-    expect(
-      (
-        await request(
-          `/api/v2/organizations/${orgName}/workspaces`,
-          tokens.manageWorkspaces,
-          "POST",
-          resource("workspaces", { name: `workspace-managed-${suffix}` }),
-        )
-      ).status,
-    ).toBe(201);
-    expect(
-      (
-        await request(
-          `/api/v2/organizations/${orgName}/varsets`,
-          tokens.manageWorkspaces,
-          "POST",
-          resource("varsets", { name: `workspace-managed-varset-${suffix}` }),
-        )
-      ).status,
-    ).toBe(201);
-    expect(
-      (
-        await request(
-          `/api/v2/organizations/${orgName}/varsets`,
-          tokens.manageProjects,
-          "POST",
-          resource("varsets", { name: `project-managed-varset-${suffix}` }),
-        )
-      ).status,
-    ).toBe(201);
-    expect(
-      (await request("/api/v2/vars", tokens.manageWorkspaces, "POST", workspaceVariable(`managed-variable-${suffix}`)))
-        .status,
-    ).toBe(201);
-    expect(
-      (
-        await request(`/api/v2/workspaces/${workspaceId}/relationships/run-triggers`, tokens.manageWorkspaces, "POST", {
-          data: [],
-        })
-      ).status,
-    ).toBe(204);
-    expect((await request(`/api/v2/projects/${projectId}`, tokens.manageWorkspaces)).status).toBe(404);
-
-    expect((await request(`/api/v2/projects/${projectId}`, tokens.agentPools)).status).toBe(200);
-    expect((await request(`/api/v2/workspaces/${workspaceId}`, tokens.agentPools)).status).toBe(200);
+    expect((await read(tokens.readProjects, workspace)).id).toBe(workspaceId);
+    expect(await read(tokens.readWorkspaces, `${org}/varsets`)).toBeArray();
+    expect((await create(tokens.readProjects, "projects", { name: "read-only" })).status).toBe(404);
+    expect((await create(tokens.manageProjects, "projects", { name: "managed" })).status).toBe(201);
+    for (const role of ["manageProjects", "manageWorkspaces"] as const) {
+      for (const type of ["workspaces", "varsets"]) {
+        expect((await create(tokens[role], type, { name: `created-by-${role}` })).status, `${role} ${type}`).toBe(201);
+      }
+    }
+    expect((await variable(tokens.manageWorkspaces, "MANAGED")).status).toBe(201);
+    expect((await triggers(tokens.manageWorkspaces)).status).toBe(204);
+    expect((await call(tokens.manageWorkspaces, project)).status).toBe(404);
+    expect((await read(tokens.agentPools, project)).id).toBe(projectId);
+    expect((await read(tokens.agentPools, workspace)).id).toBe(workspaceId);
   });
 
-  it("separates VCS, policy, run-task, and policy-override authority", async () => {
-    const sshKey = await request(
-      `/api/v2/organizations/${orgName}/ssh-keys`,
-      tokens.vcs,
-      "POST",
-      resource("ssh-keys", { name: `managed-key-${suffix}`, value: "private-key" }),
-    );
-    expect(sshKey.status).toBe(201);
+  it("separates policy, run-task and policy-override authority", async () => {
+    expect((await create(tokens.policies, "policy-sets", { name: "managed-policies" })).status).toBe(201);
+    expect(await read(tokens.policies, `/api/v2/workspaces/${otherWorkspaceId}/policy-sets`)).toBeArray();
     expect(
-      (
-        await request(
-          `/api/v2/organizations/${orgName}/oauth-clients`,
-          tokens.vcs,
-          "POST",
-          resource("oauth-clients", { name: `managed-vcs-${suffix}`, "service-provider": "github" }),
-        )
-      ).status,
+      (await create(tokens.runTasks, "run-tasks", { name: "task", url: "https://example.test/run-task" })).status,
     ).toBe(201);
-
-    const policySet = await request(
-      `/api/v2/organizations/${orgName}/policy-sets`,
-      tokens.policies,
-      "POST",
-      resource("policy-sets", { name: `managed-policies-${suffix}` }),
-    );
-    expect(policySet.status).toBe(201);
-    expect((await request(`/api/v2/workspaces/${otherWorkspaceId}/policy-sets`, tokens.policies)).status).toBe(200);
-    expect(
-      (await request(`/api/v2/policy-checks/${checkIds.global}/actions/override`, tokens.policies, "POST")).status,
-    ).toBe(404);
-
-    const runTask = await request(
-      `/api/v2/organizations/${orgName}/run-tasks`,
-      tokens.runTasks,
-      "POST",
-      resource("run-tasks", { name: `managed-task-${suffix}`, url: "https://example.test/run-task" }),
-    );
-    expect(runTask.status).toBe(201);
 
     await seedOverridablePolicyCheck(runIds.global, checkIds.global);
-    expect(
-      (await request(`/api/v2/policy-checks/${checkIds.global}/actions/override`, tokens.overrides, "POST")).status,
-    ).toBe(200);
-    expect(
-      (await request(`/api/v2/policy-checks/${checkIds.direct}/actions/override`, tokens.none, "POST")).status,
-    ).toBe(404);
+    expect((await override(tokens.policies, checkIds.global)).status).toBe(404);
+    expect((await override(tokens.overrides, checkIds.global)).status).toBe(200);
     await seedOverridablePolicyCheck(runIds.direct, checkIds.direct);
-    expect(
-      (await request(`/api/v2/policy-checks/${checkIds.direct}/actions/override`, tokens.delegateOverrides, "POST"))
-        .status,
-    ).toBe(200);
-    expect(
-      (await request(`/api/v2/policy-checks/${checkIds.unassigned}/actions/override`, tokens.delegateOverrides, "POST"))
-        .status,
-    ).toBe(404);
+    expect((await override(tokens.none, checkIds.direct)).status).toBe(404);
+    expect((await override(tokens.delegateOverrides, checkIds.direct)).status).toBe(200);
+    await seedOverridablePolicyCheck(runIds.unassigned, checkIds.unassigned);
+    expect((await override(tokens.delegateOverrides, checkIds.unassigned)).status).toBe(404);
+    expect((await override(tokens.overrides, checkIds.unassigned)).status).toBe(200);
   });
 
   it("requires an explicit authorized policy override before apply", async () => {
-    const delegatedResponse = await request(`/api/v2/runs/${runIds.soft}`, tokens.delegateOverrides);
-    expect(delegatedResponse.status).toBe(200);
-    const delegated = (await delegatedResponse.json()).data;
+    const path = `/api/v2/runs/${runIds.soft}`;
+    const delegated = await read(tokens.delegateOverrides, path);
     expect(delegated.attributes.actions["is-confirmable"]).toBe(false);
     expect(delegated.attributes.permissions).toMatchObject({
       "can-apply": false,
-      // Permission derivation (RUN-018): run-comment capability is gated on
-      // apply rights; a delegate with only policy-override cannot comment.
       "can-comment": false,
       "can-override-policy-check": true,
     });
-
-    const readOnly = (await (await request(`/api/v2/runs/${runIds.soft}`, tokens.none)).json()).data;
-    expect(readOnly.attributes.permissions["can-override-policy-check"]).toBe(false);
-    expect((await request(`/api/v2/runs/${runIds.soft}/actions/apply`, ownerToken, "POST")).status).toBe(409);
+    expect((await read(tokens.none, path)).attributes.permissions["can-override-policy-check"]).toBe(false);
+    expect((await call(owner.token, `${path}/actions/apply`, "POST")).status).toBe(409);
 
     await seedOverridablePolicyCheck(runIds.soft, checkIds.soft);
-    const overrideResponse = await request(
-      `/api/v2/runs/${runIds.soft}/actions/override-policy`,
-      tokens.delegateOverrides,
-      "POST",
-      // Overrides require a recorded justification (CodeRabbit review).
-      { data: { type: "runs", attributes: { comment: "Accepted: finding does not apply to this module." } } },
-    );
-    expect(overrideResponse.status).toBe(200);
-    expect((await overrideResponse.json()).data.attributes.status).toBe("planned");
-
-    const ownerRun = (await (await request(`/api/v2/runs/${runIds.soft}`, ownerToken)).json()).data;
-    expect(ownerRun.attributes.actions["is-confirmable"]).toBe(true);
-    expect(ownerRun.attributes.permissions["can-apply"]).toBe(true);
+    const justification = resource("runs", { comment: "Accepted because the finding does not apply to this module." });
+    const route = `${path}/actions/override-policy`;
+    expect((await call(tokens.none, route, "POST", justification)).status).toBe(403);
+    const response = await call(tokens.delegateOverrides, route, "POST", justification);
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.attributes.status).toBe("planned");
+    const unlocked = await read(owner.token, path);
+    expect(unlocked.attributes.actions["is-confirmable"]).toBe(true);
+    expect(unlocked.attributes.permissions["can-apply"]).toBe(true);
   });
 
-  it("covers agent-pool and registry permissions and preserves privileged principals", async () => {
-    expect((await request(`/api/v2/organizations/${orgName}/agent-pools`, tokens.agentPools)).status).toBe(200);
+  it("keeps agent pool and registry authorities distinct while preserving privileged access", async () => {
+    expect(await read(tokens.agentPools, `${org}/agent-pools`)).toBeArray();
+    expect((await create(tokens.agentPools, "agent-pools", { name: "managed-pool" })).status).toBe(201);
+    const provider = { name: "managed-provider", namespace: orgName };
+    const module = { name: "managed-module", provider: "aws", namespace: orgName };
+    expect((await create(tokens.modules, "registry-providers", provider)).status).toBe(404);
+    expect((await create(tokens.providers, "registry-providers", provider)).status).toBe(201);
+    expect((await create(tokens.providers, "registry-modules", module)).status).toBe(404);
+    expect((await create(tokens.modules, "registry-modules", module)).status).toBe(201);
     expect(
-      (
-        await request(
-          `/api/v2/organizations/${orgName}/agent-pools`,
-          tokens.agentPools,
-          "POST",
-          resource("agent-pools", { name: `managed-pool-${suffix}` }),
-        )
-      ).status,
+      (await create(owner.token, "run-tasks", { name: "owner-task", url: "https://example.test/owner" })).status,
     ).toBe(201);
-    expect(
-      (
-        await request(
-          `/api/v2/organizations/${orgName}/registry-providers`,
-          tokens.providers,
-          "POST",
-          resource("registry-providers", { name: `managed-provider-${suffix}`, namespace: orgName }),
-        )
-      ).status,
-    ).toBe(201);
-    expect(
-      (
-        await request(
-          `/api/v2/organizations/${orgName}/registry-modules`,
-          tokens.modules,
-          "POST",
-          resource("registry-modules", { name: `managed-module-${suffix}`, provider: "aws", namespace: orgName }),
-        )
-      ).status,
-    ).toBe(201);
-
-    expect(
-      (
-        await request(
-          `/api/v2/organizations/${orgName}/run-tasks`,
-          ownerToken,
-          "POST",
-          resource("run-tasks", { name: `owner-task-${suffix}`, url: "https://example.test/owner-task" }),
-        )
-      ).status,
-    ).toBe(201);
-    expect(
-      (
-        await request(
-          `/api/v2/organizations/${orgName}/projects`,
-          organizationToken,
-          "POST",
-          resource("projects", { name: `organization-project-${suffix}` }),
-        )
-      ).status,
-    ).toBe(201);
+    expect((await create(organizationToken, "projects", { name: "organization-project" })).status).toBe(201);
   });
 });

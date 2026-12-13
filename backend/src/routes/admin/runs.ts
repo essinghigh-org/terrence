@@ -14,6 +14,15 @@ import providerSurface from "../../data/provider_surface.json";
 import providerLifecycleContract from "../../data/provider_lifecycle_contract.json" with { type: "json" };
 import { getLatestTfeProviderVersion } from "../../lib/provider-version";
 import type { ParamCtx } from "./types";
+const adminAccess = {
+  apply: true,
+  cancel: true,
+  discard: true,
+  comment: true,
+  admin: true,
+  overridePolicy: false,
+} as const;
+
 export const runsRoutes = new Elysia({ name: "admin-runs" })
   .use(authPlugin)
   .get("/api/v2/admin/runs", async ({ user, set }: ParamCtx): Promise<unknown> => {
@@ -128,7 +137,7 @@ export const runsRoutes = new Elysia({ name: "admin-runs" })
       return { errors: [{ status: "404", title: "Not Found" }] };
     }
     const linkage = await linkageForRuns([run]);
-    return { data: runResource(run, true, false, undefined, undefined, true, linkage.get(run.id)) };
+    return { data: runResource(run, adminAccess, undefined, undefined, linkage.get(run.id)) };
   })
   .post("/api/v2/admin/runs/:run_id/actions/cancel", async ({ params, user, set }: ParamCtx): Promise<unknown> => {
     const runId = params["run_id"] ?? "";
@@ -160,7 +169,7 @@ export const runsRoutes = new Elysia({ name: "admin-runs" })
     cancelRunExecution(runId);
     await Promise.allSettled([cleanupSavedPlan(runId), cancelAgentJobsForRun(runId)]);
     const linkage = await linkageForRuns([updated[0]]);
-    return { data: runResource(updated[0], true, false, undefined, undefined, true, linkage.get(updated[0].id)) };
+    return { data: runResource(updated[0], adminAccess, undefined, undefined, linkage.get(updated[0].id)) };
   })
   .post(
     "/api/v2/admin/runs/:run_id/actions/force-cancel",
@@ -194,6 +203,6 @@ export const runsRoutes = new Elysia({ name: "admin-runs" })
       cancelRunExecution(runId, true);
       await Promise.allSettled([cleanupSavedPlan(runId), cancelAgentJobsForRun(runId)]);
       const linkage = await linkageForRuns([updated[0]]);
-      return { data: runResource(updated[0], true, false, undefined, undefined, true, linkage.get(updated[0].id)) };
+      return { data: runResource(updated[0], adminAccess, undefined, undefined, linkage.get(updated[0].id)) };
     },
   );

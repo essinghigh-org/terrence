@@ -1,3 +1,11 @@
+import {
+  canForceCancelRun,
+  CANCELABLE_RUN_STATUSES,
+  CONFIRMABLE_RUN_STATUSES,
+  DISCARDABLE_RUN_STATUSES,
+  FORCE_EXECUTABLE_RUN_STATUS,
+  type RunAccess,
+} from "./run-status";
 import { outputResourceId } from "./state-output-index";
 import { readStateSummary, type StateSummary } from "./state-summary";
 import { createHash } from "node:crypto";
@@ -814,38 +822,6 @@ function runHasChanges(run: RunParam): boolean {
   return PLAN_REACHED_TERMINAL_STATUSES.includes(run.status);
 }
 
-function getRunStatusFlags(run: RunParam): {
-  isPlanned: boolean;
-  isConfirmable: boolean;
-  isRunning: boolean;
-  hasChanges: boolean;
-} {
-  const isPlanned = ["planned", "planned_and_saved", "policy_soft_failed"].includes(run.status);
-  const isConfirmable = ["planned", "planned_and_saved"].includes(run.status);
-  const isRunning = [
-    "pending",
-    "fetching",
-    "fetching_completed",
-    "pre_plan_running",
-    "pre_plan_completed",
-    "queuing",
-    "plan_queued",
-    "planning",
-    "cost_estimating",
-    "cost_estimated",
-    "policy_checking",
-    "policy_override",
-    "policy_checked",
-    "post_plan_running",
-    "post_plan_completed",
-    "confirmed",
-    "apply_queued",
-    "applying",
-  ].includes(run.status);
-  const hasChanges = runHasChanges(run);
-  return { isPlanned, isConfirmable, isRunning, hasChanges };
-}
-
 function resolveRunOperation(run: RunParam): string {
   if (typeof run.operation === "string" && run.operation !== "") return run.operation;
   if (run.isDestroy === true) return "destroy";
@@ -871,19 +847,6 @@ function resolveNormalizedSource(origin?: RunOrigin): string {
   }
   if (src === undefined || src === null || src === "") return "tfe-api";
   return "tfe-configuration-version";
-}
-
-function buildRunActionAttributes(
-  flags: DeepReadonly<{ isPlanned: boolean; isConfirmable: boolean; isRunning: boolean }>,
-  canApply: boolean,
-  canAdmin: boolean,
-): Record<string, unknown> {
-  return {
-    "is-cancelable": canApply && flags.isRunning,
-    "is-confirmable": canApply && flags.isConfirmable,
-    "is-discardable": canApply && flags.isPlanned,
-    "is-force-cancelable": canAdmin && flags.isRunning,
-  };
 }
 
 function buildRunCoreAttributes(
@@ -1001,27 +964,9 @@ function buildRunResourceAttributes(run: RunParam): Record<string, unknown> {
   };
 }
 
-function buildRunPermissionAttributes(
-  flags: DeepReadonly<{ isPlanned: boolean; isConfirmable: boolean; isRunning: boolean }>,
-  canApply: boolean,
-  canAdmin: boolean,
-  canOverridePolicy: boolean,
-  status: string,
-): Record<string, unknown> {
-  return {
-    "can-apply": canApply && flags.isConfirmable,
-    "can-cancel": canApply && flags.isRunning,
-    "can-discard": canApply && flags.isPlanned,
-    "can-force-cancel": canAdmin && flags.isRunning,
-    "can-force-execute": canAdmin && status === "canceled",
-    "can-override-policy-check": canOverridePolicy && status === "policy_soft_failed",
-    "can-comment": canApply,
-  };
-}
-
 function buildRunAttributes(
   run: RunParam,
-  flags: DeepReadonly<{ isPlanned: boolean; isConfirmable: boolean; isRunning: boolean; hasChanges: boolean }>,
+  access: RunAccess,
   operation: string,
   normalizedSource: string,
   origin?: RunOrigin,
@@ -1030,18 +975,32 @@ function buildRunAttributes(
     "duration-seconds"?: number | null;
     "is-slow"?: boolean;
   }> | null,
-  canApply = false,
-  canAdmin = false,
-  canOverridePolicy = false,
 ): Record<string, unknown> {
+  const cancel = access.cancel && CANCELABLE_RUN_STATUSES.includes(run.status);
+  const apply = access.apply && CONFIRMABLE_RUN_STATUSES.includes(run.status);
+  const discard = access.discard && DISCARDABLE_RUN_STATUSES.includes(run.status);
+  const forceCancel = access.admin && canForceCancelRun(run);
   return {
-    actions: buildRunActionAttributes(flags, canApply, canAdmin),
-    ...buildRunCoreAttributes(run, operation, normalizedSource, flags.hasChanges),
+    actions: {
+      "is-cancelable": cancel,
+      "is-confirmable": apply,
+      "is-discardable": discard,
+      "is-force-cancelable": forceCancel,
+    },
+    ...buildRunCoreAttributes(run, operation, normalizedSource, runHasChanges(run)),
     ...buildRunTimeAttributes(run),
     ...buildRunBaselineAttributes(baseline),
     ...buildRunTriggerAttributes(origin),
     ...buildRunResourceAttributes(run),
-    permissions: buildRunPermissionAttributes(flags, canApply, canAdmin, canOverridePolicy, run.status),
+    permissions: {
+      "can-apply": apply,
+      "can-cancel": cancel,
+      "can-discard": discard,
+      "can-force-cancel": forceCancel,
+      "can-force-execute": access.admin && run.status === FORCE_EXECUTABLE_RUN_STATUS,
+      "can-override-policy-check": access.overridePolicy && run.status === "policy_soft_failed",
+      "can-comment": access.comment,
+    },
   };
 }
 
@@ -1130,34 +1089,21 @@ function buildRunRelationships(run: RunParam, linkage?: RunRelationshipLinkage):
 
 export function runResource(
   run: RunParam,
-  canApply: boolean,
-  canOverridePolicy = false,
+  access: RunAccess,
   origin?: RunOrigin,
   baseline?: Readonly<{
     "median-duration-seconds"?: number | null;
     "duration-seconds"?: number | null;
     "is-slow"?: boolean;
   }> | null,
-  canAdmin = canApply,
   linkage?: RunRelationshipLinkage,
 ): Record<string, unknown> {
-  const flags = getRunStatusFlags(run);
   const operation = resolveRunOperation(run);
   const normalizedSource = resolveNormalizedSource(origin);
   return {
     id: run.id,
     type: "runs",
-    attributes: buildRunAttributes(
-      run,
-      flags,
-      operation,
-      normalizedSource,
-      origin,
-      baseline,
-      canApply,
-      canAdmin,
-      canOverridePolicy,
-    ),
+    attributes: buildRunAttributes(run, access, operation, normalizedSource, origin, baseline),
     relationships: buildRunRelationships(run, linkage),
     links: { self: `/api/v2/runs/${run.id}` },
   };

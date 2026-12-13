@@ -64,7 +64,16 @@ import { agentPoolAllowsWorkspace } from "../lib/agent-pool-scope";
 import { cancelAgentJobsForRun, insertAgentApplyJobTx } from "../lib/agent-jobs";
 import { revokeRunTokens } from "../lib/run-token";
 import { publish } from "../lib/event-bus";
-import { isPlanIncompleteRunStatus } from "../lib/run-status";
+import {
+  canForceCancelRun,
+  isPlanIncompleteRunStatus,
+  type RunAccess,
+  CANCELABLE_RUN_STATUSES,
+  CONFIRMABLE_RUN_STATUSES,
+  DISCARDABLE_RUN_STATUSES,
+  FORCE_CANCELABLE_RUN_STATUSES,
+  FORCE_EXECUTABLE_RUN_STATUS,
+} from "../lib/run-status";
 import { AvatarService } from "../lib/avatars";
 import { cachedOrgByName } from "../lib/cached-lookups";
 import { scheduleExplorerInventory } from "../lib/explorer-inventory";
@@ -79,7 +88,12 @@ import { issueRunLogCapability, findLogCapability, signedApiURL, validSignedApiU
 import { authorizedRunCapability, authorizedStateAccess } from "../lib/authorized-resources";
 import { pageRequest, pagination, cursorPagination } from "../lib/pagination";
 import type { RequestWithUrl } from "../lib/types";
-import { checkOrgPermission, checkWorkspacePermission, workspaceIdsForPermission } from "../lib/authorization";
+import {
+  checkOrgPermission,
+  checkWorkspacePermission,
+  runAccessForWorkspaces,
+  workspaceIdsForPermission,
+} from "../lib/authorization";
 import { findAuthorizedWorkspace, findAuthorizedRun } from "../lib/authorized-resources";
 import {
   workspaceRunHistoryWhere,
@@ -88,7 +102,6 @@ import {
   CAPACITY_PENDING_STATUSES,
   CAPACITY_RUNNING_STATUSES,
   WORKSPACE_BLOCKING_RUN_STATUSES,
-  DISCARDABLE_RUN_STATUSES,
 } from "../lib/run-history";
 import type { DeepReadonly } from "../lib/types";
 import { inspectRecoveryCopy } from "../lib/recovery-files";
@@ -849,10 +862,8 @@ async function actionRunResource(
   orgId: string | null,
   teamId: string | null,
 ): Promise<Record<string, unknown>> {
-  const [canApply, canOverridePolicy, canAdmin, configurations, baseline, linkage] = await Promise.all([
-    checkWorkspacePermission(workspace, userId, orgId, teamId, "apply"),
-    checkWorkspacePermission(workspace, userId, orgId, teamId, "policy-override"),
-    checkWorkspacePermission(workspace, userId, orgId, teamId, "admin"),
+  const [access, configurations, baseline, linkage] = await Promise.all([
+    runAccessForWorkspaces(workspace.orgId, userId, orgId, teamId),
     configurationsForRuns([run]),
     runDurationBaseline(run),
     linkageForRuns([run], workspace),
@@ -861,7 +872,7 @@ async function actionRunResource(
     run.configurationVersionId === null
       ? undefined
       : originForConfiguration(configurations.get(run.configurationVersionId));
-  return runResource(run, canApply, canOverridePolicy, origin, baseline, canAdmin, linkage.get(run.id));
+  return runResource(run, access.forWorkspace(workspace.id), origin, baseline, linkage.get(run.id));
 }
 
 function safeRunEventDetails(event: AuditItem): Readonly<Record<string, string>> {
@@ -903,13 +914,7 @@ function runHistoryPageOffset(page: Readonly<{ number: number; size: number }>, 
 
 // Keep the organization boundary in the SQL statement. An unrestricted
 // reader should not need to transfer or bind one ID per workspace.
-async function authorizedRunFilter(
-  organizationId: string,
-  userId: string | undefined,
-  orgId: string | null,
-  teamId: string | null,
-): Promise<SQL> {
-  const ids = await workspaceIdsForPermission(organizationId, userId, orgId, teamId, "run-read");
+function authorizedRunFilter(organizationId: string, ids: ReadonlySet<string> | readonly string[] | null): SQL {
   const scope = and(eq(workspaces.orgId, organizationId), ids === null ? undefined : inArray(workspaces.id, [...ids]));
   return inArray(runs.workspaceId, db.select({ id: workspaces.id }).from(workspaces).where(scope));
 }
@@ -1208,7 +1213,7 @@ async function checkRunCreationGuards(
   }>,
   begin: IdempotencyBegin,
   set: SetObj,
-): Promise<Readonly<{ canApply: boolean } | { failure: Record<string, unknown> }>> {
+): Promise<Readonly<{ access: RunAccess } | { failure: Record<string, unknown> }>> {
   if (begin.kind === "replay") return { failure: begin.body };
   if (begin.kind === "error") return { failure: idempotencyError(begin) };
   if (workspace.locked === true) {
@@ -1251,16 +1256,18 @@ async function checkRunCreationGuards(
       },
     };
   }
-  const canApply = await checkWorkspacePermission(workspace, userId, null, teamId ?? null, "apply");
+  const access = (await runAccessForWorkspaces(workspace.orgId, userId, null, teamId ?? null)).forWorkspace(
+    workspace.id,
+  );
   if (
-    !canApply &&
+    !access.apply &&
     (guards.requestedAutoApply === true || guards.allowEmptyApply || guards.operation === "action_only")
   ) {
     await abandonReservedIdempotency(begin);
     (set as { status: number }).status = 403;
     return { failure: { errors: [{ status: "403", title: "Forbidden" }] } };
   }
-  return { canApply };
+  return { access };
 }
 
 function resolveRunDisplayFields(
@@ -2159,36 +2166,6 @@ async function queuePendingRun(
   return { data: await actionRunResource(updatedRun, authorized.workspace, user?.id, orgId ?? null, teamId ?? null) };
 }
 
-const FORCE_CANCELABLE_RUN_STATUSES: readonly string[] = [
-  "pending",
-  "fetching",
-  "fetching_completed",
-  "pre_plan_running",
-  "pre_plan_completed",
-  "queuing",
-  "plan_queued",
-  "planning",
-  "cost_estimating",
-  "cost_estimated",
-  "policy_checking",
-  "policy_override",
-  "policy_checked",
-  "post_plan_running",
-  "post_plan_completed",
-  "confirmed",
-  "apply_queued",
-  "applying",
-  "canceled",
-];
-
-function requiresCancelBeforeForceCancel(
-  statusTimestamps: AuthorizedRun["run"]["statusTimestamps"],
-  status: string,
-): boolean {
-  const cancelRequestedAt = statusTimestamps?.["cancel-requested-at"];
-  return cancelRequestedAt === undefined || !FORCE_CANCELABLE_RUN_STATUSES.includes(status);
-}
-
 async function forceCancelActiveRun(
   authorized: AuthorizedRun,
   runId: string,
@@ -2402,23 +2379,14 @@ async function commitPolicyOverride(input: PolicyOverrideInput): Promise<(typeof
 
 function queuePositionResources(
   queue: readonly RunItem[],
-  applyIds: readonly string[] | null,
+  accessFor: (workspaceId: string) => RunAccess,
   origins: ReadonlyMap<string, RunOrigin>,
   linkage: ReadonlyMap<string, RunRelationshipLinkage>,
   startPosition: number,
 ): Record<string, unknown>[] {
   let position = startPosition;
-  const applySet = new Set(applyIds ?? []);
   return queue.map((r: RunItem): Record<string, unknown> => {
-    const resource = runResource(
-      r,
-      applyIds === null || applySet.has(r.workspaceId),
-      false,
-      origins.get(r.id),
-      undefined,
-      undefined,
-      linkage.get(r.id),
-    );
+    const resource = runResource(r, accessFor(r.workspaceId), origins.get(r.id), undefined, linkage.get(r.id));
     const isPending = CAPACITY_PENDING_STATUSES.some((s: string): boolean => s === r.status);
     if (isPending) {
       position += 1;
@@ -2433,7 +2401,7 @@ function queuePositionResources(
 
 type OrgRunsScope = Readonly<{
   visible: SQL;
-  applyIds: Awaited<ReturnType<typeof workspaceIdsForPermission>>;
+  accessFor: (workspaceId: string) => RunAccess;
   number: number;
   size: number;
 }>;
@@ -2448,12 +2416,10 @@ async function resolveOrgRunsScope(
 ): Promise<OrgRunsScope | { failure: unknown }> {
   const access = await authorizeOrgRunsAccess(orgName, user, orgId, teamId, set);
   if ("failure" in access) return access;
-  const [visible, applyIds] = await Promise.all([
-    authorizedRunFilter(access.organization.id, user?.id, orgId ?? null, teamId ?? null),
-    workspaceIdsForPermission(access.organization.id, user?.id, orgId ?? null, teamId ?? null, "apply"),
-  ]);
+  const permissions = await runAccessForWorkspaces(access.organization.id, user?.id, orgId ?? null, teamId ?? null);
+  const visible = authorizedRunFilter(access.organization.id, permissions.visible);
   const { number, size } = pageRequest(request);
-  return { visible, applyIds, number, size };
+  return { visible, accessFor: permissions.forWorkspace, number, size };
 }
 
 async function runHistoryPage(
@@ -2461,7 +2427,7 @@ async function runHistoryPage(
   where: SQL | undefined,
   number: number,
   size: number,
-  applyIds: readonly string[] | null,
+  accessFor: (workspaceId: string) => RunAccess,
   workspace?: RunWorkspace,
 ): Promise<Record<string, unknown>> {
   const [page, countRows] = await Promise.all([
@@ -2469,17 +2435,8 @@ async function runHistoryPage(
     db.select({ total: count() }).from(runs).where(where),
   ]);
   const { origins, linkage, included } = await readRunResources(page, request, workspace);
-  const applySet = applyIds === null ? null : new Set(applyIds);
   const data = page.map((run) =>
-    runResource(
-      run,
-      applySet === null || applySet.has(run.workspaceId),
-      false,
-      origins.get(run.id),
-      undefined,
-      undefined,
-      linkage.get(run.id),
-    ),
+    runResource(run, accessFor(run.workspaceId), origins.get(run.id), undefined, linkage.get(run.id)),
   );
   return {
     data,
@@ -2537,9 +2494,9 @@ export async function createRun(
     set,
   );
   if ("failure" in guardCheck) return guardCheck.failure;
-  const { canApply } = guardCheck;
+  const { access } = guardCheck;
   const { autoApply, autoApplySuppressed } = resolveRunAutoApply(
-    canApply,
+    access.apply,
     requestedAutoApply,
     workspace.autoApply === true,
     operation,
@@ -2683,15 +2640,7 @@ export async function createRun(
     createdAt,
   };
   const createdLinkage = await linkageForRuns([createdRun], workspace);
-  const createdResource = runResource(
-    createdRun,
-    canApply,
-    false,
-    origin,
-    undefined,
-    undefined,
-    createdLinkage.get(id),
-  );
+  const createdResource = runResource(createdRun, access, origin, undefined, createdLinkage.get(id));
   return await completeRunCreationResponse({
     id,
     workspaceId,
@@ -2839,10 +2788,10 @@ export const runRoutes = new Elysia({ name: "runs" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const canApply = await checkWorkspacePermission(workspace, user?.id, orgId ?? null, teamId ?? null, "apply");
+      const access = await runAccessForWorkspaces(workspace.orgId, user?.id, orgId ?? null, teamId ?? null);
       const { number, size } = pageRequest(request);
       const where = workspaceRunHistoryWhere(request, workspaceId);
-      return runHistoryPage(request, where, number, size, canApply ? null : [], workspace);
+      return runHistoryPage(request, where, number, size, access.forWorkspace, workspace);
     },
   )
   .get(
@@ -2850,9 +2799,9 @@ export const runRoutes = new Elysia({ name: "runs" })
     async ({ params, user, orgId, teamId, request, set }: ParamCtx): Promise<unknown> => {
       const scope = await resolveOrgRunsScope(params["org_name"] ?? "", user, orgId, teamId, request, set);
       if ("failure" in scope) return scope.failure;
-      const { visible, applyIds, number, size } = scope;
+      const { visible, accessFor, number, size } = scope;
       const where = organizationRunHistoryWhere(request, visible);
-      return runHistoryPage(request, where, number, size, applyIds);
+      return runHistoryPage(request, where, number, size, accessFor);
     },
   )
   .get(
@@ -2860,7 +2809,7 @@ export const runRoutes = new Elysia({ name: "runs" })
     async ({ params, user, orgId, teamId, request, set }: ParamCtx): Promise<unknown> => {
       const scope = await resolveOrgRunsScope(params["org_name"] ?? "", user, orgId, teamId, request, set);
       if ("failure" in scope) return scope.failure;
-      const { visible, applyIds, number, size } = scope;
+      const { visible, accessFor, number, size } = scope;
       const parsedCursor = parseRunQueueCursor(request, set);
       if ("failure" in parsedCursor) return parsedCursor.failure;
       const { cursorMode, cursor } = parsedCursor;
@@ -2887,7 +2836,7 @@ export const runRoutes = new Elysia({ name: "runs" })
       ]);
       const data = queuePositionResources(
         queue,
-        applyIds,
+        accessFor,
         origins,
         linkage,
         (runningRows[0]?.total ?? 0) + pendingBefore,
@@ -2902,7 +2851,10 @@ export const runRoutes = new Elysia({ name: "runs" })
       const access = await authorizeOrgRunsAccess(params["org_name"] ?? "", user, orgId, teamId, set);
       if ("failure" in access) return access.failure;
       const { organization } = access;
-      const visible = await authorizedRunFilter(organization.id, user?.id, orgId ?? null, teamId ?? null);
+      const visible = authorizedRunFilter(
+        organization.id,
+        await workspaceIdsForPermission(organization.id, user?.id, orgId ?? null, teamId ?? null, "run-read"),
+      );
       const counts = await db
         .select({ status: runs.status, total: count() })
         .from(runs)
@@ -2961,23 +2913,18 @@ export const runRoutes = new Elysia({ name: "runs" })
     }
     const tokenOrgId = orgId ?? null;
     const tokenTeamId = teamId ?? null;
-    const [canApply, canOverridePolicy, canAdmin, { origins, linkage, included }, baseline, recovery, provenance] =
-      await Promise.all([
-        checkWorkspacePermission(authorized.workspace, user?.id, tokenOrgId, tokenTeamId, "apply"),
-        checkWorkspacePermission(authorized.workspace, user?.id, tokenOrgId, tokenTeamId, "policy-override"),
-        checkWorkspacePermission(authorized.workspace, user?.id, tokenOrgId, tokenTeamId, "admin"),
-        readRunResources([authorized.run], request, authorized.workspace),
-        runDurationBaseline(authorized.run),
-        runRecoveryAttributes(storageDir, runId),
-        runProvenanceAttribute(runId),
-      ]);
+    const [access, { origins, linkage, included }, baseline, recovery, provenance] = await Promise.all([
+      runAccessForWorkspaces(authorized.workspace.orgId, user?.id, tokenOrgId, tokenTeamId),
+      readRunResources([authorized.run], request, authorized.workspace),
+      runDurationBaseline(authorized.run),
+      runRecoveryAttributes(storageDir, runId),
+      runProvenanceAttribute(runId),
+    ]);
     const data = runResource(
       authorized.run,
-      canApply,
-      canOverridePolicy,
+      access.forWorkspace(authorized.workspace.id),
       origins.get(authorized.run.id),
       baseline,
-      canAdmin,
       linkage.get(authorized.run.id),
     );
     const detailAttributes = data["attributes"] as Record<string, unknown>;
@@ -3446,7 +3393,7 @@ export const runRoutes = new Elysia({ name: "runs" })
         };
       }
       const before = await db.query.runs.findFirst({
-        where: and(eq(runs.id, runId), inArray(runs.status, ["planned", "planned_and_saved"])),
+        where: and(eq(runs.id, runId), inArray(runs.status, CONFIRMABLE_RUN_STATUSES)),
       });
       if (before === undefined) {
         (set as { status: number }).status = 409;
@@ -3532,7 +3479,7 @@ export const runRoutes = new Elysia({ name: "runs" })
       const before = await db.query.runs.findFirst({
         where: and(
           eq(runs.id, runId),
-          inArray(runs.status, ["planned", "planned_and_saved"]),
+          inArray(runs.status, CONFIRMABLE_RUN_STATUSES),
           // A saved plan is specifically intended to be scheduled later. Only
           // speculative/plan-only runs are excluded from apply scheduling.
           eq(runs.planOnly, false),
@@ -3643,26 +3590,7 @@ export const runRoutes = new Elysia({ name: "runs" })
           and(
             eq(runs.id, runId),
             eq(runs.status, authorized.run.status),
-            inArray(runs.status, [
-              "pending",
-              "fetching",
-              "fetching_completed",
-              "pre_plan_running",
-              "pre_plan_completed",
-              "queuing",
-              "plan_queued",
-              "planning",
-              "cost_estimating",
-              "cost_estimated",
-              "policy_checking",
-              "policy_override",
-              "policy_checked",
-              "post_plan_running",
-              "post_plan_completed",
-              "confirmed",
-              "apply_queued",
-              "applying",
-            ]),
+            inArray(runs.status, CANCELABLE_RUN_STATUSES),
           ),
         )
         .returning();
@@ -3700,7 +3628,7 @@ export const runRoutes = new Elysia({ name: "runs" })
         (set as { status: number }).status = 403;
         return { errors: [{ status: "403", title: "Forbidden" }] };
       }
-      if (requiresCancelBeforeForceCancel(authorized.run.statusTimestamps, authorized.run.status)) {
+      if (!canForceCancelRun(authorized.run)) {
         (set as { status: number }).status = 409;
         return { errors: [{ status: "409", title: "Conflict", detail: "Cancel the run before force-canceling it" }] };
       }
@@ -3761,7 +3689,7 @@ export const runRoutes = new Elysia({ name: "runs" })
         (set as { status: number }).status = 403;
         return { errors: [{ status: "403", title: "Forbidden" }] };
       }
-      if (authorized.run.status !== "pending") {
+      if (authorized.run.status !== FORCE_EXECUTABLE_RUN_STATUS) {
         (set as { status: number }).status = 409;
         return { errors: [{ status: "409", title: "Conflict", detail: "Run must be pending to force-execute" }] };
       }

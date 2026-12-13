@@ -1,3 +1,4 @@
+import { DISCARDABLE_RUN_STATUSES } from "./run-status";
 import { deploymentSecret, booleanSetting, executionSetting, integerSetting } from "./runtime-config";
 import { fenceStateWorkspace, pruneStateReservations } from "./state-reservations";
 import { db } from "../db";
@@ -1517,6 +1518,28 @@ const PERMISSION_SET_LEVELS: readonly {
   { key: "runTasks", permission: "run-tasks" },
 ];
 
+/** Share the same membership and scope snapshot across a response. A null
+ * set means unrestricted within this organization. An empty set denies all. */
+export async function workspacePermissionResolver(
+  orgId: string,
+  userId: string | undefined,
+  tokenOrgId: string | null,
+  tokenTeamId: string | null,
+): Promise<(permission: WorkspacePermission) => ReadonlySet<string> | null> {
+  const scopes = currentTokenScopes();
+  const base = await loadWorkspaceAccessBase(orgId, userId, tokenOrgId, tokenTeamId);
+  const scopeIds = scopes === null ? null : await scopeWorkspaceIdsForOrg(scopes, orgId);
+  const scopeSet = scopeIds === null ? null : new Set(scopeIds);
+  return (permission: WorkspacePermission): ReadonlySet<string> | null => {
+    if (scopes !== null && !workspacePermissionGrant(permission).some((grant) => scopeGrants(scopes, grant))) {
+      return new Set<string>();
+    }
+    const derived = deriveWorkspaceIdsForRequired(base, permission);
+    if (derived === null) return scopeSet;
+    return new Set(scopeSet === null ? derived : derived.filter((id) => scopeSet.has(id)));
+  };
+}
+
 /**
  * Compute every permission level for an org in ONE access-base load (plus one
  * scope resolution for fine-grained tokens). Use this in handlers that need
@@ -1529,29 +1552,9 @@ export async function workspacePermissionSets(
   tokenOrgId: string | null,
   tokenTeamId: string | null,
 ): Promise<WorkspacePermissionSets> {
-  const scopes = currentTokenScopes();
-  const base = await loadWorkspaceAccessBase(orgId, userId, tokenOrgId, tokenTeamId);
-  const scopeIds = scopes !== null ? await scopeWorkspaceIdsForOrg(scopes, orgId) : null;
-  const scopeSet = scopeIds === null ? null : new Set(scopeIds);
+  const resolve = await workspacePermissionResolver(orgId, userId, tokenOrgId, tokenTeamId);
   const sets = {} as Partial<WorkspacePermissionSets>;
-  for (const { key, permission } of PERMISSION_SET_LEVELS) {
-    if (scopes !== null) {
-      const grants = workspacePermissionGrant(permission);
-      if (grants.length === 0 || !grants.some((grant): boolean => scopeGrants(scopes, grant))) {
-        sets[key] = new Set<string>();
-        continue;
-      }
-    }
-    const derived = deriveWorkspaceIdsForRequired(base, permission);
-    if (derived === null) {
-      sets[key] = scopes !== null && scopeIds !== null ? new Set(scopeIds) : null;
-      continue;
-    }
-    sets[key] =
-      scopes !== null && scopeIds !== null && scopeSet !== null
-        ? new Set(derived.filter((id): boolean => scopeSet.has(id)))
-        : new Set(derived);
-  }
+  for (const { key, permission } of PERMISSION_SET_LEVELS) sets[key] = resolve(permission);
   // Checked build: every declared level must be assigned (a silent undefined
   // would make workspaceAllows return false for that level).
   for (const { key } of PERMISSION_SET_LEVELS) {
@@ -2397,14 +2400,6 @@ export const WORKSPACE_BLOCKING_RUN_STATUSES = [
   "apply_queued",
   "applying",
 ];
-export const DISCARDABLE_RUN_STATUSES = [
-  "pending",
-  "planned",
-  "planned_and_saved",
-  "policy_soft_failed",
-  "unreachable",
-];
-
 type WorkspaceDeletionArtifact = Readonly<{
   kind: "run" | "configuration";
   value: string;

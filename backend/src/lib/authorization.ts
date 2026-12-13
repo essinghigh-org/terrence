@@ -1,3 +1,6 @@
+import type { RunAccess } from "./run-status";
+import { workspaceAllows, workspacePermissionResolver } from "./utils";
+
 /**
  * Authorization decisions are kept behind this named boundary.
  *
@@ -15,3 +18,36 @@ export {
 } from "./utils";
 
 export type { WorkspacePermission } from "./utils";
+
+/** A token can hold a single run action, independent of its other grants.
+ * Resolve each level once per page, including workspace and organization feeds. */
+export async function runAccessForWorkspaces(
+  organizationId: string,
+  userId: string | undefined,
+  tokenOrgId: string | null,
+  teamId: string | null,
+): Promise<
+  Readonly<{
+    visible: ReadonlySet<string> | null;
+    forWorkspace: (id: string) => RunAccess;
+  }>
+> {
+  const resolve = await workspacePermissionResolver(organizationId, userId, tokenOrgId, teamId);
+  const apply = resolve("apply");
+  const cancel = resolve("cancel");
+  const discard = resolve("discard");
+  const admin = resolve("admin");
+  const comment = resolve("plan");
+  const overridePolicy = resolve("policy-override");
+  return {
+    visible: resolve("run-read"),
+    forWorkspace: (id: string): RunAccess => ({
+      apply: tokenOrgId === null && workspaceAllows(apply, id),
+      cancel: tokenOrgId === null && workspaceAllows(cancel, id),
+      discard: tokenOrgId === null && workspaceAllows(discard, id),
+      admin: workspaceAllows(admin, id),
+      comment: workspaceAllows(comment, id),
+      overridePolicy: workspaceAllows(overridePolicy, id),
+    }),
+  };
+}

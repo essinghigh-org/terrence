@@ -52,6 +52,59 @@ export const RUN_STATUSES = [
 
 export type RunStatus = (typeof RUN_STATUSES)[number];
 
+// API actions have narrower preconditions than a worker transition or the
+// site-admin queue. Use the same predicates for the write and its affordance.
+export const CONFIRMABLE_RUN_STATUSES: string[] = ["planned", "planned_and_saved"] satisfies RunStatus[];
+export const DISCARDABLE_RUN_STATUSES: string[] = [
+  "pending",
+  "planned",
+  "planned_and_saved",
+  "policy_soft_failed",
+  "unreachable",
+] satisfies RunStatus[];
+export const CANCELABLE_RUN_STATUSES: string[] = [
+  "pending",
+  "fetching",
+  "fetching_completed",
+  "pre_plan_running",
+  "pre_plan_completed",
+  "queuing",
+  "plan_queued",
+  "planning",
+  "cost_estimating",
+  "cost_estimated",
+  "policy_checking",
+  "policy_override",
+  "policy_checked",
+  "post_plan_running",
+  "post_plan_completed",
+  "confirmed",
+  "apply_queued",
+  "applying",
+] satisfies RunStatus[];
+export const FORCE_CANCELABLE_RUN_STATUSES = [...CANCELABLE_RUN_STATUSES, "canceled"];
+export const FORCE_EXECUTABLE_RUN_STATUS = "pending";
+
+export function canForceCancelRun(
+  run: Readonly<{
+    status: string;
+    statusTimestamps: Readonly<Record<string, unknown>> | null;
+  }>,
+): boolean {
+  return (
+    run.statusTimestamps?.["cancel-requested-at"] !== undefined && FORCE_CANCELABLE_RUN_STATUSES.includes(run.status)
+  );
+}
+
+export type RunAccess = Readonly<{
+  apply: boolean;
+  cancel: boolean;
+  discard: boolean;
+  admin: boolean;
+  comment: boolean;
+  overridePolicy: boolean;
+}>;
+
 /**
  * Statuses with no legal outgoing edges: a run that reaches one stays there.
  * `unreachable` (worker writes it when an agent cannot be reached for a

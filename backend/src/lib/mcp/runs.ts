@@ -1,3 +1,4 @@
+import { CANCELABLE_RUN_STATUSES, CONFIRMABLE_RUN_STATUSES, DISCARDABLE_RUN_STATUSES } from "../run-status";
 import { newResourceId } from "../resource-id";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { db } from "../../db";
@@ -306,7 +307,7 @@ export const runTools: readonly McpTool[] = [
         return toolError("Not authorized to apply this run");
       }
       const before = await db.query.runs.findFirst({
-        where: and(eq(runs.id, runId), inArray(runs.status, ["planned", "planned_and_saved"])),
+        where: and(eq(runs.id, runId), inArray(runs.status, CONFIRMABLE_RUN_STATUSES)),
       });
       if (before === undefined) return toolBadRequest("Run must have a completed saved plan before apply");
       const pool = await selectApplyAgentPool(authorized);
@@ -350,7 +351,7 @@ export const runTools: readonly McpTool[] = [
           and(
             eq(runs.id, runId),
             eq(runs.status, authorized.run.status),
-            inArray(runs.status, ["pending", "planned", "planned_and_saved", "policy_soft_failed", "unreachable"]),
+            inArray(runs.status, DISCARDABLE_RUN_STATUSES),
           ),
         )
         .returning();
@@ -412,26 +413,7 @@ export const runTools: readonly McpTool[] = [
           and(
             eq(runs.id, runId),
             eq(runs.status, authorized.run.status),
-            inArray(runs.status, [
-              "pending",
-              "fetching",
-              "fetching_completed",
-              "pre_plan_running",
-              "pre_plan_completed",
-              "queuing",
-              "plan_queued",
-              "planning",
-              "cost_estimating",
-              "cost_estimated",
-              "policy_checking",
-              "policy_override",
-              "policy_checked",
-              "post_plan_running",
-              "post_plan_completed",
-              "confirmed",
-              "apply_queued",
-              "applying",
-            ]),
+            inArray(runs.status, CANCELABLE_RUN_STATUSES),
           ),
         )
         .returning();

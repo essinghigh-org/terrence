@@ -159,8 +159,8 @@ describe("the reference format API v2 - Runs", () => {
     expect(data.data.attributes.status).toBe("pending");
     expect(data.data.attributes.message).toBe("Custom run message");
     expect(data.data.attributes["auto-apply"]).toBe(true);
-    expect(data.data.attributes.actions["is-force-cancelable"]).toBe(true);
-    expect(data.data.attributes.permissions["can-force-cancel"]).toBe(true);
+    expect(data.data.attributes.actions["is-force-cancelable"]).toBe(false);
+    expect(data.data.attributes.permissions["can-force-cancel"]).toBe(false);
 
     const runInDb = await db.query.runs.findFirst({
       where: eq(runs.id, data.data.id),
