@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db, getQueryCount, resetQueryCount } from "../../src/db";
+import { databaseUrl, isPostgres } from "../../src/db/driver";
 import {
   archiveRunLogs,
   deleteRunLogArchive,
@@ -108,6 +110,45 @@ describe("run log slices", () => {
       expect(slice.truncated).toBe(false);
     }
   });
+
+  const sqlitePath = databaseUrl.replace(/^file:/, "");
+  it.skipIf(isPostgres || sqlitePath === ":memory:")(
+    "refreshes byte offsets and page order after writes on either SQLite connection",
+    async () => {
+      const first = { id: `first-${suffix}`, runId, phase: "plan", outputText: "one", createdAt: 1 };
+      const last = { ...first, id: `last-${suffix}`, outputText: "two" };
+      const peer = new Database(sqlitePath, { readwrite: true });
+      try {
+        await db.insert(logs).values([last, first]);
+        const initial = await readRunLogSlice(runId, "plan", 0, 32);
+        expect(Buffer.from(initial.bytes).toString()).toBe("one\ntwo");
+        expect((await readRunLogSlice(runId, "plan", initial.totalBytes, 32)).bytes.length).toBe(0);
+        await db.update(logs).set({ outputText: "one✓" }).where(eq(logs.id, first.id));
+        const changed = await readRunLogSlice(runId, "plan", initial.totalBytes, 32);
+        expect(Buffer.from(changed.bytes).toString()).toBe("two");
+        expect(changed.totalCount).toBe(2);
+
+        // Replace the first row's text and reorder the tie without changing
+        // the number of rows, using a separate WAL writer.
+        peer.run("update logs set output_text = ?, created_at = 2 where id = ?", ["hello", first.id]);
+        const page = await readRunLogsPage(runId, { number: 1, size: 1 }, "plan");
+        expect(page.logs).toEqual([last]);
+        expect(page.totalCount).toBe(2);
+        const reordered = await readRunLogSlice(runId, "plan", 3, 32);
+        expect(Buffer.from(reordered.bytes).toString()).toBe("\nhello");
+        expect(reordered.totalBytes).toBe(9);
+        peer.run("delete from logs where id = ?", [first.id]);
+        const deleted = await readRunLogSlice(runId, "plan", 3, 32);
+        expect(deleted.totalBytes).toBe(3);
+        expect(deleted.totalCount).toBe(1);
+        expect(deleted.bytes.length).toBe(0);
+      } finally {
+        peer.close();
+        await db.delete(logs).where(eq(logs.id, first.id));
+        await db.delete(logs).where(eq(logs.id, last.id));
+      }
+    },
+  );
 
   // Regression: 9952f23
   it("bounds default responses and slices a large row before loading it", async () => {

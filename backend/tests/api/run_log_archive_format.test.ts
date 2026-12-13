@@ -105,6 +105,27 @@ test("indexed archives select chunks, preserve byte windows and legacy data, and
       }
     }
 
+    // A repeated EOF poll needs no more file contents. A page confined
+    // to one chunk should only read that chunk, even after a phase read.
+    const reads = spyOn(prototype, "read");
+    try {
+      expect((await readRunLogSlice(runId, "apply", bytes.length, 4096)).bytes.length).toBe(0);
+      expect(reads).toHaveBeenCalledTimes(0);
+      expect((await readRunLogsPage(runId, { number: 1, size: 20 })).logs).toEqual(rows.slice(0, 20));
+      expect(reads).toHaveBeenCalledTimes(1);
+    } finally {
+      reads.mockRestore();
+    }
+    // An in-place, same-length rewrite must invalidate even a warm index.
+    const brokenIndex = Buffer.from(original);
+    const indexLength = original.readUInt32LE(original.length - 8);
+    brokenIndex[original.length - 8 - indexLength] = 0;
+    await writeFile(path, brokenIndex);
+    const invalidIndex: unknown = await readRunLogSlice(runId, "apply", bytes.length, 4096).catch(
+      (error: unknown) => error,
+    );
+    expect(invalidIndex).toBeInstanceOf(Error);
+
     // An unreadable first chunk must not affect a page in the final chunk.
     const corrupt = Buffer.from(original);
     corrupt[0] = 0;
