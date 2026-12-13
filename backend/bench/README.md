@@ -4,8 +4,8 @@ Run from the backend dir: `bun run bench/<file>.ts [--json out.json]`
 Run from the frontend dir: `bun run bench/frontend.bench.ts [--json out.json]`
 
 The harness (`bench/harness.ts`) is a tiny warmup + median/p95 runner: this Bun
-build has no `bun bench` subcommand. All files are standalone; the DB and HTTP
-benches boot their own temp database.
+build has no `bun bench` subcommand. Most files are standalone. The retention benchmark uses the test runner
+for disposable SQLite and PostgreSQL databases.
 
 ## Files
 
@@ -18,6 +18,7 @@ benches boot their own temp database.
 | `run-history.bench.ts` | Authenticated run history with 10,000 additional runs, configuration versions, variables and policy diagnostics. Reports SQLite allocation, SQL count, response bytes and CPU time. |
 | `run-logs.bench.ts` | Live and archived log slices, authenticated reads and polls after new output arrives. |
 | `worker-poll.bench.ts` | Work selection with empty queues, future jobs, exited agents and locked workspaces. |
+| `retention.bench.ts` | Cleanup of old state, configurations and runs. Run with `bun --no-env-file test ./bench/retention.bench.ts`. |
 | `state.bench.ts` | Encrypted state writes, authenticated history, downloads, resources, dependency graph, outputs and MCP reads. |
 | `varsets.bench.ts` | Authenticated workspace variable set refresh with 100 sets and 1,600 variables. |
 | `frontend/bench/frontend.bench.ts` | cn() patterns |
@@ -228,6 +229,39 @@ transit and browser rendering. Reusing offsets speeds up repeated reads
 of an unchanged log. The first archive read pays for building the index.
 The live optimization applies to SQLite logs of at most 16,384 rows.
 PostgreSQL uses its existing live query.
+
+## Retention (2026-12-13)
+
+Run `bun --no-env-file test ./bench/retention.bench.ts` from `backend`.
+SQLite is the default. For PostgreSQL, use a disposable test server and
+supply `DATABASE_URL` in the environment. The test preload creates and
+drops a separate database. Copy the script to `5ff073b` for the baseline.
+
+The first workspace has 10,000 versions each of state and configuration,
+plus 10,000 discarded runs. Only five runs have a log row. This models a
+backlog with many superseded runs. A first sweep applies an age limit of
+20 days to 30-day-old data. Times include compression and file writes
+but exclude seeding, application startup and database teardown.
+
+| Median across five alternating pairs on Linux, Bun 1.4.5 | SQLite before | SQLite after | PostgreSQL 19 before | PostgreSQL 19 after |
+|---|---:|---:|---:|---:|
+| No policy, no outstanding cleanup | 14.89 ms | 2.55 ms | 15.38 ms | 3.41 ms |
+| Count limit, nothing to expire | 14.46 ms | 3.08 ms | 14.65 ms | 4.60 ms |
+| First sweep with the age limit | 189.89 ms | 37.72 ms | 578.53 ms | 268.02 ms |
+| SQL statements in that sweep | 10,022 | 23 | 10,022 | 21 |
+| Application CPU in that sweep | 356.16 ms | 42.21 ms | 460.72 ms | 15.38 ms |
+| Repeat before the grace period ends | 16.28 ms | 8.54 ms | 15.34 ms | 15.32 ms |
+
+The first two rows use each process’s last four samples. Each sweep runs
+once per process. CPU excludes the separate PostgreSQL server. SQLite
+shares the application process. Databases and archives used temporary
+storage on the same host. Log-heavy runs still require individual archives.
+
+A second workspace has 65,540 versions and keeps two. All five baseline
+PostgreSQL runs exceeded the parameter limit before completing. Each
+updated run expired and later purged all 65,538 eligible versions. The
+median times were 506 ms and 193 ms. On SQLite the two operations fell
+from 131 ms and 157 ms to 50 ms and 75 ms.
 
 ## Encrypted state (2026-12-13)
 
