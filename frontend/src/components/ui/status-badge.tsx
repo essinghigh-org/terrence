@@ -1,8 +1,8 @@
 import type { JSX } from "react";
 import { AlertCircle, CheckCircle2, Clock, Loader2, PauseCircle, ShieldAlert, XCircle } from "lucide-react";
-import { Badge } from "./badge";
+import { Badge, type BadgeProps } from "./badge";
 import { cn } from "@/lib/utils";
-import { formatRunStatus } from "@/lib/run-labels";
+import { formatRunStatus, formatRunStatusForUi } from "@/lib/run-labels";
 
 export type RunStatusType =
   | "pending"
@@ -25,6 +25,39 @@ export type RunStatusType =
   | "needs_confirmation"
   | string;
 
+type Appearance = Readonly<{
+  variant: NonNullable<BadgeProps["variant"]>;
+  icon: typeof Clock;
+  tone?: string;
+}>;
+
+function appearance(status: string): Appearance {
+  if (
+    [
+      "planning",
+      "applying",
+      "fetching",
+      "cost_estimating",
+      "policy_checking",
+      "pending",
+      "pre_plan_running",
+      "post_plan_running",
+      "pre_apply_running",
+      "post_apply_running",
+    ].includes(status)
+  )
+    return { variant: "info", icon: Loader2, tone: "animate-spin" };
+  if (["applied", "planned_and_finished", "planned_and_saved", "cost_estimated"].includes(status))
+    return { variant: "success", icon: CheckCircle2, tone: "text-success" };
+  if (["planned", "needs_confirmation", "policy_soft_failed", "policy_override"].includes(status))
+    return { variant: "warning", icon: PauseCircle, tone: "text-warning" };
+  if (status === "policy_hard_failed") return { variant: "destructive", icon: ShieldAlert };
+  if (["errored", "failed", "unreachable", "canceled", "force_canceled"].includes(status))
+    return { variant: "destructive", icon: XCircle };
+  if (status === "discarded") return { variant: "outline", icon: AlertCircle };
+  return { variant: "secondary", icon: Clock, tone: "text-muted-foreground" };
+}
+
 export function StatusBadge({
   status,
   className,
@@ -36,85 +69,19 @@ export function StatusBadge({
     return <span className="text-muted-foreground">—</span>;
   }
 
-  const label = formatRunStatus(status);
-
-  // Active running / planning / applying states
-  if (["planning", "applying", "fetching", "cost_estimating", "policy_checking", "pending"].includes(status)) {
-    return (
-      <Badge
-        variant="outline"
-        className={cn(
-          "inline-flex items-center gap-1.5 border-primary/25 bg-primary/10 text-primary font-medium",
-          className,
-        )}
-      >
-        <Loader2 aria-hidden="true" className="size-3.5 animate-spin shrink-0" />
-        <span>{label}</span>
-      </Badge>
-    );
-  }
-
-  // Success / Finished states
-  if (["applied", "planned_and_finished", "planned_and_saved", "cost_estimated"].includes(status)) {
-    return (
-      <Badge
-        variant="secondary"
-        className={cn(
-          "inline-flex items-center gap-1.5 border-success/25 bg-success/10 text-success-text font-medium",
-          className,
-        )}
-      >
-        <CheckCircle2 aria-hidden="true" className="size-3.5 shrink-0 text-success" />
-        <span>{label}</span>
-      </Badge>
-    );
-  }
-
-  // Needs Attention / Confirmation / Policy soft fail
-  if (["planned", "needs_confirmation", "policy_soft_failed", "policy_override"].includes(status)) {
-    return (
-      <Badge
-        variant="secondary"
-        className={cn(
-          "inline-flex items-center gap-1.5 border-warning/30 bg-warning/10 text-warning-text font-medium",
-          className,
-        )}
-      >
-        <PauseCircle aria-hidden="true" className="size-3.5 shrink-0 text-warning" />
-        <span>{label}</span>
-      </Badge>
-    );
-  }
-
-  // Errored / Policy hard failed / Canceled
-  if (["errored", "policy_hard_failed", "canceled"].includes(status)) {
-    return (
-      <Badge variant="destructive" className={cn("inline-flex items-center gap-1.5 font-medium", className)}>
-        {status === "policy_hard_failed" ? (
-          <ShieldAlert aria-hidden="true" className="size-3.5 shrink-0" />
-        ) : (
-          <XCircle aria-hidden="true" className="size-3.5 shrink-0" />
-        )}
-        <span>{label}</span>
-      </Badge>
-    );
-  }
-
-  // Discarded / Muted
-  if (status === "discarded") {
-    return (
-      <Badge variant="outline" className={cn("inline-flex items-center gap-1.5 text-muted-foreground", className)}>
-        <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
-        <span>{label}</span>
-      </Badge>
-    );
-  }
-
-  // Default fallback badge
+  const { variant, icon: Icon, tone } = appearance(status);
   return (
-    <Badge variant="secondary" className={cn("inline-flex items-center gap-1.5", className)}>
-      <Clock aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-      <span>{label}</span>
+    <Badge
+      variant={variant}
+      title={formatRunStatus(status)}
+      className={cn(
+        "min-w-0 gap-1.5 whitespace-nowrap font-medium",
+        status === "discarded" && "text-muted-foreground",
+        className,
+      )}
+    >
+      <Icon aria-hidden="true" className={cn("size-3.5 shrink-0", tone)} />
+      <span className="truncate">{formatRunStatusForUi(status)}</span>
     </Badge>
   );
 }

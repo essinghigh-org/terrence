@@ -128,12 +128,15 @@ function handleMockApi(req: Request): Response | null {
   }
 
   if (path === "/api/v2/organizations/essinghigh-org/workspaces") {
+    const currentRun = { id: "423b4c6e-3b0b-4707-94c6-678d80c43f09", type: "runs" };
+    const status = "planned_and_finished";
     return new Response(
       JSON.stringify({
         data: [
           {
             id: "ws-1",
             type: "workspaces",
+            relationships: { "current-run": { data: currentRun } },
             attributes: {
               name: "tf-deploy-github-repository",
               "created-at": "2026-01-01T00:00:00.000Z",
@@ -143,8 +146,8 @@ function handleMockApi(req: Request): Response | null {
               locked: false,
               "resource-count": 3,
               "current-run": {
-                id: "423b4c6e-3b0b-4707-94c6-678d80c43f09",
-                status: "applied",
+                id: currentRun.id,
+                status,
                 "created-at": "2026-01-01T00:00:00.000Z",
               },
               permissions: {
@@ -158,7 +161,9 @@ function handleMockApi(req: Request): Response | null {
             },
           },
         ],
+        included: [{ ...currentRun, attributes: { status, message: "Check infrastructure changes" } }],
         meta: {
+          "workspace-summary": { total: 1, locked: 0, "run-statuses": { [status]: 1 } },
           pagination: { "current-page": 1, "total-pages": 1, "total-count": 1 },
         },
       }),

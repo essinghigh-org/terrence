@@ -1402,7 +1402,7 @@ function HeaderActions({
         variant="ghost"
         aria-label="Search commands and resources"
         aria-keyshortcuts="Meta+k Control+k"
-        className="size-10 gap-2 px-0 font-normal text-muted-foreground sm:h-9 sm:w-52 sm:justify-start sm:border-border sm:bg-background sm:px-3 lg:w-72"
+        className="size-10 gap-2 px-0 font-normal text-muted-foreground sm:h-9 sm:w-60 sm:justify-start sm:border-border sm:bg-background sm:px-3 lg:w-72"
         onPointerEnter={(): void => {
           preloadView(CommandPalette);
         }}
@@ -1412,8 +1412,8 @@ function HeaderActions({
         onClick={onSearch}
       >
         <Search />
-        <span className="hidden sm:inline">Search or jump to…</span>
-        <kbd className="ml-auto hidden rounded border bg-card px-1.5 py-0.5 text-2xs font-medium sm:block">
+        <span className="hidden min-w-0 truncate sm:block">Search or jump to…</span>
+        <kbd className="ml-auto hidden shrink-0 rounded border bg-card px-1.5 py-0.5 text-2xs font-medium sm:block">
           {navigator.userAgent.includes("Macintosh") ? "⌘ K" : "Ctrl K"}
         </kbd>
       </Button>

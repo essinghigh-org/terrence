@@ -111,7 +111,7 @@ test("shows the latest run status instead of treating an unlocked workspace as a
   );
 
   await waitFor((): void => {
-    expect(view.getByText("Policy override required")).toBeTruthy();
+    expect(view.getByText("Needs override")).toBeTruthy();
   });
   expect(view.queryByText("Available")).toBeNull();
   expect(view.queryByRole("button", { name: "New workspace" })).toBeNull();
@@ -223,7 +223,7 @@ test("KPI totals stay org-wide on a bounded filtered page", async () => {
     </MemoryRouter>,
   );
   await waitFor((): void => {
-    expect(view.getByText("Running post-plan tasks")).toBeTruthy();
+    expect(view.getByText("Post-plan tasks")).toBeTruthy();
   });
   expect(view.getByText("Total Workspaces").parentElement!.textContent).toContain("10000");
   expect(view.getByText("Locked Workspaces").parentElement!.textContent).toContain("120");

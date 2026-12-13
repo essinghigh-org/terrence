@@ -62,13 +62,28 @@ export function formatRunStatus(status: string): string {
 // primary UI. Keep the canonical formatter for detail views and logs, and use
 // this shorter vocabulary where operators scan lists and badges.
 const RUN_STATUS_UI_LABELS: Readonly<Record<string, string>> = {
+  fetching: "Fetching",
+  fetching_completed: "Fetched",
+  pre_plan_running: "Pre-plan tasks",
+  pre_plan_completed: "Pre-plan done",
+  post_plan_running: "Post-plan tasks",
+  post_plan_completed: "Post-plan done",
+  pre_apply_running: "Pre-apply tasks",
+  pre_apply_completed: "Pre-apply done",
+  post_apply_running: "Post-apply tasks",
+  post_apply_completed: "Post-apply done",
+  policy_checked: "Policy passed",
+  policy_hard_failed: "Policy failed",
+  policy_soft_failed: "Needs override",
+  policy_override: "Needs override",
   planned_and_finished: "Plan complete",
   errored: "Failed",
   force_canceled: "Canceled",
 };
 
 export function formatRunStatusForUi(status: string): string {
-  return RUN_STATUS_UI_LABELS[status] ?? formatRunStatus(status);
+  const label = Object.hasOwn(RUN_STATUS_UI_LABELS, status) ? RUN_STATUS_UI_LABELS[status] : undefined;
+  return label ?? formatRunStatus(status);
 }
 
 export function isVcsRunSource(source: string | undefined, triggerReason?: string): boolean {

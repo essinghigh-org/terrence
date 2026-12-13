@@ -21,7 +21,7 @@ describe("StatusBadge", (): void => {
 
   it("uses the shared run status label", (): void => {
     const { container } = render(<StatusBadge status="planned_and_finished" />);
-    expect(container.textContent).toContain("Planned and finished");
+    expect(container.textContent).toContain("Plan complete");
   });
 
   it("formats needs confirmation consistently", (): void => {

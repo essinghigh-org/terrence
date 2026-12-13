@@ -24,4 +24,5 @@ test("uses operator-facing labels in scan views", (): void => {
   expect(formatRunStatusForUi("planned_and_finished")).toBe("Plan complete");
   expect(formatRunStatusForUi("errored")).toBe("Failed");
   expect(formatRunStatusForUi("applied")).toBe("Applied");
+  expect(formatRunStatusForUi("constructor")).toBe("constructor");
 });

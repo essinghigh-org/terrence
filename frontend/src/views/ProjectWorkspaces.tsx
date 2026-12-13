@@ -104,10 +104,10 @@ function CurrentRun({
   const createdAt = run.attributes["created-at"];
   return (
     <Link
-      className="group flex min-w-0 items-center justify-between gap-3 rounded-sm text-sm focus-visible:ring-2 focus-visible:ring-ring"
+      className="group flex min-w-0 items-center justify-between gap-3 rounded-sm text-sm focus-visible:ring-2 focus-visible:ring-ring @max-sm/workspaces:flex-col @max-sm/workspaces:items-start @max-sm/workspaces:gap-1"
       to={`${path}/runs/${encodeURIComponent(run.id)}`}
     >
-      <div className="min-w-0">
+      <div className="min-w-0 max-w-full">
         <span className="sr-only">Current run for {workspace.attributes.name}</span>
         <p
           className="truncate group-hover:text-primary group-hover:underline"
@@ -121,7 +121,7 @@ function CurrentRun({
           </time>
         )}
       </div>
-      <StatusBadge status={run.attributes.status} className="max-w-[48%] shrink-0" />
+      <StatusBadge status={run.attributes.status} className="shrink-0" />
     </Link>
   );
 }

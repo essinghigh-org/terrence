@@ -53,3 +53,48 @@ test("confirmation sidebar keeps text readable and scrolls with its context", as
     await server.close();
   }
 }, 30000);
+
+test("workspace status and the search shortcut fit their controls at each layout", async () => {
+  const server = await startTestServer();
+  try {
+    for (const width of [320, 768, 1202, 1440]) {
+      const page = await createBrowser({ width, height: 900 });
+      try {
+        await page.goto(`${server.baseUrl}${TEST_PATHS.orgWorkspaces}`, {
+          initStorage: authInitStorage(),
+          waitUntil: "networkidle",
+        });
+        await page.waitForSelector('table[aria-label="Workspaces"] tbody tr');
+        const measurements = await page.evaluate<{
+          label: string;
+          fits: boolean;
+          shortcutFits: boolean;
+        }>(`(async () => {
+          await document.fonts.ready;
+          const cell = document.querySelector('table[aria-label="Workspaces"] tbody tr').cells[1];
+          const label = cell.querySelector('span.truncate');
+          const rect = label.getBoundingClientRect();
+          const badge = label.parentElement.getBoundingClientRect();
+          const search = document.querySelector('button[aria-keyshortcuts]');
+          const shortcut = search.querySelector('kbd');
+          return {
+            label: label.textContent,
+            fits: label.scrollWidth <= label.clientWidth &&
+              rect.height <= parseFloat(getComputedStyle(label).lineHeight) + 1 &&
+              badge.right <= cell.getBoundingClientRect().right,
+            shortcutFits: shortcut.getBoundingClientRect().right <= search.getBoundingClientRect().right,
+          };
+        })()`);
+        expect(measurements, `viewport width ${width}`).toEqual({
+          label: "Plan complete",
+          fits: true,
+          shortcutFits: true,
+        });
+      } finally {
+        page.close();
+      }
+    }
+  } finally {
+    await server.close();
+  }
+}, 30000);

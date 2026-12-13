@@ -205,7 +205,7 @@ test("plan-only history never offers confirmation and cloning preserves quoted r
   );
   const clone = await list.findByRole("button", { name: /Clone/ });
   expect(list.queryByText("Needs confirmation")).toBeNull();
-  expect(list.getByText("Planned and finished")).toBeTruthy();
+  expect(list.getByText("Plan complete")).toBeTruthy();
   fireEvent.click(clone);
   const targets = await list.findByLabelText("Target addresses");
   expect(targets.closest("details")?.open).toBe(true);

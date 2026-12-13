@@ -66,10 +66,10 @@ type Project = Readonly<{ id: string; attributes: Readonly<{ name: string }> }>;
 
 /** Toggleable table columns. "workspace" is always shown. */
 const WORKSPACE_TABLE_COLUMNS: readonly { id: string; label: string; width: string }[] = [
-  { id: "status", label: "Status", width: "w-[16%]" },
+  { id: "status", label: "Status", width: "w-[11.5rem]" },
   { id: "latest-change", label: "Latest change", width: "w-[20%]" },
   { id: "project", label: "Project", width: "w-[12%]" },
-  { id: "repository", label: "Repository", width: "w-[16%]" },
+  { id: "repository", label: "Repository", width: "w-[14%]" },
   { id: "tags", label: "Tags", width: "w-[12%]" },
 ];
 
@@ -232,7 +232,7 @@ function WorkspaceRunCells({
   const runPath = `${workspacePath}/runs/${encodeURIComponent(run.id)}`;
   const message = run.attributes.message?.trim() ?? "";
   const created = run.attributes["created-at"];
-  const badge = <StatusBadge status={run.attributes.status} className="whitespace-normal [overflow-wrap:anywhere]" />;
+  const badge = <StatusBadge status={run.attributes.status} />;
   return (
     <>
       {showStatus && (
@@ -636,7 +636,7 @@ function WorkspaceFilterBar({
           >
             <option value="">All statuses</option>
             <option value="attention">Needs attention</option>
-            <option value="errored">Errored</option>
+            <option value="errored">Failed</option>
             <option value="running">Running</option>
             <option value="locked">Locked</option>
             <option value="on-hold">On hold</option>
