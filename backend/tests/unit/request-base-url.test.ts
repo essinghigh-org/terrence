@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import * as fc from "fast-check";
 import { db } from "../../src/db";
 import { adminSettings } from "../../src/db/schema";
-import { getSettingsFresh, invalidateSettingsCache } from "../../src/lib/settings";
+import { invalidateSettingsCache } from "../../src/lib/settings";
 import { recordRequestPeer, requestBaseUrl } from "../../src/lib/utils";
 import { isIPv4InCidr } from "../../src/lib/url-safety";
 import {
@@ -45,17 +45,19 @@ describe("request base URL resolution (#576, #648)", () => {
 
   // Regression: 34de3d7 01bbdf8 2a8774a 3b79a61 4b99ac8
   it("binds forwarded identity, scheme and origin to one trusted socket peer", async () => {
-    const previous = await getSettingsFresh("general");
-    const configure = async (values: Record<string, unknown>): Promise<void> => {
-      await db.update(adminSettings).set({ values }).where(eq(adminSettings.id, "general"));
-      invalidateSettingsCache();
-      await refreshTrustedClientIpHeaders();
-    };
+    const where = eq(adminSettings.id, "general");
+    const previous = await db.query.adminSettings.findFirst({ where });
     try {
-      await configure({
+      const values = {
         "trusted-client-ip-cidrs": ["127.0.0.0/8"],
         "trusted-client-ip-headers": ["x-real-ip", "x-forwarded-for"],
-      });
+      };
+      await db
+        .insert(adminSettings)
+        .values({ id: "general", values })
+        .onConflictDoUpdate({ target: adminSettings.id, set: { values } });
+      invalidateSettingsCache();
+      await refreshTrustedClientIpHeaders();
       await fc.assert(
         fc.asyncProperty(fc.ipV4(), fc.ipV4(), fc.boolean(), fc.boolean(), async (client, chain, mapped, preferred) => {
           const origin = "http://terrence:3000";
@@ -86,7 +88,10 @@ describe("request base URL resolution (#576, #648)", () => {
         { seed: 0x34de3d7, numRuns: 32 },
       );
     } finally {
-      await configure(previous);
+      if (previous === undefined) await db.delete(adminSettings).where(where);
+      else await db.update(adminSettings).set({ values: previous.values }).where(where);
+      invalidateSettingsCache();
+      await refreshTrustedClientIpHeaders();
     }
   });
 
