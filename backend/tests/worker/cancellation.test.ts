@@ -1,48 +1,7 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "fs/promises";
-import { tmpdir } from "os";
-import { join } from "path";
-import { probeLandlockAbi } from "../../src/lib/sandbox";
+import { workerFixture } from "../isolated-process";
 
-// P0 parity proof (RUN-008 / RUN-009): cancellation must terminate the
-// underlying IaC subprocess and a canceled run must never be allowed to
-// publish a success/apply terminal state.
-const TEST_RUN_SANDBOX = probeLandlockAbi() >= 1 ? "true" : "false";
-
-async function runCancellationScript(script: string, env: Record<string, string> = {}) {
-  const testDir = await mkdtemp(join(tmpdir(), "terrence-cancel-"));
-  try {
-    const child = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: {
-        ...Bun.env,
-        TEST_DIR: testDir,
-        DATABASE_URL: `file:${join(testDir, "terrence.db")}`,
-        STORAGE_DIR: join(testDir, "storage"),
-        TERRENCE_BINARY_CACHE_DIR: join(testDir, "storage", "binaries"),
-        TERRENCE_SANDBOX_EXTRA_RW_PATHS: join(testDir, "record"),
-        TERRENCE_SANDBOX_EXTRA_RW_ALLOWED: "true",
-        TERRENCE_RUN_SANDBOX: TEST_RUN_SANDBOX,
-        // Force REAL execution: NODE_ENV=test triggers the worker's simulated
-        // run path (no subprocess), which would leave nothing to cancel.
-        NODE_ENV: "production",
-        SIMULATED_RUNS: "false",
-        ...env,
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
-    if (exitCode !== 0) throw new Error(stderr || stdout);
-    return JSON.parse(stdout.trim().split("\n").at(-1)!);
-  } finally {
-    await rm(testDir, { recursive: true, force: true });
-  }
-}
+const runCancellationScript = workerFixture({ NODE_ENV: "production", SIMULATED_RUNS: "false" });
 
 test(
   "cancel terminates the IaC subprocess and the run cannot publish success",
@@ -137,9 +96,9 @@ test(
     process.stdout.write(JSON.stringify({ status: final?.status, applied, subprocessDead }) + "\\n");
   `);
 
-    expect(result.subprocessDead).toBe(true);
-    expect(result.status).toBe("canceled");
-    expect(result.applied).toBe(false);
+    expect(result["subprocessDead"]).toBe(true);
+    expect(result["status"]).toBe("canceled");
+    expect(result["applied"]).toBe(false);
   },
   { timeout: 30000 },
 );
@@ -218,9 +177,9 @@ test(
     await rm(join(process.env.STORAGE_DIR, "recovery", runId), { recursive: true, force: true });
   `);
 
-    expect(result.status).toBe("canceled");
-    expect(result.encrypted).toBe(true);
-    expect(result.marker).toBe(true);
+    expect(result["status"]).toBe("canceled");
+    expect(result["encrypted"]).toBe(true);
+    expect(result["marker"]).toBe(true);
   },
   { timeout: 30000 },
 );
@@ -314,11 +273,11 @@ test.each(["init", "plan", "apply"])(
     process.stdout.write(JSON.stringify({ subprocessDead, applied, rowGone, cleaned, errorMessage }) + "\\n");
   `);
 
-    expect(result.subprocessDead).toBe(true);
-    expect(result.applied).toBe(false);
-    expect(result.rowGone).toBe(true);
-    expect(result.errorMessage).toBeNull();
-    expect(result.cleaned).toBe(true);
+    expect(result["subprocessDead"]).toBe(true);
+    expect(result["applied"]).toBe(false);
+    expect(result["rowGone"]).toBe(true);
+    expect(result["errorMessage"]).toBeNull();
+    expect(result["cleaned"]).toBe(true);
   },
   { timeout: 30000 },
 );
@@ -402,8 +361,8 @@ test(
       { FAKE_TOFU: fakeTofu },
     );
 
-    expect(result.status).toBe("canceled");
-    expect(result.workDirExists).toBe(true);
+    expect(result["status"]).toBe("canceled");
+    expect(result["workDirExists"]).toBe(true);
   },
   { timeout: 30000 },
 );
@@ -486,9 +445,9 @@ test(
     }) + "\\n");
   `);
 
-    expect(result.canceledLine).toBe(true);
-    expect(result.stateMachineLeak).toBe(false);
-    expect(result.errorLeak).toBe(false);
+    expect(result["canceledLine"]).toBe(true);
+    expect(result["stateMachineLeak"]).toBe(false);
+    expect(result["errorLeak"]).toBe(false);
   },
   { timeout: 45000 },
 );

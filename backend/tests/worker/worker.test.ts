@@ -1,53 +1,7 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "fs/promises";
-import { tmpdir } from "os";
-import { join } from "path";
-import { probeLandlockAbi } from "../../src/lib/sandbox";
+import { workerFixture, expectPhaseOrder } from "../isolated-process";
 
-// The sandboxed fake-tofu tests exercise real execution; on hosts without
-// Landlock, explicitly opt out so the suite still runs (production fail-closed
-// behaviour is covered by the sandbox + meta tests).
-const TEST_RUN_SANDBOX = probeLandlockAbi() >= 1 ? "true" : "false";
-
-async function runWorkerScript(script: string, env: Record<string, string> = {}) {
-  const testDir = await mkdtemp(join(tmpdir(), "terrence-worker-"));
-
-  try {
-    const child = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: {
-        ...Bun.env,
-        TEST_DIR: testDir,
-        // Independent workers can use the same synthetic run IDs.
-        TMPDIR: testDir,
-        TERRENCE_RUN_CGROUPS_DISABLED: "1",
-        DATABASE_URL: `file:${join(testDir, "terrence.db")}`,
-        STORAGE_DIR: join(testDir, "storage"),
-        // These scripts fabricate a fake tofu under their own storage dir,
-        // so pin the binary cache back to the per-test dir (setup.ts points
-        // it at the shared disk cache by default).
-        TERRENCE_BINARY_CACHE_DIR: join(testDir, "storage", "binaries"),
-        // Let the sandboxed fake-tofu write its record files.
-        TERRENCE_SANDBOX_EXTRA_RW_PATHS: join(testDir, "record"),
-        TERRENCE_SANDBOX_EXTRA_RW_ALLOWED: "true",
-        TERRENCE_RUN_SANDBOX: TEST_RUN_SANDBOX,
-        ...env,
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
-
-    if (exitCode !== 0) throw new Error(stderr || stdout);
-    return JSON.parse(stdout.trim().split("\n").at(-1)!);
-  } finally {
-    await rm(testDir, { recursive: true, force: true });
-  }
-}
+const runWorkerScript = workerFixture();
 
 test("plans uploaded cloud configuration against the latest local state and records applied state", async () => {
   const result = await runWorkerScript(
@@ -307,45 +261,46 @@ test("plans uploaded cloud configuration against the latest local state and reco
     planCounts: { additions: 2, changes: 1, destructions: 2, imports: 2 },
     applyCounts: { additions: 3, changes: 4, destructions: 5, imports: 2 },
   });
-  expect(result.initArgs).toContain("-reconfigure");
-  expect(result.planArgs).toContain("-refresh-only");
-  expect(result.planArgs).toContain("-target=test_resource.target");
-  expect(result.planArgs).toContain("-replace=test_resource.replace");
-  expect(result.planArgs).toContain("-var-file=terrence.workspace.tfvars");
-  expect(result.planArgs).toContain("-var-file=terrence.run.tfvars");
+  expect(result["initArgs"]).toContain("-reconfigure");
+  expect(result["planArgs"]).toContain("-refresh-only");
+  expect(result["planArgs"]).toContain("-target=test_resource.target");
+  expect(result["planArgs"]).toContain("-replace=test_resource.replace");
+  expect(result["planArgs"]).toContain("-var-file=terrence.workspace.tfvars");
+  expect(result["planArgs"]).toContain("-var-file=terrence.run.tfvars");
   // Issue #577: run variables ride a var-file (later = wins) instead of raw
   // -var flags, so undeclared keys and secrets never reach process args.
-  expect(result.planArgs).not.toContain("-var=plain=");
-  expect(result.planArgs).not.toContain('-var=priority_only="run-priority"');
-  expect(result.planArgs).not.toContain("-var=");
-  expect(result.planArgs.indexOf("-var-file=terrence.workspace.tfvars")).toBeLessThan(
-    result.planArgs.indexOf("-var-file=terrence.run.tfvars"),
+  expect(result["planArgs"]).not.toContain("-var=plain=");
+  expect(result["planArgs"]).not.toContain('-var=priority_only="run-priority"');
+  expect(result["planArgs"]).not.toContain("-var=");
+  expect(String(result["planArgs"]).indexOf("-var-file=terrence.workspace.tfvars")).toBeLessThan(
+    String(result["planArgs"]).indexOf("-var-file=terrence.run.tfvars"),
   );
-  expect(result.runTfvars).toContain('plain = "\\"run\\""');
-  expect(result.runTfvars).not.toContain("priority_only");
-  expect(result.backendOverride).toContain('backend "local"');
-  expect(result.tfvars).toContain('plain = "hello"');
-  expect(result.tfvars).toContain('global_only = "global"');
-  expect(result.tfvars).toContain('attached_only = "attached"');
-  expect(result.tfvars).toContain('project_only = "project"');
-  expect(result.tfvars).toContain('priority_only = "set-priority"');
-  expect(result.tfvars).toContain("priority_hcl = { enabled = true }");
-  expect(result.tfvars).toContain("settings = { enabled = true }");
-  expect(result.uploadedTfvars).toBe('plain = "archive"');
-  expect(result.providerToken).toBe("from-set");
-  expect(result.applyProviderToken).toBe("from-set");
-  expect(result.planTfLog).toBe("TRACE");
-  expect(result.applyTfLog).toBe("TRACE");
-  expect(result.stateSerials).toEqual([7, 8, 9, 10, 11]);
-  expect(result.appliedState).toMatchObject({
+  expect(result["runTfvars"]).toContain('plain = "\\"run\\""');
+  expect(result["runTfvars"]).not.toContain("priority_only");
+  expect(result["backendOverride"]).toContain('backend "local"');
+  expect(result["tfvars"]).toContain('plain = "hello"');
+  expect(result["tfvars"]).toContain('global_only = "global"');
+  expect(result["tfvars"]).toContain('attached_only = "attached"');
+  expect(result["tfvars"]).toContain('project_only = "project"');
+  expect(result["tfvars"]).toContain('priority_only = "set-priority"');
+  expect(result["tfvars"]).toContain("priority_hcl = { enabled = true }");
+  expect(result["tfvars"]).toContain("settings = { enabled = true }");
+  expect(result["uploadedTfvars"]).toBe('plain = "archive"');
+  expect(result["providerToken"]).toBe("from-set");
+  expect(result["applyProviderToken"]).toBe("from-set");
+  expect(result["planTfLog"]).toBe("TRACE");
+  expect(result["applyTfLog"]).toBe("TRACE");
+  expect(result["stateSerials"]).toEqual([7, 8, 9, 10, 11]);
+  expect(result["appliedState"]).toMatchObject({
     serial: 8,
     resources: [{ mode: "managed", type: "test_resource" }],
   });
-  expect(result.persistedPlanJson).toMatchObject({
+  expect(result["persistedPlanJson"]).toMatchObject({
     format_version: "1.2",
   });
-  expect(result.persistedPlanJson.resource_changes).toHaveLength(6);
-  expect(result.persistedPlanJson.resource_changes[0]).toMatchObject({
+  const changes = (result["persistedPlanJson"] as { resource_changes: unknown[] }).resource_changes;
+  expect(changes).toHaveLength(6);
+  expect(changes[0]).toMatchObject({
     address: "test_resource.example",
     change: { actions: ["no-op"], importing: { id: "existing-1" } },
   });
@@ -547,9 +502,9 @@ test("restores a saved plan beside a single-root archive and records apply prefl
     { NODE_ENV: "production", SIMULATED_RUNS: "false" },
   );
 
-  expect(result.status).toBe("applied");
-  expect(result.applyInvoked).toBe(true);
-  expect(result.preflight).toMatchObject({
+  expect(result["status"]).toBe("applied");
+  expect(result["applyInvoked"]).toBe(true);
+  expect(result["preflight"]).toMatchObject({
     schemaVersion: 1,
     level: "info",
     event: "run.apply.preflight",
@@ -569,9 +524,9 @@ test("restores a saved plan beside a single-root archive and records apply prefl
     configurationFileCount: 2,
     configurationFiles: expect.arrayContaining(["main.tf", "terrence_backend_override.tf"]),
   });
-  expect(result.preflight.rootEntryNames).toEqual(expect.arrayContaining(["main.tf", "tfplan"]));
-  expect(result.diagnosticEvents).toContain("run.apply.preflight");
-  expect(result.diagnosticEvents).not.toContain("run.apply.preflight_failed");
+  expect(result["preflight"]).toMatchObject({ rootEntryNames: expect.arrayContaining(["main.tf", "tfplan"]) });
+  expect(result["diagnosticEvents"]).toContain("run.apply.preflight");
+  expect(result["diagnosticEvents"]).not.toContain("run.apply.preflight_failed");
 }, 30_000);
 
 test("ignores a stale client plan bookmark in the uploaded archive during saved-plan apply", async () => {
@@ -647,8 +602,8 @@ test("ignores a stale client plan bookmark in the uploaded archive during saved-
     { NODE_ENV: "production", SIMULATED_RUNS: "false" },
   );
 
-  expect(result.status).toBe("applied");
-  expect(result.applyInvoked).toBe(true);
+  expect(result["status"]).toBe("applied");
+  expect(result["applyInvoked"]).toBe(true);
 }, 30_000);
 
 test("uses the same configured subdirectory and variables for planning, saved-plan apply and drift checks", async () => {
@@ -746,11 +701,11 @@ test("uses the same configured subdirectory and variables for planning, saved-pl
     { NODE_ENV: "production", SIMULATED_RUNS: "false" },
   );
 
-  expect(result.status).toBe("applied");
-  expect(result.applyInvoked).toBe(true);
-  expect(result.assessment).toBe("completed");
-  expect(result.plans).toHaveLength(2);
-  for (const args of result.plans) expect(args).toContain("-var-file=terrence.run.tfvars");
+  expect(result["status"]).toBe("applied");
+  expect(result["applyInvoked"]).toBe(true);
+  expect(result["assessment"]).toBe("completed");
+  expect(result["plans"]).toHaveLength(2);
+  for (const args of result["plans"] as string[]) expect(args).toContain("-var-file=terrence.run.tfvars");
 }, 30_000);
 
 test("fails an apply explicitly when saved-plan metadata is corrupt", async () => {
@@ -1001,7 +956,7 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
       }),
       planJsonApiUrlIsAbsolute: typeof planJsonApiUrl === "string" && new URL(planJsonApiUrl).origin !== "",
       taskPayloadsOmitAccessToken: received.every(({ body }) => !("access_token" in JSON.parse(body))),
-      statusKeys: Object.keys(completed?.statusTimestamps ?? {}),
+      timestamps: completed?.statusTimestamps,
       tasks: received.map(({ body, path, signature }) => ({
         path,
         stage: JSON.parse(body).stage,
@@ -1021,13 +976,13 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
     },
   );
 
-  expect(result.status).toBe("applied");
-  expect(result.planJsonAccessStatus).toBe(200);
-  expect(result.retries).toEqual([200, 409, 409]);
-  expect(result.scopedCapabilities).toBe(true);
-  expect(result.planJsonApiUrlIsAbsolute).toBe(true);
-  expect(result.taskPayloadsOmitAccessToken).toBe(true);
-  expect(result.tasks).toEqual([
+  expect(result["status"]).toBe("applied");
+  expect(result["planJsonAccessStatus"]).toBe(200);
+  expect(result["retries"]).toEqual([200, 409, 409]);
+  expect(result["scopedCapabilities"]).toBe(true);
+  expect(result["planJsonApiUrlIsAbsolute"]).toBe(true);
+  expect(result["taskPayloadsOmitAccessToken"]).toBe(true);
+  expect(result["tasks"]).toEqual([
     { path: "/global", stage: "pre_apply", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
     { path: "/global", stage: "post_apply", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
     { path: "/overlap", stage: "pre_plan", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
@@ -1044,8 +999,8 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
     { path: "/pre", stage: "pre_plan", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
     { path: "/pre-apply", stage: "pre_apply", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
   ]);
-  expect(result.resultStatuses).toEqual(Array(9).fill("passed"));
-  expect(result.statusKeys).toEqual([
+  expect(result["resultStatuses"]).toEqual(Array(9).fill("passed"));
+  const stages = [
     "pending-at",
     "fetching-at",
     "fetching-completed-at",
@@ -1055,7 +1010,6 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
     "plan-queued-at",
     "planning-at",
     "planned-at",
-    "input-state-serial",
     "cost-estimating-at",
     "cost-estimated-at",
     "policy-checking-at",
@@ -1066,7 +1020,9 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
     "apply-queued-at",
     "applying-at",
     "applied-at",
-  ]);
+  ];
+  expectPhaseOrder(result["timestamps"], stages);
+  expect(Object.keys(result["timestamps"] as object).sort()).toEqual([...stages, "input-state-serial"].sort());
 });
 
 test("blocks apply on mandatory pre-apply failure and preserves applied after post-apply failure", async () => {
@@ -1236,17 +1192,21 @@ test("evaluates project policy sets after cost estimation and honors workspace e
     });
     console.log(JSON.stringify({
       status: completed?.status,
-      statusKeys: Object.keys(completed?.statusTimestamps ?? {}),
+      timestamps: completed?.statusTimestamps,
       checks: checks.filter(check => !isPolicyEvaluationCheckpoint(check)).map(check => ({ policyId: check.policyId, status: check.status })),
     }));
   `,
     { NODE_ENV: "test", SIMULATED_RUNS: "true" },
   );
 
-  expect(result.status).toBe("policy_soft_failed");
-  expect(result.checks).toEqual([{ policyId: "soft-policy", status: "soft_failed" }]);
-  expect(result.statusKeys.indexOf("cost-estimated-at")).toBeLessThan(result.statusKeys.indexOf("policy-checking-at"));
-  expect(result.statusKeys.slice(-2)).toEqual(["policy-override-at", "policy-soft-failed-at"]);
+  expect(result["status"]).toBe("policy_soft_failed");
+  expect(result["checks"]).toEqual([{ policyId: "soft-policy", status: "soft_failed" }]);
+  expectPhaseOrder(result["timestamps"], [
+    "cost-estimated-at",
+    "policy-checking-at",
+    "policy-override-at",
+    "policy-soft-failed-at",
+  ]);
 }, 30_000);
 
 test("fails closed when plan JSON is unavailable instead of evaluating against state (kanban t_282cf10b)", async () => {
@@ -1300,8 +1260,8 @@ test("fails closed when plan JSON is unavailable instead of evaluating against s
     { NODE_ENV: "test" },
   );
 
-  expect(result.verdict).toEqual({ proceed: false, hardFailed: true, softFailed: false });
-  expect(result.checks).toEqual([
+  expect(result["verdict"]).toEqual({ proceed: false, hardFailed: true, softFailed: false });
+  expect(result["checks"]).toEqual([
     { status: "errored", error: "Plan JSON is unavailable; policy evaluation failed closed" },
   ]);
 }, 30_000);
@@ -1388,9 +1348,9 @@ test("evaluates Sentinel policies and persists structured results", async () => 
     { NODE_ENV: "test", SIMULATED_RUNS: "true" },
   );
 
-  expect(result.status).toBe("errored");
-  expect(result.checkStatus).toBe("failed");
-  expect(result.result).toMatchObject({
+  expect(result["status"]).toBe("errored");
+  expect(result["checkStatus"]).toBe("failed");
+  expect(result["result"]).toMatchObject({
     result: false,
     passed: 0,
     "total-failed": 1,
@@ -1398,10 +1358,10 @@ test("evaluates Sentinel policies and persists structured results", async () => 
     "duration-ms": 7,
     sentinel: { result: false, trace: { main: false } },
   });
-  expect(result.args).toContain("-config=");
-  expect(result.args).not.toContain("-global tfplan=");
-  expect(result.args).not.toContain("terraform_data.example");
-  expect(JSON.parse(result.config)).toEqual({
+  expect(result["args"]).toContain("-config=");
+  expect(result["args"]).not.toContain("-global tfplan=");
+  expect(result["args"]).not.toContain("terraform_data.example");
+  expect(JSON.parse(String(result["config"]))).toEqual({
     global: {
       tfplan: {
         value: {
@@ -1411,7 +1371,7 @@ test("evaluates Sentinel policies and persists structured results", async () => 
       },
     },
   });
-  expect(result.args).toContain('-param environment="production"');
+  expect(result["args"]).toContain('-param environment="production"');
 }, 30_000);
 
 test("evaluates OPA policies through the required sandbox", async () => {
@@ -1484,10 +1444,10 @@ test("evaluates OPA policies through the required sandbox", async () => {
     { NODE_ENV: "test", SIMULATED_RUNS: "false", TERRENCE_RUN_SANDBOX: "true" },
   );
 
-  expect(result.verdict).toEqual({ proceed: true, hardFailed: false, softFailed: false });
-  expect(result.checkStatus).toBe("passed");
-  expect(result.runnerArgs).toContain("--");
-  expect(result.runnerArgs).toContain("/opa ");
+  expect(result["verdict"]).toEqual({ proceed: true, hardFailed: false, softFailed: false });
+  expect(result["checkStatus"]).toBe("passed");
+  expect(result["runnerArgs"]).toContain("--");
+  expect(result["runnerArgs"]).toContain("/opa ");
 }, 30_000);
 
 test("rejects configuration archives containing traversal paths or links", async () => {
@@ -1566,11 +1526,11 @@ test("rejects configuration archives containing traversal paths or links", async
     { NODE_ENV: "production", SIMULATED_RUNS: "false" },
   );
 
-  expect(result.statuses).toEqual({
+  expect(result["statuses"]).toEqual({
     "traversal-run": "errored",
     "link-run": "errored",
   });
-  expect(Object.keys(result.errors).sort()).toEqual(["link-run", "traversal-run"]);
+  expect(Object.keys(result["errors"] as object).sort()).toEqual(["link-run", "traversal-run"]);
 }, 30_000);
 
 test("queues one run per unlocked idle workspace without resolving a binary in simulated mode", async () => {
@@ -1675,8 +1635,8 @@ test("scans past ineligible pending runs to reach newer eligible ones (kanban 1.
     { NODE_ENV: "test", SIMULATED_RUNS: "true" },
   );
 
-  expect(result.claimed).toContain("eligible-run");
-  expect(result.eligibleStatus).toBe("applied");
+  expect(result["claimed"]).toContain("eligible-run");
+  expect(result["eligibleStatus"]).toBe("applied");
 }, 30_000);
 
 // Regression: 4c8ba0f
@@ -1765,12 +1725,17 @@ test("cancel during a run-task wait stops promptly with a canceled result (issue
   );
 
   // The 20s task timeout must not be waited out: cancellation ends the wait.
-  expect(result.elapsed).toBeLessThan(15000);
-  expect(result.status).toBe("canceled");
-  expect(result.delivered).toEqual(["/finished", "/task"]);
-  expect(result.resultStatuses).toEqual({ finished: "passed", task: "canceled", later: "canceled", last: "canceled" });
-  expect(result.lateStatus).toBe(409);
-  expect(result.taskCanceledLine).toBe(true);
-  expect(result.stateMachineLeak).toBe(false);
-  expect(result.errorLeak).toBe(false);
+  expect(result["elapsed"]).toBeLessThan(15000);
+  expect(result["status"]).toBe("canceled");
+  expect(result["delivered"]).toEqual(["/finished", "/task"]);
+  expect(result["resultStatuses"]).toEqual({
+    finished: "passed",
+    task: "canceled",
+    later: "canceled",
+    last: "canceled",
+  });
+  expect(result["lateStatus"]).toBe(409);
+  expect(result["taskCanceledLine"]).toBe(true);
+  expect(result["stateMachineLeak"]).toBe(false);
+  expect(result["errorLeak"]).toBe(false);
 }, 60_000);

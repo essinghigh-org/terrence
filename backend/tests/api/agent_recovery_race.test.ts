@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { agentFixture } from "../fixtures/agent-process";
+import { isolatedProcess } from "../isolated-process";
 
-const runAgentProcess = agentFixture();
+const runAgentProcess = isolatedProcess();
 
 test("stale-agent recovery never exposes a claimable job before its run is queued (#929)", async () => {
   const result = await runAgentProcess(`

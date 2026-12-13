@@ -1,39 +1,7 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "fs/promises";
-import { tmpdir } from "os";
-import { join } from "path";
+import { workerFixture } from "../isolated-process";
 
-// Issue #618: plan/apply resource counts must come from SQL-matched summary
-// rows (or structured plan JSON), never from loading the whole phase log.
-async function runWorkerScript(script: string, env: Record<string, string> = {}) {
-  const testDir = await mkdtemp(join(tmpdir(), "terrence-resource-counts-"));
-  try {
-    const child = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: {
-        ...Bun.env,
-        TEST_DIR: testDir,
-        DATABASE_URL: "file:" + join(testDir, "terrence.db"),
-        STORAGE_DIR: join(testDir, "storage"),
-        TERRENCE_BINARY_CACHE_DIR: join(testDir, "storage", "binaries"),
-        TERRENCE_RUN_SANDBOX: "false",
-        ...env,
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
-    if (exitCode !== 0) throw new Error(stderr || stdout);
-    const trimmed = stdout.trim();
-    return JSON.parse(trimmed.slice(trimmed.lastIndexOf(String.fromCharCode(10)) + 1));
-  } finally {
-    await rm(testDir, { recursive: true, force: true });
-  }
-}
+const runWorkerScript = workerFixture({ TERRENCE_RUN_SANDBOX: "false" });
 
 // Regression: d24dd78
 // The simulated engine always prints "1 to add". Even empty structured
@@ -90,8 +58,8 @@ for (const [name, plan, expected] of [
       { NODE_ENV: "test", SIMULATED_RUNS: "true", SIMULATED_PLAN_JSON: JSON.stringify(plan) },
     );
 
-    expect(result.status).toBe("planned_and_finished");
-    expect([result.additions, result.changes, result.destructions, result.imports]).toEqual([...expected]);
+    expect(result["status"]).toBe("planned_and_finished");
+    expect([result["additions"], result["changes"], result["destructions"], result["imports"]]).toEqual([...expected]);
   });
 }
 
@@ -145,6 +113,6 @@ for (const [name, exitCode, expectedStatus, change] of [
         TEST_BINARY: `#!/bin/sh\ncase "$1" in\ninit) exit 0 ;;\nplan) case " $* " in *" -detailed-exitcode "*) : ;; *) exit 1 ;; esac; touch tfplan; exit ${exitCode} ;;\nshow) echo '${JSON.stringify(planJson)}' ;;\n*) exit 1 ;;\nesac\n`,
       },
     );
-    expect(result.status).toBe(expectedStatus);
+    expect(result["status"]).toBe(expectedStatus);
   });
 }

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { agentFixture } from "../fixtures/agent-process";
+import { isolatedProcess } from "../isolated-process";
 
-const runAgentProcess = agentFixture();
+const runAgentProcess = isolatedProcess();
 
 function runAgentApiScript(script: string): Promise<Record<string, unknown>> {
   // Claims resolve release checksums, even when no engine is launched.

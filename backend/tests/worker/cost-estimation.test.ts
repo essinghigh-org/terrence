@@ -1,49 +1,10 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { probeLandlockAbi } from "../../src/lib/sandbox";
+import { workerFixture } from "../isolated-process";
 
-const TEST_RUN_SANDBOX = probeLandlockAbi() >= 1 ? "true" : "false";
-
-async function runWorkerScript(
-  script: string,
-  env: Readonly<Record<string, string>> = {},
-): Promise<Record<string, unknown>> {
-  const testDir = await mkdtemp(join(tmpdir(), "terrence-cost-estimate-"));
-  await mkdir(join(testDir, "record"), { recursive: true });
-  try {
-    const child = Bun.spawn([Bun.which("bun") ?? "bun", "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: {
-        ...Bun.env,
-        TEST_DIR: testDir,
-        DATABASE_URL: `file:${join(testDir, "terrence.db")}`,
-        STORAGE_DIR: join(testDir, "storage"),
-        // Fake tofu is fabricated under this spawn's storage dir; keep the
-        // binary cache test-local (setup.ts defaults it to the shared cache).
-        TERRENCE_BINARY_CACHE_DIR: join(testDir, "storage", "binaries"),
-        INFRACOST_ENABLED: "true",
-        // Let the sandboxed fake-tofu write its record files.
-        TERRENCE_SANDBOX_EXTRA_RW_PATHS: join(testDir, "record"),
-        TERRENCE_SANDBOX_EXTRA_RW_ALLOWED: "true",
-        TERRENCE_RUN_SANDBOX: TEST_RUN_SANDBOX,
-        ...env,
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
-    if (exitCode !== 0) throw new Error(stderr === "" ? stdout : stderr);
-    return JSON.parse(stdout.trim().split("\n").at(-1) ?? "{}") as Record<string, unknown>;
-  } finally {
-    await rm(testDir, { recursive: true, force: true });
-  }
-}
+const runWorkerScript = workerFixture({ INFRACOST_ENABLED: "true" });
 
 async function runWorkerScriptWithFakeSandbox(
   script: string,

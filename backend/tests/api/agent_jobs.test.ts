@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { agentFixture } from "../fixtures/agent-process";
+import { isolatedProcess, expectPhaseOrder } from "../isolated-process";
 
-const runAgentProtocolScript = agentFixture();
+const runAgentProtocolScript = isolatedProcess();
 
 test("agent handoff refuses legacy PR configuration before releasing execution credentials", async () => {
   const result = await runAgentProtocolScript(`
@@ -966,12 +966,8 @@ test("evaluates agent-enabled Sentinel policies in the claimed plan job", async 
 
   const { timestamps, ...outcome } = result;
   const stages = ["planning-at", "planned-at", "policy-checking-at", "policy-override-at", "policy-soft-failed-at"];
-  // PostgreSQL JSONB sorts object keys. Check the recorded times in phase order.
-  expect(timestamps).toEqual(Object.fromEntries(stages.map((name) => [name, expect.any(String)])));
-  const times = stages.map((name) => Date.parse((timestamps as Record<string, string>)[name]!));
-  expect(times.every((value, index) => Number.isFinite(value) && (index === 0 || value >= times[index - 1]!))).toBe(
-    true,
-  );
+  expectPhaseOrder(timestamps, stages);
+  expect(Object.keys(timestamps as object).sort()).toEqual([...stages].sort());
   expect(outcome).toEqual({
     claimStatus: 200,
     claimedRun: ["planning", "agent"],
