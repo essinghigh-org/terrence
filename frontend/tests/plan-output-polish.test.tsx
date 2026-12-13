@@ -23,6 +23,10 @@ function json(data: JsonValue, status = 200): Response {
   });
 }
 
+function servePlan(plan: JsonObject): void {
+  globalThis.fetch = Object.assign(async (): Promise<Response> => json(plan), originalFetch);
+}
+
 /** Controllable SSE stream for EventProvider tests. */
 function createFakeStream(): {
   factory: EventStreamFactory;
@@ -66,7 +70,7 @@ async function selectOperation(view: ReturnType<typeof render>, name: string): P
       });
     });
   };
-  await click(view.getByRole("button", { name: "Filter operations" }));
+  await click(view.getByRole("button", { name: /^Filter operations,/ }));
   const menu = within(view.getByRole("menu"));
   await click(menu.getByRole("menuitem", { name: "Clear" }));
   await click(menu.getByRole("menuitemcheckbox", { name }));
@@ -375,6 +379,11 @@ test("keeps moves, imports, drift, and output values visible", async () => {
   expect(view.queryByText(/aws_instance\.old_name/)).toBeNull();
   expect(view.queryByText(/i-2/)).toBeNull();
 
+  // Closed disclosures should not mount rows or request their provider icons.
+  expect(view.queryByText("action.aws_lambda_invoke.deploy")).toBeNull();
+  expect(view.queryByText("aws_instance.drifted")).toBeNull();
+  expect(view.queryByText("endpoint")).toBeNull();
+  expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   fireEvent.click(view.getByText("Actions to invoke"));
   expect(view.getByText("action.aws_lambda_invoke.deploy")).toBeTruthy();
   expect(view.getByText("after update")).toBeTruthy();
@@ -386,6 +395,9 @@ test("keeps moves, imports, drift, and output values visible", async () => {
   fireEvent.click(view.getByText("endpoint"));
   expect(view.getByText(JSON.stringify("old.example"))).toBeTruthy();
   expect(view.getByText(JSON.stringify("new.example"))).toBeTruthy();
+  fireEvent.click(view.getByText("Output changes"));
+  fireEvent.click(view.getByText("Output changes"));
+  expect(view.getByLabelText("Attribute changes for output.endpoint")).toBeTruthy();
 });
 
 test("counts an imported resource's planned update as both import and change", async () => {
@@ -737,15 +749,13 @@ test("resource pages bound the mounted rows and search all resources from page o
     type: "example",
     change: { actions: ["create"], before: null, after: { id: index } },
   }));
-  // SAFETY: fixture serves one JSON plan.
-  globalThis.fetch = mock(
-    async (): Promise<Response> => json({ resource_changes: resources }),
-  ) as unknown as typeof fetch;
+  servePlan({ resource_changes: resources });
   const view = render(<PlanOutput runId="run-paged" status="planned" />);
   const pager = await view.findByRole("navigation", { name: "Planned resources" });
   expect(view.getByLabelText("151 to create")).toBeTruthy();
   expect(view.getAllByText(/^example\.app/)).toHaveLength(50);
   fireEvent.click(within(pager).getByRole("button", { name: "Next" }));
+  expect(document.activeElement).toBe(pager);
   expect(view.getByText("example.app[50]")).toBeTruthy();
   expect(view.queryByText("example.app[0]")).toBeNull();
   const input = view.getByLabelText("Filter resources by address or type");
@@ -755,6 +765,44 @@ test("resource pages bound the mounted rows and search all resources from page o
   changeInput(input, "");
   expect(view.getByText("example.app[0]")).toBeTruthy();
   expect(view.queryByText("example.app[50]")).toBeNull();
+});
+
+test("a summary filter on a later page starts at the first matching resource", async () => {
+  const resources = Array.from({ length: 140 }, (_, index) => ({
+    address: `example.app[${index}]`,
+    type: "example",
+    change: { actions: [index % 2 === 0 ? "update" : "create"], before: {}, after: { id: index } },
+  }));
+  servePlan({ resource_changes: resources });
+  const view = render(<PlanOutput runId="run-operation-page" status="planned" />);
+  const pager = await view.findByRole("navigation", { name: "Planned resources" });
+  fireEvent.click(within(pager).getByRole("button", { name: "Next" }));
+  fireEvent.click(view.getByRole("button", { name: "70 to create" }));
+  expect(within(pager).getByText("1–50 of 70")).toBeTruthy();
+  expect(view.getByText("example.app[1]")).toBeTruthy();
+  expect(view.queryByText("example.app[0]")).toBeNull();
+  expect(view.getByText("Showing 70 of 140")).toBeTruthy();
+  await selectOperation(view, "Update");
+  expect(view.getByText("example.app[0]")).toBeTruthy();
+  expect(view.queryByText("example.app[1]")).toBeNull();
+  expect(view.getByText("Showing 70 of 140")).toBeTruthy();
+});
+
+test("the operations menu keeps keyboard focus and opens on the first arrow key", async () => {
+  const resource = { address: "example.app", type: "example", change: { actions: ["create"] } };
+  servePlan({ resource_changes: [resource] });
+  const view = render(<PlanOutput runId="run-keyboard" status="planned" />);
+  const trigger = await view.findByRole("button", { name: "Filter operations, 8 of 9 selected" });
+  expect(trigger.getAttribute("aria-haspopup")).toBe("menu");
+  act((): void => {
+    trigger.focus();
+  });
+  const focused = view.getByRole("button", { name: "Filter operations, 8 of 9 selected" });
+  expect(document.activeElement).toBe(focused);
+  fireEvent.keyDown(focused, { key: "ArrowDown" });
+  const menu = within(await view.findByRole("menu"));
+  expect(menu.getByRole("menuitemcheckbox", { name: "Create" }).getAttribute("aria-checked")).toBe("true");
+  expect(menu.getByRole("menuitemcheckbox", { name: "Read" }).getAttribute("aria-checked")).toBe("false");
 });
 
 test("a late pending response cannot replace the artifact announced by a ready event", async () => {

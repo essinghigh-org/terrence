@@ -465,7 +465,8 @@ function flattenDiff(
   flattenContainerNode(node, context, force, depth, keyText, inArray, forcesReplacement, lines);
 }
 
-export function AttributeDiff({
+// An apply progress update changes the badge, but its plan diff is immutable.
+export const AttributeDiff = memo(function AttributeDiff({
   change,
   address,
   type,
@@ -588,10 +589,33 @@ export function AttributeDiff({
       </div>
     </div>
   );
-}
+});
 
 function resourceIdentity(resource: ResourceChange): string {
   return `${resource.address}:${resource.deposed ?? ""}`;
+}
+
+type CopyFeedback = Readonly<{ copied: boolean; copy: (text: string) => void }>;
+
+function useCopyFeedback(duration: number): CopyFeedback {
+  const [copies, setCopies] = useState(0);
+  useEffect((): (() => void) | undefined => {
+    if (copies === 0) return;
+    const timer = window.setTimeout((): void => {
+      setCopies(0);
+    }, duration);
+    return (): void => {
+      window.clearTimeout(timer);
+    };
+  }, [copies, duration]);
+
+  const copy = (text: string): void => {
+    void copyTextToClipboard(text).then((success): void => {
+      // Each successful copy restarts the feedback timer.
+      if (success) setCopies((count): number => count + 1);
+    });
+  };
+  return { copied: copies > 0, copy };
 }
 
 function ResourceName({
@@ -631,33 +655,9 @@ export const ResourceRow = memo(function ResourceRow({
   trailing,
 }: Readonly<{ resource: ResourceChange; label?: string; trailing?: React.ReactNode }>): React.JSX.Element {
   const [open, setOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const copiedResetTimerRef = useRef<number | undefined>(undefined);
-  const mountedRef = useRef(true);
+  const { copied, copy } = useCopyFeedback(1500);
   const operation = operationForResource(resource);
   const config = operationConfig[operation];
-  useEffect((): (() => void) => {
-    mountedRef.current = true;
-    return (): void => {
-      mountedRef.current = false;
-      if (copiedResetTimerRef.current !== undefined) window.clearTimeout(copiedResetTimerRef.current);
-    };
-  }, []);
-  // Plan JSON always names the resource; fall back to the final address element
-  // so the structured header renders for hand-built fixtures too.
-  const fallbackName = resource.name ?? resource.address.split(".").pop() ?? undefined;
-
-  const handleCopy = (): void => {
-    void copyTextToClipboard(resource.address).then((didCopy): void => {
-      if (!didCopy || !mountedRef.current) return;
-      setCopied(true);
-      if (copiedResetTimerRef.current !== undefined) window.clearTimeout(copiedResetTimerRef.current);
-      copiedResetTimerRef.current = window.setTimeout((): void => {
-        copiedResetTimerRef.current = undefined;
-        setCopied(false);
-      }, 1500);
-    });
-  };
 
   return (
     <div
@@ -699,7 +699,9 @@ export const ResourceRow = memo(function ResourceRow({
           aria-label={`Copy ${resource.address} address`}
           title={copied ? "Copied address" : "Copy resource address"}
           className="order-[-1] @md/resource:order-0 text-muted-foreground [@media(hover:hover)]:opacity-0 focus-visible:opacity-100 group-hover/resource:opacity-100 group-focus-within/resource:opacity-100"
-          onClick={handleCopy}
+          onClick={(): void => {
+            copy(resource.address);
+          }}
         >
           {copied ? <Check className="size-3.5 text-success-text" /> : <Copy className="size-3.5" />}
         </Button>
@@ -720,7 +722,7 @@ export const ResourceRow = memo(function ResourceRow({
           change={resource.change}
           address={resource.address}
           type={resource.type}
-          name={fallbackName}
+          name={resource.name ?? resource.address.split(".").pop()}
           actionReason={resource.action_reason}
         />
       )}
@@ -728,25 +730,41 @@ export const ResourceRow = memo(function ResourceRow({
   );
 });
 
-function actionInvocationIdentity(action: ActionInvocation): string {
-  return JSON.stringify({
-    address: action.address,
-    type: action.type,
-    name: action.name,
-    provider_name: action.provider_name,
-    lifecycle_action_trigger: action.lifecycle_action_trigger,
-    invoke_action_trigger: action.invoke_action_trigger,
-  });
+// Keep the native disclosure and preserve its page and expanded rows on
+// subsequent visits. Unopened sections don't need rows or provider icons.
+function PlanDetails({
+  title,
+  count,
+  children,
+}: Readonly<{ title: string; count: number; children: React.ReactNode }>): React.JSX.Element {
+  const [visited, setVisited] = useState(false);
+  const reveal = (): void => {
+    setVisited(true);
+  };
+  return (
+    <details
+      className="border-t border-border"
+      onToggle={(event): void => {
+        if (event.currentTarget.open) reveal();
+      }}
+    >
+      <summary
+        className="cursor-pointer px-5 py-3 text-sm font-medium text-foreground/85 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        onClick={reveal}
+      >
+        {title} <span className="font-normal text-muted-foreground">({count})</span>
+      </summary>
+      {visited && children}
+    </details>
+  );
 }
 
-function ActionInvocations({ actions }: Readonly<{ actions: readonly ActionInvocation[] }>): React.JSX.Element {
-  if (actions.length === 0) return <></>;
-  const actionKeys = semanticKeys(actions, actionInvocationIdentity);
+const ActionInvocations = memo(function ActionInvocations({
+  actions,
+}: Readonly<{ actions: readonly ActionInvocation[] }>): React.JSX.Element | null {
+  if (actions.length === 0) return null;
   return (
-    <details className="border-t border-border">
-      <summary className="cursor-pointer px-5 py-3 text-sm font-medium text-foreground/85 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-        Actions to invoke <span className="font-normal text-muted-foreground">({actions.length})</span>
-      </summary>
+    <PlanDetails title="Actions to invoke" count={actions.length}>
       <div className="divide-y divide-border/60 border-t border-border/60">
         <ResourcePager items={actions} label="Actions to invoke">
           {(action, index): React.JSX.Element => {
@@ -757,8 +775,10 @@ function ActionInvocations({ actions }: Readonly<{ actions: readonly ActionInvoc
                 .join(".");
             const label = configuredLabel === "" ? `Action ${index + 1}` : configuredLabel;
             const trigger = action.lifecycle_action_trigger;
+            // Repeated invocations can share an address. Their absolute position
+            // in a run's immutable action list is stable across page changes.
             return (
-              <div key={actionKeys[index]} className="flex items-start gap-3 px-5 py-3 text-xs">
+              <div key={index} className="flex items-start gap-3 px-5 py-3 text-xs">
                 <span className="inline-flex items-center gap-1 rounded-md border border-info/30 bg-info/10 px-1.5 py-0.5 text-xs font-semibold leading-5 text-info-foreground">
                   invoke
                 </span>
@@ -789,9 +809,9 @@ function ActionInvocations({ actions }: Readonly<{ actions: readonly ActionInvoc
           }}
         </ResourcePager>
       </div>
-    </details>
+    </PlanDetails>
   );
-}
+});
 
 /**
  * Render the plan resource summary as a copy-pasteable Markdown block.
@@ -862,21 +882,20 @@ function OutputChange({ name, change }: Readonly<{ name: string; change: Change 
   );
 }
 
-function OutputChanges({ outputs }: Readonly<{ outputs: readonly [string, Change][] }>): React.JSX.Element {
-  if (outputs.length === 0) return <></>;
+const OutputChanges = memo(function OutputChanges({
+  outputs,
+}: Readonly<{ outputs: readonly [string, Change][] }>): React.JSX.Element | null {
+  if (outputs.length === 0) return null;
   return (
-    <details className="border-t border-border">
-      <summary className="cursor-pointer px-5 py-3 text-sm font-medium text-foreground/85 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-        Output changes <span className="font-normal text-muted-foreground">({outputs.length})</span>
-      </summary>
+    <PlanDetails title="Output changes" count={outputs.length}>
       <div className="border-t border-border/60">
         <ResourcePager items={outputs} label="Output changes">
           {([name, change]): React.JSX.Element => <OutputChange key={name} name={name} change={change} />}
         </ResourcePager>
       </div>
-    </details>
+    </PlanDetails>
   );
-}
+});
 
 function settleLoadFailure(
   reason: unknown,
@@ -1133,10 +1152,7 @@ function PlanDriftSection({
 }>): React.JSX.Element | null {
   if (driftResources.length === 0) return null;
   return (
-    <details className="border-t border-border">
-      <summary className="cursor-pointer px-5 py-3 text-sm font-medium text-foreground/85 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-        Resource drift <span className="font-normal text-muted-foreground">({filteredDrift.length})</span>
-      </summary>
+    <PlanDetails title="Resource drift" count={filteredDrift.length}>
       {filteredDrift.length === 0 ? (
         <p className="border-t border-border/60 px-5 py-4 text-sm text-muted-foreground">
           No drifted resources match these filters.
@@ -1148,19 +1164,32 @@ function PlanDriftSection({
           </ResourcePager>
         </div>
       )}
-    </details>
+    </PlanDetails>
   );
 }
 
 function PlanSummaryHeader({
   planJson,
-  summaryCopied,
-  onCopySummary,
+  counts,
 }: Readonly<{
   planJson: PlanJson;
-  summaryCopied: boolean;
-  onCopySummary: () => void;
+  counts: OperationCounts;
 }>): React.JSX.Element {
+  const { copied, copy } = useCopyFeedback(2_000);
+  const onCopySummary = (): void => {
+    copy(
+      planSummaryMarkdown({
+        add: summaryCount(counts, "create"),
+        change: counts.update,
+        destroy: summaryCount(counts, "delete"),
+        replace: counts.replace,
+        importCount: counts.import,
+        moveCount: counts.move,
+        removeCount: counts.remove,
+        unsupportedCount: counts.unsupported,
+      }),
+    );
+  };
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-2 sm:px-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -1169,16 +1198,16 @@ function PlanSummaryHeader({
         <Button
           variant="ghost"
           size="sm"
-          aria-label="Copy plan summary as markdown"
-          title={summaryCopied ? "Copied!" : "Copy plan summary as markdown"}
+          aria-label={copied ? "Copied" : "Copy summary as markdown"}
+          title={copied ? "Copied!" : "Copy plan summary as markdown"}
           onClick={onCopySummary}
         >
-          {summaryCopied ? (
+          {copied ? (
             <Check className="size-3.5" aria-hidden="true" />
           ) : (
             <Copy className="size-3.5" aria-hidden="true" />
           )}
-          {summaryCopied ? "Copied" : "Copy summary"}
+          {copied ? "Copied" : "Copy summary"}
         </Button>
       </div>
       <span className="text-xs text-muted-foreground">
@@ -1189,56 +1218,35 @@ function PlanSummaryHeader({
   );
 }
 
-export function PlanOutput({
-  runId,
-  status,
-  planStatus,
-  onSummaryChange,
-}: Readonly<{
+type PlanOutputProps = Readonly<{
   runId: string;
   status: string;
   planStatus?: string;
   onSummaryChange?: (summary: PlanOutputSummary | null) => void;
-}>): React.JSX.Element {
+}>;
+
+export const PlanOutput = memo(function PlanOutput(props: PlanOutputProps): React.JSX.Element {
+  return <PlanSession key={props.runId} {...props} />;
+});
+
+function PlanSession({ runId, status, planStatus, onSummaryChange }: PlanOutputProps): React.JSX.Element {
   const [loadState, setLoadState] = useState<LoadState>({ kind: "loading" });
   const [retry, setRetry] = useState(0);
   const [search, setSearch] = useState("");
-  const [selectedOps, setSelectedOps] = useState<ReadonlySet<Operation>>(new Set(DEFAULT_SELECTED_OPS));
-  const [summaryCopied, setSummaryCopied] = useState(false);
-  const summaryCopiedResetTimerRef = useRef<number | undefined>(undefined);
-  const mountedRef = useRef(true);
-  const activeRunId = useRef(runId);
-  const readyRunId = useRef<string | null>(null);
-  const degradedTimerRef = useRef<number | undefined>(undefined);
+  const [selectedOps, setSelectedOps] = useState<ReadonlySet<Operation>>(DEFAULT_SELECTED_OPS);
+  const ready = useRef(false);
   // The latest effect's load, so the SSE handler always reloads the current
   // run even while the effect is mid-commit.
   const loadRef = useRef<() => void>(() => undefined);
 
   useEffect((): (() => void) => {
-    mountedRef.current = true;
-    return (): void => {
-      mountedRef.current = false;
-      if (summaryCopiedResetTimerRef.current !== undefined) window.clearTimeout(summaryCopiedResetTimerRef.current);
-    };
-  }, []);
-
-  useEffect((): (() => void) => {
     let generation = 0;
+    let degradedTimer: number | undefined;
     const shouldPoll = PLAN_PENDING_STATUSES.has(status);
 
-    const runChanged = activeRunId.current !== runId;
-    if (runChanged) {
-      activeRunId.current = runId;
-      readyRunId.current = null;
-      setLoadState({ kind: "loading" });
-      setSearch("");
-      setSelectedOps(new Set(DEFAULT_SELECTED_OPS));
-    }
-
     const scheduleDegraded = (): void => {
-      if (degradedTimerRef.current !== undefined) window.clearTimeout(degradedTimerRef.current);
-      degradedTimerRef.current = window.setTimeout((): void => {
-        degradedTimerRef.current = undefined;
+      degradedTimer = window.setTimeout((): void => {
+        degradedTimer = undefined;
         void load();
       }, DEGRADED_POLL_INTERVAL_MS);
     };
@@ -1248,9 +1256,9 @@ export function PlanOutput({
       const request = ++generation;
       // A load supersedes any pending degraded retry: its result decides the
       // next schedule, so a stale timer must not double-fetch afterwards.
-      if (degradedTimerRef.current !== undefined) {
-        window.clearTimeout(degradedTimerRef.current);
-        degradedTimerRef.current = undefined;
+      if (degradedTimer !== undefined) {
+        window.clearTimeout(degradedTimer);
+        degradedTimer = undefined;
       }
       try {
         const plan = await loadPlanArtifact(runId);
@@ -1267,7 +1275,7 @@ export function PlanOutput({
           }
           return;
         }
-        readyRunId.current = runId;
+        ready.current = true;
         setLoadState({ kind: "ready", plan });
       } catch (reason: unknown) {
         if (request !== generation) return;
@@ -1278,13 +1286,10 @@ export function PlanOutput({
       void load();
     };
 
-    if (readyRunId.current !== runId) void load();
+    if (!ready.current) void load();
     return (): void => {
       generation++;
-      if (degradedTimerRef.current !== undefined) {
-        window.clearTimeout(degradedTimerRef.current);
-        degradedTimerRef.current = undefined;
-      }
+      if (degradedTimer !== undefined) window.clearTimeout(degradedTimer);
     };
   }, [planStatus, retry, runId, status]);
 
@@ -1294,7 +1299,7 @@ export function PlanOutput({
     "plan.output.ready",
     (data): boolean => data["run-id"] === runId,
     (): void => {
-      if (readyRunId.current === runId) return;
+      if (ready.current) return;
       loadRef.current();
     },
   );
@@ -1327,13 +1332,12 @@ export function PlanOutput({
   }, [derived, search, selectedOps]);
 
   useEffect((): void => {
-    const ready = activeRunId.current === runId && readyRunId.current === runId && derived !== null;
     onSummaryChange?.(
-      ready ? { actionCount: derived.actionInvocations.length, importCount: derived.opCounts.import } : null,
+      derived === null ? null : { actionCount: derived.actionInvocations.length, importCount: derived.opCounts.import },
     );
-  }, [derived, onSummaryChange, runId]);
+  }, [derived, onSummaryChange]);
 
-  if (activeRunId.current !== runId || loadState.kind === "loading") {
+  if (loadState.kind === "loading") {
     return <PlanLoadingState planStatus={planStatus} />;
   }
 
@@ -1371,32 +1375,9 @@ export function PlanOutput({
     });
   };
 
-  const handleCopySummary = (): void => {
-    void copyTextToClipboard(
-      planSummaryMarkdown({
-        add: summaryCount(opCounts, "create"),
-        change: opCounts.update,
-        destroy: summaryCount(opCounts, "delete"),
-        replace: opCounts.replace,
-        importCount: opCounts.import,
-        moveCount: opCounts.move,
-        removeCount: opCounts.remove,
-        unsupportedCount: opCounts.unsupported,
-      }),
-    ).then((didCopy): void => {
-      if (!didCopy || !mountedRef.current) return;
-      setSummaryCopied(true);
-      if (summaryCopiedResetTimerRef.current !== undefined) window.clearTimeout(summaryCopiedResetTimerRef.current);
-      summaryCopiedResetTimerRef.current = window.setTimeout((): void => {
-        summaryCopiedResetTimerRef.current = undefined;
-        setSummaryCopied(false);
-      }, 2_000);
-    });
-  };
-
   return (
     <section aria-label="Plan output" className="@container/resources border-t border-border">
-      <PlanSummaryHeader planJson={planJson} summaryCopied={summaryCopied} onCopySummary={handleCopySummary} />
+      <PlanSummaryHeader planJson={planJson} counts={opCounts} />
 
       <PlanOperationSummary counts={opCounts} onSelect={handleSelectOperation} />
       <PlanExtraCounts

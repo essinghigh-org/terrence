@@ -1,3 +1,4 @@
+import { memo, useState } from "react";
 import { ChevronDown, Filter, Search } from "lucide-react";
 import { Badge } from "./ui/badge";
 import { buttonVariants } from "./ui/button";
@@ -21,27 +22,53 @@ type FilterProps = Readonly<{
   opCounts: Readonly<Record<string, number>>;
 }>;
 
-export function OperationFilterDropdown({
+export const OperationFilterDropdown = memo(function OperationFilterDropdown({
   options,
   defaultOps,
   selectedOps,
   onChange,
   opCounts,
 }: FilterProps): React.JSX.Element {
+  const [activation, setActivation] = useState<"focus" | "open">();
   const allSelected = options.every((op): boolean => selectedOps.has(op));
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger
-        aria-label="Filter operations"
-        className={buttonVariants({ size: "sm", variant: "outline" })}
-      >
+  const trigger = {
+    "aria-label": allSelected
+      ? "Filter operations, all selected"
+      : `Filter operations, ${selectedOps.size} of ${options.length} selected`,
+    className: buttonVariants({ size: "sm", variant: "outline" }),
+    children: (
+      <>
         <Filter aria-hidden="true" />
-        Operations
+        Operations{" "}
         <Badge variant="secondary" className="px-1.5 py-0 text-2xs font-semibold">
           {allSelected ? "All" : selectedOps.size}
         </Badge>
         <ChevronDown aria-hidden="true" />
-      </DropdownMenuTrigger>
+      </>
+    ),
+  };
+
+  // Mount the menu once, on first use. Hand keyboard focus to the real
+  // trigger before the first keystroke. A pointer click opens it directly.
+  if (activation === undefined) {
+    return (
+      <button
+        {...trigger}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={false}
+        onFocus={(event): void => {
+          if (event.currentTarget.matches(":focus-visible")) setActivation("focus");
+        }}
+        onClick={(): void => {
+          setActivation("open");
+        }}
+      />
+    );
+  }
+  return (
+    <DropdownMenu defaultOpen={activation === "open"}>
+      <DropdownMenuTrigger {...trigger} autoFocus />
       <DropdownMenuContent align="end" className="w-60">
         <DropdownMenuGroup>
           <DropdownMenuLabel>Filter by operation</DropdownMenuLabel>
@@ -107,7 +134,7 @@ export function OperationFilterDropdown({
       </DropdownMenuContent>
     </DropdownMenu>
   );
-}
+});
 
 export function ResourceFilter({
   phase,

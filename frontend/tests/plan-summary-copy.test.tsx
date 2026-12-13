@@ -66,11 +66,12 @@ test("copies the plan summary as markdown from the toolbar", async () => {
     expect(view.getByText("aws_vpc.main")).toBeTruthy();
   });
 
-  fireEvent.click(view.getByRole("button", { name: "Copy plan summary as markdown" }));
+  fireEvent.click(view.getByRole("button", { name: "Copy summary as markdown" }));
 
   await waitFor(() => {
     expect(writeText).toHaveBeenCalledWith(
       ["## Plan summary", "", "- 1 to import", "- 2 to create", "- 1 to change", "- 1 to destroy", ""].join("\n"),
     );
+    expect(view.getByRole("button", { name: "Copied" })).toBeTruthy();
   });
 });

@@ -16,14 +16,18 @@ export function ResourcePager<T>({
   children: (item: T, index: number) => React.JSX.Element;
 }>): React.JSX.Element {
   const top = useRef<HTMLElement>(null);
-  const [page, setPage] = useState({ items, start: 0 });
-  if (page.items !== items) setPage({ items, start: 0 });
+  const [page, setPage] = useState<{ items: readonly T[]; start: number }>();
+  // The first page needs no state update while the user types a filter.
+  if (page !== undefined && page.items !== items) {
+    setPage(undefined);
+    return <></>;
+  }
   if (items.length <= PAGE_SIZE) return <>{items.map(children)}</>;
 
-  const start = page.items === items ? page.start : 0;
+  const start = page?.start ?? 0;
   const end = Math.min(start + PAGE_SIZE, items.length);
   const goTo = (index: number): void => {
-    setPage({ items, start: index });
+    setPage(index === 0 ? undefined : { items, start: index });
     top.current?.focus({ preventScroll: true });
     top.current?.scrollIntoView({ block: "nearest" });
   };

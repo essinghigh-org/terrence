@@ -428,9 +428,9 @@ type ApplyOutputProps = Readonly<{
   applyLogs: string;
 }>;
 
-export function ApplyOutput(props: ApplyOutputProps): React.JSX.Element {
+export const ApplyOutput = memo(function ApplyOutput(props: ApplyOutputProps): React.JSX.Element {
   return <ApplySession key={props.runId} {...props} />;
-}
+});
 
 function ApplySession({ runId, status, applyStatus, applyLogs }: ApplyOutputProps): React.JSX.Element {
   const [loadState, setLoadState] = useState<LoadState>({ kind: "loading" });

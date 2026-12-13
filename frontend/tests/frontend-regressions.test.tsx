@@ -627,9 +627,9 @@ test("ignores a clipboard completion after PlanOutput unmounts", async () => {
 
   const view = render(<PlanOutput runId="run-copy-unmount" status="planned" />);
   await waitFor((): void => {
-    expect(view.getByRole("button", { name: "Copy plan summary as markdown" })).toBeTruthy();
+    expect(view.getByRole("button", { name: "Copy summary as markdown" })).toBeTruthy();
   });
-  fireEvent.click(view.getByRole("button", { name: "Copy plan summary as markdown" }));
+  fireEvent.click(view.getByRole("button", { name: "Copy summary as markdown" }));
   view.unmount();
 
   if (resolveWrite === undefined) throw new Error("Expected the clipboard request to be pending");

@@ -286,7 +286,7 @@ test("OperationFilterDropdown toggles operations, select all, clear, and reset",
 
   // Open the dropdown
   await act(async (): Promise<void> => {
-    fireEvent.click(view.getByRole("button", { name: "Filter operations" }));
+    fireEvent.click(view.getByRole("button", { name: "Filter operations, 7 of 8 selected" }));
     await Promise.resolve();
   });
   const menu = view.getByRole("menu");
