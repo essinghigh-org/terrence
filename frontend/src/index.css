@@ -24,6 +24,7 @@
 
   --color-destructive: hsl(var(--destructive));
   --color-destructive-foreground: hsl(var(--destructive-foreground));
+  --color-attention: hsl(var(--attention));
 
   --color-muted: hsl(var(--muted));
   --color-muted-foreground: hsl(var(--muted-foreground));
@@ -77,18 +78,19 @@
     --popover-foreground: var(--foreground);
     --primary: 8.35 71.82% 43.14%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 30 14% 92%;
+    --secondary: 30 12% 92%;
     --secondary-foreground: 20 14% 25%;
-    --muted: 30 16% 95%;
+    --muted: 30 12% 95.5%;
     --muted-foreground: 24 8% 38%;
     --accent: 14 70% 95%;
     --accent-foreground: var(--primary);
-    --destructive: 340 79% 40%;
+    --destructive: 339 81% 39%;
     --destructive-foreground: 0 0% 100%;
-    --border: 28 14% 86%;
+    --attention: var(--destructive);
+    --border: 30 10% 87%;
     --input: 28 8% 53%;
     --ring: 25 36% 30%;
-    --info: 204 74% 35%;
+    --info: 204 89% 34%;
     --info-foreground: var(--info);
     --success-surface: color-mix(in srgb, hsl(var(--success)) 10%, hsl(var(--card)));
     --success: 158 72% 24%;

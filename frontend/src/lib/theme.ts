@@ -22,6 +22,7 @@ type ThemeInput = Readonly<{
   readonly accentForeground: string;
   readonly destructive: string;
   readonly destructiveForeground: string;
+  readonly attention?: string;
   readonly border: string;
   readonly input: string;
   readonly info: string;
@@ -70,6 +71,7 @@ function createTheme(id: string, label: string, mode: ThemeMode, input: ThemeInp
       "accent-foreground": input.accentForeground,
       destructive: input.destructive,
       "destructive-foreground": input.destructiveForeground,
+      attention: input.attention ?? input.destructive,
       border: input.border,
       input: input.input,
       ring: input.ring ?? input.primary,
@@ -108,17 +110,17 @@ export const THEMES: readonly ThemeDefinition[] = [
     primary: strataLight,
     ring: "25 36% 30%",
     primaryForeground: "0 0% 100%",
-    secondary: "30 14% 92%",
+    secondary: "30 12% 92%",
     secondaryForeground: "20 14% 25%",
-    muted: "30 16% 95%",
+    muted: "30 12% 95.5%",
     mutedForeground: "24 8% 38%",
     accent: "14 70% 95%",
     accentForeground: strataLight,
-    destructive: "340 79% 40%",
+    destructive: "339 81% 39%",
     destructiveForeground: "0 0% 100%",
-    border: "28 14% 86%",
+    border: "30 10% 87%",
     input: "28 8% 53%",
-    info: "204 74% 35%",
+    info: "204 89% 34%",
     success: "158 72% 24%",
     warning: "37 92% 43%",
     codeBackground: "22 13% 12%",
@@ -300,6 +302,7 @@ export const THEMES: readonly ThemeDefinition[] = [
     accent: "10 27% 19%",
     accentForeground: strataDark,
     destructive: "339 100% 74%",
+    attention: "339 100% 88%",
     destructiveForeground: "18.75 33.33% 9.41%",
     border: "21.18 16.83% 19.8%",
     input: "24 10% 45%",

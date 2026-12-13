@@ -293,7 +293,10 @@ test("Attention tile counts errored runs and its filter includes them (issue #61
   await waitFor((): void => {
     expect(view.getByText("broken")).toBeTruthy();
   });
-  expect(view.getByText("Attention Needed").parentElement!.textContent).toContain("1");
+  const attention = view.getByText("Attention Needed").parentElement!;
+  expect(attention.textContent).toContain("1");
+  expect(attention.lastElementChild?.classList.contains("text-attention")).toBe(true);
+  expect(attention.querySelector("svg")?.classList.contains("text-attention")).toBe(true);
   fireEvent.click(view.getByText("Attention Needed"));
   await waitFor((): void => {
     expect(seen.some((entry: string): boolean => entry.includes("current-run") && entry.includes("errored"))).toBe(

@@ -490,13 +490,16 @@ function WorkspaceTotalsBar({
               selected && selectedFilterColors,
             )}
           >
-            <Icon aria-hidden="true" className={cn("@max-lg:hidden", alert && !selected && "text-destructive")} />
+            <Icon
+              aria-hidden="true"
+              className={cn("@max-lg:hidden", alert && !selected && "text-attention stroke-2")}
+            />
             <span>{label}</span>
             <span
               className={cn(
                 "ml-auto min-w-5 rounded-md bg-muted px-1.5 py-0.5 text-center text-xs tabular-nums font-semibold text-foreground",
                 selected && "bg-card text-primary",
-                alert && "text-destructive",
+                alert && "text-attention font-bold",
                 alert && !selected && "bg-destructive/10",
               )}
             >

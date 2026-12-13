@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { THEMES } from "../src/lib/theme";
+import { getTheme, THEMES } from "../src/lib/theme";
 
 // WCAG 2.2 SC 1.4.3, relative luminance in linear sRGB.
 function linear(byte: number): number {
@@ -12,6 +12,27 @@ function luminance(css: string): number {
   if (rgb === null) throw new Error(`Invalid theme color ${css}`);
   return 0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2]);
 }
+
+test("Strata keeps sky blue activity and rose errors distinct from terracotta actions", (): void => {
+  for (const { colors, mode } of [getTheme("original-light"), getTheme("original-dark")]) {
+    const hue = (key: string): number => Number.parseFloat(colors[key] ?? "");
+    for (const [key, min, max] of [
+      ["primary", 5, 18],
+      ["info", 195, 215],
+      ["destructive", 330, 350],
+      ["attention", 330, 350],
+    ] as const) {
+      expect(hue(key)).toBeGreaterThanOrEqual(min);
+      expect(hue(key)).toBeLessThanOrEqual(max);
+    }
+    for (const key of ["secondary", "border", "muted"]) {
+      const [red, green, blue] = Bun.color(`hsl(${colors[key]})`, "[rgb]")!;
+      expect(red).toBeGreaterThan(green);
+      expect(green).toBeGreaterThan(blue);
+      expect(red - blue).toBeLessThanOrEqual(mode === "light" ? 8 : 20);
+    }
+  }
+});
 
 for (const { id, colors } of THEMES) {
   test(`workspace text meets AA contrast in ${id}`, (): void => {
@@ -53,6 +74,8 @@ for (const { id, colors } of THEMES) {
       check(resolved("success-text"), tint("success", 10));
       check(resolved("warning-text"), tint("warning", 15));
       check(color("destructive"), tint("destructive", 15));
+      check(color("attention"), tint("destructive", 10), id === "original-dark" ? 9 : 4.5);
+      check(color("attention"), base);
     }
     const roles = ["primary", "success", "info", "warning", "destructive"].map((token) =>
       Bun.color(color(token), "hex"),
