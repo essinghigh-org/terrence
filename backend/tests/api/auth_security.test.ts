@@ -3,8 +3,9 @@ import * as fc from "fast-check";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
-import { users } from "../../src/db/schema";
+import { apiTokens, users } from "../../src/db/schema";
 import { clearLoginFailures, LOGIN_FAILURE_WINDOW_MS, recordFailedLogin } from "../../src/lib/login-lockout";
+import { hashAuthenticationToken, legacyHashAuthenticationToken } from "../../src/lib/token-service";
 
 const userId = `lockout-user-${crypto.randomUUID()}`;
 const username = `lockout-user-${crypto.randomUUID()}`;
@@ -41,6 +42,34 @@ beforeAll(async () => {
 afterAll(async () => {
   await db.delete(users).where(eq(users.id, userId));
   await db.delete(users).where(eq(users.id, guardedUserId));
+});
+
+// Regression: 032746da 55732e8
+it("upgrades only valid API digests and never treats run or system credentials as user tokens", async () => {
+  const id = crypto.randomUUID();
+  try {
+    for (const prefix of ["user-", "legacy-dashed-", "trun_", "tfe-system-"]) {
+      const reserved = prefix === "trun_" || prefix === "tfe-system-";
+      for (const format of ["plaintext", "legacy", "current"]) {
+        const value = prefix + crypto.randomUUID();
+        const current = hashAuthenticationToken(value);
+        const stored =
+          format === "plaintext" ? value : format === "legacy" ? legacyHashAuthenticationToken(value) : current;
+        await db.insert(apiTokens).values({ id, token: stored, userId });
+        const response = await app.handle(
+          new Request("http://localhost/api/v2/account/details", { headers: { Authorization: `Bearer ${value}` } }),
+        );
+        const accepted = !reserved && format !== "plaintext";
+        expect(response.status).toBe(accepted ? 200 : 401);
+        const row = await db.query.apiTokens.findFirst({ where: eq(apiTokens.id, id) });
+        expect(row?.token).toBe(accepted ? current : stored);
+        expect(row?.lastUsedAt === null).toBe(!accepted);
+        await db.delete(apiTokens).where(eq(apiTokens.id, id));
+      }
+    }
+  } finally {
+    await db.delete(apiTokens).where(eq(apiTokens.id, id));
+  }
 });
 
 describe("account login lockout", () => {

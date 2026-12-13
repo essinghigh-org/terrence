@@ -85,6 +85,19 @@ describe("archive expansion limit", () => {
 });
 
 describe("shared archive extraction", () => {
+  // Regression: d7015aec
+  it("round-trips upload fixtures across UTF-8 tar block boundaries without padding the extracted file", async () => {
+    for (const size of [0, 511, 512, 513, 1024]) {
+      const text = size === 0 ? "" : "é" + "x".repeat(size - 2);
+      const destination = await mkdtemp(join(directory, "fixture-"));
+      const packed = `${destination}.tar.gz`;
+      await writeFile(packed, validTarGzip(text));
+      await extractSafeTarArchive(packed, destination);
+      expect(await readdir(destination)).toEqual(["main.tf"]);
+      expect(await readFile(join(destination, "main.tf"), "utf8")).toBe(text);
+    }
+  });
+
   async function fixture(): Promise<{ source: string; packed: string; destination: string }> {
     const root = await mkdtemp(join(directory, "extraction-"));
     const source = join(root, "source");

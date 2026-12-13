@@ -2,10 +2,62 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
-import { mkdtemp, rm } from "fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { pathToFileURL } from "url";
+
+// Regression: 356a0d83
+test("reboot preserves imported run IDs, log references and plan filenames across ID formats", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "terrence-id-stability-"));
+  const database = join(directory, "terrence.db");
+  const plans = join(directory, "plan-json");
+  const ids = Array.from({ length: 8 }, (_, i) => {
+    const hex = i.toString(16).padStart(12, "0");
+    return [`00000000-0000-4000-8000-${hex}`, `run-ab${hex}`, `run-abcd${hex}`];
+  })
+    .flat()
+    .sort();
+  try {
+    await mkdir(plans);
+    const writer = new Database(database);
+    try {
+      migrate(drizzle(writer), { migrationsFolder: join(import.meta.dir, "../../drizzle") });
+      writer.run("INSERT INTO organizations (id, name) VALUES ('org-fixture', 'fixture')");
+      writer.run(
+        "INSERT INTO workspaces (id, name, org_id, created_at) VALUES ('ws-fixture', 'app', 'org-fixture', 1)",
+      );
+      for (const id of ids) {
+        writer.run("INSERT INTO runs (id, workspace_id, created_at) VALUES (?, 'ws-fixture', 1)", [id]);
+        writer.run("INSERT INTO logs (id, run_id, phase, output_text, created_at) VALUES (?, ?, 'plan', ?, 1)", [
+          `log-${id}`,
+          id,
+          id,
+        ]);
+        await writeFile(join(plans, `${id}.json`), "{}");
+      }
+    } finally {
+      writer.close();
+    }
+    const boot = Bun.spawnSync([process.execPath, "--no-env-file", "-e", 'await import("./src/db/index.ts")'], {
+      cwd: join(import.meta.dir, "../.."),
+      env: { ...Bun.env, DATABASE_URL: `file:${database}`, STORAGE_DIR: directory },
+    });
+    expect(boot.exitCode, boot.stderr.toString()).toBe(0);
+    const reader = new Database(database, { readonly: true });
+    try {
+      const links = reader.query(
+        "SELECT runs.id, logs.output_text FROM runs JOIN logs ON logs.run_id = runs.id ORDER BY runs.id",
+      );
+      expect(links.values()).toEqual(ids.map((id) => [id, id]));
+      expect((await readdir(plans)).sort()).toEqual(ids.map((id) => `${id}.json`));
+    } finally {
+      reader.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("migrates a fresh database on startup", async () => {
   const testDir = await mkdtemp(join(tmpdir(), "terrence-migrations-"));

@@ -4,12 +4,13 @@
 // paths; this test pins them to structural equality so a change to either
 // derivation is caught immediately.
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getTableConfig as sqliteTableConfig, type SQLiteTable } from "drizzle-orm/sqlite-core";
 import { getTableConfig as pgTableConfig, type PgTable } from "drizzle-orm/pg-core";
 import * as sqliteSchema from "../../src/db/schema-sqlite";
 import { buildPgSchema } from "../../src/db/pg-convert";
+import { readBundledMigrationJournal } from "../../src/db/reconcile";
 import * as staticPg from "../../src/db/schema-pg";
 
 const NAME = Symbol.for("drizzle:Name");
@@ -217,10 +218,14 @@ describe("pg schema parity", () => {
   });
 });
 
-// Regression: 2fe5245 2dccdc0 d866043
-test("both migration snapshots retain leading lookup columns on frequently joined keys", () => {
+// Regression: 8b67026b 2fe5245 2dccdc0 d866043
+test("both migration journals lead to complete schemas with indexes on frequently joined keys", () => {
   type Index = { columns: readonly (string | { expression: string })[] };
-  type Snapshot = { tables: Record<string, { indexes: Record<string, Index> }> };
+  type Snapshot = {
+    id: string;
+    prevId: string;
+    tables: Record<string, { name: string; columns: Record<string, unknown>; indexes: Record<string, Index> }>;
+  };
   const lookups = {
     runs: ["configuration_version_id"],
     organization_memberships: ["user_id"],
@@ -234,20 +239,32 @@ test("both migration snapshots retain leading lookup columns on frequently joine
     state_versions: ["run_id"],
     task_stages: ["run_id"],
   };
+  const canonical = Object.fromEntries(
+    Object.values(sqliteSchema)
+      .filter((table) => COLUMNS in table)
+      .map((table) => [dbName(table), Object.keys(columnFingerprint(table)).sort()]),
+  );
   for (const dialect of ["", "pg"]) {
-    const directory = join(import.meta.dir, "../../drizzle", dialect, "meta");
-    const latest = readdirSync(directory)
-      .filter((path) => path.endsWith("_snapshot.json"))
-      .sort()
-      .at(-1);
-    if (latest === undefined) throw new Error(`Missing migration snapshot in ${directory}`);
-    const { tables } = JSON.parse(readFileSync(join(directory, latest), "utf8")) as Snapshot;
+    const directory = join(import.meta.dir, "../../drizzle", dialect);
+    let previous = "00000000-0000-0000-0000-000000000000";
+    let tables: Snapshot["tables"] = {};
+    for (const entry of readBundledMigrationJournal(directory)) {
+      const path = join(directory, "meta", `${String(entry.idx).padStart(4, "0")}_snapshot.json`);
+      const snapshot = JSON.parse(readFileSync(path, "utf8")) as Snapshot;
+      expect(snapshot.prevId, path).toBe(previous);
+      previous = snapshot.id;
+      tables = snapshot.tables;
+    }
+    const columnsByTable = Object.fromEntries(
+      Object.values(tables).map((table) => [table.name, Object.keys(table.columns).sort()]),
+    );
+    expect(columnsByTable, directory).toEqual(canonical);
     for (const [name, columns] of Object.entries(lookups)) {
       const table = dialect === "pg" ? `public.${name}` : name;
       const leading = Object.values(tables[table]?.indexes ?? {}).map(({ columns: [first] }) =>
         typeof first === "string" ? first : first?.expression,
       );
-      for (const column of columns) expect(leading, `${latest}: ${table}.${column}`).toContain(column);
+      for (const column of columns) expect(leading, `${table}.${column}`).toContain(column);
     }
   }
 });

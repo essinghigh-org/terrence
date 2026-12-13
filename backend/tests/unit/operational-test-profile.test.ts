@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import {
   createOperationalTestDirectory,
@@ -21,6 +21,42 @@ afterAll(async (): Promise<void> => {
 });
 
 describe("operational test profiles", () => {
+  // Regression: 9eab7364
+  test("database test jobs provision the endpoint each suite uses and migrate from SQLite", async () => {
+    type Env = Record<string, string>;
+    type Job = {
+      env?: Env;
+      services?: { postgres?: { env: Env; ports: string[] } };
+      steps?: { run?: string; env?: Env }[];
+    };
+    const workflow = await readFile(new URL("../../../.github/workflows/ci.yml", import.meta.url), "utf8");
+    const { jobs, env: defaults } = Bun.YAML.parse(workflow) as { jobs: Record<string, Job>; env?: Env };
+    const migrations = new Set(["db-migration.test.ts", "db-export.test.ts"]);
+    for (const [name, job] of Object.entries(jobs)) {
+      const service = job.services?.postgres;
+      for (const step of job.steps ?? []) {
+        if (step.run === undefined) continue;
+        const env = { ...defaults, ...job.env, ...step.env };
+        const admin = env["PG_TEST_ADMIN_URL"];
+        const target = admin ?? env["DATABASE_URL"];
+        if (target?.startsWith("postgres") !== true) continue;
+        const url = new URL(target);
+        expect(service, name).toBeDefined();
+        expect(["localhost", "127.0.0.1"]).toContain(url.hostname);
+        expect(service?.ports).toContain(`${url.port || "5432"}:5432`);
+        expect(service?.env["POSTGRES_DB"]).toBe(url.pathname.slice(1));
+        expect(service?.env["POSTGRES_USER"]).toBe(url.username);
+        expect(service?.env["POSTGRES_PASSWORD"] === url.password).toBe(true);
+        if (admin !== undefined) {
+          // A PostgreSQL application URL skips the SQLite source path.
+          expect(env["DATABASE_URL"]?.startsWith("postgres")).not.toBe(true);
+          for (const arg of step.run.split(/\s+/)) migrations.delete(arg.split("/").at(-1) ?? "");
+        }
+      }
+    }
+    expect([...migrations], "migration suites missing a PostgreSQL test service").toEqual([]);
+  });
+
   test("exposes the five named profiles with explicit execution modes", () => {
     expect(operationalTestProfileNames).toEqual(["unit-api", "sqlite-cli", "postgres-cli", "sandbox", "browser"]);
     expect(operationalTestProfiles["unit-api"].mode).toBe("simulated");

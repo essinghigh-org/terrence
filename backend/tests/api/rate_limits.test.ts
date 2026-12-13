@@ -71,6 +71,32 @@ afterAll(async () => {
 });
 
 describe("rate limiting", () => {
+  // Regression: 032746da
+  (isPostgres ? it : it.skip)(
+    "shares one fixed window across replicas and resets exactly at the boundary",
+    async () => {
+      const prefix = `replica-${crypto.randomUUID()}`;
+      const first = distributedFixedWindowContext(prefix);
+      const second = distributedFixedWindowContext(prefix);
+      try {
+        for (const duration of [1_000, 60_000]) {
+          const start = 1_800_000_000_000;
+          const key = `client-${duration}`;
+          const hits = await Promise.all(
+            [first, second, first, second].map((replica) =>
+              Promise.resolve(replica.increment(key, duration, start + duration - 1)),
+            ),
+          );
+          expect(hits.map(({ count }) => count).sort()).toEqual([1, 2, 3, 4]);
+          expect((await second.increment(key, duration, start + duration)).count).toBe(1);
+          expect((await first.increment(key, duration, start + duration)).count).toBe(2);
+        }
+      } finally {
+        await first.kill();
+      }
+    },
+  );
+
   (isPostgres ? it : it.skip)("prunes only its own distributed limiter namespace", async () => {
     const prefix = `rate-fixture-${crypto.randomUUID()}`;
     const longWindow = distributedFixedWindowContext(`${prefix}-long`);

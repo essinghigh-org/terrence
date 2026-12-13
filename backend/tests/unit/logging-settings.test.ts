@@ -35,6 +35,20 @@ afterEach((): void => {
 });
 
 describe("runtime logging configuration", () => {
+  // Regression: 6b75ccc8
+  it("keeps process-local logging settings across app startup and the first disabled-worker refresh", async () => {
+    const logging = await import("../../src/lib/log");
+    const apply = spyOn(logging, "applyLoggingSettings");
+    try {
+      await import("../../src/app");
+      // Cover the deferred startup callback and the production 1 s refresh.
+      await Bun.sleep(1_100);
+      expect(apply).not.toHaveBeenCalled();
+    } finally {
+      apply.mockRestore();
+    }
+  });
+
   it("changes the active local level without reloading the process", () => {
     const logSpy = spyOn(console, "log").mockImplementation((): void => {
       /* suppress test output */

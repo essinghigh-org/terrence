@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { inArray } from "drizzle-orm";
 import { app, systemApiApp } from "../../src/app";
-import { db } from "../../src/db";
+import { db, isPostgres } from "../../src/db";
 import { controlPlaneNodes, systemApiTokens } from "../../src/db/schema";
 import { HA_PROTOCOL_VERSION } from "../../src/lib/ha-protocol";
 import { hashSystemApiToken } from "../../src/lib/system-api";
@@ -177,6 +177,22 @@ describe("Readiness & Nodes API (the reference format Parity)", () => {
     expect(local?.type).toBe("nodes");
     expect(local?.attributes["status"]).toBe("OK");
     expect(Array.isArray(local?.attributes["checks"])).toBe(true);
+  });
+
+  // Regression: 032746da
+  test("public and authenticated readiness agree on the packaged schema for this driver", async () => {
+    const journal = new URL(`../../drizzle/${isPostgres ? "pg/" : ""}meta/_journal.json`, import.meta.url);
+    const { entries } = (await Bun.file(journal).json()) as { entries: { tag: string }[] };
+    const tag = entries.at(-1)?.tag;
+    expect(tag).toBeString();
+    const ready = await app.handle(new Request("http://localhost/readyz"));
+    expect(ready.status).toBe(200);
+    expect(await ready.text()).toBe(`ready (schema ${tag})`);
+    for (const path of ["/api/v1/readiness", "/api/v1/health/readiness"]) {
+      const response = await systemRequest(path);
+      expect(response.status).toBe(200);
+      expect((await response.json()).checks).toContainEqual({ check: "database-schema", status: tag });
+    }
   });
 
   test("GET /api/v1/health/readiness returns subsystem health status", async () => {

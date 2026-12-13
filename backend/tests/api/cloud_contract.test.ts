@@ -294,6 +294,40 @@ describe("Terraform cloud protocol contract", () => {
     expect(await stateDownloadResponse.json()).toEqual(state);
   });
 
+  // Regression: 0702133a
+  it("preserves configuration source and trigger reason across run detail and list endpoints", async () => {
+    const cvId = `cv-origin-${suffix}`;
+    const id = `run-origin-${suffix}`;
+    await db.insert(configurationVersions).values({ id: cvId, workspaceId, status: "uploaded" });
+    await db
+      .insert(runs)
+      .values({ id, workspaceId, configurationVersionId: cvId, status: "applied", createdAt: Date.now() });
+    try {
+      for (const [source, ingressAttributes, reason] of [
+        ["github", { pullRequestNumber: 10, tag: "v1" }, "pull_request"],
+        ["gitlab", { tag: "v2" }, "tag"],
+        ["azure_devops", { branch: "main" }, "push"],
+        ["bitbucket", { branch: "feature", pullRequestNumber: 22 }, "pull_request"],
+        ["tfe-api", { pullRequestNumber: 1 }, "manual"],
+      ] as const) {
+        await db
+          .update(configurationVersions)
+          .set({ source, ingressAttributes })
+          .where(eq(configurationVersions.id, cvId));
+        for (const path of [`runs/${id}`, `workspaces/${workspaceId}/runs`, `organizations/${orgName}/runs`]) {
+          const response = await request(`/api/v2/${path}`, { headers: authHeaders });
+          expect(response.status).toBe(200);
+          const { data } = await response.json();
+          const row = Array.isArray(data) ? data.find((item) => item.id === id) : data;
+          expect(row).toMatchObject({ id, attributes: { source, "trigger-reason": reason } });
+        }
+      }
+    } finally {
+      await db.delete(runs).where(eq(runs.id, id));
+      await db.delete(configurationVersions).where(eq(configurationVersions.id, cvId));
+    }
+  });
+
   it("supports run resource management, logs, plan/apply resources, and run actions", async () => {
     await db
       .update(configurationVersions)
@@ -349,9 +383,6 @@ describe("Terraform cloud protocol contract", () => {
       }),
     );
     expect(run.attributes["has-changes"]).toBe(true);
-    // RUN-006: run source is the transport taxonomy; the VCS provider is kept
-    // as ingress metadata (branch/pull-request attr on the configuration
-    // version), not echoed as the run's source.
     expect(run.attributes.source).toBe("github");
     expect(run.attributes["trigger-reason"]).toBe("pull_request");
     expect(new Date(run.attributes["created-at"]).toISOString()).toBe(run.attributes["created-at"]);

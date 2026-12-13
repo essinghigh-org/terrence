@@ -294,6 +294,39 @@ describe("fuzz: outbound URL validator", () => {
     expect(await validateExternalUrlResolved("http://example.com/", false, failingResolver)).toContain("resolve");
   });
 
+  // Regression: db294587
+  it("uses one outbound policy snapshot for every DNS answer during a lookup", async () => {
+    const keys = ["TERRENCE_OUTBOUND_ALLOW_HOSTS", "TERRENCE_OUTBOUND_ALLOW_CIDRS"] as const;
+    const saved = keys.map((key) => process.env[key]);
+    const url = "https://fixture.example/hook";
+    try {
+      for (const [key, allow] of [
+        [keys[0], "fixture.example"],
+        [keys[1], "10.100.0.0/24"],
+      ] as const) {
+        for (const name of keys) process.env[name] = "";
+        for (const enabled of [false, true]) {
+          process.env[key] = enabled ? allow : "";
+          const result = await resolveExternalUrl(url, false, () => {
+            process.env[key] = enabled ? "" : allow;
+            return Promise.resolve(["93.184.216.34", "10.100.0.25"]);
+          });
+          expect(result).toEqual(
+            enabled
+              ? { target: { address: "93.184.216.34", url } }
+              : { error: "URL points to a private or loopback address" },
+          );
+        }
+      }
+    } finally {
+      keys.forEach((key, i) => {
+        const original = saved[i];
+        if (original === undefined) Reflect.deleteProperty(process.env, key);
+        else process.env[key] = original;
+      });
+    }
+  });
+
   // Regression: fec60bd 17e212a 375c930 3b79a61
   it("pins the first answer after checking every address against the outbound policy", async () => {
     const saved = process.env["TERRENCE_OUTBOUND_ALLOW_CIDRS"];

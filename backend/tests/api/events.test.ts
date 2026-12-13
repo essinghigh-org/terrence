@@ -246,7 +246,8 @@ describe("authenticated SSE event stream", () => {
     }
   });
 
-  it("drops workspace events for members with no workspace access (issue #645)", async () => {
+  // Regression: ae0f23be
+  it("drops all event topics for members with no workspace access even with missing workspace IDs", async () => {
     const tag = crypto.randomUUID();
     const memberId = `user-events-noworkspace-${tag}`;
     const memberToken = `token-events-noworkspace-${tag}`;
@@ -264,23 +265,18 @@ describe("authenticated SSE event stream", () => {
     });
     try {
       const reader = await openStream(jsonHeaders(memberToken));
-      publish("run.status", {
-        "run-id": "run-sse-noaccess",
-        "workspace-id": "ws-sse-noaccess",
-        "org-id": seed.orgId,
-        status: "planning",
-        at: new Date().toISOString(),
-      });
-      publish("run.status", {
-        "run-id": "run-sse-orgonly",
-        "org-id": seed.orgId,
-        status: "planning",
-      });
+      for (const topic of ["run.status", "plan.output.ready", "comment.created"] as const) {
+        for (const workspace of ["ws-sse-noaccess", "", undefined]) {
+          publish(topic, {
+            "run-id": "run-sse-noaccess",
+            "org-id": seed.orgId,
+            ...(workspace === undefined ? {} : { "workspace-id": workspace }),
+          });
+        }
+      }
       // Closing the stream fences all preceding filtered events.
       publish("authz.changed", { "user-id": memberId });
-      const streamed = await readUntil(reader, "run-sse-orgonly");
-      expect(streamed).not.toContain("run-sse-noaccess");
-      expect(streamed).not.toContain("run-sse-orgonly");
+      expect(await readUntil(reader, "run-sse-noaccess")).toBe("");
     } finally {
       await db
         .delete(apiTokens)

@@ -346,7 +346,8 @@ test("records an unresolvable Infracost binary as unavailable while the run cont
   expect(String(estimate["error-message"])).toContain("not installed in this image");
 });
 
-test("exposes GCP credentials to the sandbox read-only, outside the workdir (issue #605)", async () => {
+// Regression: 0cdc306
+test.each([0, 23])("isolates the cost sandbox and cleans up GCP credentials after exit %i", async (code) => {
   const result = await runWorkerScriptWithFakeSandbox(
     `
     const { chmod, mkdir, readFile: readFileText, writeFile } = await import("node:fs/promises");
@@ -366,7 +367,9 @@ test("exposes GCP credentials to the sandbox read-only, outside the workdir (iss
       "#!/bin/sh",
       "record_dir=" + JSON.stringify(recordDir),
       'cat "$GOOGLE_APPLICATION_CREDENTIALS" > "$record_dir/infracost-creds"',
+      'printf "%s" "$GOOGLE_APPLICATION_CREDENTIALS" > "$record_dir/credential-path"',
       'cat "$record_dir/infracost-output.json"',
+      "exit " + process.env.TEST_EXIT_CODE,
     ].join("\\n"));
     await writeFile(join(recordDir, "infracost-output.json"), JSON.stringify({ totalMonthlyCost: "25.50" }));
     await chmod(infracostBinary, 0o755);
@@ -390,20 +393,30 @@ test("exposes GCP credentials to the sandbox read-only, outside the workdir (iss
     const estimate = await readCostEstimateArtifact("gcp");
     console.log(JSON.stringify({
       estimate,
+      credentialPath: await readFileText(join(recordDir, "credential-path"), "utf8"),
       runnerArgs: await readFileText(runnerRecordPath, "utf8"),
       credsSeen: await readFileText(join(recordDir, "infracost-creds"), "utf8"),
     }));
   `,
-    { NODE_ENV: "test", SIMULATED_RUNS: "true" },
+    { NODE_ENV: "test", SIMULATED_RUNS: "true", TEST_EXIT_CODE: String(code) },
   );
 
   const estimate = result["estimate"] as Record<string, unknown>;
-  expect(estimate["status"]).toBe("finished");
-  expect(estimate["proposed-monthly-cost"]).toBe("25.50");
-  // The creds file (outside the workdir) is allow-listed read-only so the
-  // sandboxed process can resolve GOOGLE_APPLICATION_CREDENTIALS.
-  expect(String(result["runnerArgs"])).toContain("--ro=");
-  expect(String(result["runnerArgs"])).toContain("gcp-credentials.json");
-  // ... and the tool actually received working credentials through the env.
+  expect(estimate["status"]).toBe(code === 0 ? "finished" : "errored");
+  if (code === 0) expect(estimate["proposed-monthly-cost"]).toBe("25.50");
+  else expect(estimate["error-message"]).toContain("exited with code 23");
+  const args = String(result["runnerArgs"]).trimEnd().split("\n");
+  const path = String(result["credentialPath"]);
+  const command = args.indexOf("--");
+  expect(command).toBeGreaterThan(0);
+  expect(args[command + 2]).toBe("breakdown");
+  expect(path.endsWith("/gcp-credentials.json")).toBe(true);
+  expect(args.slice(0, command)).toContain(`--ro=${path}`);
+  for (const rule of args.slice(0, command)) {
+    if (!rule.startsWith("--rw")) continue;
+    const writable = rule.slice(rule.indexOf("=") + 1);
+    expect(path === writable || path.startsWith(writable + "/")).toBe(false);
+  }
   expect(String(result["credsSeen"])).toBe(JSON.stringify({ type: "service_account", project_id: "demo" }));
+  expect(await Bun.file(path).exists()).toBe(false);
 });

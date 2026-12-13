@@ -4,7 +4,16 @@ import { eq } from "drizzle-orm";
 
 import { app } from "../../src/app";
 import { db } from "../../src/db";
-import { apiTokens, organizationMemberships, organizations, runs, users, workspaces } from "../../src/db/schema";
+import {
+  adminSettings,
+  apiTokens,
+  organizationMemberships,
+  organizations,
+  runs,
+  users,
+  workspaces,
+} from "../../src/db/schema";
+import { costEstimationEnabledForOrganization, invalidateSettingsCache } from "../../src/lib/settings";
 import {
   deleteCostEstimateArtifact,
   parseInfracostOutput,
@@ -93,6 +102,39 @@ describe("Cost estimate API persistence", () => {
     await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, orgId));
     await db.delete(organizations).where(eq(organizations.id, orgId));
     await db.delete(users).where(eq(users.id, userId));
+  });
+
+  // Regression: 7dd2674f
+  it("requires operator, site and organization opt-in for cost estimation", async () => {
+    const previous = process.env["INFRACOST_ENABLED"];
+    const cost = eq(adminSettings.id, "cost");
+    const original = await db.query.adminSettings.findFirst({ where: cost });
+    try {
+      for (const enabled of [false, true]) {
+        await db
+          .insert(adminSettings)
+          .values({ id: "cost", values: { enabled }, updatedAt: Date.now() })
+          .onConflictDoUpdate({ target: adminSettings.id, set: { values: { enabled } } });
+        invalidateSettingsCache();
+        for (const orgEnabled of [false, true]) {
+          await db.update(organizations).set({ costEstimationEnabled: orgEnabled }).where(eq(organizations.id, orgId));
+          for (const flag of [undefined, "0", "false", "1", "true"]) {
+            if (flag === undefined) delete process.env["INFRACOST_ENABLED"];
+            else process.env["INFRACOST_ENABLED"] = flag;
+            const expected = enabled && orgEnabled && (flag === "1" || flag === "true");
+            expect(await costEstimationEnabledForOrganization(orgId)).toBe(expected);
+          }
+        }
+      }
+      expect(await costEstimationEnabledForOrganization("missing-" + orgId)).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env["INFRACOST_ENABLED"];
+      else process.env["INFRACOST_ENABLED"] = previous;
+      await db.update(organizations).set({ costEstimationEnabled: false }).where(eq(organizations.id, orgId));
+      if (original === undefined) await db.delete(adminSettings).where(cost);
+      else await db.update(adminSettings).set({ values: original.values }).where(cost);
+      invalidateSettingsCache();
+    }
   });
 
   for (const path of [`/api/v2/runs/${runId}/cost-estimate`, `/api/v2/cost-estimates/ce-${runId}`]) {
