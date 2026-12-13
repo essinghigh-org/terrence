@@ -33,7 +33,7 @@ jobs:
       - name: Build frontend (security-regression assertions need dist, issue #290)
         run: cd frontend && bun run build
       - name: Build terraform-config-inspect (registry install e2e needs the same binary prod bakes in, issue #720)
-        run: CGO_ENABLED=0 GOBIN=$GITHUB_WORKSPACE/backend/bin go install github.com/hashicorp/terraform-config-inspect@v0.0.0-20260709150029-2fb54c236733
+        run: &build_inspector CGO_ENABLED=0 GOBIN=$GITHUB_WORKSPACE/backend/bin go install github.com/hashicorp/terraform-config-inspect@v0.0.0-20260709150029-2fb54c236733
       - name: Allow binding loopback 443 for the genuine provider-mirror install (best effort; the suite skips that leg otherwise)
         run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443 || true
       - name: Run backend tests (SQLite)
@@ -81,16 +81,18 @@ jobs:
       - name: Build frontend (security-regression assertions need dist, issue #290)
         run: cd frontend && bun run build
       - name: Build terraform-config-inspect (registry install e2e needs the same binary prod bakes in, issue #720)
-        run: CGO_ENABLED=0 GOBIN=$GITHUB_WORKSPACE/backend/bin go install github.com/hashicorp/terraform-config-inspect@v0.0.0-20260709150029-2fb54c236733
+        run: *build_inspector
       - name: Allow binding loopback 443 for the genuine provider-mirror install (best effort; the suite skips that leg otherwise)
         run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443 || true
       - name: Run backend tests (Postgres)
         env:
           DATABASE_URL: postgres://terrence:terrence@localhost:5432/terrence_test
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        # Keep DB/API/worker coverage here; the real provider lifecycle runs
-        # in a parallel Postgres profile below instead of serializing this job.
-        run: cd backend && bun run test:ci
+        # These four fixtures explicitly boot SQLite, regardless of DATABASE_URL.
+        # Keep upgrade-invariants here because it exercises the selected dialect.
+        run: |
+          cd backend
+          bun run test:ci --path-ignore-patterns 'tests/db/{migration_fixtures,migrations,sparse_journal_reconcile,upgrade_trigger_rebuild}.test.ts'
       - name: Run SQLite to PostgreSQL migration and export contracts
         env:
           PG_TEST_ADMIN_URL: postgres://terrence:terrence@localhost:5432/terrence_test
@@ -133,8 +135,8 @@ jobs:
           bun-version: 1.4.5
       - name: Install dependencies
         run: bun install --frozen-lockfile
-      - name: Build frontend for provider API journeys
-        run: cd frontend && bun run build
+      - name: Build the registry inspector for no-code modules
+        run: *build_inspector
       - name: Cache verified CLI binaries and provider packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -285,14 +287,8 @@ jobs:
         run: bun run lint:budget
       - name: Knip
         run: bun run knip
-      - name: Security endpoint coverage (todo 143)
-        run: bun test backend/tests/unit/endpoint-policy-compliance.test.ts
-      - name: Secret fingerprint check (todo 116)
-        run: bun test backend/tests/worker/env-isolation.test.ts
       - name: Verify operational runbook in disposable storage (issue #757)
         run: bun backend/scripts/verify-operations-docs.ts
-      - name: Run documented upgrade fixture (issue #754)
-        run: bun test backend/tests/db/upgrade-invariants.test.ts --max-concurrency=1 --no-orphans
 
   # Coverage gate (issue #380): runs the backend suite under coverage and
   # uploads the report. NOT yet enforcing (--fail) while legacy exposure
@@ -461,12 +457,14 @@ jobs:
         with:
           bun-version: 1.4.5
       - name: Set up Terraform for provider schema verification
+        if: matrix.engine == 'terraform' && matrix.tier != 'floor'
         uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
           terraform_version: v1.17.2
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Verify the tracked hashicorp/tfe provider catalog
+        if: matrix.engine == 'terraform' && matrix.tier != 'floor'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -474,18 +472,10 @@ jobs:
           provider_version="$(bun -e 'const fs=require("fs"); const s=JSON.parse(fs.readFileSync("backend/src/data/provider_surface.json", "utf8")); const m=/v([0-9]+[.][0-9]+[.][0-9]+)/.exec(s.provider); if (!m) process.exit(1); process.stdout.write(m[1]);')"
           TFE_PROVIDER_VERSION="$provider_version" TERRAFORM_BIN=terraform bun backend/scripts/refresh-provider-surface.ts
           git diff --exit-code -- backend/src/data/provider_surface.json backend/tests/e2e/provider_surface.json
-      - name: Build frontend for API contract fixtures
-        run: cd frontend && bun run build
-      - name: Run focused CLI and API compatibility contracts
-        run: |
-          set -euo pipefail
-          cd backend
-          bun test --bail=5 --max-concurrency=1 --no-orphans \
-            tests/api/e2e_full_flow.test.ts \
-            tests/api/oauth-login-flow.test.ts
-          cd ../frontend
-          bun test --bail=5 --max-concurrency=1 --no-orphans \
-            tests/terraform-cli-route-compat.test.tsx
+      # The backend and frontend jobs already exercise login and API routing.
+      # Each provider row uses its own binary and the actual registry inspector.
+      - name: Build the registry inspector for no-code modules
+        run: *build_inspector
       - name: Cache verified CLI binaries and provider packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:

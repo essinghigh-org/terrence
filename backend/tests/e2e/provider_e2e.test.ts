@@ -2412,18 +2412,35 @@ data "tfe_scim_token" "d_stok" {
 }
 `;
 
-          // tfe_no_code_module needs a PUBLISHED registry module version
-          // (status "ok"). Provider-matrix CI intentionally does not build the
-          // registry inspector, so gate this fixture on the local capability —
-          // never on network-returned data — to keep generated HCL untainted.
+          // CI publishes a real module archive. Keep direct local invocation
+          // possible without the inspector, but never silently drop CI coverage.
+          if (process.env["GITHUB_ACTIONS"] === "true" && !REGISTRY_INSPECTOR_AVAILABLE) {
+            throw new Error("The provider job requires backend/bin/terraform-config-inspect");
+          }
+          lifecycleStage = "publish registry module version for no-code use";
           const noCodeTf = REGISTRY_INSPECTOR_AVAILABLE
             ? `resource "tfe_no_code_module" "ncm" {
   organization    = "pe2e-org-${suffix}"
   registry_module = tfe_registry_module.regmod.id
   version_pin     = "1.0.0"
+  variable_options {
+    name = "name"
+    type = "string"
+    options = ["home", "lab"]
+  }
 }
 data "tfe_no_code_module" "d_ncm" {
   id = tfe_no_code_module.ncm.id
+}
+output "no_code_module" {
+  value = {
+    linked = data.tfe_no_code_module.d_ncm.registry_module_id == tfe_registry_module.regmod.id
+    organization = data.tfe_no_code_module.d_ncm.organization
+    namespace = data.tfe_no_code_module.d_ncm.namespace
+    enabled = data.tfe_no_code_module.d_ncm.enabled
+    version = data.tfe_no_code_module.d_ncm.version_pin
+    choices = tfe_no_code_module.ncm.variable_options[0].options
+  }
 }
 `
             : "";
@@ -2501,14 +2518,26 @@ data "tfe_no_code_module" "d_ncm" {
                 rgs2Tf,
             ),
           );
+          lifecycleStage = "read provider data sources and published outputs";
           const outApply = await cli(bin, ["apply", "-auto-approve", "-input=false", "-no-color"], cfgDir, cliEnv);
           cliOk(outApply, "build outputs apply");
           const outJson = await cli(bin, ["output", "-json", "-no-color"], cfgDir, cliEnv);
+          cliOk(outJson, "read provider outputs");
           const o2 = JSON.parse(outJson.out) as Record<string, { value: unknown }>;
           expect(o2["run_output_value"]!.value).toBe("probe-value-pe2e");
           expect(o2["run_output_hostname"]!.value).toBe(`127.0.0.1:${proxy.port}`);
           expect(o2["ds_audit2"]?.value).toBe(true);
           expect(o2["ds_rgs2"]?.value).toBe(true);
+          if (REGISTRY_INSPECTOR_AVAILABLE) {
+            expect(o2["no_code_module"]?.value).toEqual({
+              linked: true,
+              organization: `pe2e-org-${suffix}`,
+              namespace: `pe2e-org-${suffix}`,
+              enabled: true,
+              version: "1.0.0",
+              choices: ["home", "lab"],
+            });
+          }
           lifecycleStage = "Stack policy provider lifecycle and minimum-version gate";
           const stackState = await cli(bin, ["show", "-json"], cfgDir, cliEnv);
           cliOk(stackState, "read Stack fixture state");
@@ -2535,6 +2564,18 @@ data "tfe_no_code_module" "d_ncm" {
           for (const source of providerSurface.data_sources) {
             if (source.status !== "covered" || (source.name === "tfe_no_code_module" && noCodeTf === "")) continue;
             expect(dataTypes.has(source.name), `missing data source ${source.name} in state`).toBe(true);
+          }
+          const managedTypes = new Set(
+            [
+              ...stateResources,
+              ...laterResources,
+              "tfe_stack_policy_set.included",
+              "tfe_stack_policy_set_exclusion.excluded",
+            ].map((address) => address.split(".")[0]),
+          );
+          for (const resource of providerSurface.resources) {
+            if (resource.status !== "covered" || (resource.name === "tfe_no_code_module" && noCodeTf === "")) continue;
+            expect(managedTypes.has(resource.name), `missing managed resource ${resource.name} in state`).toBe(true);
           }
           const stack = stackResources.find((item) => item.address === "tfe_stack.stack");
           expect(stack).toBeDefined();
