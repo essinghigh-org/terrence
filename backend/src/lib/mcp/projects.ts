@@ -1,14 +1,19 @@
 import { newResourceId } from "../resource-id";
-import { asc, eq, sql, and } from "drizzle-orm";
+import { asc, eq, sql, and, inArray } from "drizzle-orm";
 import { db } from "../../db";
 import { projects, teamProjects, workspaces } from "../../db/schema";
-import { checkOrgPermission, checkOrganizationPermission } from "../utils";
+import {
+  checkOrgPermission,
+  checkOrganizationPermission,
+  checkProjectPermission,
+  projectIdsForPermission,
+} from "../utils";
 import { READ_ONLY_TOOL, ADDITIVE_TOOL, toolBadRequest, toolError, type McpSession, type McpTool } from "./types";
 import { cachedOrgByName } from "../cached-lookups";
 
 /**
- * Project tools. All are org-scoped and require the relevant project grant,
- * mirroring the API's `read-projects` / `manage-projects` checks.
+ * Project reads use the same organization and project grants as the API.
+ * Creating a new project still requires organization-wide management.
  */
 export const projectTools: readonly McpTool[] = [
   {
@@ -33,14 +38,23 @@ export const projectTools: readonly McpTool[] = [
       if (!(await checkOrgPermission(session.userId ?? undefined, org.id, "member", session.orgId, session.teamId))) {
         return toolError("Not authorized to access this organization");
       }
+      const allowed = await projectIdsForPermission(
+        org.id,
+        session.userId ?? undefined,
+        session.orgId,
+        session.teamId,
+        "read",
+      );
+      if (allowed?.length === 0) return [];
       const search = typeof args["search"] === "string" ? args["search"] : undefined;
       const limit = Math.min(Math.max(Number(args["limit"] ?? 50), 1), 200);
       const offset = Math.max(Number(args["offset"] ?? 0), 0);
       const pattern = search === undefined ? undefined : `%${search.replace(/[\\%_]/g, "\\$&")}%`;
-      const where =
-        search !== undefined
-          ? and(eq(projects.orgId, org.id), sql`${projects.name} LIKE ${pattern} ESCAPE '\\'`)
-          : eq(projects.orgId, org.id);
+      const where = and(
+        eq(projects.orgId, org.id),
+        allowed === null ? undefined : inArray(projects.id, [...allowed]),
+        pattern === undefined ? undefined : sql`${projects.name} LIKE ${pattern} ESCAPE '\\'`,
+      );
       const rows = await db.query.projects.findMany({
         where,
         orderBy: [asc(projects.name)],
@@ -66,12 +80,13 @@ export const projectTools: readonly McpTool[] = [
       const project = await db.query.projects.findFirst({ where: eq(projects.id, projectId) });
       if (
         project === undefined ||
-        !(await checkOrganizationPermission(
+        !(await checkProjectPermission(
+          project.id,
           project.orgId,
           session.userId ?? undefined,
           session.orgId,
           session.teamId,
-          "read-projects",
+          "read",
         ))
       ) {
         return toolError("Project not found or not authorized");

@@ -251,19 +251,14 @@ export const runTools: readonly McpTool[] = [
     requires: ["runs:read"],
     handler: async (session: McpSession, args: Readonly<Record<string, unknown>>): Promise<unknown> => {
       const runId = String(args["run_id"]);
-      const authorized = await findAuthorizedRun(runId, session.userId ?? undefined, session.orgId, session.teamId);
+      const authorized = await findAuthorizedRun(
+        runId,
+        session.userId ?? undefined,
+        session.orgId,
+        session.teamId,
+        "run-read",
+      );
       if (authorized === undefined) return toolError("Run not found or not authorized");
-      if (
-        !(await checkWorkspacePermission(
-          authorized.workspace,
-          session.userId ?? undefined,
-          session.orgId,
-          session.teamId,
-          "run-read",
-        ))
-      ) {
-        return toolError("Not authorized to read this run");
-      }
       const planJson = (await readPlanJsonSideArtifact(runId, "sanitized")) ?? (await readPlanJsonArtifact(runId));
       if (planJson === undefined) return toolBadRequest("Plan JSON output is unavailable for this run");
       return { run_id: runId, plan: sanitizePlanJson(planJson) };

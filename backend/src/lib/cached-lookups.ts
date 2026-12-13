@@ -16,7 +16,7 @@
  */
 import { eq } from "drizzle-orm";
 import { db } from "../db";
-import { organizations } from "../db/schema";
+import { organizations, teams } from "../db/schema";
 import { requestCacheDelete, requestCacheGet, requestCacheSet } from "./request-scope";
 
 type OrgRow = typeof organizations.$inferSelect;
@@ -39,6 +39,12 @@ async function memoize<T>(key: string, compute: () => Promise<T>): Promise<T> {
   });
   requestCacheSet(key, value);
   return value;
+}
+
+/** Resolve the authenticated team once per request. The next request must
+ * observe changes to the team's organization permissions immediately. */
+export async function tokenTeamById(id: string): Promise<typeof teams.$inferSelect | undefined> {
+  return memoize(`tokenTeam:${id}`, async () => db.query.teams.findFirst({ where: eq(teams.id, id) }));
 }
 
 /** Organization row by exact name, memoized for the current request. */

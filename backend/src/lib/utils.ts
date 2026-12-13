@@ -1,3 +1,4 @@
+import { tokenTeamById } from "./cached-lookups";
 import { DISCARDABLE_RUN_STATUSES } from "./run-status";
 import { deploymentSecret, booleanSetting, executionSetting, integerSetting } from "./runtime-config";
 import { fenceStateWorkspace, pruneStateReservations } from "./state-reservations";
@@ -47,6 +48,7 @@ import {
   ilike,
   inArray,
   type SQL,
+  type SQLWrapper,
   isNull,
   like,
   lt,
@@ -220,7 +222,7 @@ async function checkTeamTokenOrgPermission(
   orgId: string,
   requiredRole: "owner" | "member",
 ): Promise<boolean> {
-  const team = await db.query.teams.findFirst({ where: eq(teams.id, tokenTeamId) });
+  const team = await tokenTeamById(tokenTeamId);
   return team?.orgId === orgId && requiredRole === "member";
 }
 
@@ -571,7 +573,7 @@ export async function checkOrganizationPermission(
   }
   if (tokenOrgId !== null && tokenOrgId !== undefined) return tokenOrgId === orgId;
   if (tokenTeamId !== null && tokenTeamId !== undefined) {
-    const team = await db.query.teams.findFirst({ where: eq(teams.id, tokenTeamId) });
+    const team = await tokenTeamById(tokenTeamId);
     return team?.orgId === orgId && teamOrganizationAllows(team.organizationAccess, required);
   }
   if (userId === undefined) return false;
@@ -606,7 +608,7 @@ export async function checkOrganizationPermissionsMany(
     return requireds.map((required): boolean => base && !scopeDenies(required));
   }
   if (tokenTeamId !== null && tokenTeamId !== undefined) {
-    const team = await db.query.teams.findFirst({ where: eq(teams.id, tokenTeamId) });
+    const team = await tokenTeamById(tokenTeamId);
     if (team === undefined || team.orgId !== orgId) return requireds.map((): boolean => false);
     return requireds.map(
       (required): boolean => !scopeDenies(required) && teamOrganizationAllows(team.organizationAccess, required),
@@ -945,7 +947,7 @@ async function loadWorkspaceAccessBaseUncached(
 ): Promise<WorkspaceAccessBase> {
   if (tokenTeamId !== null) {
     const [team, accesses, projectAccesses] = await Promise.all([
-      db.query.teams.findFirst({ where: eq(teams.id, tokenTeamId) }),
+      tokenTeamById(tokenTeamId),
       db.query.teamWorkspaces.findMany({ where: eq(teamWorkspaces.teamId, tokenTeamId) }),
       teamProjectGrantsForTeams(orgId, [tokenTeamId]),
     ]);
@@ -1219,8 +1221,8 @@ async function teamProjectGrantsForPrincipal(
   tokenTeamId: string | null | undefined,
 ): Promise<readonly (typeof teamProjects.$inferSelect)[]> {
   if (tokenTeamId !== null && tokenTeamId !== undefined) {
-    const team = await db.query.teams.findFirst({ where: and(eq(teams.id, tokenTeamId), eq(teams.orgId, orgId)) });
-    if (team === undefined) return [];
+    const team = await tokenTeamById(tokenTeamId);
+    if (team?.orgId !== orgId) return [];
     return teamProjectGrantsForTeams(orgId, [tokenTeamId]);
   }
   if (userId === undefined) return [];
@@ -1591,7 +1593,13 @@ export function checkRunStateAccess(run: RunPrincipal | null | undefined, worksp
   return run !== null && run !== undefined && run.workspaceId === workspaceId;
 }
 
-function registryConsumers(userId: string | undefined, orgId: string | null, teamId: string | null) {
+/** Organization membership for discovery only. A team credential still
+ * needs its own grants on the selected object. */
+export function principalOrganizationIds(
+  userId: string | undefined,
+  orgId: string | null,
+  teamId: string | null,
+): SQLWrapper | null {
   if (orgId !== null) return db.select({ id: organizations.id }).from(organizations).where(eq(organizations.id, orgId));
   if (teamId !== null) return db.select({ id: teams.orgId }).from(teams).where(eq(teams.id, teamId));
   if (userId === undefined) return null;
@@ -1611,7 +1619,7 @@ export function registryProducerAccess(
 ): SQL | undefined {
   const scopes = currentTokenScopes();
   if (scopes !== null && !scopeGrants(scopes, "registry:read")) return sql`false`;
-  const consumers = registryConsumers(userId, tokenOrgId, tokenTeamId);
+  const consumers = principalOrganizationIds(userId, tokenOrgId, tokenTeamId);
   if (consumers === null) return sql`false`;
   const scoped = scopes === null ? undefined : inArray(organizations.id, scopes.orgs);
   const isAdmin = userId === undefined ? false : currentSiteAdmin(userId);

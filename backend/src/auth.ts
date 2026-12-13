@@ -1,7 +1,8 @@
+import { tokenTeamById } from "./lib/cached-lookups";
 import { runConfigurationTrusted } from "./lib/run-trust";
 import { Elysia } from "elysia";
 import { db, sqliteWritesPaused } from "./db";
-import { apiTokens, refreshSessions, runTokens, runs, users, teams, systemApiTokens } from "./db/schema";
+import { apiTokens, refreshSessions, runTokens, runs, users, systemApiTokens } from "./db/schema";
 import { and, eq, gt, inArray, isNull } from "drizzle-orm";
 import { tokenHashCandidates } from "./lib/token-service";
 import { setRequestSiteAdmin } from "./lib/request-scope";
@@ -238,9 +239,7 @@ async function resolveUserToken(
 }
 
 async function resolveTeamToken(teamId: string, usedToken: Readonly<AuthToken>): Promise<DerivedAuthContext> {
-  const team = await db.query.teams.findFirst({
-    where: eq(teams.id, teamId),
-  });
+  const team = await tokenTeamById(teamId);
   return {
     user: null,
     token: usedToken,
