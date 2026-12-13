@@ -183,8 +183,8 @@ function configuration(
   const hcl = attrs["configuration-hcl"] === undefined ? attrs["configuration_hcl"] : attrs["configuration-hcl"];
   const providerSource = source === undefined ? previous?.providerSource : providerSourceAddress(source);
   if (providerSource === undefined) return "Invalid provider-source";
-  if (hcl === undefined && previous !== undefined)
-    return { providerSource, configurationHcl: previous.configurationHcl };
+  if (previous !== undefined && hcl == null)
+    return { providerSource, configurationHcl: hcl === null ? null : previous.configurationHcl };
   if (typeof hcl !== "string" || hcl.trim() === "") return "configuration-hcl is required";
   return { providerSource, configurationHcl: hcl };
 }
@@ -197,7 +197,9 @@ function attributes(attrs: Readonly<Record<string, unknown>>, previous?: Provide
     global = base.global === true,
     priority = base.priority,
   } = attrs;
-  if (typeof name !== "string" || !/^[^/\s]+$/.test(name)) return "Invalid provider set name";
+  // PATCH must not require a rename just to edit a set created under the old naming rules.
+  if (typeof name !== "string" || (name !== previous?.name && !/^[^/\s]+$/.test(name)))
+    return "Invalid provider set name";
   if (description !== null && typeof description !== "string") return "Invalid provider set description";
   if (typeof global !== "boolean" || typeof priority !== "boolean") return "global and priority must be booleans";
   const config = configuration(attrs, previous);

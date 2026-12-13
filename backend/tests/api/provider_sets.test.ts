@@ -162,6 +162,29 @@ describe("provider sets", () => {
     expect(await read(path(item.id))).toEqual(cleared);
   });
 
+  it("allows a legacy name to survive PATCH and clears HCL only on explicit null", async () => {
+    const auth = crypto.randomUUID();
+    await db.insert(apiTokens).values({ id: crypto.randomUUID(), orgId, token: hashAuthenticationToken(auth) });
+    const { id } = await create(payload, auth);
+    const name = "Legacy AWS";
+    await db.update(providerSets).set({ name }).where(eq(providerSets.id, id));
+    const edited = await patch(id, { attributes: { description: "Updated" } }, auth);
+    expect(edited.attributes).toMatchObject({ ...attributes, name, description: "Updated" });
+    for (const key of ["configuration-hcl", "configuration_hcl"]) {
+      await patch(id, { attributes: { name, [key]: null } }, auth);
+      expect((await read(path(id), auth)).attributes).toMatchObject({ name, "configuration-hcl": null });
+      await patch(id, { attributes: { [key]: attributes["configuration-hcl"] } }, auth);
+    }
+    for (const invalid of [
+      { name: "Another legacy name" },
+      { "configuration-hcl": " " },
+      { "configuration-hcl": null, configuration_hcl: "conflict" },
+    ]) {
+      await expectErrorResponse(await request(path(id), "PATCH", { data: { type, attributes: invalid } }, auth), 422);
+    }
+    expect(await read(path(id), auth)).toEqual(edited);
+  });
+
   it("rejects malformed, conflicting or foreign input without creating partial rows or mutating a set", async () => {
     const orgToken = crypto.randomUUID();
     await db.insert(apiTokens).values({ id: crypto.randomUUID(), orgId, token: hashAuthenticationToken(orgToken) });
