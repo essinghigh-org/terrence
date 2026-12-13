@@ -86,7 +86,7 @@ import {
   recordWorkspaceVisit,
   subscribeWorkspaceShortcuts,
 } from "../lib/workspace-shortcuts";
-import { cn } from "../lib/utils";
+import { cn, profilePhoto } from "../lib/utils";
 import { CapabilitiesProvider } from "../lib/capabilities";
 import { useDocsIndex } from "../lib/docs-index";
 import { isString } from "../lib/type-guards";
@@ -682,6 +682,7 @@ function parseAccountDetails(value: unknown): AccountBootstrap {
           "is-site-admin"?: boolean;
           "must-change-password"?: boolean;
           username?: string;
+          email?: string | null;
           "avatar-url"?: string;
           theme?: string;
         };
@@ -695,7 +696,7 @@ function parseAccountDetails(value: unknown): AccountBootstrap {
     siteAdmin: attributes?.["is-site-admin"] === true,
     mustChangePassword: attributes?.["must-change-password"] === true,
     accountName: attributes?.username ?? "",
-    avatarUrl: attributes?.["avatar-url"] ?? "",
+    avatarUrl: profilePhoto(attributes),
     theme: isString(attributes?.theme) ? attributes.theme : undefined,
   };
 }

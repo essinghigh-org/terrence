@@ -39,7 +39,7 @@ afterAll(async () => {
   await server?.close();
 });
 
-test("account and menu retain initials for failed or disabled photos and replace them on success", async () => {
+test("account and menu keep initials without email or a working photo and replace them on success", async () => {
   const client = await createBrowser();
   let state = "broken";
   let imageReads = 0;
@@ -52,7 +52,11 @@ test("account and menu retain initials for failed or disabled photos and replace
         data: {
           id: "user-admin",
           type: "users",
-          attributes: { username: "admin", "avatar-url": "/api/v2/avatars/" + state },
+          attributes: {
+            username: "admin",
+            email: state === "no-email" ? null : "admin@example.com",
+            "avatar-url": "/api/v2/avatars/" + state,
+          },
         },
       });
     }
@@ -66,10 +70,11 @@ test("account and menu retain initials for failed or disabled photos and replace
     return undefined;
   });
   try {
-    for (state of ["broken", "loaded", "disabled"]) {
+    for (state of ["broken", "loaded", "disabled", "no-email"]) {
       imageReads = 0;
       await client.goto(fixture.baseUrl + "/app/account");
       const loaded = state === "loaded";
+      const hasPhotoSource = loaded || state === "broken";
       const slot = loaded ? "avatar-image" : "avatar-fallback";
       await client.waitForSelector(`#profile [data-slot="${slot}"]`);
       await client.waitForSelector(`[data-slot="avatar"]:has([data-slot="${slot}"])`);
@@ -80,8 +85,8 @@ test("account and menu retain initials for failed or disabled photos and replace
       ).toEqual(loaded ? ["photo", "photo"] : ["AD", "AD"]);
       expect(
         await client.evaluate<boolean>(`!!document.querySelector('#profile a[href="https://gravatar.com"]')`),
-      ).toBe(state !== "disabled");
-      expect(imageReads > 0).toBe(state !== "disabled");
+      ).toBe(hasPhotoSource);
+      expect(imageReads > 0).toBe(hasPhotoSource);
     }
   } finally {
     client.close();

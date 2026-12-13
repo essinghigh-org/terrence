@@ -21,6 +21,15 @@ export function cn(...inputs: readonly DeepReadonly<ClassValue>[]): string {
   return twMerge(clsx(inputs));
 }
 
+/** Legacy and external clients can supply a photo without exposing email.
+ * A cleared address on a Terrence profile means the URL is a generic icon. */
+export function profilePhoto(
+  profile: Readonly<{ email?: string | null; "avatar-url"?: string | null }> | undefined,
+): string {
+  if (profile?.email === null || profile?.email?.trim() === "") return "";
+  return profile?.["avatar-url"] ?? "";
+}
+
 type ClipboardWriter = {
   readonly writeText: (text: string) => Promise<void>;
 };

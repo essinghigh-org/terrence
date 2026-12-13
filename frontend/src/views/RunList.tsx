@@ -37,8 +37,8 @@ import { useTerrenceEvent } from "../lib/event-provider";
 import { isNumber, isString } from "../lib/type-guards";
 import { safeHttpUrl } from "../lib/safe-url";
 import { formatRunSource, isVcsRunSource } from "../lib/run-labels";
-import { isSettledPlanOnly, type RunResource } from "../lib/run-view-state";
-import { cn } from "../lib/utils";
+import { isSettledPlanOnly, type IncludedUser, type RunResource } from "../lib/run-view-state";
+import { cn, profilePhoto } from "../lib/utils";
 import type { JsonObject } from "../lib/json";
 
 type RunItem = RunResource & {
@@ -46,12 +46,6 @@ type RunItem = RunResource & {
     "target-addrs"?: readonly string[] | null;
     "replace-addrs"?: readonly string[] | null;
   };
-};
-
-type IncludedUser = {
-  id: string;
-  type: string;
-  attributes: { username: string; "avatar-url"?: string };
 };
 
 type RunSortColumn = "created-at" | "status";
@@ -244,7 +238,7 @@ const rowLayout =
 function RunAuthor({ run, user }: Readonly<{ run: RunItem; user: IncludedUser | undefined }>): React.JSX.Element {
   const { attributes } = run;
   const username = user?.attributes.username ?? attributes["triggered-by"] ?? "System";
-  const avatarUrl = user?.attributes["avatar-url"] ?? attributes["triggered-by-avatar-url"];
+  const avatarUrl = user === undefined ? attributes["triggered-by-avatar-url"] : profilePhoto(user.attributes);
   const source = formatRunSource(attributes.source, attributes["trigger-reason"]);
   return (
     <div className="col-span-full flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground @xl/history:col-span-1 @xl/history:col-start-2 @xl/history:row-start-2 @3xl/history:col-start-3 @3xl/history:row-start-1">
