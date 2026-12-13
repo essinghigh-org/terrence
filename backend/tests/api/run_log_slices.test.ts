@@ -145,37 +145,35 @@ describe("run log slices", () => {
   // Regression: 2d02794 c59d4c3
   it("reports the true total on over-cap runs and marks archived truncation", async () => {
     const base = Date.now();
-    const total = 10005;
+    // One real stream crosses both the per-response row budget and the
+    // retention limit. Resume by byte offset, including the next separator.
+    const lines = Array.from({ length: 16_389 }, (_, i) => `line-${i}`);
+    const total = lines.length;
     for (let start = 0; start < total; start += 500) {
-      const end = Math.min(start + 500, total);
-      const batch = [];
-      for (let i = start; i < end; i++) {
-        batch.push({
-          id: `logslice-big-${suffix}-${i}`,
+      await db.insert(logs).values(
+        lines.slice(start, start + 500).map((outputText, i) => ({
+          id: `logslice-big-${suffix}-${start + i}`,
           runId: bigRunId,
           phase: "apply",
-          outputText: `line-${i}`,
-          createdAt: base + i,
-        });
-      }
-      await db.insert(logs).values(batch);
+          outputText,
+          createdAt: base + start + i,
+        })),
+      );
     }
 
     const boundedLiveRows = await readRunLogs(bigRunId);
-    expect(boundedLiveRows).toHaveLength(10_000);
-    expect(boundedLiveRows[0]?.outputText).toBe("line-5");
-    expect(boundedLiveRows.at(-1)?.outputText).toBe("line-10004");
-
+    expect(boundedLiveRows.map((row) => row.outputText)).toEqual(lines.slice(-10_000));
     const live = await readRunLogsPage(bigRunId, { number: 1, size: 20 });
     expect(live.totalCount).toBe(total);
     expect(live.truncated).toBe(false);
 
-    const full = await readRunLogSlice(bigRunId, "apply", 0, Number.POSITIVE_INFINITY);
-    expect(full.totalCount).toBe(total);
-    expect(full.truncated).toBe(false);
-    expect(Buffer.from(full.bytes).toString("utf8")).toBe(
-      Array.from({ length: total }, (_, i) => `line-${i}`).join("\n"),
-    );
+    const first = await readRunLogSlice(bigRunId, "apply", 0, Number.POSITIVE_INFINITY);
+    expect(first.totalCount).toBe(total);
+    expect(first.truncated).toBe(true);
+    expect(first.bytes.length).toBe(lines.slice(0, 16_384).join("\n").length);
+    const rest = await readRunLogSlice(bigRunId, "apply", first.bytes.length, 4096);
+    expect(rest.truncated).toBe(false);
+    expect(Buffer.concat([first.bytes, rest.bytes]).toString()).toBe(lines.join("\n"));
 
     const previous = process.env["TERRENCE_QUERY_COUNT"];
     process.env["TERRENCE_QUERY_COUNT"] = "1";
@@ -197,9 +195,7 @@ describe("run log slices", () => {
     const archived = await readRunLogSlice(bigRunId, "apply", 0, Number.POSITIVE_INFINITY);
     expect(archived.truncated).toBe(true);
     expect(archived.totalCount).toBe(total);
-    expect(Buffer.from(archived.bytes).toString("utf8")).toBe(
-      Array.from({ length: 10000 }, (_, i) => `line-${total - 10000 + i}`).join("\n"),
-    );
+    expect(Buffer.from(archived.bytes).toString()).toBe(lines.slice(-10_000).join("\n"));
 
     const archivedPage = await readRunLogsPage(bigRunId, { number: 1, size: 20 });
     expect(archivedPage.totalCount).toBe(total);

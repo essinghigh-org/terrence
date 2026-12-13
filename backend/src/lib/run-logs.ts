@@ -698,40 +698,38 @@ export async function readRunLogSlice(
   if (totalCount === 0) return readArchivedLogSlice(runId, phase, offsetBytes, limitBytes);
   const totalBytes = (totals?.bytes ?? 0) + totalCount - 1;
   if (limit === 0 || offsetBytes >= totalBytes) return { bytes: EMPTY_BYTES, totalBytes, totalCount, truncated: false };
-  const windowEnd = Math.min(offsetBytes + limit, totalBytes);
+  // Count a leading LF on every segment. Shifting the requested window by
+  // one byte excludes the first LF and keeps empty rows and UTF-8 splits exact.
+  const windowStart = offsetBytes + 1;
+  const windowEnd = Math.min(offsetBytes + limit, totalBytes) + 1;
   const order = sql`${logs.createdAt}, ${logs.id}`;
+  // Keep the payload in the ordered scan. Joining the spans back to logs can
+  // rescan the table once per row when a small-run query plan gets reused.
   const spans = db
     .select({
       id: logs.id,
-      length: outputByteLength.as("byte_length"),
-      first: sql<number>`row_number() over (order by ${order})`.as("row_number"),
-      cursor:
-        sql<number>`coalesce(sum(${outputByteLength} + 1) over (order by ${order} rows between unbounded preceding and 1 preceding), 0)`.as(
-          "byte_cursor",
-        ),
+      createdAt: logs.createdAt,
+      outputText: logs.outputText,
+      length: sql<number>`${outputByteLength} + 1`.as("byte_length"),
+      end: sql<number>`sum(${outputByteLength} + 1) over (order by ${order} rows unbounded preceding)`.as("byte_end"),
     })
     .from(logs)
     .where(where)
     .as("log_spans");
-  // Each segment includes its preceding separator. SQL slices bytes before
-  // returning payloads, so even one large row stays within the response budget.
-  const start = sql<number>`case when ${spans.first} = 1 then 0 else ${spans.cursor} - 1 end`;
-  const end = sql<number>`${spans.cursor} + ${spans.length}`;
-  const prefix = sql`case when ${spans.first} = 1 then '' else char(10) end`;
-  const segment = isPostgres
-    ? sql`convert_to(case when ${spans.first} = 1 then '' else chr(10) end || ${logs.outputText}, 'UTF8')`
-    : sql`cast(${prefix} || ${logs.outputText} as blob)`;
-  const from = sql<number>`case when ${offsetBytes} > ${start} then ${offsetBytes} - ${start} else 0 end`;
-  const take = sql<number>`case when ${windowEnd} < ${end} then ${windowEnd} else ${end} end - (${start} + ${from})`;
+  const start = sql<number>`${spans.end} - ${spans.length}`;
+  const from = sql<number>`case when ${start} > ${windowStart} then ${start} else ${windowStart} end`;
+  // SQL truncates the slice at the segment's end. Large rows are never
+  // transferred to the application in full for a small request.
   const payload = isPostgres
-    ? sql<Uint8Array>`substring(${segment} from cast(${from} + 1 as integer) for cast(${take} as integer))`
-    : sql<Uint8Array>`substr(${segment}, ${from} + 1, ${take})`;
+    ? sql<Uint8Array>`substring(convert_to(chr(10) || ${spans.outputText}, 'UTF8')
+        from cast(${from} - (${start}) + 1 as integer) for cast(${windowEnd} - ${from} as integer))`
+    : sql<Uint8Array>`substr(cast(char(10) || ${spans.outputText} as blob),
+        ${from} - (${start}) + 1, ${windowEnd} - ${from})`;
   const rows = await db
     .select({ bytes: payload })
     .from(spans)
-    .innerJoin(logs, eq(logs.id, spans.id))
-    .where(sql`${end} > ${offsetBytes} and ${start} < ${windowEnd}`)
-    .orderBy(sql`${spans.first}`)
+    .where(sql`${spans.end} > ${windowStart} and ${start} < ${windowEnd}`)
+    .orderBy(asc(spans.createdAt), asc(spans.id))
     .limit(MAX_LOG_SLICE_ROWS);
   const bytes = Buffer.concat(rows.map((row): Buffer => Buffer.from(row.bytes)));
   return { bytes, totalBytes, totalCount, truncated: bytes.length < Math.min(limitBytes, totalBytes - offsetBytes) };
