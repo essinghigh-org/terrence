@@ -1,112 +1,127 @@
+import { memo } from "react";
 import { cn } from "@/lib/utils";
 import { OpenTofuMark, TerraformMark } from "./EngineMarks";
 
-export type TerrencePose =
-  | "welcome"
-  | "empty"
-  | "healthy"
-  | "failed"
-  | "lost"
-  | "maintenance"
-  | "guide"
-  | "blocked"
-  | "interrupted"
-  | "ecosystem";
+export const terrencePoses = [
+  "welcome",
+  "empty",
+  "healthy",
+  "failed",
+  "lost",
+  "maintenance",
+  "guide",
+  "blocked",
+  "interrupted",
+  "ecosystem",
+] as const;
+export type TerrencePose = (typeof terrencePoses)[number];
 export type TerrenceDetail = "full" | "small";
 export type TerrenceSurface = "paper" | "transparent";
 
+export const terrenceInk = "#203553";
+const blue = "#75A8FF";
+const shade = "#4D81E2";
+const sky = "#BEDDFF";
+const apricot = "#FFB58C";
+
+const earAngles: Partial<Record<TerrencePose, readonly [number, number]>> = {
+  welcome: [3, -3],
+  ecosystem: [3, -3],
+  healthy: [6, -6],
+  failed: [-32, 32],
+  lost: [-26, -5],
+  interrupted: [-13, 13],
+};
+
 function Ears({ pose, small }: Readonly<{ pose: TerrencePose; small: boolean }>): React.JSX.Element {
-  const angles: Partial<Record<TerrencePose, readonly [number, number]>> = {
-    welcome: [4, -4],
-    ecosystem: [4, -4],
-    healthy: [5, -5],
-    failed: [-22, 22],
-    lost: [-18, -5],
-    interrupted: [-8, 8],
-  };
-  const [left, right] = angles[pose] ?? [0, 0];
+  const [left, right] = earAngles[pose] ?? [0, 0];
+  const bracket = (
+    <>
+      <path d="M96 115 76 99Q71 95 71 87L68 46Q67 33 80 33H101Q112 33 112 45L114 77Z" fill={shade} />
+      <path d="M82 71 81 48H98" stroke={blue} strokeWidth="13" />
+      {!small && <path className="terrence-secondary-detail" d="M82 71 81 48H98" stroke={sky} strokeWidth="6" />}
+    </>
+  );
   return (
     <g className="terrence-ears">
-      <g className="terrence-ear-left" transform={`rotate(${left} 110 100)`}>
-        <path d="M105 104 79 83 79 48 106 48 116 89" fill="#739BE8" />
-        {!small && <path className="terrence-secondary-detail" d="M88 73V58H101" stroke="#C8DDFF" strokeWidth="5" />}
+      <g className="terrence-ear-left" transform={`rotate(${left} 100 88)`}>
+        {bracket}
       </g>
-      <g className="terrence-ear-right" transform={`rotate(${right} 207 100)`}>
-        <path d="M212 104 239 83 239 48 212 48 201 89" fill="#739BE8" />
-        {!small && <path className="terrence-secondary-detail" d="M230 73V58H217" stroke="#C8DDFF" strokeWidth="5" />}
+      <g className="terrence-ear-right" transform={`rotate(${right} 220 88) translate(320) scale(-1 1)`}>
+        {bracket}
       </g>
     </g>
   );
 }
 
-/** A short flipper folds over the edge of a prop. Its open root blends into the
- * body; the outlined tip stays in front of the object in both detail tiers. */
+/** Flippers fold over each object, with a seamless root against the body. */
 function Paw({ right = false, inset = false }: Readonly<{ right?: boolean; inset?: boolean }>): React.JSX.Element {
-  const contour = "M94 180C83 181 80 192 87 201 94 210 109 215 119 209 125 205 121 197 114 195L104 187";
   const offset = inset ? 8 : 0;
   return (
-    <g
-      className="terrence-paw"
-      transform={right ? `translate(${322 - offset} 0) scale(-1 1)` : `translate(${offset} 0)`}
-    >
-      <path d={`${contour}Z`} fill="#96B9F6" stroke="none" />
-      <path d={contour} />
+    <g className="terrence-paw" transform={right ? `translate(${320 - offset}) scale(-1 1)` : `translate(${offset})`}>
+      <path d="M91 174C70 179 69 201 93 211 108 217 124 216 125 206 126 196 111 186 102 184" fill={blue} />
+      <path d="M79 189Q84 207 120 209C110 220 76 203 79 189" fill={shade} stroke="none" />
     </g>
   );
 }
 
-function HeldProp({ pose, small }: Readonly<{ pose: TerrencePose; small: boolean }>): React.JSX.Element | null {
+function HeldProp({
+  pose,
+  small,
+}: Readonly<{
+  pose: Exclude<TerrencePose, "welcome" | "ecosystem" | "maintenance">;
+  small: boolean;
+}>): React.JSX.Element {
   switch (pose) {
     case "empty":
       return (
-        <g className="terrence-prop" data-prop="box" transform="translate(0 5)" strokeWidth="3">
-          <path d="m112 201 48-18-12-12-48 18Zm48-18 48 18 12-12-48-18Z" fill="#FAE4B5" />
-          <path d="m112 201 48-18 48 18v34l-48 18-48-18Z" fill="#E4C48A" />
-          <path d="m112 201 48 18 48-18-48-18Z" fill="#B38A43" />
-          <path d="m160 219 48-18v34l-48 18Z" fill="#FAE4B5" />
-          <path d="m112 201 48 18-12 13-48-18Zm48 18 48-18 12 13-48 18Z" fill="#FFF1D5" />
+        <g className="terrence-prop" data-prop="box" strokeWidth="4">
+          <path d="m112 200 48-18-12-11-48 18Zm48-18 48 18 12-11-48-18Z" fill="#FFD992" />
+          <path d="m112 200 48-18 48 18v33l-48 18-48-18Z" fill="#E69B54" />
+          <path d="m112 200 48 18 48-18-48-18Z" fill="#AD6C3A" />
+          <path d="m160 218 48-18v33l-48 18Z" fill="#FFCA72" />
+          <path d="m112 200 48 18-12 13-48-18Zm48 18 48-18 12 13-48 18Z" fill="#FFECB6" />
         </g>
       );
     case "healthy":
+    case "failed": {
+      const success = pose === "healthy";
       return (
-        <g className="terrence-prop" data-prop="check">
-          <rect x="110" y="187" width="102" height="58" rx="12" fill="#D7F0E6" />
-          <path d="m144 215 12 12 23-25" stroke="#27715B" strokeWidth="5" />
+        <g className="terrence-prop" data-prop={success ? "check" : "diagnostic"}>
+          <rect x="108" y="184" width="104" height="59" rx="13" fill={success ? "#B5F3D9" : "#FFE0D5"} />
+          <path
+            d={success ? "m143 213 12 12 22-24" : "m149 202 22 23m0-23-22 23"}
+            stroke={success ? "#17795E" : "#BD4549"}
+            strokeWidth="7"
+          />
         </g>
       );
-    case "failed":
-      return (
-        <g className="terrence-prop" data-prop="diagnostic">
-          <rect x="110" y="187" width="102" height="58" rx="12" fill="#FFF0EE" />
-          <path d="m150 205 22 22m0-22-22 22" stroke="#B94A47" strokeWidth="5" />
-        </g>
-      );
+    }
     case "lost":
       return (
-        <g className="terrence-prop" data-prop="map" strokeWidth="3">
-          <path d="m107 192 36-10 36 13 36-10v54l-36 10-36-13-36 10Z" fill="#FFF1D5" />
-          <path d="m143 182 36 13v54l-36-13Z" fill="#FAE4B5" />
+        <g className="terrence-prop" data-prop="map" strokeWidth="4">
+          <path d="m106 191 36-10 36 13 36-10v54l-36 10-36-13-36 10Z" fill="#FFF1D5" />
+          <path d="m142 181 36 13v54l-36-13Z" fill="#FFD992" />
           {!small && (
-            <path
-              className="terrence-secondary-detail"
-              d="m123 221 12-9 19 13 15-16 27 10"
-              stroke="#B38A43"
-              strokeDasharray="2 6"
-            />
+            <g className="terrence-secondary-detail">
+              <path d="M119 226q9-15 24-6c24 15 17-18 40-3" stroke="#986435" strokeDasharray="2 6" />
+              <path d="m189 215 8 8m0-8-8 8" stroke="#C44E47" />
+            </g>
           )}
         </g>
       );
     case "guide":
       return (
-        <g className="terrence-prop" data-prop="book" strokeWidth="3">
-          <path d="M108 192q27-9 53 5 26-14 53-5v48q-27-9-53 5-26-14-53-5Z" fill="#FFF1D5" />
-          <path d="M161 197v48" stroke="#B38A43" />
+        <g className="terrence-prop" data-prop="book" strokeWidth="4">
+          <path d="M104 199q28-11 56 2 28-13 56-2v46q-26-10-56 3-30-13-56-3Z" fill="#FC9655" />
+          <path d="M110 187q25-8 50 6 25-14 50-6v48q-25-8-50 6-25-14-50-6Z" fill="#FFF7E3" />
+          <path d="M160 193v48" stroke="#986435" />
           {!small && (
             <path
               className="terrence-secondary-detail"
-              d="m128 207 18 3m-18 10 18 3m30-13 18-3m-18 16 18-3"
-              stroke="#B38A43"
-              strokeWidth="2.5"
+              d="m128 202 18 3m-18 9 18 3m28-12 18-3m-18 15 18-3"
+              stroke="#C99354"
+              strokeWidth="3"
             />
           )}
         </g>
@@ -114,54 +129,67 @@ function HeldProp({ pose, small }: Readonly<{ pose: TerrencePose; small: boolean
     case "blocked":
       return (
         <g className="terrence-prop" data-prop="lock">
-          <path d="M144 200v-3a17 17 0 0 1 34 0v3" stroke="#B38A43" strokeWidth="6" />
-          <rect x="120" y="198" width="82" height="48" rx="10" fill="#FAE4B5" />
-          <circle cx="161" cy="216" r="4" fill="#233654" stroke="none" />
-          <path d="M161 219v8" strokeWidth="4" />
+          <path d="M143 205v-8a17 17 0 0 1 34 0v8" strokeWidth="12" />
+          <path d="M143 205v-8a17 17 0 0 1 34 0v8" stroke="#B2C1D4" strokeWidth="5" />
+          <rect x="119" y="198" width="82" height="46" rx="10" fill="#FFD073" />
+          <circle cx="160" cy="218" r="6" fill={terrenceInk} stroke="none" />
+          <path d="M160 220v8" strokeWidth="6" />
         </g>
       );
     case "interrupted":
       return (
         <g className="terrence-prop" data-prop="cable">
-          <path d="M109 219c-23 0-38 8-38 22m142-22c23 0 38 8 38 22" strokeWidth="5" />
-          <path d="M109 219c-23 0-38 8-38 22m142-22c23 0 38 8 38 22" stroke="#739BE8" strokeWidth="2" />
-          <path d="M145 204h9m-9 12h9" strokeWidth="3" />
+          <path d="M106 213Q58 213 58 240m156-27q48 0 48 27" strokeWidth="10" />
+          <path d="M106 213Q58 213 58 240m156-27q48 0 48 27" stroke={sky} strokeWidth="3" />
+          <path d="M140 206h11m-11 14h11" />
           <path
-            d="M112 196h33v29h-33a8 8 0 0 1-8-8v-13a8 8 0 0 1 8-8Zm98 0h-31v29h31a8 8 0 0 0 8-8v-13a8 8 0 0 0-8-8Z"
-            fill="#E4EAF3"
+            d="M112 196h28v34h-28q-12 0-12-12v-10q0-12 12-12Zm96 0h-32v34h32q12 0 12-12v-10q0-12-12-12Z"
+            fill="#E5F0FF"
           />
-          <path d="M179 203v15" strokeWidth="5" />
+          <path d="M185 208v10" stroke="#A6BDDA" />
+          {!small && (
+            <path className="terrence-secondary-detail" d="m160 186 3 8m11-5-3 6" stroke="#E58038" strokeWidth="4" />
+          )}
         </g>
       );
-    case "maintenance":
-      return <Maintenance small={small} />;
-    case "welcome":
-    case "ecosystem":
-      return null;
   }
 }
 
-function Wrench(): React.JSX.Element {
-  return (
-    <g className="terrence-prop" data-prop="wrench">
-      <path d="m234 210 14-40c-9-7-9-19 0-26l1 13 12 4 8-10c5 12-2 23-13 23l-13 40Z" fill="#E4EAF3" />
-      <g className="terrence-paw">
-        <path d="M228 171c10-5 19-2 22 5 3 8-3 15-11 14l-13-5Z" fill="#96B9F6" stroke="none" />
-        <path d="M228 171c10-5 19-2 22 5 3 8-3 15-11 14l-13-5" />
-      </g>
-    </g>
-  );
-}
-
-function Maintenance({ small }: Readonly<{ small: boolean }>): React.JSX.Element {
+function FrontFlippers({ pose, small }: Readonly<{ pose: TerrencePose; small: boolean }>): React.JSX.Element | null {
+  if (pose === "welcome" || pose === "ecosystem") return null;
+  if (pose === "maintenance") {
+    return (
+      <>
+        <g data-prop="hat">
+          <path d="M88 83C89 39 124 19 160 19S231 39 232 83" fill="#FFBC52" />
+          <path d="M145 66V25Q145 15 154 15H166Q175 15 175 25V66" fill="#FFDC82" />
+          {!small && (
+            <path
+              className="terrence-secondary-detail"
+              d="M110 66Q112 46 126 37M210 66Q208 46 194 37"
+              stroke="#FFECAC"
+              strokeWidth="7"
+            />
+          )}
+          <rect x="79" y="75" width="162" height="16" rx="8" fill="#FFDC82" />
+        </g>
+        <g className="terrence-prop" data-prop="wrench">
+          <path
+            d="M242 215 260 166C248 158 250 141 261 136L262 151 275 156 286 145C292 159 285 171 271 170L254 219A6.3 6.3 0 0 1 242 215Z"
+            fill="#C2D5EC"
+          />
+          <g className="terrence-paw">
+            <path d="M227 174C253 161 273 173 268 187Q264 203 227 194" fill={blue} />
+          </g>
+        </g>
+      </>
+    );
+  }
   return (
     <>
-      <g data-prop="hat">
-        <path d="M106 113c0-30 18-47 54-47s54 17 54 47" fill="#FAE4B5" />
-        <path d="M99 113h123" stroke="#B38A43" />
-        {!small && <path className="terrence-secondary-detail" d="M150 71v28m20-28v28" stroke="#B38A43" />}
-      </g>
-      <Wrench />
+      <HeldProp pose={pose} small={small} />
+      <Paw inset={pose === "blocked"} />
+      <Paw right inset={pose === "blocked"} />
     </>
   );
 }
@@ -169,23 +197,66 @@ function Maintenance({ small }: Readonly<{ small: boolean }>): React.JSX.Element
 function Face({ pose }: Readonly<{ pose: TerrencePose }>): React.JSX.Element {
   const neutral = pose === "blocked" || pose === "interrupted";
   const sad = pose === "failed" || pose === "lost";
+  const greeting = pose === "welcome" || pose === "ecosystem";
   return (
     <g className="terrence-face">
-      <g className="terrence-eyes" transform={pose === "guide" || pose === "empty" ? "translate(0 3)" : undefined}>
+      <path
+        d="M160 98C125 79 94 101 94 134 94 158 121 175 160 175S226 158 226 134C226 101 195 79 160 98Z"
+        fill="#F6FAFF"
+        stroke="none"
+      />
+      <g className="terrence-eyes" transform={pose === "guide" || pose === "empty" ? "translate(0 5)" : undefined}>
         {pose === "healthy" ? (
-          <path d="M123 143q8-12 16 0m45 0q8-12 16 0" />
+          <path d="M116 132q9-17 19 0m50 0q10-17 19 0" strokeWidth="6" />
         ) : (
-          <>
-            <ellipse cx="132" cy="142" rx="5" ry="8" fill="#233654" stroke="none" />
-            <ellipse cx="190" cy="142" rx="5" ry="8" fill="#233654" stroke="none" />
-          </>
+          <g stroke="none" fill={terrenceInk}>
+            <ellipse cx="125" cy="128" rx="8" ry="11.5" />
+            <ellipse cx="195" cy="128" rx="8" ry="11.5" />
+            <circle cx="123" cy="124" r="3" fill="white" />
+            <circle cx="193" cy="124" r="3" fill="white" />
+          </g>
         )}
       </g>
-      <ellipse cx="115" cy="157" rx="10" ry="5" fill="#739BE8" stroke="none" />
-      <ellipse cx="207" cy="157" rx="10" ry="5" fill="#739BE8" stroke="none" />
-      <path d={neutral ? "M151 171h20" : sad ? "M151 174q10-9 20 0" : "M151 166q10 12 20 0"} />
-      {pose === "failed" && <path d="m124 126 14-3m45 0 14 3" />}
+      <g fill={apricot} stroke="none">
+        <ellipse cx="114" cy="146" rx="10" ry="5" />
+        <ellipse cx="206" cy="146" rx="10" ry="5" />
+      </g>
+      {greeting ? (
+        <g stroke="none">
+          <path d="M148 137Q160 140 172 137C177 136 175 156 160 156S143 136 148 137Z" fill={terrenceInk} />
+          <path d="M151 147Q160 142 169 147Q160 159 151 147Z" fill={apricot} />
+        </g>
+      ) : (
+        <path d={neutral ? "M153 146h14" : sad ? "M151 149q9-9 18 0" : "M150 141q10 13 20 0"} />
+      )}
+      {sad && <path d="m116 111q9-1 13-7m62 0q4 6 13 7" strokeWidth="4" />}
     </g>
+  );
+}
+
+function Body({ small }: Readonly<{ small: boolean }>): React.JSX.Element {
+  return (
+    <>
+      <path
+        d="M124 63Q118 47 135 35Q133 47 144 50Q147 31 167 28Q159 40 166 49Q178 34 193 41Q181 49 188 61C223 69 242 95 242 133Q242 163 238 184C231 224 208 240 160 240S89 224 82 184Q78 163 78 133C78 98 93 75 124 63Z"
+        fill={blue}
+      />
+      <g stroke="none">
+        <path
+          d="M80.5 136C94 193 226 193 239.5 136Q239 165 235 184C228 223 205 237.5 160 237.5S92 223 85 184Q81 165 80.5 136Z"
+          fill={shade}
+        />
+        <path d="M122 163C87 201 112 232 160 232S233 201 198 163Z" fill="#D8EBFF" />
+      </g>
+      {!small && (
+        <path
+          className="terrence-secondary-detail"
+          d="M97 102Q104 87 120 81M130 77l2-.5"
+          stroke={sky}
+          strokeWidth="6"
+        />
+      )}
+    </>
   );
 }
 
@@ -193,13 +264,11 @@ function BackFlippers({ pose, small }: Readonly<{ pose: TerrencePose; small: boo
   const waving = pose === "welcome" || pose === "ecosystem";
   return (
     <>
-      {(waving || pose === "maintenance") && (
-        <path d="M99 145C73 143 56 163 61 182 66 193 80 179 94 178" fill="#96B9F6" />
-      )}
+      {(waving || pose === "maintenance") && <path d="M95 151Q61 151 53 187C49 205 61 207 74 198L98 184" fill={blue} />}
       {waving && (
         <g className="terrence-wave">
-          <path d="M220 149C244 143 248 116 260 119 273 123 264 160 244 176L222 179" fill="#96B9F6" />
-          {!small && <path className="terrence-secondary-detail" d="m266 99 7-9m-25 10-1-12" stroke="#739BE8" />}
+          <path d="M225 150C260 144 258 109 272 112 292 116 280 173 232 184" fill={blue} />
+          {!small && <path className="terrence-secondary-detail" d="M269 94l1-12m14 16 10-9" stroke={shade} />}
         </g>
       )}
     </>
@@ -207,15 +276,15 @@ function BackFlippers({ pose, small }: Readonly<{ pose: TerrencePose; small: boo
 }
 
 const poseTransforms: Partial<Record<TerrencePose, string>> = {
-  welcome: "rotate(3 161 244)",
-  ecosystem: "rotate(3 161 244)",
-  lost: "rotate(-3 161 244)",
-  failed: "translate(161 244) scale(1.025 .96) translate(-161 -244)",
+  welcome: "rotate(-4 160 197)",
+  ecosystem: "rotate(-4 160 197)",
+  lost: "rotate(-5 160 197)",
+  failed: "translate(160 244) scale(1.025 .93) translate(-160 -244)",
 };
 
 /** One rounded creature, short flippers, flat fills. Adjacent text carries the
  * state; small illustrations omit only secondary decoration, never the grip. */
-export function Terrence({
+export const Terrence = memo(function Terrence({
   pose = "welcome",
   className,
   animated = false,
@@ -229,7 +298,6 @@ export function Terrence({
   surface?: TerrenceSurface;
 }>): React.JSX.Element {
   const small = detail === "small";
-  const centralProp = !["welcome", "maintenance", "ecosystem"].includes(pose);
   return (
     <svg
       viewBox="0 0 320 280"
@@ -258,55 +326,71 @@ export function Terrence({
       {pose === "ecosystem" && (
         <path
           className="terrence-orbit terrence-orbit--back"
-          d="M14 170a146 62 0 0 1 292 0"
-          transform="rotate(-18 160 170)"
-          stroke="#A7BFDF"
-          strokeWidth="1"
-          strokeDasharray="4 6"
+          d="M25 101C44 48 130 63 184 82S295 121 297 177"
+          stroke="#8FB5F0"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeDasharray="4 7"
         />
       )}
-      <g className="terrence-body" stroke="#233654" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round">
+      <g
+        className="terrence-body"
+        stroke={terrenceInk}
+        strokeWidth={small ? 6 : 5}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
         <g className="terrence-pose" transform={poseTransforms[pose]}>
           <Ears pose={pose} small={small} />
-          <path d="M107 216C83 234 86 251 115 248L138 233M184 233 205 248C233 252 239 236 213 216" fill="#739BE8" />
+          <path
+            d="M106 209C76 222 76 253 109 253Q129 253 138 231M214 209C244 222 244 253 211 253Q191 253 182 231"
+            fill={shade}
+          />
+          <path d="M90 239Q91 228 101 226M230 239Q229 228 219 226" stroke={blue} />
           <BackFlippers pose={pose} small={small} />
-          <path
-            d="M89 160C89 121 103 97 131 90L137 76 152 85 163 72 174 85 190 78 195 94C224 105 233 131 233 164L229 200C225 226 202 239 161 239 117 239 93 225 90 201Z"
-            fill="#96B9F6"
-          />
-          <path
-            d="M113 185C116 165 136 156 161 156 189 156 210 170 210 192 210 216 191 229 161 229 130 229 111 215 113 185Z"
-            fill="#DCEAFF"
-            stroke="none"
-          />
+          <Body small={small} />
           <Face pose={pose} />
           {pose === "lost" && !small && (
             <path
               className="terrence-secondary-detail"
-              d="m238 90 1-4c2-9 18-9 18 2 0 7-10 7-10 15m0 10v1"
-              stroke="#739BE8"
-              strokeWidth="5"
+              d="m263 84 1-3c4-12 26-9 23 6-2 9-15 6-15 17m0 13v1"
+              stroke={shade}
+              strokeWidth="6"
             />
           )}
-          <HeldProp pose={pose} small={small} />
-          {centralProp && (
-            <>
-              <Paw inset={pose === "blocked"} />
-              <Paw right inset={pose === "blocked"} />
-            </>
-          )}
+          <FrontFlippers pose={pose} small={small} />
         </g>
       </g>
       {pose === "ecosystem" && (
         <g data-prop="engine-marks">
           <path
             className="terrence-orbit terrence-orbit--front"
-            d="M14 170a146 62 0 0 0 292 0"
-            transform="rotate(-18 160 170)"
-            stroke="#536785"
-            strokeWidth="1"
-            strokeDasharray="4 6"
+            d="M24 163C34 194 130 202 205 205Q240 207 261 207"
+            stroke="#5476AC"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeDasharray="4 7"
           />
+          {!small && (
+            <g className="terrence-secondary-detail">
+              <path
+                d="M22 44Q23 55 33 56Q23 57 22 68Q21 57 11 56Q21 55 22 44Z"
+                fill="#FFB24E"
+                stroke="#FFB24E"
+                strokeWidth="2"
+                strokeLinejoin="round"
+              />
+              <circle cx="41" cy="226" r="4" fill={blue} />
+              <path
+                d="M258 228Q259 240 270 241Q259 242 258 254Q257 242 246 241Q257 240 258 228Z"
+                fill={shade}
+                stroke={shade}
+                strokeWidth="2"
+                strokeLinejoin="round"
+              />
+              <circle cx="283" cy="46" r="4" fill={blue} />
+            </g>
+          )}
           <g transform="rotate(-8 31 133)">
             <svg x="9" y="110" width="44" height="48">
               <TerraformMark />
@@ -321,18 +405,22 @@ export function Terrence({
       )}
     </svg>
   );
-}
+});
 
-export function TerrenceLogo({
+export const TerrenceLogo = memo(function TerrenceLogo({
   className,
   wordmark = false,
 }: Readonly<{ className?: string; wordmark?: boolean }>): React.JSX.Element {
   return (
     <span className={cn("inline-flex items-center gap-2.5", className)}>
       <svg viewBox="0 0 40 40" fill="none" className="size-8 shrink-0" aria-hidden="true" focusable="false">
-        <rect width="40" height="40" rx="12" fill="#233654" />
-        <path d="M10 18V10h7v5h6v-5h7v8l-2 10q-8 6-16 0Z" fill="#96B9F6" />
-        <path d="M16 21v3m8-3v3" stroke="#233654" strokeWidth="3" strokeLinecap="round" />
+        <rect width="40" height="40" rx="12" fill={terrenceInk} />
+        <path
+          d="M6 17V9q0-2 2-2h4q2 0 2 2v3l2-1q0-5 5-6l-1 4 4-2-1 4 3 1V9q0-2 2-2h4q2 0 2 2v8Q38 33 20 33T6 17Z"
+          fill={blue}
+        />
+        <path d="M20 17C14 14 10 17 10 22S14 29 20 29 30 27 30 22 26 14 20 17Z" fill="#F6FAFF" />
+        <path d="M16 21v3m8-3v3" stroke={terrenceInk} strokeWidth="3.5" strokeLinecap="round" />
       </svg>
       {wordmark && (
         <span className="font-heading text-xl font-bold tracking-tight">
@@ -341,4 +429,4 @@ export function TerrenceLogo({
       )}
     </span>
   );
-}
+});

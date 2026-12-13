@@ -1,30 +1,38 @@
 # Terrence visual language
 
-Terrence is a dependable infrastructure companion: bracket ears, a three-point tuft, blue body, pale belly, small face. Keep that silhouette and palette in every pose. The compact bracket-face mark is the logo; the full character is an illustration, never a status icon.
+Terrence has bracket ears, a three-point tuft, a pale face and belly, and short flippers. Keep that silhouette across poses. Reserve the compact face mark for branding and the full character for illustrations. Each illustration should sit beside text that explains the state and gives a useful next step.
 
-Use the ecosystem welcome scene on login, the box for first-use emptiness, the check for a completed plan with no changes, the diagnostic card for failed plans, the map for 404s, the hard hat for maintenance, and the book for introductory docs. Use `blocked` only for a full-page permission boundary and `interrupted` only when a page cannot load because its connection is unavailable. Brief SSE reconnects stay text-led. Illustrations supplement readable status and recovery instructions. Do not add them to table rows, routine alerts, or filtered search results. Never infer system health from the absence of data.
+Use the ecosystem scene on sign-in, the box for a first-use empty state, the check for a completed plan with no changes, the diagnostic card for failed plans, the map for 404s, the hard hat for maintenance, and the book for introductory docs. Use `blocked` only for a full-page permission boundary and `interrupted` only when a page cannot load because its connection is unavailable. Leave brief reconnections, routine alerts, table rows, and filtered search results text-only. Never infer system health from the absence of data.
 
-Use `Terrence` for inline art and `TerrenceLogo` for the mark or wordmark. Both are decorative; name their containing link when necessary. Motion is opt-in, CSS-only, and respects the global reduced-motion setting. Use 96–176px illustrations in content, up to 352px on login. Keep one illustration per state.
+## Using the illustrations
 
-`Terrence` keeps the original rounded head/body, pale muzzle, blush, bracket ears, and short flippers. Ear groups, the face, paws, and props remain separate in the source. A small tilt distinguishes welcome and lost; lowered ears and a slight squash distinguish failure. The box, cards, book, map, lock, and cable plugs are physically held: the paw tip overlaps the object, and the open flipper root joins the body. The wrench shaft remains visible above and below its grip. Keep props as flat and simply outlined as the character. Do not introduce gradients, realistic materials, human limbs, or detached circular hands.
+Use `Terrence` for inline art and `TerrenceLogo` for the mark or wordmark. Both are decorative. Give containing links an accessible name. Use one illustration per state, usually 96–176px in content. Opt-in CSS motion respects the global reduced-motion setting. Keep status labels visible in forced-colors mode when the art is hidden.
 
-Pass `detail="small"` at 128px or less. It retains the face, silhouette, prop, and complete grip while omitting the ground shadow, ear insets, map route, page lines, and hat ribs. The default `detail="full"` includes these details. The component is the source of truth for both tiers.
+Pass `detail="small"` at 128px or less. It keeps the silhouette, expression, prop, and grip while omitting secondary highlights, page lines, the map route, and the ground shadow. Inline art and downloadable SVGs have a transparent background. Pass `surface="paper"` to add a pale backplate.
 
-The brand palette is ink #233654, blue #96B9F6, paper #EDF3FF, line #C9D9F2, and caption #536785. Props use soft cream, green, or coral. These fixed illustration colors are separate from semantic theme colors: controls and statuses continue using primary, success, warning, destructive, and muted tokens in every supported theme. Inline art and downloadable SVGs are transparent by default. Use `surface="paper"` only when an explicit pale backplate is appropriate; the gallery checks both treatments on a dark surface. Forced-colors mode suppresses decorative art while adjacent text remains complete.
+The illustration colors are ink #203553, cornflower #75A8FF, shadow #4D81E2, sky #BEDDFF, apricot #FFB58C, and paper #EDF3FF. Use semantic theme tokens for controls and status indicators. App headings and body copy share the sans-serif stack. Use monospace for technical values and shared controls for spacing, sizing, and focus treatment.
 
-Headings use the local Trebuchet/Avenir/system stack; body text uses Inter/system and technical values use the monospace stack. Shared buttons, cards, and page shells own sizing and spacing. Use the existing 4px spacing scale, 24px between sections, 20px within standard cards (12px in compact cards), and the shared 10px base radius. Default form controls and buttons are 40px tall; compact table actions keep their smaller sizes. Status labels always accompany icons and colors.
+## Editing and exporting
 
-Run `bun run --cwd frontend scripts/brand-assets.tsx` from the repository root to export the canonical SVGs to `public/brand` and the mark to `public/favicon.svg`. CI runs the same script with `--check` to reject stale SVGs, the brand gallery, favicon SVG, standalone fallback, and the generated icon manifest without rewriting files. The same command refreshes the inline illustrations in the self-contained `public/404.html`. Run `bun run --cwd frontend scripts/brand-icons.ts` with the pinned local toolchain (`rsvg-convert 2.62.3` for SVG rasterization and ImageMagick 7.1.2-31 for the maskable composite) after changing the canonical mark; it regenerates the 192px, 512px, Apple touch, and centered maskable icons and records their hashes in `public/icons/brand-manifest.json`. The checked manifest makes a changed favicon fail CI until the binary exports are regenerated.
+Edit the flat color shapes in `Terrence.tsx`. Keep the ears, face, flippers, and props separate. A slight tilt distinguishes welcome and lost. Lowered ears and a slight squash indicate failure. Each flipper tip should overlap the object it holds and join the body at the shoulder. Leave the wrench shaft visible above and below the grip. Avoid gradients, detached hands, and realistic materials.
 
-The generated `public/brand/index.html` is the regression sheet: every pose is shown at 96/128/176px on light and dark surfaces, with the compact mark, long adjacent copy, narrow-screen layout, and opt-in motion under a reduced-motion query. Review optical alignment, clipping, hand/prop tangencies, and the state copy there before changing canonical geometry. Check that props do not obscure the face, cables do not merge into feet, and grips remain readable at 96px.
+Run these commands from the repository root. The second step is necessary only when changing the mark.
 
+```sh
+bun run --cwd frontend scripts/brand-assets.tsx
+bun run --cwd frontend scripts/brand-icons.ts
+bun run --cwd frontend scripts/brand-assets.tsx --check
+```
+
+The first command exports the SVGs to `frontend/public/brand`, refreshes the gallery and social preview, updates `favicon.svg`, and embeds the canonical art in the standalone `404.html`. The second regenerates the regular, Apple touch, and maskable PNG icons and records their hashes in `icons/brand-manifest.json`. These exports used rsvg-convert 2.63.4 and ImageMagick 7.1.2-37. CI uses `--check` to verify the generated files without a rasterizer or local fonts.
+
+Review `frontend/public/brand/index.html` at narrow and wide widths. It shows each pose at 96, 128, and 176px, the 128px dark-surface treatments, the mark from 16 to 40px, and a motion preview. Check that grips are clear at 96px, props leave the face visible, and cables stay clear of the feet. Only the gallery reuses local SVG fragments. Each downloadable SVG stands alone.
 
 ## README and social preview
 
-`public/brand/terrence-ecosystem.svg` is the dedicated README illustration. It places the official Terraform and OpenTofu vector marks on the login scene's dashed orbit, with their source files, provenance, and licenses in `vendor/`. Keep each mark unobstructed and preserve its proportions. The rear orbit arc is behind the body; the lower arc is drawn in front. These marks float independently of the character; do not add carrying paws or white tiles. The same scene is used on sign-in and registration.
+`public/brand/terrence-ecosystem.svg` is the README and sign-in illustration. The official Terraform and OpenTofu vector marks float on the dashed orbit. Their sources, provenance, and licenses are in `vendor/`. Keep the rear arc behind the body and the lower arc in front. Preserve the marks’ proportions and leave them unobstructed.
 
-`public/brand/github-social.png` is the 1280 × 640 social preview, with `github-social.svg` as its editable composition. The normal asset generator refreshes both and records their hashes in `github-social.manifest.json`; `--check` verifies dimensions, size, and freshness without a rasterizer. Regenerating the PNG requires `rsvg-convert`, Trebuchet MS, and Noto Sans. The PNG contains the rendered lettering and does not depend on fonts when uploaded. Upload it through the repository's social preview settings; generating the file does not change those settings.
-
+`public/brand/github-social.png` is the 1280 × 640 social preview. Edit the composition in `scripts/brand-assets.tsx`, which generates `github-social.svg`, renders the PNG, and records both hashes. Regeneration requires rsvg-convert, Trebuchet MS, and Noto Sans. The PNG contains the rendered lettering. Uploading it through the repository’s social preview settings is a separate step.
 
 ## Frontend audit coverage
 
