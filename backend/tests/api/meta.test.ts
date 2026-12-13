@@ -59,21 +59,19 @@ test("GET /api/v2/meta reports the run sandbox status for an authenticated calle
   expect((netPolicy === "deny") === (sandbox?.["net-scope"] === "tcp-bind-connect")).toBe(true);
 });
 
-test("GET /api/v2/capabilities returns a typed JSON:API resource", async () => {
+// Regression: e8e5ea1
+test.each(["capabilities", "meta"])("GET /api/v2/%s returns one typed, kebab-case resource", async (resource) => {
   const response = await app.handle(
-    new Request("http://localhost/api/v2/capabilities", {
+    new Request(`http://localhost/api/v2/${resource}`, {
       headers: { Authorization: `Bearer ${token}` },
     }),
   );
   expect(response.status).toBe(200);
-  const payload = (await response.json()) as {
-    data?: {
-      id?: string;
-      type?: string;
-      attributes?: Record<string, unknown>;
-    };
+  const { data } = (await response.json()) as {
+    data: { id: string; type: string; attributes: Record<string, unknown> };
   };
-  expect(payload.data?.id).toBe("capabilities");
-  expect(payload.data?.type).toBe("capabilities");
-  expect(payload.data?.attributes?.["rate-limits"]).toBeTypeOf("object");
+  expect(data.id).toBe(resource);
+  expect(data.type).toBe(resource);
+  expect(data.attributes[resource === "meta" ? "run-sandbox" : "rate-limits"]).toBeTypeOf("object");
+  for (const key of Object.keys(data.attributes)) expect(key).toMatch(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
 });

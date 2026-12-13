@@ -140,6 +140,7 @@ describe("shared archive extraction", () => {
   });
 });
 
+// Regression: ba0bb91
 it("rejects hard links and traversal members through the shared validator", async () => {
   const source = await mkdtemp(join(directory, "links-"));
   const packed = join(source, "packed.tar.gz");

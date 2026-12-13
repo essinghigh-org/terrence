@@ -35,6 +35,7 @@ function mockOrgDefault(value: string | null): void {
 
 // Issue #600. An agent with no workspace engine ignores the organization
 // default, but an explicit workspace choice must always win.
+// Regression: fb375b4
 test.each([
   ["agent", null, "tofu", "Terraform (agent execution default)", true],
   ["agent", null, "terraform", "Terraform (agent execution default)", false],

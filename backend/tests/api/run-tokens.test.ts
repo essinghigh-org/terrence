@@ -173,18 +173,20 @@ describe("run token minting and storage", () => {
     await db.delete(runTokens).where(eq(runTokens.tokenHash, hashRunToken(token)));
   });
 
-  test("assessment credentials can use shorter, bounded token lifetimes", async () => {
-    const ttl = 10 * 60_000;
-    const token = await mintRunToken(runA, wsA, orgA, ttl);
-    try {
-      const record = await db.query.runTokens.findFirst({ where: eq(runTokens.tokenHash, hashRunToken(token)) });
-      if (record?.expiresAt == null || record.createdAt == null) throw new Error("Expected token expiry metadata");
-      expect(record.expiresAt - record.createdAt).toBe(ttl);
-      expect(record.expiresAt - Date.now()).toBeLessThanOrEqual(ttl);
-    } finally {
-      await db.delete(runTokens).where(eq(runTokens.tokenHash, hashRunToken(token)));
+  // Regression: fa95d43
+  test("assessment credentials preserve each accepted lifetime up to the run limit", async () => {
+    for (const ttl of [1, 10 * 60_000, RUN_TOKEN_TTL_MS - 1, RUN_TOKEN_TTL_MS]) {
+      const token = await mintRunToken(runA, wsA, orgA, ttl);
+      try {
+        const record = await db.query.runTokens.findFirst({ where: eq(runTokens.tokenHash, hashRunToken(token)) });
+        if (record?.expiresAt == null || record.createdAt == null) throw new Error("Expected token expiry metadata");
+        expect(record.expiresAt - record.createdAt).toBe(ttl);
+        expect(record.expiresAt - Date.now()).toBeLessThanOrEqual(ttl);
+      } finally {
+        await db.delete(runTokens).where(eq(runTokens.tokenHash, hashRunToken(token)));
+      }
     }
-    for (const invalid of [0, -1, 1.5, Number.NaN, RUN_TOKEN_TTL_MS + 1]) {
+    for (const invalid of [0, -1, 1.5, Number.NaN, Infinity, RUN_TOKEN_TTL_MS + 1]) {
       const rejection = await mintRunToken(runA, wsA, orgA, invalid).then(
         (): null => null,
         (error: unknown): unknown => error,
@@ -193,23 +195,23 @@ describe("run token minting and storage", () => {
     }
   });
 
-  test("revokes an assessment credential without revoking other tokens of the same applied run", async () => {
-    const first = await mintRunToken(runA, wsA, orgA);
+  // Regression: fa95d43
+  test.each(["applying", "applied"])("isolates registry assessment credentials while %s", async (status) => {
+    const first = await mintRunToken(runA, wsA, orgA, 10 * 60_000);
     const second = await mintRunToken(runA, wsA, orgA);
     try {
+      await db.update(runs).set({ status }).where(eq(runs.id, runA));
+      const versions = `/api/registry/v1/modules/${orgA}/vpc-${suffix}/aws/versions`;
+      expect((await app.handle(request(versions, "GET", first))).status).toBe(200);
       await revokeRunTokenValue(first);
       const firstRow = await db.query.runTokens.findFirst({ where: eq(runTokens.tokenHash, hashRunToken(first)) });
       const secondRow = await db.query.runTokens.findFirst({ where: eq(runTokens.tokenHash, hashRunToken(second)) });
       expect(firstRow?.revokedAt).not.toBeNull();
       expect(secondRow?.revokedAt).toBeNull();
-      expect(
-        (await app.handle(request(`/api/registry/v1/modules/${orgA}/vpc-${suffix}/aws/versions`, "GET", first))).status,
-      ).toBeGreaterThanOrEqual(400);
-      expect(
-        (await app.handle(request(`/api/registry/v1/modules/${orgA}/vpc-${suffix}/aws/versions`, "GET", second)))
-          .status,
-      ).toBe(200);
+      expect((await app.handle(request(versions, "GET", first))).status).toBeGreaterThanOrEqual(400);
+      expect((await app.handle(request(versions, "GET", second))).status).toBe(200);
     } finally {
+      await db.update(runs).set({ status: "applying" }).where(eq(runs.id, runA));
       await db.delete(runTokens).where(eq(runTokens.tokenHash, hashRunToken(first)));
       await db.delete(runTokens).where(eq(runTokens.tokenHash, hashRunToken(second)));
     }

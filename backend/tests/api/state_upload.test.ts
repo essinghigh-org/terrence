@@ -83,7 +83,8 @@ describe("Terraform/OpenTofu state import", () => {
     ).toHaveLength(1);
   });
 
-  it("validates lineage when completing a pending state version", async () => {
+  // Regression: d503fef
+  it("keeps a pending upload retryable across every single-character lineage mismatch", async () => {
     const pendingState = await request(`/api/v2/workspaces/${workspaceId}/state-versions`, {
       method: "POST",
       headers,
@@ -97,18 +98,20 @@ describe("Terraform/OpenTofu state import", () => {
     expect(pendingState.status).toBe(201);
     const pendingResource = (await pendingState.json()).data as { id: string };
 
-    const foreignState = JSON.stringify({ version: 4, serial: 2, lineage: "foreign-lineage", resources: [] });
-    const rejected = await request(`/api/v2/state-versions/${pendingResource.id}/upload`, {
-      method: "PUT",
-      headers,
-      body: foreignState,
-    });
-    expect(rejected.status).toBe(422);
-    expect((await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, pendingResource.id) }))?.status).toBe(
-      "pending",
-    );
+    const original = "migration-lineage";
+    for (let i = 0; i < original.length; i++) {
+      const lineage = original.slice(0, i) + "X" + original.slice(i + 1);
+      const rejected = await request(`/api/v2/state-versions/${pendingResource.id}/upload`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ version: 4, serial: 2, lineage, resources: [] }),
+      });
+      expect(rejected.status).toBe(422);
+      const row = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, pendingResource.id) });
+      expect(row?.status).toBe("pending");
+    }
 
-    const matchingState = JSON.stringify({ version: 4, serial: 2, lineage: "migration-lineage", resources: [] });
+    const matchingState = JSON.stringify({ version: 4, serial: 2, lineage: original, resources: [] });
     const accepted = await request(`/api/v2/state-versions/${pendingResource.id}/upload`, {
       method: "PUT",
       headers,

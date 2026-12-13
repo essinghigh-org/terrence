@@ -695,27 +695,35 @@ describe("run execution correctness (issues #583, #601)", () => {
     expect("auto-apply-warning" in body.data.attributes).toBe(false);
   });
 
-  it("force-executes past a fetching blocker (issue #583)", async () => {
-    const blockerId = `run-exec-blocker-${suffix}`;
+  // Regression: 48a4649
+  it("force-execution cancels every active blocker but leaves speculative runs alone (issue #583)", async () => {
+    const statuses = [
+      "fetching",
+      "fetching_completed",
+      "pre_plan_running",
+      "pre_plan_completed",
+      "queuing",
+      "plan_queued",
+      "planning",
+      "cost_estimating",
+      "cost_estimated",
+      "policy_checking",
+      "policy_override",
+      "policy_checked",
+      "post_plan_running",
+      "post_plan_completed",
+      "confirmed",
+      "apply_queued",
+      "applying",
+    ];
+    const base = { workspaceId: execWsId, configurationVersionId: execCvId, autoApply: false, createdAt: Date.now() };
     const pendingId = `run-exec-pending-${suffix}`;
-    await db.insert(runs).values([
-      {
-        id: blockerId,
-        workspaceId: execWsId,
-        configurationVersionId: execCvId,
-        status: "fetching",
-        autoApply: false,
-        createdAt: Date.now(),
-      },
-      {
-        id: pendingId,
-        workspaceId: execWsId,
-        configurationVersionId: execCvId,
-        status: "pending",
-        autoApply: false,
-        createdAt: Date.now(),
-      },
+    const blockers = statuses.flatMap((status) => [
+      { ...base, id: `active-${status}-${suffix}`, status, planOnly: false, savePlan: false },
+      { ...base, id: `plan-${status}-${suffix}`, status, planOnly: true, savePlan: false },
+      { ...base, id: `saved-${status}-${suffix}`, status, planOnly: false, savePlan: true },
     ]);
+    await db.insert(runs).values([...blockers, { ...base, id: pendingId, status: "pending" }]);
     const response = await app.handle(
       new Request(
         `http://localhost/api/v2/runs/${pendingId}/actions/force-execute`,
@@ -723,8 +731,15 @@ describe("run execution correctness (issues #583, #601)", () => {
       ),
     );
     expect(response.status).toBe(202);
-    const blocker = await db.query.runs.findFirst({ where: eq(runs.id, blockerId) });
-    expect(blocker?.status).toBe("force_canceled");
+    const rows = await db.query.runs.findMany({
+      where: eq(runs.workspaceId, execWsId),
+      columns: { id: true, status: true },
+    });
+    const after = new Map(rows.map(({ id, status }) => [id, status]));
+    for (const run of blockers) {
+      expect(after.get(run.id), run.id).toBe(run.planOnly || run.savePlan ? run.status : "force_canceled");
+    }
+    expect(after.get(pendingId)).toBe("pending");
   });
 
   it("names the discardable blocker instead of claiming nothing blocks (issue #583)", async () => {
@@ -851,14 +866,19 @@ describe("run execution correctness (issues #583, #601)", () => {
     expect(active?.status).toBe("force_canceled");
   });
 
-  it("backfills a null workspace binary from the org default, not terraform (issue #599)", async () => {
+  const engines = ["inherit", "terraform", "tofu"] as const;
+  const pairs = engines.flatMap((workspace) => engines.map((org) => [workspace, org] as const));
+  // Regression: fb375b4
+  it.each(pairs)("resolves workspace %s with org %s on first run (#599)", async (workspace, org) => {
+    const binary = workspace === "inherit" ? null : workspace;
+    const orgDefault = org === "inherit" ? null : org;
     const backfillSuffix = crypto.randomUUID();
     const backfillOrgId = `org-backfill-${backfillSuffix}`;
     const backfillWsId = `ws-backfill-${backfillSuffix}`;
     const backfillCvId = `cv-backfill-${backfillSuffix}`;
     await db
       .insert(organizations)
-      .values({ id: backfillOrgId, name: `backfill-${backfillSuffix}`, defaultIacBinary: "tofu" });
+      .values({ id: backfillOrgId, name: `backfill-${backfillSuffix}`, defaultIacBinary: orgDefault });
     await db.insert(organizationMemberships).values({
       id: `mem-backfill-${backfillSuffix}`,
       userId,
@@ -866,9 +886,13 @@ describe("run execution correctness (issues #583, #601)", () => {
       role: "owner",
       status: "active",
     });
-    await db
-      .insert(workspaces)
-      .values({ id: backfillWsId, name: `backfill-${backfillSuffix}`, orgId: backfillOrgId, autoApply: false });
+    await db.insert(workspaces).values({
+      id: backfillWsId,
+      name: `backfill-${backfillSuffix}`,
+      orgId: backfillOrgId,
+      autoApply: false,
+      iacBinary: binary,
+    });
     await db.insert(configurationVersions).values({
       id: backfillCvId,
       workspaceId: backfillWsId,
@@ -891,7 +915,7 @@ describe("run execution correctness (issues #583, #601)", () => {
     );
     expect(response.status).toBe(201);
     const ws = await db.query.workspaces.findFirst({ where: eq(workspaces.id, backfillWsId) });
-    expect(ws?.iacBinary).toBe("tofu");
+    expect(ws?.iacBinary).toBe(binary ?? orgDefault ?? "terraform");
     await db.delete(runs).where(eq(runs.workspaceId, backfillWsId));
     await db.delete(configurationVersions).where(eq(configurationVersions.id, backfillCvId));
     await db.delete(workspaces).where(eq(workspaces.id, backfillWsId));

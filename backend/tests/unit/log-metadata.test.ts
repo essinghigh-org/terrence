@@ -74,6 +74,20 @@ describe("structured logger metadata nesting (12.5)", () => {
     }
   });
 
+  // Regression: c332b89
+  it("preserves bounded worker failure context across both truncation boundaries", async () => {
+    const { serializeLogError } = await import("../../src/lib/log");
+    for (const size of [1, 1023, 1024, 1025, 4095, 4096, 4097]) {
+      const text = "x".repeat(size);
+      const error = Object.assign(new Error(text), { path: text, phase: "plan", code: "E_IO", headers: "private" });
+      const diagnostic = JSON.parse(JSON.stringify(serializeLogError(error)));
+      expect(diagnostic.message).toHaveLength(Math.min(size, 4096));
+      expect(diagnostic.details).toMatchObject({ phase: "plan", code: "E_IO" });
+      expect(diagnostic.details.path).toHaveLength(Math.min(size, 1024));
+      expect(diagnostic.details).not.toHaveProperty("headers");
+    }
+  });
+
   it("serializes non-coercible non-Error values safely", async () => {
     const mod = await import("../../src/lib/log");
     const nonCoercible = Object.create(null) as unknown;

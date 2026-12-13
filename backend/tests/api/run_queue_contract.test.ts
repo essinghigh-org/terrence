@@ -54,7 +54,7 @@ describe("native Terraform organization run queue", () => {
       { id: runIds.planning, workspaceId: workspaceIds[0]!, status: "planning", createdAt: 100 },
       { id: runIds.applying, workspaceId: workspaceIds[1]!, status: "applying", createdAt: 200 },
       { id: runIds.firstPending, workspaceId: workspaceIds[0]!, status: "pending", createdAt: 300 },
-      { id: runIds.secondPending, workspaceId: workspaceIds[1]!, status: "pending", createdAt: 400 },
+      { id: runIds.secondPending, workspaceId: workspaceIds[1]!, status: "pending", createdAt: 300 },
       { id: `run-planned-${suffix}`, workspaceId: workspaceIds[0]!, status: "planned", createdAt: 500 },
       {
         id: `run-private-${suffix}`,
@@ -70,18 +70,30 @@ describe("native Terraform organization run queue", () => {
     await db.delete(users).where(eq(users.id, userId));
   });
 
-  it("returns the paginated active queue with client-readable positions", async () => {
-    const response = await request(`/api/v2/organizations/${orgName}/runs/queue?page[number]=2&page[size]=2`);
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    expect(body.data.map((run: any) => run.id)).toEqual([runIds.firstPending, runIds.secondPending]);
-    expect(body.data.map((run: any) => run.attributes["position-in-queue"])).toEqual([3, 4]);
-    expect(body.meta.pagination).toMatchObject({
-      "current-page": 2,
-      "page-size": 2,
-      "total-pages": 2,
-      "total-count": 4,
-    });
+  // Regression: aad5ca7
+  it("keeps queue positions stable across every page boundary, including timestamp ties", async () => {
+    const order = [runIds.planning, runIds.applying, runIds.firstPending, runIds.secondPending];
+    for (let size = 1; size <= order.length; size++) {
+      const pages = Math.ceil(order.length / size);
+      for (let page = 1; page <= pages; page++) {
+        const response = await request(
+          `/api/v2/organizations/${orgName}/runs/queue?page[number]=${page}&page[size]=${size}`,
+        );
+        expect(response.status).toBe(200);
+        const body = await response.json();
+        const start = (page - 1) * size;
+        expect(body.data.map((run: any) => run.id)).toEqual(order.slice(start, start + size));
+        expect(body.data.map((run: any) => run.attributes["position-in-queue"])).toEqual(
+          [0, 0, 3, 4].slice(start, start + size),
+        );
+        expect(body.meta.pagination).toMatchObject({
+          "current-page": page,
+          "page-size": size,
+          "total-pages": pages,
+          "total-count": order.length,
+        });
+      }
+    }
   });
 
   it("supports keyset pagination for large queues", async () => {

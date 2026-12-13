@@ -81,6 +81,7 @@ test("latest-version resolution falls back to last-known-good, never hard-coded 
   });
 });
 
+// Regression: 1214b3e
 test("latest requires a concrete release even if upstream or cached responses contain selectors", async () => {
   const result = await runDiscovery(`
     const { mkdir, writeFile } = await import("node:fs/promises");

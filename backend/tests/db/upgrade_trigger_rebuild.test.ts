@@ -1,110 +1,87 @@
-import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { drizzle } from "drizzle-orm/bun-sqlite";
+import { migrate } from "drizzle-orm/bun-sqlite/migrator";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-/**
- * Regression test for the production upgrade crash (review follow-up).
- *
- * Generated SQLite migrations rebuild tables with the dance
- *   CREATE __new_x -> copy rows -> DROP x -> ALTER __new_x RENAME TO x.
- * When `x` is referenced by a drizzle-generated FK-enforcement trigger that
- * lives on a *different* table (e.g. `github_app_installations_reference_
- * check_delete` references `policy_sets`), `DROP x` makes SQLite rewrite that
- * trigger's body to point at the now-missing table. The subsequent RENAME
- * then fails with "no such table: main.x". This broke real prod upgrades at
- * migration 0022 (policy_sets): prod had the schema applied out-of-band with
- * only 9 of 25 journal rows present, so the migrator replayed 0022 and
- * crashed.
- *
- * The fix in src/db/index.ts wraps the migrator in `PRAGMA legacy_alter_table
- * = ON`, which suppresses the trigger-body rewrite during ALTER. This test
- * pins that behavior so the regression cannot silently return.
- */
-function buildProdShape(db: Database): void {
-  db.run("PRAGMA foreign_keys = OFF;");
-  db.run(`
-    CREATE TABLE organizations (
-      id text PRIMARY KEY NOT NULL,
-      name text NOT NULL
-    );
-  `);
-  db.run(`
-    CREATE TABLE policy_sets (
-      id text PRIMARY KEY NOT NULL,
-      org_id text NOT NULL,
-      name text NOT NULL,
-      policy_update_patterns text DEFAULT '[]' NOT NULL,
-      created_at integer NOT NULL,
-      FOREIGN KEY (org_id) REFERENCES organizations(id) ON UPDATE no action ON DELETE cascade
-    );
-  `);
-  // A sibling table carrying drizzle's generated FK-enforcement trigger that
-  // references policy_sets. This mirrors the real
-  // `github_app_installations_reference_check_delete` trigger shape: it lives
-  // on another table and reads policy_sets in its body.
-  db.run(`
-    CREATE TABLE github_app_installations (
-      id text PRIMARY KEY NOT NULL,
-      policy_set_id text,
-      FOREIGN KEY (policy_set_id) REFERENCES policy_sets(id) ON DELETE set null
-    );
-  `);
-  db.run(`
-    CREATE TRIGGER github_app_installations_reference_check_delete
-    AFTER DELETE ON github_app_installations
-    BEGIN
-      SELECT CASE WHEN (SELECT 1 FROM policy_sets WHERE id = old.policy_set_id) THEN
-        RAISE(ABORT, 'fk violation') END;
-    END;
-  `);
-  db.run("INSERT INTO organizations (id, name) VALUES ('o1', 'org')");
-  db.run(
-    "INSERT INTO policy_sets (id, org_id, name, policy_update_patterns, created_at) VALUES ('p1', 'o1', 'ps', '[]', 0)",
-  );
-  db.run("INSERT INTO github_app_installations (id, policy_set_id) VALUES ('g1', 'p1')");
-  db.run("PRAGMA foreign_keys = ON;");
-}
+const backend = join(import.meta.dir, "../..");
+const bundle = join(backend, "drizzle");
+// Each table already exists at 0046 and is rebuilt at least once by 0070.
+const rebuilt = ["stacks", "stack_agent_jobs", "stack_state_locks", "state_versions", "workload_identity_tokens"];
 
-function rebuildPolicySets(db: Database): void {
-  db.run(`
-    CREATE TABLE __new_policy_sets (
-      id text PRIMARY KEY NOT NULL,
-      org_id text NOT NULL,
-      name text NOT NULL,
-      policy_update_patterns text DEFAULT '[]' NOT NULL,
-      created_at integer NOT NULL,
-      FOREIGN KEY (org_id) REFERENCES organizations(id) ON UPDATE no action ON DELETE cascade
-    );
-  `);
-  db.run(
-    "INSERT INTO __new_policy_sets (id, org_id, name, policy_update_patterns, created_at) SELECT id, org_id, name, policy_update_patterns, created_at FROM policy_sets",
-  );
-  db.run("DROP TABLE policy_sets");
-  db.run("ALTER TABLE __new_policy_sets RENAME TO policy_sets");
-}
+// Regression: 648827a
+test("startup preserves sibling triggers across generated SQLite table rebuilds and restores both pragmas", async () => {
+  const root = await mkdtemp(join(tmpdir(), "terrence-trigger-upgrade-"));
+  const path = join(root, "upgrade.db");
+  try {
+    const journal = JSON.parse(await readFile(join(bundle, "meta/_journal.json"), "utf8")) as {
+      entries: { tag: string }[];
+    };
+    const boundary = journal.entries.findIndex(({ tag }) => tag === "0047_gray_sentinel");
+    expect(boundary).toBeGreaterThan(0);
+    const entries = journal.entries.slice(0, boundary);
+    await mkdir(join(root, "meta"));
+    await writeFile(join(root, "meta/_journal.json"), JSON.stringify({ ...journal, entries }));
+    await Promise.all(entries.map(({ tag }) => copyFile(join(bundle, tag + ".sql"), join(root, tag + ".sql"))));
 
-test("table-rebuild migration fails without legacy_alter_table (documents the bug)", () => {
-  const db = new Database(":memory:");
-  buildProdShape(db);
-  db.run("PRAGMA foreign_keys = OFF;");
-  // Without the pragma, the RENAME collides with the trigger-body rewrite.
-  expect(() => {
-    rebuildPolicySets(db);
-  }).toThrow(/no such table/i);
-});
+    const fixture = new Database(path);
+    try {
+      migrate(drizzle(fixture), { migrationsFolder: root });
+      fixture.run("INSERT INTO organizations (id, name) VALUES ('org-1', 'before')");
+      for (const table of rebuilt) {
+        fixture.run(`CREATE TRIGGER check_${table} AFTER UPDATE ON organizations BEGIN SELECT 1 FROM ${table}; END`);
+      }
+      // Control case on a copy. The rename collides with the sibling trigger
+      // between dropping the original table and installing its replacement.
+      const control = Database.deserialize(fixture.serialize());
+      try {
+        control.run("PRAGMA legacy_alter_table = OFF");
+        expect(() => {
+          migrate(drizzle(control), { migrationsFolder: bundle });
+        }).toThrow(/ALTER TABLE .* RENAME TO/i);
+      } finally {
+        control.close();
+      }
+    } finally {
+      fixture.close();
+    }
 
-test("table-rebuild migration succeeds with legacy_alter_table (the fix)", () => {
-  const db = new Database(":memory:");
-  buildProdShape(db);
-  db.run("PRAGMA foreign_keys = OFF;");
-  db.run("PRAGMA legacy_alter_table = ON;");
-  expect(() => {
-    rebuildPolicySets(db);
-  }).not.toThrow();
-  db.run("PRAGMA legacy_alter_table = OFF;");
-  db.run("PRAGMA foreign_keys = ON;");
-  // The sibling trigger survives and still references the rebuilt table.
-  const triggers = db.query("SELECT name FROM sqlite_master WHERE type = 'trigger'").all() as { name: string }[];
-  expect(triggers.some((t) => t.name === "github_app_installations_reference_check_delete")).toBe(true);
-  const rows = db.query("SELECT id FROM policy_sets").all() as { id: string }[];
-  expect(rows.map((r) => r.id)).toEqual(["p1"]);
+    // Boot the real migrator twice so the second run also checks idempotence.
+    const script = `
+      const { db } = await import("./src/db/index.ts");
+      const { sql } = await import("drizzle-orm");
+      await db.run(sql.raw("UPDATE organizations SET name = 'after' WHERE id = 'org-1'"));
+      console.log(JSON.stringify([
+        ...await db.all(sql.raw("PRAGMA foreign_keys")),
+        ...await db.all(sql.raw("PRAGMA legacy_alter_table")),
+        ...await db.all(sql.raw("PRAGMA foreign_key_check"))
+      ]));
+    `;
+    for (let boot = 0; boot < 2; ++boot) {
+      const result = Bun.spawnSync([Bun.which("bun")!, "--no-env-file", "-e", script], {
+        cwd: backend,
+        env: { NODE_ENV: "test", DATABASE_URL: `file:${path}`, STORAGE_DIR: root },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      expect(JSON.parse(result.stdout.toString().trim().split("\n").at(-1)!)).toEqual([
+        { foreign_keys: 1 },
+        { legacy_alter_table: 0 },
+      ]);
+    }
+    const db = new Database(path, { readonly: true });
+    try {
+      expect(db.query("SELECT name FROM organizations WHERE id = 'org-1'").get()).toEqual({ name: "after" });
+      expect(db.query("SELECT count(*) AS n FROM __drizzle_migrations").get()).toEqual({ n: journal.entries.length });
+      const triggers = db.query("SELECT name FROM sqlite_master WHERE type='trigger'").all();
+      for (const table of rebuilt) expect(triggers).toContainEqual({ name: "check_" + table });
+    } finally {
+      db.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

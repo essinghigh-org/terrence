@@ -1,7 +1,15 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { eq, inArray } from "drizzle-orm";
 import { db } from "../../src/db";
-import { agentJobs, agentPools, assessmentResults, organizations, runs, workspaces } from "../../src/db/schema";
+import {
+  agentJobs,
+  agentPools,
+  assessmentResults,
+  auditLogs,
+  organizations,
+  runs,
+  workspaces,
+} from "../../src/db/schema";
 import { confirmRunForApply } from "../../src/lib/operations";
 import { pollAssessmentQueue, pollWorkerQueue } from "../../src/worker";
 import { canTransitionRunStatus } from "../../src/lib/run-status";
@@ -198,6 +206,7 @@ describe("concurrency: queue claim races", () => {
     }
   });
 
+  // Regression: 5880c50
   it("a run can be confirmed for apply exactly once under a 16-way race", async () => {
     const attempts = await Promise.all(
       Array.from({ length: 16 }, (): Promise<{ ok: boolean }> => confirmRunForApply(CONFIRM_RUN)),
@@ -225,6 +234,11 @@ describe("concurrency: queue claim races", () => {
       columns: { id: true },
     });
     expect(jobsAfter.length).toBe(1);
+    expect(jobsAfter[0]?.id).toBe(jobs[0]?.id);
+    const events = await db.query.auditLogs.findMany({ where: eq(auditLogs.resourceId, CONFIRM_RUN) });
+    expect(events.filter((event) => event.action === "apply")).toMatchObject([
+      { details: { fromStatus: "planned", toStatus: "apply_queued", source: "approval-webhook" } },
+    ]);
     // The confirmed transition is legal in the state machine (22.8).
     expect(canTransitionRunStatus("planned", "confirmed")).toBe(true);
     expect(canTransitionRunStatus("confirmed", "apply_queued")).toBe(true);

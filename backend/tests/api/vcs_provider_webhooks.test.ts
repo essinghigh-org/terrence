@@ -315,8 +315,8 @@ describe("GitLab and Bitbucket webhooks", () => {
     }
   });
 
-  // Regression: 9f8d7e3
-  test("each provider delivery UUID dispatches once across concurrent and later retries", async () => {
+  // Regression: 9f8d7e3 fa95d43
+  test("retries of each provider delivery produce one run with the original commit provenance", async () => {
     await fc.assert(
       fc.asyncProperty(fc.uuid(), fc.integer({ min: 2, max: 4 }), async (uuid, copies) => {
         for (const provider of ["gitlab", "bitbucket"] as const) {
@@ -338,13 +338,20 @@ describe("GitLab and Bitbucket webhooks", () => {
             );
             expect(response.status).toBe(200);
           };
-          const runCount = async () =>
-            (await db.query.runs.findMany({ columns: { id: true }, where: eq(runs.workspaceId, workspaceId) })).length;
-          const before = await runCount();
+          const deliveries = () =>
+            db.query.runs.findMany({ columns: { id: true }, where: eq(runs.workspaceId, workspaceId) });
+          const before = new Set((await deliveries()).map(({ id }) => id));
           await Promise.all(Array.from({ length: copies }, send));
           await send();
           expect((await db.query.githubWebhookDeliveries.findFirst({ where: delivery }))?.status).toBe("processed");
-          expect(await runCount()).toBe(before + 1);
+          const created = (await deliveries()).filter(({ id }) => !before.has(id));
+          expect(created).toHaveLength(1);
+          const capsule = await db.query.runProvenanceCapsules.findFirst({
+            where: eq(runProvenanceCapsules.runId, created[0]!.id),
+          });
+          const commitSha =
+            provider === "gitlab" ? gitlabPayload.checkout_sha : bitbucketPayload.push.changes[0]!.new.target.hash;
+          expect(capsule?.publicManifest).toMatchObject({ configuration: { source: provider, commitSha } });
         }
       }),
       { seed: 196, numRuns: 4 },

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { rejects } from "node:assert/strict";
 import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,23 +34,29 @@ test("reads reject symlinked, multiply linked and nonregular plan entries", asyn
   expect(await readConfinedSavedPlan(root, root).catch((error: unknown): unknown => error)).toBeInstanceOf(Error);
 });
 
-test("directory traversal rejects symlink components and paths outside the run root", async (): Promise<void> => {
-  const directory = join(root, "module");
-  await mkdir(directory);
-  await writeFile(join(directory, "tfplan"), "fixture bytes");
-  await symlink("module", join(root, "alias"));
-  expect(
-    await readConfinedSavedPlan(root, join(root, "alias")).catch((error: unknown): unknown => error),
-  ).toBeInstanceOf(Error);
-  expect(
-    await writeConfinedSavedPlan(root, join(root, "alias"), Buffer.from("plan")).catch(
-      (error: unknown): unknown => error,
-    ),
-  ).toBeInstanceOf(Error);
-  expect(
-    await writeConfinedSavedPlan(root, join(root, ".."), Buffer.from("plan")).catch((error: unknown): unknown => error),
-  ).toBeInstanceOf(Error);
-  expect(await readFile(join(directory, "tfplan"), "utf8")).toBe("fixture bytes");
+// Regression: 49577fc
+test("neither reading nor publishing a plan follows a link at any execution depth", async (): Promise<void> => {
+  const run = join(root, "run");
+  const sibling = join(root, "run-other");
+  await mkdir(sibling);
+  await writeFile(join(sibling, "tfplan"), "private");
+  const paths = [sibling];
+  for (const depth of [0, 1, 2]) {
+    const components = ["modules", "network", "east"];
+    const parent = join(run, ...components.slice(0, depth));
+    await mkdir(parent, { recursive: true });
+    const alias = join(parent, "alias");
+    await symlink(sibling, alias);
+    const tail = components.slice(depth + 1);
+    await mkdir(join(sibling, ...tail), { recursive: true });
+    await writeFile(join(sibling, ...tail, "tfplan"), "private");
+    paths.push(join(alias, ...tail));
+  }
+  for (const path of paths) {
+    await rejects(readConfinedSavedPlan(run, path));
+    await rejects(writeConfinedSavedPlan(run, path, Buffer.from("plan")));
+    expect(await readFile(join(path, "tfplan"), "utf8")).toBe("private");
+  }
 });
 
 test("restoration replaces an existing entry without opening its linked destination", async (): Promise<void> => {

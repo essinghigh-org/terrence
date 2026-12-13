@@ -102,6 +102,20 @@ describe("landlock ABI rights calculation", () => {
 });
 
 describe("landlock runner probe contract", () => {
+  // Regression: 58ecf2e
+  it.skipIf(!hasRunner || probeLandlockAbi() < 1)(
+    "accepts directory, file and device rules on the same kernel",
+    async () => {
+      const helper = await realpath(runnerPath);
+      // Exec the static helper itself so the test requires no system library grants.
+      for (const rule of [`--ro=${import.meta.dir}`, `--ro=${import.meta.path}`, "--rw-files=/dev/null"]) {
+        const child = Bun.spawnSync([helper, `--rx=${helper}`, rule, "--", helper, "--version"]);
+        expect(child.exitCode, child.stderr.toString()).toBe(0);
+        expect(child.stdout.toString()).toMatch(/^landlock-runner /);
+      }
+    },
+  );
+
   it("skips silently when the helper binary is absent (deploy-time build)", (): void => {
     if (hasRunner) {
       expect(existsSync(runnerPath)).toBe(true);
