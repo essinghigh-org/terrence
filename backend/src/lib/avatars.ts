@@ -213,7 +213,7 @@ export const DEFAULT_AVATAR_KEY = avatarCacheKey(
 function userUrl(email: string | null | undefined): string | null {
   const address = (email ?? "").trim().toLowerCase();
   if (!address) return `/api/v2/avatars/${DEFAULT_AVATAR_KEY}`;
-  const hash = createHash("md5").update(address).digest("hex");
+  const hash = Bun.SHA256.hash(address, "hex");
   return resolveUrl("user-gravatar", `https://www.gravatar.com/avatar/${hash}?d=mp&s=80`);
 }
 

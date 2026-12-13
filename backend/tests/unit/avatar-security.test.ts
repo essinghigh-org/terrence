@@ -31,6 +31,14 @@ describe("avatarCacheKey", (): void => {
 });
 
 describe("AvatarService.resolveUrl", (): void => {
+  it("resolves a normalized account address to Gravatar's SHA-256 profile without exposing it to the browser", () => {
+    const url =
+      "https://www.gravatar.com/avatar/84059b07d4be67b806386c0aad8070a23f18836bbaae342275dc0a83414c32ee?d=mp&s=80";
+    expect(AvatarService.userUrl(" MyEmailAddress@example.com ")).toBe(
+      "/api/v2/avatars/" + avatarCacheKey("user-gravatar", url),
+    );
+  });
+
   it("returns a same-origin opaque URL for http(s) avatars", (): void => {
     const resolved = AvatarService.resolveUrl("vcs", "https://avatars.githubusercontent.com/u/42?v=4");
     expect(resolved).toMatch(/^\/api\/v2\/avatars\/[0-9a-f]{64}$/);

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -723,7 +723,12 @@ function ordered<T>(generated: Record<string, T>, previous: object = {}): Record
     [...keys].filter((key) => Object.hasOwn(generated, key)).map((key) => [key, generated[key]]),
   );
 }
-const previous = existsSync(outPath) ? (JSON.parse(readFileSync(outPath, "utf8")) as typeof document) : undefined;
+let previous: typeof document | undefined;
+try {
+  previous = JSON.parse(readFileSync(outPath, "utf8")) as typeof document;
+} catch (error: unknown) {
+  if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+}
 if (checkOnly) {
   if (!isDeepStrictEqual(previous, document)) {
     throw new Error(
@@ -736,7 +741,15 @@ if (checkOnly) {
   for (const [path, methods] of Object.entries(paths)) {
     document.paths[path] = ordered(methods, previous?.paths[path]);
   }
-  writeFileSync(outPath, `${JSON.stringify(document, null, 2)}\n`);
+  // Replace the complete file atomically, including when two builds overlap.
+  const directory = mkdtempSync(outPath + ".");
+  try {
+    const output = join(directory, "openapi.json");
+    writeFileSync(output, `${JSON.stringify(document, null, 2)}\n`, { flag: "wx" });
+    renameSync(output, outPath);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
   console.log(`Wrote ${Object.keys(paths).length} paths to ${outPath} (v${version})`);
 }
 process.exit(0);

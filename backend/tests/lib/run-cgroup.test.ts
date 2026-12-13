@@ -92,12 +92,12 @@ describe("run cgroups (kanban 8/9)", () => {
       };
       expect(createRunCgroup(id, env)).toBe(path);
       expect(runCgroupPath(id, env)).toBe(path);
-      expect(existsSync(marker)).toBeFalse();
+      // Exclusive creation also proves that the last owner’s file is gone.
+      writeFileSync(marker, "still in use", { flag: "wx" });
       expect(readFileSync(join(path, "memory.max"), "utf8")).toBe(memory);
       expect(readFileSync(join(path, "pids.max"), "utf8")).toBe(pids);
       expect(readFileSync(join(path, "cpu.weight"), "utf8")).toBe(weight);
 
-      writeFileSync(marker, "still in use");
       for (const processes of ["999999\n", "999998\n999999\n"]) {
         writeFileSync(members, processes);
         destroyRunCgroup(id, env);
