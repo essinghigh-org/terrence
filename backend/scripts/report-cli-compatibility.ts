@@ -20,6 +20,9 @@ type Report = {
 };
 
 const providerLifecycleContract = lifecycleContract as LifecycleContract;
+const imports = providerLifecycleContract.fixtures
+  .filter((fixture) => fixture.required_behaviors.includes("import-minimal"))
+  .flatMap((fixture) => fixture.addresses ?? []);
 const managed = surface.resources.filter((item) => item.status === "covered");
 const sources = surface.data_sources.filter((item) => item.status === "covered");
 
@@ -138,7 +141,9 @@ export function compatibilityPage(input: readonly unknown[]): string {
           "restore-description",
           "unchanged-plan-after-each-update",
         ]) ||
-        !hasClaim("tfe_team.team", ["import-minimal-config", "unchanged-plan-after-import"])
+        !imports.every((address) =>
+          hasClaim(address, ["import-minimal-config", "unchanged-plan-after-import", "same-id-after-import"]),
+        )
       )
         throw new Error(`Incomplete CLI journey for ${engine} ${version}`);
       rows.push(
@@ -167,7 +172,7 @@ The test signed in through the API and gave each CLI a token through its credent
 
 Each result recorded ${managed.length} managed resource types and ${sources.length} data source types. The tests created managed resources, checked them through a read or a state lookup, and destroyed them. They also read the data sources and checked their addresses in state. The no-code module check also verifies the published module, namespace, version pin, enabled flag and allowed choices.
 
-The [${providerLifecycleContract.fixtures.length} priority fixtures](compatibility-version.md#provider-lifecycle-evidence) check additional behavior. These include repeated plans, unchanged applies, permission checks, pagination, import into minimal configuration and restoring a cleared variable set description. The scope differs by fixture. Recording a resource in state does not establish every import, update or null transition for that type.
+The [${providerLifecycleContract.fixtures.length} priority fixtures](compatibility-version.md#provider-lifecycle-evidence) check additional behavior. These include repeated plans, unchanged applies, permission checks, pagination, changing the default agent pool and restoring a cleared variable set description. A separate state imported ${imports.length} objects, matched their IDs against the originals and produced an unchanged plan. The scope differs by fixture. Recording a resource in state does not establish every import, update or null transition for that type.
 
 ## How to interpret the pins
 

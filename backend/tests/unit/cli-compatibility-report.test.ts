@@ -13,7 +13,7 @@ function lifecycleEvidence(): LifecycleEvidence {
     fixtures: contract.fixtures.map((fixture) => ({
       id: fixture.id,
       status: "passed",
-      resources: fixture.resources.map((type) => `${type}.example`),
+      resources: fixture.addresses ?? fixture.resources.map((type) => `${type}.example`),
       behaviors: fixture.required_behaviors,
       ...(fixture.required_behaviors.includes("normalized-state-convergence")
         ? { normalized_state: { baseline_sha256: "a".repeat(64), restored_sha256: "a".repeat(64), equivalent: true } }
@@ -84,7 +84,12 @@ test("compatibility publication requires every pinned journey and verified diges
             "unchanged-plan-after-each-update",
           ],
         },
-        { resources: ["tfe_team.team"], behaviors: ["import-minimal-config", "unchanged-plan-after-import"] },
+        {
+          resources: contract.fixtures
+            .filter((fixture) => fixture.required_behaviors.includes("import-minimal"))
+            .flatMap((fixture) => fixture.addresses ?? []),
+          behaviors: ["import-minimal-config", "unchanged-plan-after-import", "same-id-after-import"],
+        },
       ],
     })),
   );
@@ -116,6 +121,30 @@ test("compatibility publication requires every pinned journey and verified diges
     );
   }
   const { fixtures } = first.lifecycle_contract;
+  // A valid ID for a different variable, or a wildcard claim for every
+  // team, cannot substitute for importing the objects in the fixture.
+  for (const [original, replacement] of [
+    ["tfe_variable.vs_var", "tfe_variable.var_env"],
+    ["tfe_team.team", "tfe_team.*"],
+  ] as const) {
+    const substitute = (address: string): string => (address === original ? replacement : address);
+    const claims = first.claims.map((claim) =>
+      claim.behaviors.includes("import-minimal-config")
+        ? { ...claim, resources: claim.resources.map(substitute) }
+        : claim,
+    );
+    expect(() => compatibilityPage([{ ...first, claims }, ...reports.slice(1)])).toThrow("Incomplete CLI journey");
+    const lifecycle_contract = {
+      ...first.lifecycle_contract,
+      fixtures: fixtures.map((fixture) => ({
+        ...fixture,
+        resources: fixture.resources.map(substitute),
+      })),
+    };
+    expect(() => compatibilityPage([{ ...first, lifecycle_contract }, ...reports.slice(1)])).toThrow(
+      "wrong resource instances",
+    );
+  }
   const workspace = fixtures[0]!;
   const rest = fixtures.slice(1);
   for (const invalid of [

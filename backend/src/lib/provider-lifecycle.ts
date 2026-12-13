@@ -13,6 +13,7 @@ export type LifecycleFixture = Readonly<{
   label: string;
   priority?: boolean;
   resources: readonly string[];
+  addresses?: readonly string[];
   required_behaviors: readonly string[];
 }>;
 
@@ -81,6 +82,14 @@ function converged(fixture: LifecycleFixtureEvidence): boolean {
   );
 }
 
+function matchesInstances(fixture: LifecycleFixture, actual: LifecycleFixtureEvidence): boolean {
+  if (fixture.addresses === undefined) return true;
+  const seen = new Set(actual.resources);
+  return (
+    actual.resources.length === fixture.addresses.length && fixture.addresses.every((address) => seen.has(address))
+  );
+}
+
 /** Return deterministic, human-readable gaps in a lifecycle evidence report. */
 function lifecycleEvidenceGaps(contract: LifecycleContract, evidence: LifecycleEvidence): string[] {
   const byId = new Map<string, LifecycleFixtureEvidence>();
@@ -102,6 +111,7 @@ function lifecycleEvidenceGaps(contract: LifecycleContract, evidence: LifecycleE
     for (const resource of fixture.resources) {
       if (!types.has(resource)) gaps.push(`${fixture.id}: missing resource ${resource}`);
     }
+    if (!matchesInstances(fixture, actual)) gaps.push(`${fixture.id}: evidence names the wrong resource instances`);
     const behaviors = new Set(actual.behaviors);
     for (const behavior of fixture.required_behaviors) {
       if (!behaviors.has(behavior)) gaps.push(`${fixture.id}: missing behavior ${behavior}`);

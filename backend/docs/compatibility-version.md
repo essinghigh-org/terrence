@@ -57,9 +57,21 @@ The provider catalog records schema inventory separately from behavioral proof. 
 
 A green provider job emits `provider-lifecycle-results` JSON artifacts with the actual CLI/provider versions, database, sandbox profile, normalized state digests and named fixture claims. A failed workflow emits a redacted failure artifact with the contract version and failed stage, while no success record is published for that combination. State comparisons remove generated IDs, serials and timestamps and redact sensitive-looking values before hashing.
 
-The priority fixtures verify create/read, two consecutive unchanged plans, an unchanged apply and an empty state after destroy. Named checks cover setting, clearing and restoring a variable-set description with convergence after each change, importing a team into minimal configuration with no planned changes, bounded list pagination and denied-token behavior for workspaces, variables/sets, teams/projects, policies, notifications and registry objects. These checks run with Terraform and OpenTofu; CI also runs the Terraform fixture with required production sandboxing, and the PostgreSQL backend job runs the same provider journeys against isolated PostgreSQL databases.
+The priority fixtures verify creation, reads, two consecutive unchanged plans, an unchanged apply and an empty state after destroy. The tests check the stored variable set description and organization default agent pool after changing and clearing them. They also exercise bounded list pagination and denied tokens for workspaces, variable sets, teams, projects, policies, notifications and registry objects.
 
-Import coverage for other families and optional/null transitions beyond variable-set descriptions remain incomplete. Schema coverage alone does not establish those behaviors. Headless API/provider resources remain valid without a dedicated UI editor.
+A second, independent state adopts 11 existing objects with minimal configuration. The CLI must import each original ID and produce a plan with no changes. The evidence names each address explicitly because a successful import does not establish that other instances of the same type will work.
+
+| Objects | Import identifier |
+| --- | --- |
+| Team and workspace | Organization name and object name |
+| Project, variable set, managed policy set | Object ID |
+| Workspace HYOK setting | Workspace ID |
+| Variable set attached to a workspace | Organization name, workspace name and set name |
+| Variable set attached to a project | Organization name, project ID and set name |
+| Two non-sensitive variables | Organization name, workspace name or variable set ID, and variable ID |
+| Private registry provider | Organization name, registry name, namespace and provider name |
+
+The CLI joins the fields in each row with `/`. The original state owns deletion. The test discards the second state without deleting shared objects. Terraform and OpenTofu exercise these checks on SQLite and PostgreSQL. CI also repeats the Terraform fixture with required sandboxing. Further import formats, legacy IDs and optional fields need separate verification. Headless API/provider resources remain valid without a dedicated UI editor.
 
 ## Pinned CLI matrix and canaries
 

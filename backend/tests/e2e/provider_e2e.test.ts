@@ -554,6 +554,84 @@ async function normalizedCliState(
   }
 }
 
+// A normalized digest deliberately ignores generated IDs. Keep only the
+// identity field for the stronger import and replacement checks below.
+function resourceIds(state: unknown): (address: string) => string {
+  const rows =
+    (state as { values?: { root_module?: { resources?: { address: string; values: { id?: unknown } }[] } } }).values
+      ?.root_module?.resources ?? [];
+  const ids = new Map(rows.map((row) => [row.address, row.values.id]));
+  return (address: string): string => {
+    const id = ids.get(address);
+    if (typeof id !== "string" || !id) throw new Error(`No ID in state for ${address}`);
+    return id;
+  };
+}
+
+type ImportCase = readonly [address: string, importId: string, config: Readonly<Record<string, unknown>>];
+
+function importCases(suffix: string, id: (address: string) => string): ImportCase[] {
+  const organization = `pe2e-org-${suffix}`;
+  const name = `pe2e-ws-${suffix}`;
+  const set = `pe2e-vs-${suffix}`;
+  const provider = `pe2e-prov-${suffix}`;
+  const ws = id("tfe_workspace.ws");
+  const project = id("tfe_project.proj");
+  const vs = id("tfe_variable_set.vs");
+  return [
+    ["tfe_team.team", `${organization}/pe2e-team-${suffix}`, { organization, name: `pe2e-team-${suffix}` }],
+    ["tfe_project.proj", project, { organization, name: `pe2e-proj-${suffix}`, tags: { environment: "lab" } }],
+    ["tfe_workspace.ws", `${organization}/${name}`, { organization, name, project_id: project, auto_apply: true }],
+    ["tfe_workspace_hyok_enabled.ws_hyok", ws, { workspace_id: ws }],
+    [
+      "tfe_policy_set.native_managed",
+      id("tfe_policy_set.native_managed"),
+      {
+        organization,
+        name: `pe2e-native-managed-${suffix}`,
+        kind: "tfpolicy",
+        policy_tool_version: "managed",
+      },
+    ],
+    ["tfe_variable_set.vs", vs, { organization, name: set, description: "provider e2e variable set" }],
+    ["tfe_workspace_variable_set.ws_vs", `${organization}/${name}/${set}`, { workspace_id: ws, variable_set_id: vs }],
+    [
+      "tfe_project_variable_set.proj_vs",
+      `${organization}/${project}/${set}`,
+      { project_id: project, variable_set_id: vs },
+    ],
+    [
+      "tfe_variable.var",
+      `${organization}/${name}/${id("tfe_variable.var")}`,
+      {
+        workspace_id: ws,
+        key: "pe2e_key",
+        value: "pe2e_value",
+        category: "terraform",
+      },
+    ],
+    [
+      "tfe_variable.vs_var",
+      `${organization}/${vs}/${id("tfe_variable.vs_var")}`,
+      {
+        variable_set_id: vs,
+        key: "pe2e_vs_key",
+        value: "pe2e_vs_value",
+        category: "terraform",
+      },
+    ],
+    [
+      "tfe_registry_provider.regprov",
+      `${organization}/private/${organization}/${provider}`,
+      {
+        organization,
+        name: provider,
+        registry_name: "private",
+      },
+    ],
+  ];
+}
+
 type FamilyProbe = Readonly<{ fixture: string; path: string }>;
 
 function listData(body: Record<string, any>, label: string): Record<string, any>[] {
@@ -781,7 +859,9 @@ async function assertAdminProviderDestroyed(
   expect((await api(port, "GET", `/api/v2/admin/tfpolicy-versions/${tfpolicyId}`, undefined, token)).status).toBe(404);
 }
 
-function mainTf(suffix: string, username: string): string {
+function mainTf(suffix: string, username: string, phase: "baseline" | "changed" | "cleared" = "baseline"): string {
+  const description =
+    phase === "changed" ? "updated description" : phase === "cleared" ? null : "provider e2e variable set";
   const org = `pe2e-org-${suffix}`;
   return `resource "tfe_organization" "org" {
   name  = "${org}"
@@ -832,7 +912,7 @@ resource "tfe_variable" "var_env" {
 resource "tfe_variable_set" "vs" {
   organization = tfe_organization.org.name
   name         = "pe2e-vs-${suffix}"
-  description  = "provider e2e variable set"
+  description  = ${JSON.stringify(description)}
   global       = false
 }
 
@@ -1093,7 +1173,8 @@ resource "tfe_data_retention_policy" "drp" {
 
 resource "tfe_organization_default_settings" "ods" {
   organization           = tfe_organization.org.name
-  default_execution_mode = "remote"
+  default_execution_mode = "${phase === "changed" ? "agent" : "remote"}"
+  default_agent_pool_id  = ${phase === "changed" ? "tfe_agent_pool.pool.id" : "null"}
 }
 
 # --- coverage batch 3: admin/version/platform resources (site-admin token) ---
@@ -1980,7 +2061,6 @@ describe("tfe provider e2e", () => {
           const enabledWorkspace = await api(backend.port, "GET", workspaceHyokPath, undefined, auth.token);
           expect(enabledWorkspace.status).toBe(200);
           expect(enabledWorkspace.json["data"].attributes["hyok-enabled"]).toBe(true);
-          const hyokWorkspaceId = enabledWorkspace.json["data"].id as string;
           cliOk(
             await cli(
               bin,
@@ -2012,7 +2092,9 @@ describe("tfe provider e2e", () => {
           // The first apply can leave computed collections unknown until the
           // provider has completed a read; comparing it to a later refreshed
           // state would report false lifecycle drift.
-          const baselineDigest = normalizedStateDigest(await normalizedCliState(bin, cfgDir, cliEnv, "baseline"));
+          const baseline = await normalizedCliState(bin, cfgDir, cliEnv, "baseline");
+          const baselineDigest = normalizedStateDigest(baseline);
+          const originalId = resourceIds(baseline);
           lifecycleStage = "family pagination and permission probes";
           const familyProbeFixtures = await runFamilyProbes(
             backend.port,
@@ -2022,102 +2104,79 @@ describe("tfe provider e2e", () => {
             `pe2e-proj-${suffix}`,
           );
 
-          lifecycleStage = "optional-value transitions";
-          for (const description of ["updated description", "", "provider e2e variable set"]) {
-            await writeFile(
-              join(cfgDir, "main.tf"),
-              mainTf(suffix, auth.username).replace(
-                'description  = "provider e2e variable set"',
-                `description  = "${description}"`,
-              ),
-            );
+          for (const phase of ["changed", "cleared", "baseline"] as const) {
+            lifecycleStage = `optional values: ${phase}`;
+            await writeFile(join(cfgDir, "main.tf"), mainTf(suffix, auth.username, phase));
             cliOk(
               await cli(bin, ["apply", "-auto-approve", "-input=false", "-no-color"], cfgDir, cliEnv),
-              "variable set description update",
+              lifecycleStage,
             );
             cliOk(
               await cli(bin, ["plan", "-detailed-exitcode", "-input=false", "-no-color"], cfgDir, cliEnv),
-              "variable set description convergence",
+              `${lifecycleStage} convergence`,
+            );
+            const variableSet = await api(
+              backend.port,
+              "GET",
+              `/api/v2/varsets/${originalId("tfe_variable_set.vs")}`,
+              undefined,
+              auth.token,
+            );
+            expect(variableSet.status).toBe(200);
+            expect(variableSet.json["data"].attributes.description).toBe(
+              phase === "changed" ? "updated description" : phase === "cleared" ? "" : "provider e2e variable set",
+            );
+            const org = await api(
+              backend.port,
+              "GET",
+              `/api/v2/organizations/pe2e-org-${suffix}`,
+              undefined,
+              auth.token,
+            );
+            expect(org.status).toBe(200);
+            expect(org.json["data"].attributes["default-execution-mode"]).toBe(
+              phase === "changed" ? "agent" : "remote",
+            );
+            expect(org.json["data"].relationships["default-agent-pool"].data).toEqual(
+              phase === "changed" ? { type: "agent-pools", id: originalId("tfe_agent_pool.pool") } : null,
             );
           }
-          const restoredDigest = normalizedStateDigest(await normalizedCliState(bin, cfgDir, cliEnv, "restored"));
+          const restored = await normalizedCliState(bin, cfgDir, cliEnv, "restored");
+          const restoredDigest = normalizedStateDigest(restored);
           expect(restoredDigest, "provider state drifted after optional value clear/restore").toBe(baselineDigest);
 
-          // Import into a minimal, separate state: no generated IDs or timestamps
-          // in configuration, and never destroy the imported shared object here.
-          lifecycleStage = "minimal team import";
+          // A separate state can adopt existing objects without changing or
+          // destroying them. Use literal configuration, never copy state.
+          lifecycleStage = "initialize minimal import configuration";
           const importDir = mkdtempSync(join(workDir, "import-"));
           assertCliDirFitsSocket(importDir);
+          const cases = importCases(suffix, originalId);
+          const resource: Record<string, Record<string, unknown>> = {};
+          for (const [address, , attributes] of cases) {
+            const [type, label] = address.split(".");
+            if (!type || !label) throw new Error(`Invalid import address: ${address}`);
+            (resource[type] ??= {})[label] = attributes;
+          }
           await writeFile(join(importDir, "providers.tf"), providerTf(proxy.port!));
-          await writeFile(
-            join(importDir, "main.tf"),
-            `resource "tfe_team" "imported" {
-  organization = "pe2e-org-${suffix}"
-  name = "pe2e-team-${suffix}"
-}
-`,
-          );
+          await writeFile(join(importDir, "main.tf.json"), JSON.stringify({ resource }));
           cliOk(await cli(bin, ["init", "-input=false", "-no-color"], importDir, cliEnv), "import init");
-          cliOk(
-            await cli(
-              bin,
-              ["import", "-input=false", "-no-color", "tfe_team.imported", `pe2e-org-${suffix}/pe2e-team-${suffix}`],
-              importDir,
-              cliEnv,
-            ),
-            "team import",
-          );
+          for (const [address, importId] of cases) {
+            lifecycleStage = `import ${address}`;
+            cliOk(
+              await cli(bin, ["import", "-input=false", "-no-color", address, importId], importDir, cliEnv),
+              lifecycleStage,
+            );
+          }
+          lifecycleStage = "no changes after import";
           cliOk(
             await cli(bin, ["plan", "-detailed-exitcode", "-input=false", "-no-color"], importDir, cliEnv),
             "import convergence",
           );
-
-          lifecycleStage = "minimal native managed policy set import";
-          await writeFile(
-            join(importDir, "native.tf"),
-            `resource "tfe_policy_set" "native_imported" {
-  organization = "pe2e-org-${suffix}"
-  name = "pe2e-native-managed-${suffix}"
-  kind = "tfpolicy"
-  policy_tool_version = "managed"
-}
-`,
-          );
-          cliOk(
-            await cli(
-              bin,
-              ["import", "-input=false", "-no-color", "tfe_policy_set.native_imported", nativeSetId],
-              importDir,
-              cliEnv,
-            ),
-            "native managed policy set import",
-          );
-          cliOk(
-            await cli(bin, ["plan", "-detailed-exitcode", "-input=false", "-no-color"], importDir, cliEnv),
-            "native managed policy set import convergence",
-          );
-
-          lifecycleStage = "minimal workspace HYOK import";
-          await writeFile(
-            join(importDir, "hyok.tf"),
-            `resource "tfe_workspace_hyok_enabled" "imported" {
-  workspace_id = "${hyokWorkspaceId}"
-}
-`,
-          );
-          cliOk(
-            await cli(
-              bin,
-              ["import", "-input=false", "-no-color", "tfe_workspace_hyok_enabled.imported", hyokWorkspaceId],
-              importDir,
-              cliEnv,
-            ),
-            "workspace HYOK import",
-          );
-          cliOk(
-            await cli(bin, ["plan", "-detailed-exitcode", "-input=false", "-no-color"], importDir, cliEnv),
-            "workspace HYOK import convergence",
-          );
+          const importedId = resourceIds(await normalizedCliState(bin, importDir, cliEnv, "import"));
+          const imported = cases.map(([address]) => {
+            expect(importedId(address) === originalId(address), `Wrong object imported for ${address}`).toBe(true);
+            return address;
+          });
 
           const stateList = await cli(bin, ["state", "list"], cfgDir, cliEnv);
           cliOk(stateList, "state list");
@@ -2662,13 +2721,19 @@ output "no_code_module" {
             "destroy",
             "normalized-state-convergence",
           ];
-          const familyEvidence = (id: string, extra: readonly string[] = []): LifecycleFixtureEvidence => ({
+          const familyEvidence = (
+            id: string,
+            extra: readonly string[] = [],
+            addresses?: readonly string[],
+          ): LifecycleFixtureEvidence => ({
             id,
             status: "passed",
             resources:
+              addresses ??
               providerLifecycleContract.fixtures
                 .find((fixture): boolean => fixture.id === id)
-                ?.resources.flatMap(resourcesFor) ?? [],
+                ?.resources.flatMap(resourcesFor) ??
+              [],
             behaviors: [
               ...baseBehaviors,
               ...(familyProbeFixtures.has(id) ? ["pagination", "permission-denied"] : []),
@@ -2680,25 +2745,43 @@ output "no_code_module" {
               equivalent: baselineDigest === restoredDigest,
             },
           });
+          // Only attach import evidence to addresses actually adopted by
+          // the second state, never to siblings sharing their provider type.
+          const importBehaviors = ["import-minimal", "no-op-plan-after-import", "same-id-after-import"];
+          const teamAddress = "tfe_team.team";
+          const hyok = "tfe_workspace_hyok_enabled.ws_hyok";
           const lifecycleEvidence = {
             contract_version: providerLifecycleContract.version,
             fixtures: [
               familyEvidence("workspace-lifecycle"),
-              familyEvidence("workspace-hyok-lifecycle", [
-                "import-minimal",
-                "no-op-plan-after-import",
-                "destroy-retains-enablement",
-                "recreate-already-enabled",
-              ]),
+              familyEvidence(
+                "workspace-hyok-lifecycle",
+                [...importBehaviors, "destroy-retains-enablement", "recreate-already-enabled"],
+                imported.filter((address) => address === hyok),
+              ),
               familyEvidence("variables-and-sets-lifecycle"),
-              familyEvidence("variable-set-optional-transitions", ["update", "clear-optional", "restore-optional"]),
+              familyEvidence(
+                "variable-set-optional-transitions",
+                ["update", "clear-optional", "restore-optional", "api-readback"],
+                ["tfe_variable_set.vs"],
+              ),
+              familyEvidence(
+                "organization-execution-defaults",
+                ["update", "clear-optional", "api-readback"],
+                ["tfe_organization_default_settings.ods"],
+              ),
               familyEvidence("teams-and-projects-lifecycle"),
-              familyEvidence("team-import-minimal", ["import-minimal", "no-op-plan-after-import"]),
-              familyEvidence("policies-lifecycle", [
-                "native-managed-version-transitions",
-                "import-minimal",
-                "no-op-plan-after-import",
-              ]),
+              familyEvidence(
+                "team-import-minimal",
+                importBehaviors,
+                imported.filter((address) => address === teamAddress),
+              ),
+              familyEvidence(
+                "resource-imports",
+                importBehaviors,
+                imported.filter((address) => address !== teamAddress && address !== hyok),
+              ),
+              familyEvidence("policies-lifecycle"),
               familyEvidence("notifications-lifecycle"),
               familyEvidence("registry-lifecycle"),
               familyEvidence("admin-provider-lifecycle", [
@@ -2765,7 +2848,11 @@ output "no_code_module" {
                       "minimum-version-2.1.0",
                     ],
                   },
-                  { resources: ["tfe_team.team"], behaviors: ["import-minimal-config", "unchanged-plan-after-import"] },
+                  {
+                    resources: imported,
+                    behaviors: ["import-minimal-config", "unchanged-plan-after-import", "same-id-after-import"],
+                  },
+                  { resources: ["tfe_policy_set.native_managed"], behaviors: ["native-managed-version-transitions"] },
                   ...lifecycleEvidence.fixtures.map(
                     (fixture): { resources: readonly string[]; behaviors: readonly string[] } => ({
                       resources: fixture.resources,
