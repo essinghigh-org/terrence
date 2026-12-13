@@ -1,7 +1,6 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql, type SQL } from "drizzle-orm";
 import { db } from "../db";
-import { stateVersions } from "../db/schema";
-import type { configurationVersions, runProvenanceCapsules, workspaces } from "../db/schema";
+import { type configurationVersions, runProvenanceCapsules, stateVersions, workspaces } from "../db/schema";
 import { effectiveWorkspaceVariables, type EffectiveVariable } from "./effective-variables";
 import { newResourceId } from "./resource-id";
 import { buildRunProvenanceCapsule, canonicalJson, sha256Hex, type CapsuleInput } from "./run-provenance";
@@ -104,4 +103,41 @@ export function provenanceInsert(
     executionMaterial: provenance.executionMaterial,
     createdAt,
   };
+}
+
+// Only the engine and configuration root come from the run manifest.
+// Access control, execution isolation and policy still use the live workspace.
+// Project the individual fields so log and artifact requests never load the
+// variable inventory or encrypted execution material.
+const manifest = runProvenanceCapsules.publicManifest;
+const binary = sql<string | null>`${manifest} -> 'engine' ->> 'binary'`;
+
+export async function workspaceForRun(
+  run: Readonly<{ id: string; workspaceId: string }>,
+): Promise<typeof workspaces.$inferSelect | undefined> {
+  const [row] = await db
+    .select({
+      workspace: workspaces,
+      binary,
+      version: sql<string | null>`${manifest} -> 'engine' ->> 'version'`,
+      directory: sql<string | null>`${manifest} -> 'workspace' ->> 'workingDirectory'`,
+    })
+    .from(workspaces)
+    .leftJoin(runProvenanceCapsules, eq(runProvenanceCapsules.runId, run.id))
+    .where(eq(workspaces.id, run.workspaceId));
+  if (row === undefined) return undefined;
+  // Runs created before provenance capture retain their previous defaults.
+  if (row.binary !== "tofu" && row.binary !== "terraform") return row.workspace;
+  return {
+    ...row.workspace,
+    iacBinary: row.binary,
+    terraformVersion: row.version ?? "latest",
+    workingDirectory: row.directory,
+  };
+}
+
+/** Select a capable agent for the same engine the run requested at creation. */
+export function agentPlanBinary(runId: string, fallback: string | null): SQL<string> {
+  return sql<string>`coalesce((select ${binary} from ${runProvenanceCapsules}
+    where ${runProvenanceCapsules.runId} = ${runId} and ${binary} in ('tofu', 'terraform')), ${fallback ?? "terraform"})`;
 }

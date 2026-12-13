@@ -10,6 +10,7 @@ import {
   type WorkspacePolicyEvaluation,
 } from "./workspace-policy-gate";
 import { createHash } from "node:crypto";
+import { workspaceForRun } from "./run-provenance-capture";
 import { runConfigurationTrusted } from "./run-trust";
 import { integerSetting } from "./runtime-config";
 import { newResourceId } from "./resource-id";
@@ -1260,7 +1261,7 @@ async function claimedJobDetails(
   const run = await db.query.runs.findFirst({ where: eq(runs.id, job.runId) });
   if (run === undefined || !(await runConfigurationTrusted(run))) return undefined;
   const [workspace, configuration, inputState, planJob] = await Promise.all([
-    db.query.workspaces.findFirst({ where: eq(workspaces.id, run.workspaceId) }),
+    workspaceForRun(run),
     run.configurationVersionId === null
       ? Promise.resolve(undefined)
       : db.query.configurationVersions.findFirst({

@@ -99,6 +99,14 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
       autoApply: false,
       createdAt: Date.now(),
     });
+    const { assembleRunProvenance, provenanceInsert } = await import("./src/lib/run-provenance-capture.ts");
+    const { runProvenanceCapsules } = await import("./src/db/schema.ts");
+    const created = Date.now();
+    const { provenance } = await assembleRunProvenance(
+      await db.query.workspaces.findFirst(), "cv1", await db.query.configurationVersions.findFirst(),
+      "terraform", "~> 1.9.0, != 1.9.6", "run1", created, null,
+    );
+    await db.insert(runProvenanceCapsules).values(provenanceInsert("run1", created, provenance));
     await db.insert(agentJobs).values({
       id: "ajob1",
       runId: "run1",
@@ -286,8 +294,8 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
     const storedLog = await db.query.logs.findFirst({ where: eq(logs.runId, "run1") });
     out.logStoredText = storedLog?.outputText ?? "";
 
-    // Configuration layouts must survive a workspace path change on a later
-    // run. Never reuse a flattened copy keyed only by the configuration ID.
+    // A retry for the same lease must preserve the original archive layout,
+    // even if the workspace path has changed since planning started.
     const configurationDownload = () => app.fetch(new Request(base + "/api/agent/jobs/ajob1/configuration-version", {
       headers: { authorization: "Bearer " + agentToken, "tfc-agent-id": reg.id, "tfc-agent-fencing-token": fencingToken },
     }));
@@ -313,8 +321,7 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
     await db.update(configurationVersions).set({ archivePath: archive }).where(eq(configurationVersions.id, "cv1"));
     out.wrapper = await members();
     await db.update(workspaces).set({workingDirectory:"infra"}).where(eq(workspaces.id,"ws"));
-    out.explicitDirectory = await members();
-    await db.update(workspaces).set({workingDirectory:""}).where(eq(workspaces.id,"ws"));
+    out.retriedDirectory = await members();
     await db.update(configurationVersions).set({ingressAttributes:{vcsProvider:"azure_devops"}}).where(eq(configurationVersions.id,"cv1"));
     out.azureRoot = await members();
     await writeFile(join(source, "README.md"), "Changed source");
@@ -402,6 +409,7 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
     }));
     const apply = await applyResponse.json();
     out.applyEngine = [apply.data.iac_binary, apply.apply.terraform_version, apply.data.terraform_url, apply.data.terraform_checksum];
+    out.applyDirectory = apply.data.working_directory;
     out.applySource = [apply.type, apply.data.run_id, apply.data.plan_job_id, apply.job_id !== job.job_id];
 
     console.log(JSON.stringify(out));
@@ -483,8 +491,9 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
   expect(result["applySource"]).toEqual(["apply", "run1", "ajob1", true]);
   expect(result["configVersionStatus"]).toBe(404);
   expect(result["wrapper"]).toEqual(["./", "./main.tf"]);
-  expect(result["explicitDirectory"]).toEqual(["./", "./infra/", "./infra/main.tf"]);
-  expect(result["azureRoot"]).toEqual(result["explicitDirectory"]);
+  expect(result["retriedDirectory"]).toEqual(result["wrapper"]);
+  expect(result["applyDirectory"]).toBe("");
+  expect(result["azureRoot"]).toEqual(["./", "./infra/", "./infra/main.tf"]);
   expect(result["replaced"]).toEqual(["./", "./README.md", "./infra/", "./infra/main.tf"]);
   expect(result["duplicate"]).toBe(false);
   expect(result["fsPutStatus"]).toBe(200);

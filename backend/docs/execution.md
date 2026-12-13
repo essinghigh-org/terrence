@@ -127,7 +127,9 @@ Terrence downloads Terraform and OpenTofu binaries on demand:
 
 Choose an [exact version or range](workspaces.md#terraform-version) to control upgrades. A failed catalog refresh keeps the last complete release list. A temporary GitHub rate limit affects OpenTofu discovery independently of Terraform.
 
-For jobs delivered through `/api/agent/jobs`, the controller records the exact version before handing off the plan. Approving that saved plan uses its original engine and release, even after a workspace edit. To switch engines or versions, start a new plan. Native policy jobs use their [pinned runtime](tfpolicy-runtime.md).
+Runs created through the API or a VCS webhook keep their original engine, version selection and working directory. The worker resolves the selection at plan time. For jobs delivered through `/api/agent/jobs`, the controller records the exact release before handing off the plan. Approving a saved plan or checking the applied configuration for drift uses that run’s settings. Access checks and policy still use the current workspace.
+
+Start a new run to pick up edits to those settings. Older runs without a provenance record use workspace defaults. Native policy jobs use their [pinned runtime](tfpolicy-runtime.md).
 
 ## Run credentials
 

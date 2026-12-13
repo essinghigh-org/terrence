@@ -529,84 +529,7 @@ test("restores a saved plan beside a single-root archive and records apply prefl
   expect(result["diagnosticEvents"]).not.toContain("run.apply.preflight_failed");
 }, 30_000);
 
-test("ignores a stale client plan bookmark in the uploaded archive during saved-plan apply", async () => {
-  const result = await runWorkerScript(
-    `
-    const { chmod, exists, mkdir, writeFile } = await import("fs/promises");
-    const { join } = await import("path");
-    const { db } = await import("./src/db/index.ts");
-    const { configurationVersions, organizations, runs, workspaces } = await import("./src/db/schema.ts");
-    const { executeApply, executeRun } = await import("./src/worker.ts");
-
-    const testDir = process.env.TEST_DIR;
-    const recordDir = join(testDir, "record");
-    const binaryDir = join(process.env.STORAGE_DIR, "binaries", "tofu", "1.2.3");
-    const binaryPath = join(binaryDir, "tofu");
-    await mkdir(recordDir, { recursive: true });
-    await mkdir(binaryDir, { recursive: true });
-    await writeFile(binaryPath, [
-      '#!/bin/sh',
-      'record_dir=' + JSON.stringify(recordDir),
-      'if [ "$1" = init ]; then exit 0; fi',
-      'if [ "$1" = plan ]; then echo "Plan: 1 to add, 0 to change, 0 to destroy."; echo real-plan-marker > tfplan; exit 2; fi',
-      'if [ "$1" = show ]; then printf "{}"; exit 0; fi',
-      'if [ "$1" = apply ]; then grep -q real-plan-marker tfplan || exit 9; echo applied > "$record_dir/apply"; exit 0; fi',
-      'exit 2',
-    ].join("\\n"));
-    await chmod(binaryPath, 0o755);
-
-    // The uploaded archive carries the client's stale tfplan bookmark from a
-    // previous terraform plan -out=tfplan in the same directory. It must not
-    // shadow the verified saved plan at apply time.
-    const archiveSource = join(testDir, "archive-source");
-    await mkdir(archiveSource, { recursive: true });
-    await writeFile(join(archiveSource, "main.tf"), 'terraform { required_version = ">= 1.0" }\\\\n');
-    await writeFile(join(archiveSource, "tfplan"), '{"remote_plan_format":1,"run_id":"run-stale-client","hostname":"example.com"}');
-    const archivePath = join(testDir, "dirty.tar.gz");
-    const tar = Bun.spawn(["tar", "-czf", archivePath, "-C", archiveSource, "."]);
-    if (await tar.exited !== 0) throw new Error("tar failed");
-
-    await db.insert(organizations).values({ id: "org", name: "org" });
-    await db.insert(workspaces).values({
-      id: "workspace",
-      name: "workspace",
-      orgId: "org",
-      autoApply: false,
-      iacBinary: "tofu",
-      terraformVersion: "1.2.3",
-    });
-    await db.insert(configurationVersions).values({
-      id: "configuration",
-      workspaceId: "workspace",
-      status: "uploaded",
-      archivePath,
-    });
-    await db.insert(runs).values({
-      id: "run",
-      workspaceId: "workspace",
-      configurationVersionId: "configuration",
-      status: "pending",
-      autoApply: false,
-      savePlan: false,
-      createdAt: Date.now(),
-    });
-
-    await executeRun("run");
-    await executeApply("run");
-    const applied = await db.query.runs.findFirst({ where: (run, { eq }) => eq(run.id, "run") });
-    console.log(JSON.stringify({
-      status: applied?.status,
-      applyInvoked: await exists(join(recordDir, "apply")),
-    }));
-  `,
-    { NODE_ENV: "production", SIMULATED_RUNS: "false" },
-  );
-
-  expect(result["status"]).toBe("applied");
-  expect(result["applyInvoked"]).toBe(true);
-}, 30_000);
-
-test("uses the same configured subdirectory and variables for planning, saved-plan apply and drift checks", async () => {
+test("applies the approved plan in its original directory and checks drift after workspace edits", async () => {
   const result = await runWorkerScript(
     `
     const { chmod, exists, mkdir, writeFile } = await import("fs/promises");
@@ -642,6 +565,8 @@ test("uses the same configured subdirectory and variables for planning, saved-pl
     const archiveSource = join(testDir, "archive-source");
     await mkdir(join(archiveSource, "sub"), { recursive: true });
     await writeFile(join(archiveSource, "sub", "main.tf"), 'terraform { required_version = ">= 1.0" }\\\\n');
+    // A stale bookmark from a remote CLI plan must not overwrite the saved plan.
+    await writeFile(join(archiveSource, "sub", "tfplan"), '{"remote_plan_format":1,"run_id":"run-stale-client"}');
     const archivePath = join(testDir, "nested.tar.gz");
     const tar = Bun.spawn(["tar", "-czf", archivePath, "-C", archiveSource, "."]);
     if (await tar.exited !== 0) throw new Error("tar failed");
@@ -678,7 +603,19 @@ test("uses the same configured subdirectory and variables for planning, saved-pl
       createdAt: Date.now(),
     });
 
+    const { assembleRunProvenance, provenanceInsert } = await import("./src/lib/run-provenance-capture.ts");
+    const { runProvenanceCapsules } = await import("./src/db/schema.ts");
+    const created = Date.now();
+    const { provenance } = await assembleRunProvenance(
+      await db.query.workspaces.findFirst(), "configuration", await db.query.configurationVersions.findFirst(),
+      "tofu", "1.2.3", "run", created, null,
+    );
+    await db.insert(runProvenanceCapsules).values(provenanceInsert("run", created, provenance));
     await executeRun("run");
+    // A later edit applies to the next plan. Neither saved-plan apply nor
+    // assessment should try to run in the newly selected directory.
+    globalThis.fetch = async () => new Response(null, {status:404});
+    await db.update(workspaces).set({ iacBinary: "terraform", terraformVersion: "1.9.8", workingDirectory: "future" });
     await executeApply("run");
     const applied = await db.query.runs.findFirst({ where: (run, { eq }) => eq(run.id, "run") });
     await db.insert(assessmentResults).values({ id: "drift", workspaceId: "workspace", status: "pending" });

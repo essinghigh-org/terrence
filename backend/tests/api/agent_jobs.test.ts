@@ -1004,7 +1004,7 @@ test("evaluates agent-enabled Sentinel policies in the claimed plan job", async 
 test("routes agent jobs by declared iac-binaries capability", async () => {
   const result = await runAgentProtocolScript(`
     const { createHash } = await import("node:crypto");
-    const { asc, eq } = await import("drizzle-orm");
+    const { eq } = await import("drizzle-orm");
     const { app } = await import("./src/app.ts");
     const { db } = await import("./src/db/index.ts");
     const {
@@ -1070,6 +1070,8 @@ test("routes agent jobs by declared iac-binaries capability", async () => {
         executionMode: "agent",
         agentPoolId: "pool",
         iacBinary: "tofu",
+        terraformVersion: "~> 1.9.0",
+        workingDirectory: "infra",
       },
     ]);
     await db.insert(runs).values([
@@ -1080,17 +1082,27 @@ test("routes agent jobs by declared iac-binaries capability", async () => {
         status: "pending",
         createdAt: 1,
       },
-      {
-        id: "tofu-run",
-        workspaceId: "tofu-workspace",
-        agentPoolId: "pool",
-        status: "pending",
-        createdAt: 2,
-      },
     ]);
-
+    // A real queued run keeps its engine selection even if an administrator
+    // changes the workspace before a compatible agent arrives.
+    const { apiTokens, users, organizationMemberships, configurationVersions } = await import("./src/db/schema");
+    const { hashAuthenticationToken } = await import("./src/lib/token-service");
+    await db.insert(users).values({id:"user",username:"user",passwordHash:"unused"});
+    await db.insert(organizationMemberships).values({id:"member",orgId:"org",userId:"user",role:"owner"});
+    await db.insert(apiTokens).values({id:"token",token:hashAuthenticationToken("owner-token"),userId:"user"});
+    await db.insert(configurationVersions).values({ id:"cv",workspaceId:"tofu-workspace",status:"uploaded" });
+    const response = await app.handle(new Request("http://terrence.test/api/v2/runs",{
+      method:"POST",headers:{Authorization:"Bearer owner-token","Content-Type":"application/vnd.api+json"},
+      body:JSON.stringify({data:{type:"runs",attributes:{},relationships:{
+        workspace:{data:{type:"workspaces",id:"tofu-workspace"}},
+        "configuration-version":{data:{type:"configuration-versions",id:"cv"}},
+      }}}),
+    }));
+    if (response.status !== 201) throw new Error(await response.text());
+    const runId = (await response.json()).data.id;
+    await db.update(workspaces).set({ iacBinary: "terraform", terraformVersion:"latest", workingDirectory:"next" })
+      .where(eq(workspaces.id,"tofu-workspace"));
     await pollWorkerQueue();
-    const jobs = await db.query.agentJobs.findMany({ orderBy: [asc(agentJobs.createdAt)] });
 
     const poll = (agentId) => app.handle(new Request(
       "http://terrence.test/api/v2/agents/" + agentId + "/jobs/poll",
@@ -1116,13 +1128,14 @@ test("routes agent jobs by declared iac-binaries capability", async () => {
 
     const [tfRun, tofuRun, claimedTfJob, claimedTofuJob] = await Promise.all([
       db.query.runs.findFirst({ where: eq(runs.id, "tf-run") }),
-      db.query.runs.findFirst({ where: eq(runs.id, "tofu-run") }),
+      db.query.runs.findFirst({ where: eq(runs.id, runId) }),
       db.query.agentJobs.findFirst({ where: eq(agentJobs.id, tfClaimData?.id ?? "") }),
       db.query.agentJobs.findFirst({ where: eq(agentJobs.id, tofuClaimData?.id ?? "") }),
     ]);
 
     console.log(JSON.stringify({
-      queuedJobBinaries: jobs.map((job) => [job.runId, job.iacBinary]).sort((a, b) => a[0].localeCompare(b[0])),
+      queuedTofuId: runId,
+      tofuInput: [tofuClaimData.attributes.run["terraform-version"], tofuClaimData.attributes.workspace["working-directory"]],
       tfClaimStatus: tfClaim.status,
       tfClaimRunId: tfClaimData?.relationships?.run?.data?.id ?? null,
       tfResumePoll: tfResumePoll.status,
@@ -1139,17 +1152,15 @@ test("routes agent jobs by declared iac-binaries capability", async () => {
   `);
 
   expect(result).toEqual({
-    queuedJobBinaries: [
-      ["tf-run", "terraform"],
-      ["tofu-run", "tofu"],
-    ],
+    queuedTofuId: expect.stringMatching(/^run-/),
+    tofuInput: ["~> 1.9.0", "infra"],
     tfClaimStatus: 200,
     tfClaimRunId: "tf-run",
     tfResumePoll: 200,
     tfResumeRunId: "tf-run",
     tfAgent2Poll: 204,
     tofuClaimStatus: 200,
-    tofuClaimRunId: "tofu-run",
+    tofuClaimRunId: result["queuedTofuId"],
     claimedTfBy: "tf-agent",
     claimedTofuBy: "tofu-agent",
     tfRunStatus: "planning",

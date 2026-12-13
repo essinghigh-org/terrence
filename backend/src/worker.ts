@@ -21,6 +21,7 @@ import {
   type NativeRun,
   type NativeLaunch,
 } from "./lib/tfpolicy-native";
+import { agentPlanBinary, workspaceForRun } from "./lib/run-provenance-capture";
 import { runConfigurationTrusted } from "./lib/run-trust";
 import { readConfinedSavedPlan, writeConfinedSavedPlan } from "./lib/saved-plan-files";
 import { integerSetting } from "./lib/runtime-config";
@@ -2389,9 +2390,7 @@ async function loadPlanExecutionScope(runId: string): Promise<{
   if (rawRun === undefined) return null;
   if (FINAL_RUN_STATUSES.includes(rawRun.status)) return null;
 
-  const workspace = await db.query.workspaces.findFirst({
-    where: eq(workspaces.id, rawRun.workspaceId),
-  });
+  const workspace = await workspaceForRun(rawRun);
 
   if (workspace === undefined) return null;
 
@@ -4091,9 +4090,7 @@ async function loadApplyExecutionScope(runId: string): Promise<{
   if (run === undefined) return null;
   if (run.status === "canceled" || run.status === "force_canceled") return null;
 
-  const workspace = await db.query.workspaces.findFirst({
-    where: eq(workspaces.id, run.workspaceId),
-  });
+  const workspace = await workspaceForRun(run);
 
   if (workspace === undefined) {
     log.error("Workspace missing for run", { runId });
@@ -6006,22 +6003,21 @@ function assessmentWorkDir(assessmentResultId: string): string {
 
 type AssessmentBasis = Readonly<{
   appliedRun: typeof runs.$inferSelect;
+  appliedWorkspace: typeof workspaces.$inferSelect;
   configurationVersionId: string;
 }>;
 
 async function loadAssessmentBasis(workspaceId: string): Promise<AssessmentBasis> {
   const appliedRun = await db.query.runs.findFirst({
     where: and(eq(runs.workspaceId, workspaceId), eq(runs.status, "applied"), isNotNull(runs.configurationVersionId)),
-    orderBy: [desc(runs.createdAt)],
+    orderBy: [desc(runs.createdAt), desc(runs.id)],
   });
-  if (
-    appliedRun === undefined ||
-    appliedRun.configurationVersionId === null ||
-    appliedRun.configurationVersionId === undefined
-  ) {
+  if (appliedRun?.configurationVersionId == null) {
     throw new Error("No successfully applied configuration is available for assessment.");
   }
-  return { appliedRun, configurationVersionId: appliedRun.configurationVersionId };
+  const appliedWorkspace = await workspaceForRun(appliedRun);
+  if (appliedWorkspace === undefined) throw new Error("Assessment workspace no longer exists.");
+  return { appliedRun, appliedWorkspace, configurationVersionId: appliedRun.configurationVersionId };
 }
 
 async function prepareAssessmentExecutionDir(
@@ -6398,12 +6394,13 @@ async function executeAssessmentImpl(assessmentResultId: string): Promise<void> 
       providerSchema = parseJsonObject(process.env["SIMULATED_ASSESSMENT_SCHEMA"] ?? "{}");
       appendOutput("[terrence] Simulated health assessment completed.");
     } else {
-      const executionDir = await prepareAssessmentExecutionDir(basis.configurationVersionId, workDir, workspace);
-      await seedAssessmentState(workspace, executionDir);
+      const { appliedWorkspace } = basis;
+      const executionDir = await prepareAssessmentExecutionDir(basis.configurationVersionId, workDir, appliedWorkspace);
+      await seedAssessmentState(appliedWorkspace, executionDir);
       const terraformEnv = await prepareAssessmentTerraformEnv(
         assessmentResultId,
         appliedRun,
-        workspace,
+        appliedWorkspace,
         organization,
         executionDir,
       );
@@ -6803,11 +6800,7 @@ async function claimAgentPoolRun(
       runId: run.id,
       agentPoolId: pool.id,
       phase: "plan",
-      // Resolve the IaC binary now so claimAgentJob can route by
-      // capability. Unset workspace binary means terraform for agent
-      // execution (the tfc-agent contract); the org default only
-      // applies to locally executed runs.
-      iacBinary: workspace.iacBinary ?? "terraform",
+      iacBinary: agentPlanBinary(run.id, workspace.iacBinary),
       fencingToken: 0,
       status: "queued",
       createdAt: Date.now(),
