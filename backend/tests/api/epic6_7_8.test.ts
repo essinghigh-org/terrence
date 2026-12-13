@@ -1,272 +1,169 @@
-import { describe, expect, it, beforeEach } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { app } from "../../src/app";
-import { db } from "../../src/db";
-import {
-  users,
-  organizations,
-  organizationMemberships,
-  projects,
-  workspaces,
-  workspaceVariables,
-  variableSets,
-  variableSetProjects,
-  stateVersions,
-  configurationVersions,
-  runs,
-  apiTokens,
-} from "../../src/db/schema";
+import { afterEach, beforeEach, expect, it } from "bun:test";
 import { eq } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import fc from "fast-check";
+import { db } from "../../src/db";
+import { projects, stateVersions, workspaceVariables, workspaces } from "../../src/db/schema";
+import {
+  cleanupSeed,
+  expectErrorResponse,
+  expectNoContent,
+  expectSuccessResponse,
+  type JsonApiResource,
+  jsonHeaders,
+  persistSeed,
+  request,
+  seedOrg,
+} from "./compat_contract_helpers";
 
-describe("Epics 6, 7 & 8 API Features: Global Vars, Variable Sets, State & CV Enhancements", () => {
-  let userToken: string;
-  let userId: string;
-  let orgName: string;
-  let orgId: string;
-  let projectId: string;
-  let workspaceId: string;
-
-  beforeEach(async () => {
-    await db.delete(apiTokens);
-    await db.delete(variableSetProjects);
-    await db.delete(variableSets);
-    await db.delete(workspaceVariables);
-    await db.delete(stateVersions);
-    await db.delete(runs);
-    await db.delete(configurationVersions);
-    await db.delete(workspaces);
-    await db.delete(projects);
-    await db.delete(organizationMemberships);
-    await db.delete(organizations);
-    await db.delete(users);
-
-    userId = `usr-${crypto.randomUUID()}`;
-    userToken = `test-user-token-${crypto.randomUUID()}`;
-    orgName = `epic678-org-${crypto.randomUUID().substring(0, 8)}`;
-    orgId = `org-${crypto.randomUUID()}`;
-    projectId = `proj-${crypto.randomUUID()}`;
-    workspaceId = `ws-${crypto.randomUUID()}`;
-
-    await db.insert(users).values({
-      id: userId,
-      username: "epic678_admin",
-      email: "admin@epic678.local",
-      passwordHash: "hashed",
-    });
-
-    await db.insert(apiTokens).values({
-      id: `tok-${crypto.randomUUID()}`,
-      token: hashAuthenticationToken(userToken),
-      userId,
-      createdAt: Date.now(),
-    });
-
-    await db.insert(organizations).values({
-      id: orgId,
-      name: orgName,
-    });
-
-    await db.insert(organizationMemberships).values({
-      id: `orgmem-admin`,
-      orgId,
-      userId,
-      role: "owner",
-      status: "active",
-    });
-
-    await db.insert(projects).values({
-      id: projectId,
-      orgId,
-      name: "Platform Infra",
-    });
-
-    await db.insert(workspaces).values({
-      id: workspaceId,
-      name: "prod-db",
-      orgId,
-      projectId,
-      autoApply: false,
-      terraformVersion: "latest",
-    });
+const seed = seedOrg("legacy");
+const { orgId, orgName, suffix } = seed;
+const workspaceId = `ws-${suffix}`;
+const workspace = `/api/v2/workspaces/${workspaceId}`;
+const headers = jsonHeaders(seed.token);
+const api = (path: string, method = "GET", data?: object) =>
+  request(path, { method, headers, body: data ? JSON.stringify({ data }) : null });
+const createVariable = (key: string, value: string) =>
+  api("/api/v2/vars", "POST", {
+    type: "vars",
+    attributes: { key, value, category: "terraform" },
+    relationships: { workspace: { data: { id: workspaceId, type: "workspaces" } } },
   });
 
-  it("supports deprecated global /vars API endpoints", async () => {
-    const postRes = await app.handle(
-      new Request("http://localhost/api/v2/vars", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: {
-            type: "vars",
-            attributes: {
-              key: "DB_HOST",
-              value: "postgres.internal",
-              category: "terraform",
-              sensitive: false,
-            },
-            relationships: {
-              workspace: { data: { id: workspaceId, type: "workspaces" } },
-            },
-          },
-        }),
-      }),
-    );
-    expect(postRes.status).toBe(201);
-    const postBody = await postRes.json();
-    const varId = postBody.data.id;
+beforeEach(async () => {
+  await persistSeed(seed);
+  await db.insert(workspaces).values({ id: workspaceId, name: "prod-db", orgId });
+});
+afterEach(() => cleanupSeed(seed));
 
-    const listRes = await app.handle(
-      new Request("http://localhost/api/v2/vars", {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(listRes.status).toBe(200);
-    const listBody = await listRes.json();
-    expect(listBody.data.length).toBe(1);
-    expect(listBody.data[0].attributes.key).toBe("DB_HOST");
-
-    const patchRes = await app.handle(
-      new Request(`http://localhost/api/v2/vars/${varId}`, {
-        method: "PATCH",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: { attributes: { value: "pg-cluster.internal" } },
-        }),
-      }),
-    );
-    expect(patchRes.status).toBe(200);
-
-    const delRes = await app.handle(
-      new Request(`http://localhost/api/v2/vars/${varId}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(delRes.status).toBe(204);
+it("edits and removes the same workspace variable through the legacy global API", async () => {
+  const created = await expectSuccessResponse(await createVariable("DB_HOST", "db.internal"), 201, "vars");
+  const path = `/api/v2/vars/${created.id}`;
+  const modern = `${workspace}/vars/${created.id}`;
+  expect(created).toMatchObject({
+    links: { self: path },
+    relationships: { configurable: { data: { id: workspaceId, type: "workspaces" } } },
   });
+  const attributes = { value: "cluster.internal" };
+  await expectSuccessResponse(await api(path, "PATCH", { attributes }), 200, "vars");
+  expect((await expectSuccessResponse(await api(modern), 200, "vars")).attributes).toMatchObject(attributes);
+  await expectNoContent(await api(path, "DELETE"));
+  await expectErrorResponse(await api(modern), 404);
+});
 
-  it("bounds and paginates the global vars listing", async () => {
-    await db.insert(workspaceVariables).values(
-      Array.from({ length: 21 }, (_, index) => ({
-        id: `var-pagination-${String(index).padStart(2, "0")}`,
-        workspaceId,
-        key: `KEY_${String(index).padStart(2, "0")}`,
-        value: `value-${index}`,
-        sensitive: false,
-        hcl: false,
-        category: "terraform",
-        description: null,
-      })),
-    );
+it("rejects conflicting keys on both create and rename without replacing either value", async () => {
+  const first = await expectSuccessResponse(await createVariable("DB_HOST", "db.internal"), 201, "vars");
+  const other = await expectSuccessResponse(await createVariable("STANDBY", "spare.internal"), 201, "vars");
+  await expectErrorResponse(await createVariable("DB_HOST", "replacement"), 409);
+  await expectErrorResponse(await api(`/api/v2/vars/${other.id}`, "PATCH", { attributes: { key: "DB_HOST" } }), 409);
+  for (const item of [first, other]) {
+    const saved = await expectSuccessResponse(await api(`${workspace}/vars/${item.id}`), 200, "vars");
+    expect(saved.attributes).toEqual(item.attributes);
+  }
+});
 
-    const listRes = await app.handle(
-      new Request("http://localhost/api/v2/vars?page[number]=2&page[size]=5", {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(listRes.status).toBe(200);
-    const listBody = await listRes.json();
-    expect(listBody.data).toHaveLength(5);
-    expect(listBody.data.map((item: { attributes: { key: string } }): string => item.attributes.key)).toEqual([
-      "KEY_05",
-      "KEY_06",
-      "KEY_07",
-      "KEY_08",
-      "KEY_09",
+// Regression: 1d2eda8
+it("paginates global variables in stable order before and after selecting a workspace", async () => {
+  const sibling = `ws-other-${suffix}`;
+  await db.insert(workspaces).values({ id: sibling, orgId, name: "stage-db" });
+  const rows = Array.from({ length: 21 }, (_, index) => ({
+    id: `var-${suffix}-${String(index).padStart(2, "0")}`,
+    workspaceId: index % 2 ? sibling : workspaceId,
+    key: `KEY_${index}`,
+    value: String(index),
+  }));
+  await db.insert(workspaceVariables).values([...rows].reverse());
+  const org = `filter[organization][name]=${orgName}`;
+  const selected = "filter[workspace][name]=prod-db";
+  for (const partial of [org, selected]) await expectErrorResponse(await api(`/api/v2/vars?${partial}`), 422);
+  await fc.assert(
+    fc.asyncProperty(
+      fc.boolean(),
+      fc.integer({ min: 1, max: 24 }),
+      fc.integer({ min: 1, max: 5 }),
+      async (filtered, size, page) => {
+        const visible = filtered ? rows.filter((row) => row.workspaceId === workspaceId) : rows;
+        const filter = filtered ? `&${org}&${selected}` : "";
+        const response = await api(`/api/v2/vars?page[size]=${size}&page[number]=${page}${filter}`);
+        expect(response.status).toBe(200);
+        const { data, meta } = await response.json();
+        expect(data.map(({ id, attributes }: JsonApiResource) => [id, attributes["key"]])).toEqual(
+          visible.slice((page - 1) * size, page * size).map(({ id, key }) => [id, key]),
+        );
+        const pages = Math.ceil(visible.length / size);
+        expect(meta.pagination).toEqual({
+          "current-page": page,
+          "page-size": size,
+          "prev-page": page === 1 ? null : page - 1,
+          "next-page": page >= pages ? null : page + 1,
+          "total-pages": pages,
+          "total-count": visible.length,
+        });
+      },
+    ),
+    {
+      seed: 446,
+      numRuns: 10,
+      examples: [
+        [false, 5, 2],
+        [true, 5, 3],
+        [false, 20, 2],
+      ],
+    },
+  );
+});
+
+it("overrides a workspace variable only while its project has a priority set", async () => {
+  const projectId = `prj-${suffix}`;
+  await db.insert(projects).values({ id: projectId, orgId, name: "Database" });
+  await db.update(workspaces).set({ projectId }).where(eq(workspaces.id, workspaceId));
+  await expectSuccessResponse(await createVariable("DB_HOST", "db.internal"), 201, "vars");
+  const created = await api(`/api/v2/organizations/${orgName}/varsets`, "POST", {
+    type: "varsets",
+    attributes: { name: "Failover", priority: true },
+    relationships: { vars: { data: [{ type: "vars", attributes: { key: "DB_HOST", value: "spare.internal" } }] } },
+  });
+  const { id } = await expectSuccessResponse(created, 201, "varsets");
+  const path = `/api/v2/varsets/${id}`;
+  const targets = [{ id: projectId, type: "projects" }];
+  for (const method of ["POST", "DELETE"]) {
+    await expectNoContent(await api(`${path}/relationships/projects`, method, targets));
+    const attached = method === "POST";
+    expect(await expectSuccessResponse(await api(path), 200, "varsets")).toMatchObject({
+      attributes: { priority: true, "project-count": attached ? 1 : 0 },
+      relationships: { projects: { data: attached ? targets : [] } },
+    });
+    const effective = await api(`${workspace}/all-vars`);
+    expect(effective.status).toBe(200);
+    expect((await effective.json()).data).toMatchObject([
+      { attributes: { key: "DB_HOST", value: attached ? "spare.internal" : "db.internal" } },
     ]);
-    expect(listBody.meta.pagination).toEqual({
-      "current-page": 2,
-      "page-size": 5,
-      "prev-page": 1,
-      "next-page": 3,
-      "total-pages": 5,
-      "total-count": 21,
-    });
-  });
+  }
+});
 
-  it("supports variable set project attachments and priority attributes", async () => {
-    const createVs = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/varsets`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: {
-            type: "varsets",
-            attributes: {
-              name: "Global Secrets",
-              priority: true,
-            },
-          },
-        }),
-      }),
-    );
-    expect(createVs.status).toBe(201);
-    const vsBody = await createVs.json();
-    const varsetId = vsBody.data.id;
-    expect(vsBody.data.attributes.priority).toBe(true);
-
-    const attachProj = await app.handle(
-      new Request(`http://localhost/api/v2/varsets/${varsetId}/relationships/projects`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: [{ id: projectId, type: "projects" }],
-        }),
-      }),
-    );
-    expect(attachProj.status).toBe(204);
-
-    const getVs = await app.handle(
-      new Request(`http://localhost/api/v2/varsets/${varsetId}`, {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(getVs.status).toBe(200);
-    const getVsBody = await getVs.json();
-    expect(getVsBody.data.attributes["project-count"]).toBe(1);
-  });
-
-  it("handles state version json downloads and discard deletion", async () => {
-    const svId = `sv-${crypto.randomUUID()}`;
-    await db.insert(stateVersions).values({
-      id: svId,
-      workspaceId,
+it("discarding a finalized state retires its JSON and previously issued download URL", async () => {
+  expect((await api(`${workspace}/actions/lock`, "POST")).status).toBe(200);
+  const state = JSON.stringify({ version: 4, serial: 1, lineage: suffix, resources: [] });
+  const json = { format_version: "1.0", values: {} };
+  const created = await api(`${workspace}/state-versions`, "POST", {
+    type: "state-versions",
+    attributes: {
       serial: 1,
-      statePayload: JSON.stringify({ version: 4, lineage: "lin-1", resources: [] }),
-      jsonState: JSON.stringify({ format_version: "1.0", values: {} }),
-      status: "finalized",
-    });
-
-    const jsonRes = await app.handle(
-      new Request(`http://localhost/api/v2/state-versions/${svId}/json-download`, {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(jsonRes.status).toBe(200);
-    const jsonText = await jsonRes.text();
-    expect(jsonText).toContain("format_version");
-
-    const delRes = await app.handle(
-      new Request(`http://localhost/api/v2/state-versions/${svId}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(delRes.status).toBe(204);
-
-    const updatedSv = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, svId) });
-    expect(updatedSv?.status).toBe("discarded");
+      state,
+      md5: createHash("md5").update(state).digest("hex"),
+      "json-state": JSON.stringify(json),
+    },
+  });
+  const { id, attributes } = await expectSuccessResponse(created, 201, "state-versions");
+  expect(attributes["status"]).toBe("finalized");
+  const path = `/api/v2/state-versions/${id}`;
+  const signed = String(attributes["hosted-state-download-url"]);
+  expect(await (await request(signed)).text()).toBe(state);
+  expect(await (await api(`${path}/json-download`)).json()).toEqual(json);
+  await expectNoContent(await api(path, "DELETE"));
+  expect((await request(signed)).status).toBe(404);
+  expect((await api(`${path}/json-download`)).status).toBe(404);
+  expect(await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, id) })).toMatchObject({
+    status: "discarded",
   });
 });
