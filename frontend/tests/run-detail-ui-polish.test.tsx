@@ -57,7 +57,7 @@ test("legacy applied runs with planning markers show the full duration", () => {
   ).toBe(15 * 60_000 + 32_000);
 });
 
-test("collapsible plan warnings appear at top of plan with diagnostic details", async () => {
+test("a finished plan shows warning details and orders simultaneous timeline entries", async () => {
   const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
     const url = requestUrl(input);
     if (url === "/api/v2/runs/run-warn") {
@@ -80,8 +80,9 @@ test("collapsible plan warnings appear at top of plan with diagnostic details", 
             },
             "created-at": "2026-07-29T08:58:00.000Z",
             "status-timestamps": {
-              "planning-at": "2026-07-29T08:59:00.000Z",
               "planned-at": "2026-07-29T09:00:00.000Z",
+              "planning-at": "2026-07-29T09:00:00.000Z",
+              "plan-queued-at": "2026-07-29T08:59:00.000Z",
               "input-state-serial": "1346",
             },
           },
@@ -142,8 +143,15 @@ test("collapsible plan warnings appear at top of plan with diagnostic details", 
   const diagnostic = within(warnings).getByRole("listitem");
   expect(diagnostic.textContent).toContain("Argument is deprecated");
   expect(diagnostic.textContent).toContain("Use new_param instead of old_param");
-  expect(view.getByText("Input state serial")).toBeTruthy();
-  expect(view.getByText("#1346")).toBeTruthy();
+  const timeline = view.getByText("Run timeline").closest("details");
+  if (timeline === null) throw new Error("Missing run timeline");
+  timeline.open = true;
+  expect(
+    within(timeline)
+      .getAllByRole("term")
+      .map((item) => item.textContent),
+  ).toEqual(["plan queued", "planning", "planned", "Input state serial"]);
+  expect(within(timeline).getByText("#1346")).toBeTruthy();
   expect(view.getByRole("link", { name: "Insights & compare" }).getAttribute("href")).toBe(
     "/app/acme/workspaces/production/runs/run-warn/insights",
   );

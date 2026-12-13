@@ -35,6 +35,7 @@ import {
   workspaceIdsForPermission,
 } from "../lib/utils";
 import { currentTokenScopes } from "../lib/request-scope";
+import { RUN_STATUSES } from "../lib/run-status";
 import { getSettings } from "../lib/settings";
 import { maintenanceSchedule } from "../lib/operations";
 import {
@@ -452,12 +453,26 @@ function timelineEvent(
   });
 }
 
+// JSONB can return "planned-at" before "planning-at". Seed the stable time
+// sort with lifecycle order so simultaneous events stay ordered across pages.
+const runTimestampOrder = new Map<string, number>(
+  RUN_STATUSES.flatMap((status) => (status === "canceled" ? ["cancel_requested", status] : [status])).map(
+    (status, index) => [`${status.replaceAll("_", "-")}-at`, index],
+  ),
+);
+
 function runStatusEvents(
   statusTimestamps: (typeof runs.$inferSelect)["statusTimestamps"],
   runId: string,
 ): Record<string, unknown>[] {
   const events: Record<string, unknown>[] = [];
-  for (const [status, timestamp] of Object.entries(statusTimestamps ?? {})) {
+  const stamps = Object.entries(statusTimestamps ?? {}).filter(([status]) => status.endsWith("-at"));
+  stamps.sort(([a], [b]): number => {
+    const order =
+      (runTimestampOrder.get(a) ?? runTimestampOrder.size) - (runTimestampOrder.get(b) ?? runTimestampOrder.size);
+    return order === 0 ? a.localeCompare(b) : order;
+  });
+  for (const [status, timestamp] of stamps) {
     const occurredAt = safeIso(timestamp);
     if (occurredAt !== null)
       events.push(

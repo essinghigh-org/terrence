@@ -1,3 +1,5 @@
+// Keep status keys in lifecycle order. The timeline uses this as its
+// tiebreaker when consecutive phases share an API timestamp.
 const RUN_STATUS_LABELS = {
   pending: "Pending",
   fetching: "Fetching configuration",
@@ -8,24 +10,25 @@ const RUN_STATUS_LABELS = {
   plan_queued: "Plan queued",
   planning: "Planning",
   planned: "Needs confirmation",
-  needs_confirmation: "Needs confirmation",
-  policy_hard_failed: "Policy check failed",
   cost_estimating: "Estimating cost",
   cost_estimated: "Cost estimated",
   policy_checking: "Checking policies",
   policy_override: "Policy override required",
-  policy_checked: "Policy checks passed",
   policy_soft_failed: "Policy override required",
+  policy_hard_failed: "Policy check failed",
+  policy_checked: "Policy checks passed",
   post_plan_running: "Running post-plan tasks",
   post_plan_completed: "Post-plan tasks completed",
-  planned_and_finished: "Planned and finished",
   planned_and_saved: "Plan saved",
+  planned_and_finished: "Planned and finished",
+  needs_confirmation: "Needs confirmation",
   confirmed: "Confirmed",
   apply_queued: "Apply queued",
   applying: "Applying",
   applied: "Applied",
   errored: "Errored",
   failed: "Failed",
+  cancel_requested: "Cancellation requested",
   canceled: "Canceled",
   discarded: "Discarded",
   force_canceled: "Force canceled",
@@ -35,6 +38,16 @@ const RUN_STATUS_LABELS = {
   push: "Push",
   tag: "Tag",
 } as const;
+
+const runTimestampOrder = new Map(
+  Object.keys(RUN_STATUS_LABELS).map((status, index): [string, number] => [`${status.replace(/_/g, "-")}-at`, index]),
+);
+
+export function compareRunTimestampKeys(a: string, b: string): number {
+  const order =
+    (runTimestampOrder.get(a) ?? runTimestampOrder.size) - (runTimestampOrder.get(b) ?? runTimestampOrder.size);
+  return order === 0 ? a.localeCompare(b) : order;
+}
 
 const RUN_SOURCE_LABELS = {
   azure_devops: "Azure DevOps Services",

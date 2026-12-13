@@ -174,6 +174,37 @@ afterAll(async () => {
   await db.delete(users).where(eq(users.id, adminUserId));
 });
 
+it("paginates simultaneous timeline events in execution order without treating the state serial as a date", async () => {
+  const id = `run-timeline-${suffix}`;
+  const plan = "2026-08-24T20:40:00.000Z";
+  const apply = "2026-08-24T20:41:00.000Z";
+  await db.insert(runs).values({
+    id,
+    workspaceId,
+    status: "applied",
+    createdAt: Date.parse(plan),
+    statusTimestamps: {
+      "applied-at": apply,
+      "planned-at": plan,
+      "applying-at": apply,
+      "planning-at": plan,
+      "input-state-serial": "1346",
+    },
+  });
+  const events = [];
+  for (const number of [1, 2]) {
+    const response = await request(`/api/v2/runs/${id}/timeline?page[number]=${number}&page[size]=2`);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      data: { attributes: { status: string } }[];
+      meta: { "event-count": number };
+    };
+    events.push(...body.data.map((event) => event.attributes.status));
+    expect(body.meta["event-count"]).toBe(4);
+  }
+  expect(events).toEqual(["planning", "planned", "applying", "applied"]);
+});
+
 describe("maintenance windows (21.6)", () => {
   it("matches same-day windows and respects time boundaries", () => {
     const window: MaintenanceWindow = {

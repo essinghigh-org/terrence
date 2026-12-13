@@ -1,7 +1,7 @@
 import { Link } from "react-router-dom";
 import { formatDate, formatDurationSeconds, timestampMilliseconds } from "@/lib/run-detail-format";
 import type { PlanCountSource } from "@/lib/run-detail-model";
-import { formatRunStatus } from "@/lib/run-labels";
+import { compareRunTimestampKeys, formatRunStatus } from "@/lib/run-labels";
 import { isNumber } from "@/lib/type-guards";
 import type { RunAttributes } from "@/lib/run-view-state";
 import { UserAvatar } from "../ui/avatar";
@@ -41,7 +41,7 @@ function RunTimeline({
       const at = timestampMilliseconds(key, value);
       return at === undefined ? [] : [[key, value, at]];
     })
-    .sort(([, , left], [, , right]): number => left - right);
+    .sort(([a, , left], [b, , right]): number => (left === right ? compareRunTimestampKeys(a, b) : left - right));
   const isNumericSerial = inputStateSerial !== undefined && /^\d+$/.test(inputStateSerial);
   if (timestampEntries.length === 0 && !isNumericSerial) return null;
   return (
