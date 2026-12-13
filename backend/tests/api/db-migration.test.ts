@@ -25,15 +25,18 @@ import {
   apiTokens,
   configurationVersions,
   organizationMemberships,
+  organizationMembershipRoles,
+  organizationRoles,
   organizations,
   runs,
   workspaceVariables,
   workspaces,
 } from "../../src/db/schema";
 import { isMaintenanceActive, exitMaintenance } from "../../src/lib/maintenance";
-import { readBootConfigFile } from "../../src/lib/boot-config";
+import { resolveDatabaseConfig, readBootConfigFile } from "../../src/lib/boot-config";
 import { storageDir } from "../../src/db/driver";
 import { databaseAdmin, hasPostgres, temporaryPostgres } from "../db/database-admin";
+import type { PublicWizardState } from "../../src/lib/migration/wizard";
 import { bootDatabase } from "../db/migration-prefix";
 const { adminId, adminTokenId, adminRequest } = databaseAdmin();
 const orgId = `mig-org-${crypto.randomUUID()}`;
@@ -52,19 +55,28 @@ const fixtureMetadata = {
   nested: { value: null },
 };
 
-async function waitForTerminalPhase(timeoutMs = 90_000): Promise<{ phase: string; error: string | null }> {
-  const deadline = Date.now() + timeoutMs;
+async function publicState(response: Response): Promise<PublicWizardState> {
+  const text = await response.text();
+  expect(text.includes(targetUrl)).toBe(false);
+  const body = JSON.parse(text) as {
+    data: { wizard?: PublicWizardState } & PublicWizardState;
+  };
+  const state = body.data.wizard ?? body.data;
+  expect(state).not.toHaveProperty("targetUrl");
+  expect(state).not.toHaveProperty("targetEncrypted");
+  expect(state.targetMasked).toContain(new URL(targetUrl).hostname);
+  return state;
+}
+
+async function waitForTerminalPhase(): Promise<PublicWizardState> {
+  const deadline = Date.now() + 60_000;
   for (;;) {
     const response = await app.handle(adminRequest("/api/v2/admin/db-migration/status"));
     expect(response.status).toBe(200);
-    const body = (await response.json()) as { data: { wizard: { phase: string; error: string | null } } };
-    const phase = body.data.wizard.phase;
-    if (phase === "ready_to_switch" || phase === "switched" || phase === "failed" || phase === "aborted") {
-      return { phase, error: body.data.wizard.error };
-    }
-    if (Date.now() > deadline)
-      throw new Error(`Migration did not reach a terminal phase within ${timeoutMs}ms (last phase: ${phase})`);
-    await Bun.sleep(250);
+    const state = await publicState(response);
+    if (!["draining", "copying", "verifying"].includes(state.phase)) return state;
+    if (Date.now() > deadline) throw Error(`Migration stuck in ${state.phase}`);
+    await Bun.sleep(100);
   }
 }
 
@@ -269,15 +281,42 @@ describe("database migration wizard", () => {
     expect(body.data.checks.every((check): boolean => check.ok)).toBe(true);
   }
 
+  async function cancelDuringDrain(): Promise<void> {
+    await db.update(runs).set({ status: "planning" }).where(eq(runs.id, runId));
+    const cancelled = new URL(targetUrl);
+    cancelled.searchParams.set("application_name", "cancelled-attempt");
+    const start = () =>
+      app.handle(
+        adminRequest("/api/v2/admin/db-migration/start", "POST", { data: { attributes: { url: cancelled.href } } }),
+      );
+    const contenders = await Promise.all([start(), start()]);
+    expect(contenders.map((r) => r.status).sort()).toEqual([202, 409]);
+    const deadline = Date.now() + 10_000;
+    while (!isMaintenanceActive() && Date.now() < deadline) await Bun.sleep(15);
+    expect(isMaintenanceActive()).toBe(true);
+    expect((await app.handle(adminRequest("/api/v2/admin/db-migration/cancel", "POST"))).status).toBe(200);
+    expect((await waitForTerminalPhase()).phase).toBe("aborted");
+    expect(isMaintenanceActive()).toBe(false);
+    await db.update(runs).set({ status: "applied" }).where(eq(runs.id, runId));
+  }
+
   async function interruptMigration(): Promise<void> {
     rmSync(archivePath);
     const start = await app.handle(
       adminRequest("/api/v2/admin/db-migration/start", "POST", { data: { attributes: { url: targetUrl } } }),
     );
     expect(start.status).toBe(202);
+    expect((await publicState(start)).phase).toBe("draining");
     const terminal = await waitForTerminalPhase();
     expect(terminal.phase).toBe("failed");
     expect(terminal.error).toContain("Artifact verification failed");
+    expect(terminal.report?.artifactReferences).toContainEqual({
+      table: "configuration_versions",
+      column: "archive_path",
+      checked: 1,
+      unavailable: 1,
+    });
+    expect(terminal.canResume).toBe(true);
     const switchResponse = await app.handle(adminRequest("/api/v2/admin/db-migration/switch", "POST"));
     expect(switchResponse.status).toBe(409);
     expect(readBootConfigFile(storageDir).database).toBeUndefined();
@@ -285,7 +324,9 @@ describe("database migration wizard", () => {
     // Reconstruct the durable state a process exit during verification leaves.
     // Resume against the populated target and repeat every integrity check.
     const statePath = join(storageDir, "migration-wizard.json");
-    const stored = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
+    const persisted = readFileSync(statePath, "utf8");
+    expect(persisted.includes(targetUrl)).toBe(false);
+    const stored = JSON.parse(persisted) as Record<string, unknown>;
     writeFileSync(statePath, JSON.stringify({ ...stored, phase: "verifying" }));
     const response = await app.handle(adminRequest("/api/v2/admin/db-migration/status"));
     const body = (await response.json()) as { data: { wizard: { phase: string } } };
@@ -296,18 +337,40 @@ describe("database migration wizard", () => {
     "resumes an interrupted copy, verifies the restored artifacts and boots the switched database",
     async () => {
       await seedSource();
+      await cancelDuringDrain();
       await checkEmptyTarget();
+      const link = { membershipId: `membership-${orgId}`, roleId: `role-${orgId}` };
+      await db.insert(organizationRoles).values({ id: link.roleId, orgId, name: "resume-role" });
+      await db.insert(organizationMembershipRoles).values({ ...link, createdAt: fixtureTimestamp });
       await interruptMigration();
-      const start = await app.handle(
-        adminRequest("/api/v2/admin/db-migration/start", "POST", {
-          data: { attributes: { url: targetUrl } },
-        }),
-      );
-      expect(start.status).toBe(202);
-
+      // Reassigning the same role changes no counts. Its compound key must
+      // still give us an ordered digest after resuming an existing copy.
+      await db
+        .delete(organizationMembershipRoles)
+        .where(eq(organizationMembershipRoles.membershipId, link.membershipId));
+      await db.insert(organizationMembershipRoles).values({ ...link, createdAt: fixtureTimestamp + 50 });
+      const resume = () => app.handle(adminRequest("/api/v2/admin/db-migration/start", "POST"));
+      expect((await resume()).status).toBe(202);
+      const drift = await waitForTerminalPhase();
+      expect(drift.phase).toBe("failed");
+      expect(drift.verification?.find((row) => row.table === "organization_membership_roles")).toMatchObject({
+        countMatch: true,
+        digestMatch: false,
+      });
+      await db
+        .update(organizationMembershipRoles)
+        .set({ createdAt: fixtureTimestamp })
+        .where(eq(organizationMembershipRoles.membershipId, link.membershipId));
+      expect((await resume()).status).toBe(202);
       const terminal = await waitForTerminalPhase();
       expect(terminal.error).toBeNull();
       expect(terminal.phase).toBe("ready_to_switch");
+      expect(terminal.report?.journalMatch).toBe(true);
+      expect(terminal.verification?.find((row) => row.table === "organization_membership_roles")?.digestMatch).toBe(
+        true,
+      );
+      expect(terminal.verification?.every((row) => row.countMatch && row.digestMatch === true)).toBe(true);
+      expect(terminal.copyProgress).toBeNull();
       expect(isMaintenanceActive()).toBe(false);
 
       const [sourceOrgs, sourceWorkspaces, sourceRuns] = await Promise.all([
@@ -410,14 +473,39 @@ describe("database migration wizard", () => {
       const sourceUrl = process.env["DATABASE_URL"];
       try {
         delete process.env["DATABASE_URL"];
-        const switched = await app.handle(adminRequest("/api/v2/admin/db-migration/switch", "POST"));
+        const switchBackend = () => app.handle(adminRequest("/api/v2/admin/db-migration/switch", "POST"));
+        await db.update(workspaces).set({ name: "changed-after-verification" }).where(eq(workspaces.id, workspaceId));
+        expect((await switchBackend()).status).toBe(409);
+        expect(readBootConfigFile(storageDir).database).toBeUndefined();
+        await db.update(workspaces).set({ name: "migration-workspace" }).where(eq(workspaces.id, workspaceId));
+        rmSync(archivePath);
+        const missing = await switchBackend();
+        expect(missing.status).toBe(409);
+        expect(await missing.text()).toContain("missing archive");
+        writeFileSync(archivePath, "retained-configuration-fixture");
+        // Polling updates last_used_at. A change to the token itself still
+        // blocks the switch even if the number of records did not change.
+        const credentials = new Bun.SQL(targetUrl);
+        try {
+          const [previous] = await credentials`SELECT token FROM api_tokens WHERE id=${adminTokenId}`;
+          await credentials`UPDATE api_tokens SET token='changed' WHERE id=${adminTokenId}`;
+          expect((await switchBackend()).status).toBe(409);
+          await credentials`UPDATE api_tokens SET token=${previous.token} WHERE id=${adminTokenId}`;
+        } finally {
+          await credentials.close();
+        }
+        await db.update(apiTokens).set({ lastUsedAt: Date.now() }).where(eq(apiTokens.id, adminTokenId));
+        const switched = await switchBackend();
         expect(switched.status).toBe(200);
+        expect((await publicState(switched)).phase).toBe("switched");
       } finally {
         if (sourceUrl !== undefined) process.env["DATABASE_URL"] = sourceUrl;
       }
       const config = readBootConfigFile(storageDir);
       expect(config.database?.driver).toBe("postgres");
-      expect(config.database?.url).toBe(targetUrl);
+      expect(config.database?.url).toBeUndefined();
+      expect(config.database?.urlSecret).toBeTruthy();
+      expect(resolveDatabaseConfig({}, storageDir).url === targetUrl).toBe(true);
       expect(isMaintenanceActive()).toBe(false);
       bootDatabase(undefined, storageDir);
       bootDatabase(undefined, storageDir);

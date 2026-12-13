@@ -20,8 +20,6 @@ import {
   WizardError,
   checkCompatibility,
   environmentDatabaseUrlWarning,
-  loadWizardState,
-  maskPostgresUrl,
   requestCancel,
   restartDisabled,
   restartProcess,
@@ -96,7 +94,7 @@ export const dbMigrationRoutes = new Elysia({ name: "admin-db-migration" })
   .use(authPlugin)
   .get("/api/v2/admin/db-migration/status", ({ user, set }: ParamCtx): unknown => {
     if (!requireAdmin(user, set)) return;
-    const state = wizardStatus() ?? loadWizardState();
+    const state = wizardStatus();
     let sourceDatabase: { path: string; memory: boolean } | null;
     try {
       sourceDatabase = sourceSqlitePath();
@@ -136,13 +134,9 @@ export const dbMigrationRoutes = new Elysia({ name: "admin-db-migration" })
   .post("/api/v2/admin/db-migration/start", async ({ user, body, set }: ParamCtx): Promise<unknown> => {
     if (!requireAdmin(user, set)) return;
     const url = urlAttribute(body);
-    if (url === "") {
+    if (url === "" && wizardStatus()?.canResume !== true) {
       setStatus(set, 422);
-      return errorBody(422, "Unprocessable Entity", "A postgres connection URL is required");
-    }
-    if (wizardJobRunning()) {
-      setStatus(set, 409);
-      return errorBody(409, "Migration Conflict", "A migration is already running");
+      return errorBody(422, "Unprocessable Entity", "A PostgreSQL connection URL is required.");
     }
     const result = await runWizardAction((): unknown => startMigration(url), set);
     if (result !== undefined && "data" in result) setStatus(set, 202);
@@ -164,7 +158,3 @@ export const dbMigrationRoutes = new Elysia({ name: "admin-db-migration" })
     // switched; route it through the wrapper so it surfaces as 409, not 500.
     return runWizardAction((): unknown => restartProcess(), set);
   });
-
-// Re-exported for tests that want to assert URL masking.
-/** @public Intentional surface: benchmark/test hook or cross-module API. */
-export { maskPostgresUrl };
