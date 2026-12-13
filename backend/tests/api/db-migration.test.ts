@@ -8,6 +8,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { runDbExport } from "../../src/lib/db-export";
+import {
+  copyTable,
+  digestTableSource,
+  digestTableTarget,
+  type CopyTable,
+  type PostgresQueryable,
+} from "../../src/lib/migration/copy";
 import { encryptSecret, decryptSecret } from "../../src/lib/secrets";
 import { createHash } from "node:crypto";
 import { readFileSync, existsSync, writeFileSync, rmSync } from "node:fs";
@@ -221,6 +228,58 @@ afterAll(async (): Promise<void> => {
 });
 
 describe.skipIf(!isPostgresEnv)("SQLite -> PostgreSQL migration wizard", () => {
+  test("verification distinguishes serialized objects, scalar strings, SQL NULL and JSON null on resume", async () => {
+    const { SQL } = await import("bun");
+    const client = new SQL({ url: targetUrl, max: 1 });
+    const source = new Database(":memory:");
+    const target = client as unknown as PostgresQueryable;
+    const table: CopyTable = {
+      name: "copy_fixture",
+      pkColumns: ["id"],
+      columns: [
+        { name: "id", mode: "integer" },
+        { name: "doc", mode: "json" },
+        { name: "enabled", mode: "boolean" },
+      ],
+    };
+    try {
+      source.run("CREATE TABLE copy_fixture (id INTEGER PRIMARY KEY, doc TEXT, enabled INTEGER)");
+      await client`CREATE TEMP TABLE copy_fixture (id bigint PRIMARY KEY, doc jsonb, enabled boolean)`;
+      const insert = source.query("INSERT INTO copy_fixture VALUES (?,?,?)");
+      const docs = ['{"z":1.235e-5,"a":[false,null]}', '"hello"', "null", null, "9007199254740993", "true"];
+      for (const [index, doc] of docs.entries()) insert.run(index, doc, index % 2);
+      insert.run("9223372036854775807", "[]", 0);
+      const original = digestTableSource(source, table);
+      let cancelled = false;
+      expect(
+        await copyTable(source, target, table, {
+          batchSize: 2,
+          onBatch: () => {
+            cancelled = true;
+          },
+          isCancelled: () => cancelled,
+        }),
+      ).toBe(2);
+      expect(await copyTable(source, target, table, { batchSize: 3 })).toBe(original.rows);
+      expect(await digestTableTarget(target, table)).toEqual(original);
+      expect((await client`SELECT MAX(id)::text AS id FROM copy_fixture`)[0]?.id).toBe("9223372036854775807");
+      for (const [index, changed] of [
+        [0, JSON.stringify(docs[0])],
+        [2, null],
+        [3, "null"],
+        [4, "9007199254740992"],
+      ] as const) {
+        await client`UPDATE copy_fixture SET doc = ${changed}::text::jsonb WHERE id = ${index}`;
+        expect((await digestTableTarget(target, table)).digest).not.toBe(original.digest);
+        await client`UPDATE copy_fixture SET doc = ${docs[index]}::text::jsonb WHERE id = ${index}`;
+        expect(await digestTableTarget(target, table)).toEqual(original);
+      }
+    } finally {
+      source.close();
+      await client.close();
+    }
+  });
+
   test("rejects non-admin callers", async (): Promise<void> => {
     const response = await app.handle(new Request("http://localhost/api/v2/admin/db-migration/status"));
     expect(response.status).toBe(404);
@@ -362,6 +421,12 @@ describe.skipIf(!isPostgresEnv)("SQLite -> PostgreSQL migration wizard", () => {
       expect(runs[0]?.n).toBe(expectedRuns);
       const copied = await target`SELECT id, status FROM runs WHERE id = ${runId}`;
       expect(copied[0]?.status).toBe("applied");
+      // Inspect the actual jsonb column before export. An envelope containing
+      // a JSON string would otherwise parse as the same object on return.
+      const vcs =
+        await target`SELECT jsonb_typeof(vcs_repo) AS kind, vcs_repo AS metadata FROM workspaces WHERE id = ${workspaceId}`;
+      expect(vcs[0]?.kind).toBe("object");
+      expect(vcs[0]?.metadata).toEqual(fixtureMetadata);
     } finally {
       await target.end({ timeout: 1 });
     }

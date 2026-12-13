@@ -190,6 +190,9 @@ beforeAll(async (): Promise<void> => {
         createdAt: Date.now(),
         updatedAt: Date.now(),
       });
+      // Seed through SQL so the driver cannot round numeric literals first.
+      await client`UPDATE workspaces SET updated_at = 9223372036854775807,
+        vcs_repo = '{"revision":9007199254740993,"enabled":false}' WHERE id = ${workspaceId}`;
       await pgDb.insert(pgSchema.runs).values({
         id: runId,
         workspaceId,
@@ -317,6 +320,12 @@ describe.skipIf(!isPostgresEnv)("Postgres -> SQLite database export", (): void =
       expect(count("organizations")).toBe(1);
       expect(count("workspaces")).toBe(1);
       expect(count("runs")).toBe(1);
+      const metadata = exported
+        .query("SELECT CAST(updated_at AS TEXT) AS exact, vcs_repo AS doc FROM workspaces WHERE id = ?")
+        .get(workspaceId) as { exact: string; doc: string };
+      expect(metadata.exact).toBe("9223372036854775807");
+      expect(metadata.doc).toContain("9007199254740993");
+      expect(JSON.parse(metadata.doc).enabled).toBe(false);
 
       const run = exported.query(`SELECT id, status FROM "runs" WHERE id = ?`).get(runId) as {
         id: string;

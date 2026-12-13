@@ -23,6 +23,7 @@ benches boot their own temp database.
 | `maintenance.bench.ts` | Compute scheduled maintenance windows |
 | `scim-groups.bench.ts` | Change group membership through authenticated SCIM requests |
 | `variables.bench.ts` | Read workspace variables through the API |
+| `migration-digest.bench.ts` | Verify the SQLite source digest for a 128 MiB table of run-sized text values. |
 
 ## Additional request workloads (2026-12-13)
 
@@ -60,6 +61,20 @@ process RSS from 313,064 to 69,364 KiB. RSS includes Bun startup and the
 mock. Both revisions verify the digest. The new installer streams to a
 staging file and verifies it before publication. Network time is excluded.
 
+### SQLite migration verification
+
+Run `bun run bench/migration-digest.bench.ts` from `backend`. For the
+comparison, copy the same script to `751bb81`. The parent process seeds
+4,096 rows of approximately 32 KiB. A fresh process hashes them in primary
+key order and checks the row count and digest against the original fixture.
+
+Across five alternating trials on Linux with Bun 1.4.5, median elapsed
+time fell from 172.3 to 110.0 ms, CPU time from 179.7 to 139.9 ms and
+peak process RSS from 385,656 to 72,668 KiB. Reading the source through
+a cursor keeps the verifier from holding the entire table in memory.
+This measures SQLite verification alone. It excludes the PostgreSQL
+copy, network and file checks.
+
 ### Sign-in traffic
 
 Build each revision with `bun run build` and serve the production assets
@@ -68,7 +83,7 @@ the fonts and form, then open it again in the same profile. Count static
 HTTP responses including headers and 304s, excluding API requests.
 
 In a loopback replay with Chromium 159, the initial visit transferred
-about 268 KB, down from 853 KB. The warm visit transferred 1,339 bytes,
+about 269 KB, down from 853 KB. The warm visit transferred 1,338 bytes,
 down from 2,808. The two fonts total 48 KB on first load. Keeping
 gzip copies beside the assets adds about 692 KB on disk. Bundle hashes
 and exact totals vary by build.

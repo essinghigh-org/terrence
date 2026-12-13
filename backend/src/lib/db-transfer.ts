@@ -211,9 +211,14 @@ function normalizeBuffer(value: unknown): Uint8Array | null {
   return null;
 }
 
-function normalizeNumber(value: unknown): number | null {
+function normalizeNumber(value: unknown, column: TransferColumn): number | bigint | null {
   if (value instanceof Date) return value.getTime();
-  const n = typeof value === "bigint" ? Number(value) : Number(value);
+  const n = Number(value);
+  if (column.columnType !== "SQLiteReal" && !Number.isSafeInteger(n)) {
+    if (typeof value === "bigint") return value;
+    // Bun.SQL returns int8 as a decimal string. Bind it losslessly to SQLite.
+    if (typeof value === "string" && /^-?\d+$/.test(value)) return BigInt(value);
+  }
   return Number.isFinite(n) ? n : null;
 }
 
@@ -240,7 +245,7 @@ export function normalizeValue(value: unknown, column: TransferColumn): unknown 
     case "buffer":
       return normalizeBuffer(value);
     case "number":
-      return normalizeNumber(value);
+      return normalizeNumber(value, column);
     default:
       return normalizeText(value);
   }
@@ -544,13 +549,7 @@ export class SqliteTransferTarget implements TransferTarget {
     orderColumns: readonly string[],
     limit: number,
   ): Promise<readonly (readonly unknown[])[]> {
-    const quotedCols = columns.map((c) => `"${c.name}"`).join(",");
-    const order = orderColumns.length > 0 ? ` ORDER BY ${orderColumns.map((c) => `"${c}"`).join(",")}` : "";
-    const rows = this.#client.query(`SELECT ${quotedCols} FROM "${name}"${order} LIMIT ${limit}`).all() as Record<
-      string,
-      unknown
-    >[];
-    return rows.map((row) => columns.map((c) => row[c.name]));
+    return readSqliteSample(this.#client, name, columns, orderColumns, limit);
   }
 
   public async runForeignKeysCheck(): Promise<
@@ -600,6 +599,31 @@ export class SqliteTransferTarget implements TransferTarget {
 // SQLite source
 // ---------------------------------------------------------------------------
 
+// Keep small integers compatible with existing readers while preserving
+// signed 64-bit values outside the exact JavaScript Number range.
+function sqliteValues(row: Readonly<Record<string, unknown>>, columns: readonly TransferColumn[]): unknown[] {
+  return columns.map(({ name }): unknown => {
+    const value = row[name];
+    return typeof value === "bigint" && Number.isSafeInteger(Number(value)) ? Number(value) : value;
+  });
+}
+
+function readSqliteSample(
+  client: Readonly<Database>,
+  name: string,
+  columns: readonly TransferColumn[],
+  orderColumns: readonly string[],
+  limit: number,
+): readonly (readonly unknown[])[] {
+  const fields = columns.map((c) => `"${c.name}"`).join(",");
+  const order = orderColumns.length > 0 ? ` ORDER BY ${orderColumns.map((c) => `"${c}"`).join(",")}` : "";
+  const rows = client
+    .query<Record<string, unknown>, [number]>(`SELECT ${fields} FROM "${name}"${order} LIMIT ?`)
+    .safeIntegers(true)
+    .all(limit);
+  return rows.map((row) => sqliteValues(row, columns));
+}
+
 /** Use an independent ordered cursor so each page does not rescan the preceding rows. */
 async function streamSqliteRows(
   client: Readonly<Database>,
@@ -617,8 +641,8 @@ async function streamSqliteRows(
   );
   try {
     let batch: unknown[][] = [];
-    for (const row of statement.iterate()) {
-      batch.push(columns.map((c) => row[c.name]));
+    for (const row of statement.safeIntegers(true).iterate()) {
+      batch.push(sqliteValues(row, columns));
       if (batch.length === batchSize) {
         await onBatch(batch);
         batch = [];
@@ -688,13 +712,7 @@ export class SqliteTransferSource implements TransferSource {
     orderColumns: readonly string[],
     limit: number,
   ): Promise<readonly (readonly unknown[])[]> {
-    const quotedCols = columns.map((c) => `"${c.name}"`).join(",");
-    const order = orderColumns.length > 0 ? ` ORDER BY ${orderColumns.map((c) => `"${c}"`).join(",")}` : "";
-    const rows = this.#client.query(`SELECT ${quotedCols} FROM "${name}"${order} LIMIT ${limit}`).all() as Record<
-      string,
-      unknown
-    >[];
-    return rows.map((row) => columns.map((c) => row[c.name]));
+    return readSqliteSample(this.#client, name, columns, orderColumns, limit);
   }
 
   public async beginSnapshot(): Promise<void> {
@@ -795,7 +813,12 @@ export class PgTransferSource implements TransferSource {
     const quote = (value: string): string => `"${value.replaceAll('"', '""')}"`;
     return columns
       .map((column): string => {
-        if (available.has(column.name)) return quote(column.name);
+        if (available.has(column.name)) {
+          const key = quote(column.name);
+          // Preserve JSON strings, explicit JSON null and large numeric literals
+          // exactly as serialized, including on legacy text-backed databases.
+          return column.dataType === "json" ? `${key}::text AS ${key}` : key;
+        }
         const fallback = defaults[column.name];
         if (fallback === undefined) {
           throw new Error(`Source database table "${name}" is missing required column "${column.name}"`);

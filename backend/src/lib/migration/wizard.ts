@@ -52,6 +52,7 @@ import {
   type CopyTable,
   type ForeignKeyViolation,
 } from "./copy";
+import type { DeepReadonly } from "../types";
 import * as schemaModule from "../../db/schema";
 
 export type WizardPhase =
@@ -448,6 +449,7 @@ export function sourceSqlitePath(): { path: string; memory: boolean } {
 
 type TablePlan = Readonly<{
   def: TableDef;
+  modes: ReadonlyMap<string, DrizzleColumnMode>;
   copy: CopyTable;
   fkNames: readonly string[];
 }>;
@@ -497,7 +499,7 @@ function buildTablePlan(table: TableDef, modes: Readonly<ReadonlyMap<string, Dri
     table.columns.reduce((acc, column): number => acc + (column.references === null ? 0 : 1), 0) +
     table.tableForeignKeys.length;
   const fkNames = Array.from({ length: fkCount }, (_, index): string => `fk_${table.name}_${index}`);
-  return { def: table, copy, fkNames };
+  return { def: table, modes, copy, fkNames };
 }
 
 function planTables(schema: ReadonlySourceSchema): TablePlan[] {
@@ -507,8 +509,15 @@ function planTables(schema: ReadonlySourceSchema): TablePlan[] {
     .map((table): TablePlan => buildTablePlan(table, modes.get(table.name) ?? new Map()));
 }
 
-function modesFor(table: TableDef): ReadonlyMap<string, DrizzleColumnMode> {
-  return collectDrizzleModes(schemaModule).get(table.name) ?? new Map();
+function booleanColumns(plans: DeepReadonly<TablePlan[]>): ReadonlyMap<string, Set<string>> {
+  const result = new Map<string, Set<string>>();
+  for (const { def, modes } of plans) {
+    const names = def.columns
+      .filter((column): boolean => modes.get(column.name) === "boolean")
+      .map((column): string => column.name);
+    if (names.length > 0) result.set(def.name, new Set(names));
+  }
+  return result;
 }
 
 function assertNoUnparsedColumns(table: TableDef): void {
@@ -728,17 +737,9 @@ async function runMigrationJob(initial: WizardState): Promise<void> {
         .map((name): TablePlan | undefined => plans.find((plan): boolean => plan.def.name === name))
         .filter((plan): plan is TablePlan => plan !== undefined);
       for (const plan of orderedPlans) {
-        await target.unsafe(generateCreateTableSql(plan.def, modesFor(plan.def)));
+        await target.unsafe(generateCreateTableSql(plan.def, plan.modes));
       }
-      const booleanColumnsByTable = new Map<string, Set<string>>();
-      for (const plan of plans) {
-        const modes = modesFor(plan.def);
-        const columns = new Set<string>();
-        for (const column of plan.def.columns) {
-          if (modes.get(column.name) === "boolean") columns.add(column.name);
-        }
-        if (columns.size > 0) booleanColumnsByTable.set(plan.def.name, columns);
-      }
+      const booleanColumnsByTable = booleanColumns(plans);
       for (const index of cachedIndexes) {
         if (!index.unique || index.skipped !== null) continue;
         if (index.table === "" || !plans.some((plan): boolean => plan.def.name === index.table)) continue;
@@ -823,15 +824,7 @@ async function runMigrationJob(initial: WizardState): Promise<void> {
       // partial-index WHERE clauses need those literals rewritten for PG.
       // Scoped per table so an identically named non-boolean column in another
       // table is never rewritten.
-      const booleanColumnsByTable = new Map<string, Set<string>>();
-      for (const plan of plans) {
-        const modes = modesFor(plan.def);
-        const columns = new Set<string>();
-        for (const column of plan.def.columns) {
-          if (modes.get(column.name) === "boolean") columns.add(column.name);
-        }
-        if (columns.size > 0) booleanColumnsByTable.set(plan.def.name, columns);
-      }
+      const booleanColumnsByTable = booleanColumns(plans);
       for (const index of cachedIndexes) {
         if (index.skipped !== null) {
           skippedIndexes.push(index.name);

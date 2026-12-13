@@ -3,7 +3,7 @@
 // The copy phase:
 //   - Reads from a single read-only SQLite connection held in a long-lived
 //     read transaction (WAL snapshot): every table sees one consistent
-//     point-in-time view, and rows are paginated with rowid keysets so the
+//     point-in-time view, and each table has its own cursor so the
 //     source is streamed, never loaded wholesale.
 //   - Inserts into PostgreSQL with `ON CONFLICT DO NOTHING`, so re-running
 //     the copy after an interruption only adds rows that are missing.
@@ -12,18 +12,9 @@
 //   - Coerces values per column mode (boolean/json from the Drizzle schema,
 //     everything else from the declared SQLite type).
 import { createHash } from "node:crypto";
-import type { SQLQueryBindings } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { toComparableString } from "../comparable";
 import type { DeepReadonly } from "../types";
-
-export type SqliteQueryable = Readonly<{
-  query: (sql: string) => {
-    // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- mirrors bun:sqlite Statement.all bindings (must stay mutable to accept Database); values are only forwarded
-    all: (...params: SQLQueryBindings[]) => unknown[];
-    // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- mirrors bun:sqlite Statement.get bindings (must stay mutable to accept Database); values are only forwarded
-    get: (...params: SQLQueryBindings[]) => unknown;
-  };
-}>;
 
 export type PostgresQueryable = Readonly<{
   unsafe: <T = Record<string, unknown>>(sql: string, values?: readonly unknown[]) => Promise<T[]>;
@@ -63,8 +54,8 @@ function quoted(name: string): string {
 function coerceBoolean(value: unknown): boolean {
   if (value === true) return true;
   if (value === false) return false;
-  if (value === 1 || value === "1" || value === "t" || value === "true") return true;
-  if (value === 0 || value === "0" || value === "f" || value === "false") return false;
+  if (value === 1n || value === 1 || value === "1" || value === "t" || value === "true") return true;
+  if (value === 0n || value === 0 || value === "0" || value === "f" || value === "false") return false;
   throw new Error(`Boolean column holds ${toComparableString(value)} (${typeof value}); refusing to guess`);
 }
 
@@ -74,13 +65,13 @@ function coerceCell(value: unknown, mode: ColumnMode): unknown {
     case "boolean":
       return coerceBoolean(value);
     case "json":
-      // SQLite stores JSON as text; jsonb parses the text on insert.
-      return typeof value === "object" ? JSON.stringify(value) : value;
+      return typeof value === "string" ? value : JSON.stringify(value);
     case "blob":
       // bun:sqlite returns BLOB as Uint8Array; Bun.sql binds bytea from it.
       return value instanceof Uint8Array ? value : Buffer.from(toComparableString(value), "binary");
     case "integer":
     case "numeric":
+      return typeof value === "bigint" ? value.toString() : value;
     case "real":
     case "text":
     case "datetime":
@@ -90,112 +81,108 @@ function coerceCell(value: unknown, mode: ColumnMode): unknown {
   }
 }
 
-/** Pick the rowid alias for keyset pagination, or null when shadowed. */
-function rowidColumn(columns: readonly CopyColumn[]): string | null {
-  const names = new Set(columns.map((column): string => column.name));
-  if (!names.has("rowid")) return "rowid";
-  if (!names.has("_rowid_")) return "_rowid_";
-  return null;
-}
+type DataRow = Readonly<Record<string, unknown>>;
 
-function readCopyBatch(
-  source: SqliteQueryable,
-  table: CopyTable,
-  rowid: string | null,
-  batchSize: number,
-  total: number,
-  cursor: number,
-): readonly Readonly<Record<string, unknown>>[] {
-  const sql =
-    rowid === null
-      ? `SELECT * FROM ${quoted(table.name)} LIMIT ? OFFSET ?`
-      : `SELECT ${rowid} AS "_terrence_rowid", * FROM ${quoted(table.name)} WHERE ${rowid} > ? ORDER BY ${rowid} LIMIT ?`;
+/** A dedicated statement remains open across writes to the other database.
+ * Never page by an assumed rowid alias or round SQLite integers through a double. */
+function* sqliteRows(source: Readonly<Database>, table: CopyTable, order = ""): Generator<DataRow> {
+  const statement = source.prepare<Record<string, unknown>, []>(`SELECT * FROM ${quoted(table.name)}${order}`);
   try {
-    const rows = rowid === null ? source.query(sql).all(batchSize, total) : source.query(sql).all(cursor, batchSize);
-    return rows as readonly Readonly<Record<string, unknown>>[];
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Copy source read failed on table "${table.name}" (${sql}): ${message}`);
+    yield* statement.safeIntegers(true).iterate();
+  } finally {
+    statement.finalize();
   }
 }
 
-/**
- * Copy one table from source to target. Idempotent: rows already present in
- * the target are skipped via ON CONFLICT DO NOTHING. Returns rows copied.
- */
+function* batches(source: Readonly<Database>, table: CopyTable, batchSize: number): Generator<readonly DataRow[]> {
+  if (!Number.isSafeInteger(batchSize) || batchSize < 1) throw new RangeError("Expected a positive batch size");
+  let batch: DataRow[] = [];
+  for (const row of sqliteRows(source, table)) {
+    batch.push(row);
+    if (batch.length === batchSize) {
+      yield batch;
+      batch = [];
+    }
+  }
+  if (batch.length > 0) yield batch;
+}
+
+function insertSql(table: CopyTable, count: number): string {
+  const columns = table.columns.map((column): string => quoted(column.name)).join(", ");
+  let position = 0;
+  const groups = Array.from({ length: count }, (): string => {
+    // Bun.SQL encodes JavaScript strings as JSON strings when binding jsonb
+    // directly. Let PostgreSQL parse the original text, including large numbers.
+    const bindings = table.columns.map((column): string => {
+      position += 1;
+      return column.mode === "json" ? `$${position}::text::jsonb` : `$${position}`;
+    });
+    return `(${bindings.join(", ")})`;
+  });
+  return `INSERT INTO ${quoted(table.name)} (${columns}) VALUES ${groups.join(", ")} ON CONFLICT DO NOTHING`;
+}
+
+/** Replaying the same snapshot skips existing keys. Progress counts rows visited. */
 export async function copyTable(
-  source: SqliteQueryable,
+  source: Readonly<Database>,
   target: PostgresQueryable,
   table: CopyTable,
   options: CopyOptions = {},
 ): Promise<number> {
   const batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
-  const rowid = rowidColumn(table.columns);
-  const columnList = table.columns.map((column): string => quoted(column.name)).join(", ");
-  const insertPrefix = `INSERT INTO ${quoted(table.name)} (${columnList}) VALUES `;
-
+  if (options.isCancelled?.() === true) return 0;
   let total = 0;
-  // rowid values are always integers (SQLite rowid / _rowid_ columns).
-  let cursor = 0;
-  for (;;) {
-    if (options.isCancelled?.() === true) break;
-    const rows = readCopyBatch(source, table, rowid, batchSize, total, cursor);
-    if (rows.length === 0) break;
-
+  let sql = "";
+  for (const rows of batches(source, table, batchSize)) {
+    if (total === 0 || rows.length < batchSize) sql = insertSql(table, rows.length);
     const params: unknown[] = [];
-    const valueGroups: string[] = [];
     for (const row of rows) {
-      const values: unknown[] = [];
-      for (const column of table.columns) {
-        values.push(coerceCell(row[column.name], column.mode));
-      }
-      params.push(...values);
-      valueGroups.push(
-        `(${values.map((_, index): string => `$${params.length - values.length + index + 1}`).join(", ")})`,
-      );
+      for (const column of table.columns) params.push(coerceCell(row[column.name], column.mode));
     }
-    await target
-      .unsafe(`${insertPrefix}${valueGroups.join(", ")} ON CONFLICT DO NOTHING`, params)
-      .catch((error: unknown) => {
-        const message = error instanceof Error ? error.message : String(error);
-        throw new Error(`Copy failed on table "${table.name}" (batch of ${String(rows.length)} rows): ${message}`);
-      });
+    try {
+      await target.unsafe(sql, params);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`Copy failed on table "${table.name}" (batch of ${String(rows.length)} rows): ${message}`);
+    }
     total += rows.length;
-    if (rowid !== null) {
-      const lastRow = rows[rows.length - 1];
-      if (lastRow === undefined) break;
-      const last = lastRow["_terrence_rowid"];
-      if (typeof last !== "number") break; // no usable keyset cursor; stop rather than loop forever
-      cursor = last;
-    }
     options.onBatch?.({ table: table.name, rowsCopied: total });
+    if (options.isCancelled?.() === true) break;
   }
   return total;
 }
 
-/** Canonical JSON serialization with sorted keys (jsonb normalizes key order). */
-export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const keys = Object.keys(value).sort();
-  return `{${keys.map((key): string => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`).join(",")}}`;
+// PostgreSQL jsonb expands exponents and may retain trailing zeros. Normalize
+// the original numeric token without rounding it to an IEEE-754 double.
+function jsonDecimal(source: string): string {
+  const [base = "", power = "0"] = source.split(/[eE]/);
+  const [whole = "", fraction = ""] = base.split(".");
+  const digits = (whole.replace(/^-/, "") + fraction).replace(/^0+/, "");
+  if (digits === "") return "0";
+  let end = digits.length;
+  while (digits[end - 1] === "0") end -= 1;
+  const exponent = BigInt(power) + BigInt(digits.length - end - fraction.length);
+  return `${source.startsWith("-") ? "-" : ""}${digits.slice(0, end)}e${exponent.toString()}`;
 }
 
-function canonicalBooleanCell(value: unknown): string {
-  const truthy = value === true || value === 1 || value === "1" || value === "t" || value === "true";
-  return truthy ? "b1" : "b0";
+// JSON.parse visits children before parents. Each child is already serialized
+// when its array or object is visited. Sort object keys, never array elements.
+function jsonToken(_key: string, value: unknown, context?: Readonly<{ source?: string }>): string {
+  if (typeof value === "number") return jsonDecimal(context?.source ?? String(value));
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.join(",")}]`;
+  const record = value as Record<string, string>;
+  const keys = Object.keys(record).sort();
+  return `{${keys.map((key): string => `${JSON.stringify(key)}:${record[key]}`).join(",")}}`;
 }
 
 function canonicalJsonCell(value: unknown): string {
-  if (typeof value === "string") {
-    try {
-      return `j${canonicalJson(JSON.parse(value))}`;
-    } catch {
-      return `s${value}`;
-    }
+  const serialized = typeof value === "string" ? value : JSON.stringify(value);
+  try {
+    return `j${JSON.parse(serialized, jsonToken) as string}`;
+  } catch {
+    return `s${serialized}`;
   }
-  if (typeof value === "object") return `j${canonicalJson(value)}`;
-  return `s${toComparableString(value)}`;
 }
 
 function canonicalIntegerCell(value: unknown): string {
@@ -229,7 +216,7 @@ export function canonicalCell(value: unknown, mode: ColumnMode): string {
   if (value === null || value === undefined) return "n";
   switch (mode) {
     case "boolean":
-      return canonicalBooleanCell(value);
+      return coerceBoolean(value) ? "b1" : "b0";
     case "json":
       return canonicalJsonCell(value);
     case "integer":
@@ -257,18 +244,14 @@ export type TableDigestResult = Readonly<{
  * Both source and target must order by the same key; Terrence primary keys
  * are ASCII so SQLite BINARY and PostgreSQL locale collation agree.
  */
-export function digestTableSource(source: SqliteQueryable, table: CopyTable): TableDigestResult {
+export function digestTableSource(source: Readonly<Database>, table: CopyTable): TableDigestResult {
   if (table.pkColumns.length === 0) {
     throw new Error(`Table ${table.name} has no primary key; digest requires one`);
   }
   const order = table.pkColumns.map(quoted).join(", ");
   const hash = createHash("sha256");
   let rows = 0;
-  const statement = source.query(`SELECT * FROM ${quoted(table.name)} ORDER BY ${order}`);
-  // `all()` streams through bun:sqlite's internal cursor in one pass; rows
-  // are materialized per-table which is acceptable for digest verification.
-  const all = statement.all() as readonly Readonly<Record<string, unknown>>[];
-  for (const row of all) {
+  for (const row of sqliteRows(source, table, ` ORDER BY ${order}`)) {
     const cells = table.columns.map((column): string => canonicalCell(row[column.name], column.mode));
     hash.update(JSON.stringify(cells));
     rows += 1;
@@ -283,13 +266,21 @@ export async function digestTableTarget(target: PostgresQueryable, table: CopyTa
   const order = table.pkColumns.map(quoted).join(", ");
   const hash = createHash("sha256");
   let rows = 0;
+  // Read JSON as serialized text on both sides. The driver otherwise
+  // unwraps strings and collapses JSON null into SQL NULL.
+  const projection = table.columns
+    .map((column): string => {
+      const name = quoted(column.name);
+      return column.mode === "json" ? `${name}::text AS ${name}` : name;
+    })
+    .join(", ");
   // OFFSET pagination: simple, and correct at homelab scale. The source side
   // streams in one pass; both sides order by the same PK so row digests line
   // up regardless of the pagination strategy.
   const pageSize = 2000;
   for (let offset = 0; ; offset += pageSize) {
     const page = await target.unsafe(
-      `SELECT * FROM ${quoted(table.name)} ORDER BY ${order} LIMIT ${pageSize} OFFSET ${offset}`,
+      `SELECT ${projection} FROM ${quoted(table.name)} ORDER BY ${order} LIMIT ${pageSize} OFFSET ${offset}`,
     );
     if (page.length === 0) break;
     for (const row of page) {
