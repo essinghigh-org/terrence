@@ -24,7 +24,6 @@ import { fetchResolvedExternalUrl, resolveExternalUrl } from "./url-safety";
 import { decryptSecret } from "./secrets";
 import {
   notificationSnoozedForTrigger,
-  resetSharedDeliveryStateForTests as resetSharedStateImpl,
   sharedBreakerRecordFailure,
   sharedBreakerRecordSuccess,
   sharedDedupRecord,
@@ -113,15 +112,6 @@ function responseHeaders(headers: Readonly<Headers>): Record<string, string[]> {
   return result;
 }
 
-/** Test seam for the redaction decision table. */
-export function redactedHeaderNamesForTests(): ReadonlySet<string> {
-  return REDACTED_RESPONSE_HEADERS;
-}
-
-async function resetSharedDeliveryState(): Promise<void> {
-  await resetSharedStateImpl();
-}
-
 // ---------------------------------------------------------------------------
 // Per-destination circuit breaker (kanban 7.8).
 //
@@ -136,22 +126,6 @@ const BREAKER_OPEN_MS = 60_000;
 
 type BreakerState = Readonly<{ failures: number; openedAfterSample: number | null }>;
 const breakers = new Map<string, BreakerState>();
-
-/** Only exported for tests. */
-export function breakerStateForTests(
-  configurationId: string,
-): Readonly<{ open: boolean; remainingMs: number; failures: number }> {
-  const state = breakers.get(configurationId);
-  if (state === undefined) return { open: false, remainingMs: 0, failures: 0 };
-  const open = state.openedAfterSample !== null && Date.now() < state.openedAfterSample + BREAKER_OPEN_MS;
-  if (open)
-    return {
-      open: true,
-      remainingMs: state.openedAfterSample + BREAKER_OPEN_MS - Date.now(),
-      failures: state.failures,
-    };
-  return { open: false, remainingMs: 0, failures: state.failures };
-}
 
 function recordBreakerFailure(configurationId: string): void {
   const current = breakers.get(configurationId);
@@ -198,17 +172,6 @@ function breakerRefusesDelivery(configurationId: string): boolean {
 // ---------------------------------------------------------------------------
 const DEDUP_WINDOW_MS = 5_000;
 const emittedKeys = new Map<string, number>();
-
-/** Only exported for tests. */
-export function resetDedupForTests(reset?: boolean): void {
-  if (reset === true) emittedKeys.clear();
-}
-
-/** Only exported for tests: clear the replica-shared delivery state so a
- * test's breaker/dedup sequence starts from a clean slate. */
-export async function resetSharedDeliveryStateForTests(): Promise<void> {
-  return resetSharedDeliveryState();
-}
 
 function dedupSuppressed(scope: "run" | "assessment", key: string): boolean {
   const now = Date.now();

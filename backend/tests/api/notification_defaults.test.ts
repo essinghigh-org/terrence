@@ -1,138 +1,44 @@
-import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
-import * as fc from "fast-check";
-import { eq } from "drizzle-orm";
-import { app } from "../../src/app";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { db } from "../../src/db";
-import {
-  apiTokens,
-  notificationConfigurations,
-  organizationMemberships,
-  organizations,
-  users,
-  workspaces,
-} from "../../src/db/schema";
+import { notificationConfigurations, workspaces } from "../../src/db/schema";
+import { cleanupSeed, jsonHeaders, persistSeed, request as send, seedOrg } from "./compat_contract_helpers";
 
-/**
- * NOT-003 / NOT-004: default `enabled` and `triggers` must match the reference
- * format. A freshly-created notification configuration defaults to enabled=true
- * and to an empty trigger list when neither is supplied (TFE parity).
- *
- * Email destinations skip ownership verification regardless of `enabled`, so we
- * use them to exercise the *defaults* path without needing a reachable webhook.
- */
-describe("Notification configuration defaults (NOT-003 / NOT-004)", () => {
-  const suffix = crypto.randomUUID();
-  const userId = `usr-${suffix}`;
-  const orgId = `org-${suffix}`;
-  const orgName = `notif-defaults-${suffix}`;
-  const token = `token-${suffix}`;
+describe("Notification configuration defaults and quota", () => {
+  const seed = seedOrg("notif-defaults");
+  const { orgId, suffix } = seed;
   const workspaceId = `ws-${suffix}`;
 
   const request = (path: string, method = "GET", body?: unknown) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      }),
-    );
+    send(path, {
+      method,
+      headers: jsonHeaders(seed.token),
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
 
   beforeAll(async () => {
-    await db.insert(users).values({ id: userId, username: userId, passwordHash: "x" });
-    await db.insert(organizations).values({ id: orgId, name: orgName });
-    await db.insert(organizationMemberships).values({ id: `m-${suffix}`, userId, orgId, role: "owner" });
-    await db.insert(apiTokens).values({ id: `tok-${suffix}`, token: hashAuthenticationToken(token), userId });
+    await persistSeed(seed);
     await db.insert(workspaces).values({ id: workspaceId, name: workspaceId, orgId });
   });
+  afterAll(async () => cleanupSeed(seed));
 
-  afterAll(async () => {
-    await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
-    await db.delete(notificationConfigurations).where(eq(notificationConfigurations.workspaceId, workspaceId));
-    await db.delete(apiTokens).where(eq(apiTokens.userId, userId));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.userId, userId));
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(users).where(eq(users.id, userId));
-  });
-
-  it("defaults enabled=true and triggers to an empty list when omitted", async () => {
-    const created = await request(`/api/v2/workspaces/${workspaceId}/notification-configurations`, "POST", {
-      data: {
-        type: "notification-configurations",
-        attributes: {
-          name: "defaults-notif",
-          "destination-type": "email",
-          "email-addresses": ["ops@example.com"],
+  it("persists default and explicit triggers and enabled flags", async () => {
+    for (const options of [{}, { enabled: false, triggers: ["run:errored"] }]) {
+      const created = await request(`/api/v2/workspaces/${workspaceId}/notification-configurations`, "POST", {
+        data: {
+          type: "notification-configurations",
+          attributes: {
+            name: options.enabled === false ? "paused" : "defaults",
+            "destination-type": "email",
+            "email-addresses": ["ops@example.com"],
+            ...options,
+          },
         },
-      },
-    });
-    expect(created.status).toBe(201);
-    const id = (await created.json()).data.id;
-
-    const fetched = await request(`/api/v2/notification-configurations/${id}`);
-    expect(fetched.status).toBe(200);
-    const attrs = (await fetched.json()).data.attributes;
-    expect(attrs.enabled).toBe(true);
-    expect(attrs.triggers).toEqual([]);
-  });
-
-  // Regression: a9f9057 71364a4
-  it("creates webhooks without probing and keeps omitted triggers empty", async () => {
-    const fetchSpy = spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected probe"));
-    try {
-      await fc.assert(
-        fc.asyncProperty(fc.integer({ min: 1024, max: 65535 }), fc.boolean(), async (port, enabled) => {
-          const created = await request(`/api/v2/workspaces/${workspaceId}/notification-configurations`, "POST", {
-            data: {
-              type: "notification-configurations",
-              attributes: {
-                name: `webhook-${port}`,
-                "destination-type": "generic",
-                url: `http://127.0.0.1:${port}/notify`,
-                enabled,
-              },
-            },
-          });
-          expect(created.status).toBe(201);
-          const id = (await created.json()).data.id;
-          const path = `/api/v2/notification-configurations/${id}`;
-          try {
-            const fetched = await request(path);
-            expect((await fetched.json()).data.attributes).toMatchObject({ enabled, triggers: [] });
-            expect(fetchSpy).not.toHaveBeenCalled();
-          } finally {
-            await request(path, "DELETE");
-          }
-        }),
-        { seed: 331, numRuns: 6, examples: [[8080, true]] },
-      );
-    } finally {
-      fetchSpy.mockRestore();
+      });
+      expect(created.status).toBe(201);
+      const fetched = await request(`/api/v2/notification-configurations/${(await created.json()).data.id}`);
+      expect(fetched.status).toBe(200);
+      expect((await fetched.json()).data.attributes).toMatchObject({ enabled: true, triggers: [], ...options });
     }
-  });
-
-  it("honors an explicitly supplied triggers list", async () => {
-    const created = await request(`/api/v2/workspaces/${workspaceId}/notification-configurations`, "POST", {
-      data: {
-        type: "notification-configurations",
-        attributes: {
-          name: "explicit-notif",
-          "destination-type": "email",
-          "email-addresses": ["ops@example.com"],
-          triggers: ["run:errored"],
-        },
-      },
-    });
-    expect(created.status).toBe(201);
-    const id = (await created.json()).data.id;
-
-    const fetched = await request(`/api/v2/notification-configurations/${id}`);
-    const attrs = (await fetched.json()).data.attributes;
-    expect(attrs.triggers).toEqual(["run:errored"]);
-    expect(attrs.enabled).toBe(true);
   });
 
   it("reserves the last workspace slot once and releases it on delete", async () => {

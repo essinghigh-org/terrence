@@ -66,7 +66,6 @@ test("schedules eligible assessments separately from runs and records drift, che
       runs,
       workspaces,
     } = await import("./src/db/schema.ts");
-    const { resetDedupForTests, deliverAssessmentNotifications } = await import("./src/lib/notifications.ts");
     const { enqueueDueAssessments, pollAssessmentQueue } = await import("./src/worker.ts");
 
     const now = 2_000_000_000_000;
@@ -94,52 +93,39 @@ test("schedules eligible assessments separately from runs and records drift, che
       { id: "paused-error", workspaceId: "paused", configurationVersionId: "paused-cv", status: "errored", createdAt: now - 5_000 },
     ]);
 
-    const first = await enqueueDueAssessments(now);
-    const claimed = await pollAssessmentQueue();
-    for (let attempt = 0; attempt < 100; attempt++) {
-      const unfinished = (await db.query.assessmentResults.findMany())
-        .some(result => result.status === "pending" || result.status === "running");
-      if (!unfinished) break;
-      await Bun.sleep(10);
-    }
-    const tooSoon = await enqueueDueAssessments(now + 1_000);
-    const completed = await db.query.assessmentResults.findMany({ orderBy: (row, { asc }) => [asc(row.workspaceId)] });
-    const checks = await db.query.assessmentCheckResults.findMany();
-
+    // Subscribe before the real worker runs. A direct call after completion
+    // would miss failures in scheduling, dispatch and logical deduplication.
     const payloads = [];
     const notificationServer = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       async fetch(request) {
         payloads.push(await request.json());
-        return new Response("", { status: 200 });
+        return new Response(null, { status: 204 });
       },
     });
-    const previousAllowPrivate = process.env.TERRENCE_ALLOW_PRIVATE_URLS;
-    try {
-      process.env.TERRENCE_ALLOW_PRIVATE_URLS = "true";
-      await db.insert(notificationConfigurations).values({
-        id: "health-notification",
-        workspaceId: completed[0].workspaceId,
-        name: "health",
-        destinationType: "generic",
-        url: notificationServer.url.toString(),
-        triggers: ["assessment:drifted", "assessment:check_failure"],
-        enabled: true,
-      });
-      // The worker already emitted these logical notifications during queue
-      // polling above (worker.ts queueAssessmentNotification), so clear the
-      // 7.9 dedup state here: this test's explicit calls validate the payload
-      // shape, not duplicate suppression (which notifications_breaker_dedup
-      // covers directly).
-      resetDedupForTests(true);
-      await deliverAssessmentNotifications(completed[0].id, "assessment:drifted");
-      await deliverAssessmentNotifications(completed[0].id, "assessment:check_failure");
-    } finally {
-      if (previousAllowPrivate === undefined) delete process.env.TERRENCE_ALLOW_PRIVATE_URLS;
-      else process.env.TERRENCE_ALLOW_PRIVATE_URLS = previousAllowPrivate;
-      await notificationServer.stop(true);
+    process.env.TERRENCE_ALLOW_PRIVATE_URLS = "true";
+    await db.insert(notificationConfigurations).values({
+      id: "health-notification",
+      workspaceId: "enabled",
+      name: "health",
+      destinationType: "generic",
+      url: notificationServer.url.toString(),
+      triggers: ["assessment:drifted", "assessment:check_failure"],
+      enabled: true,
+    });
+    const first = await enqueueDueAssessments(now);
+    const claimed = await pollAssessmentQueue();
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (payloads.length >= 2 && (await db.query.assessmentResults.findMany())
+        .every(result => result.status === "completed")) break;
+      await Bun.sleep(10);
     }
+    await notificationServer.stop();
+    const tooSoon = await enqueueDueAssessments(now + 1_000);
+    const completed = await db.query.assessmentResults.findMany({ orderBy: (row, { asc }) => [asc(row.workspaceId)] });
+    const checks = await db.query.assessmentCheckResults.findMany();
 
     const dueAgain = await enqueueDueAssessments(now + 86_400_001);
     console.log(JSON.stringify({
@@ -163,9 +149,9 @@ test("schedules eligible assessments separately from runs and records drift, che
       tooSoon,
       dueAgainCount: dueAgain.length,
       ordinaryRunCount: (await db.query.runs.findMany()).length,
-      notificationTriggers: payloads.map(payload => payload.trigger),
-      notificationScope: payloads[0]?.trigger_scope,
-      notificationResultId: payloads[0]?.details?.new_assessment_result?.id,
+      notificationTriggers: payloads.map(payload => payload.trigger).sort(),
+      matchingDeliveries: payloads.filter(payload => payload.trigger_scope === "assessment" &&
+        payload.details?.new_assessment_result?.id === completed[0].id).length,
     }));
   `,
     {
@@ -190,9 +176,8 @@ test("schedules eligible assessments separately from runs and records drift, che
   expect(result["tooSoon"]).toEqual([]);
   expect(result["dueAgainCount"]).toBe(2);
   expect(result["ordinaryRunCount"]).toBe(5);
-  expect(result["notificationTriggers"]).toEqual(["assessment:drifted", "assessment:check_failure"]);
-  expect(result["notificationScope"]).toBe("assessment");
-  expect(typeof result["notificationResultId"]).toBe("string");
+  expect(result["notificationTriggers"]).toEqual(["assessment:check_failure", "assessment:drifted"]);
+  expect(result["matchingDeliveries"]).toBe(2);
 });
 
 test("evaluates and stores plan checks before apply without turning advisory checks into blockers", async () => {

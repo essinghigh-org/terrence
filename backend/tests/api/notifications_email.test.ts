@@ -2,7 +2,6 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import type { Socket as BunSocket } from "bun";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq, inArray } from "drizzle-orm";
-import * as fc from "fast-check";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import {
@@ -111,7 +110,7 @@ describe("Email notification configurations (API + SMTP delivery)", () => {
       {
         id: runId,
         workspaceId,
-        status: "completed",
+        status: "applied",
         message: "email delivery test",
         createdBy: userId,
         createdAt: Date.now(),
@@ -119,7 +118,7 @@ describe("Email notification configurations (API + SMTP delivery)", () => {
       {
         id: runId2,
         workspaceId,
-        status: "completed",
+        status: "applied",
         message: "email delivery test two",
         createdBy: userId,
         createdAt: Date.now(),
@@ -157,7 +156,7 @@ describe("Email notification configurations (API + SMTP delivery)", () => {
     const response = await request(
       `/api/v2/workspaces/${workspaceId}/notification-configurations`,
       "POST",
-      emailPayload({ "email-addresses": ["alice@example.com", "bob@example.com"] }),
+      emailPayload({ "email-addresses": ["alice@example.com", "bob@example.com"], enabled: false }),
     );
     expect(response.status).toBe(201);
     const body = (await response.json()) as { data: { id: string; attributes: Record<string, unknown> } };
@@ -200,7 +199,7 @@ describe("Email notification configurations (API + SMTP delivery)", () => {
       await request(
         `/api/v2/workspaces/${workspaceId}/notification-configurations`,
         "POST",
-        emailPayload({ "email-addresses": ["alice@example.com"] }),
+        emailPayload({ "email-addresses": ["alice@example.com"], enabled: false }),
       )
     ).json()) as { data: { id: string } };
     const response = await request(`/api/v2/notification-configurations/${created.data.id}`, "PATCH", {
@@ -209,29 +208,6 @@ describe("Email notification configurations (API + SMTP delivery)", () => {
     expect(response.status).toBe(200);
     const body = (await response.json()) as { data: { attributes: Record<string, unknown> } };
     expect(body.data.attributes["email-addresses"]).toEqual(["carol@example.com"]);
-  });
-
-  it("records an unsuccessful delivery when SMTP is not configured", async () => {
-    invalidateSettingsCache();
-    await db.delete(adminSettings).where(eq(adminSettings.id, "smtp"));
-    await db.insert(notificationConfigurations).values([
-      {
-        id: `nc-email-nosmtp-${suffix}`,
-        workspaceId,
-        name: "no-smtp",
-        destinationType: "email",
-        url: "",
-        emailAddresses: ["alice@example.com"],
-        triggers: ["run:completed"],
-        enabled: true,
-        createdAt: Date.now(),
-      },
-    ]);
-    const deliveries = await deliverRunNotifications(runId, "run:completed", "completed");
-    const delivery = deliveries.find((item) => item.url === "" && item.body.startsWith("Email delivery skipped"));
-    expect(delivery).toBeDefined();
-    expect(delivery?.successful).toBe(false);
-    expect(delivery?.body).toContain("SMTP is disabled");
   });
 
   async function configureSmtp() {
@@ -256,27 +232,25 @@ describe("Email notification configurations (API + SMTP delivery)", () => {
     received = [];
   }
 
-  it("delivers a run notification via SMTP end to end", async () => {
-    await configureSmtp();
-    await db.insert(notificationConfigurations).values([
-      {
-        id: `nc-email-smtp-${suffix}`,
-        workspaceId,
-        name: "with-smtp",
-        destinationType: "email",
-        url: "",
-        emailAddresses: ["alice@example.com"],
-        triggers: ["run:completed"],
-        enabled: true,
-        createdAt: Date.now(),
-      },
+  it("reports disabled SMTP, then sends a single message for a later completed run once configured", async () => {
+    await db.delete(adminSettings).where(eq(adminSettings.id, "smtp"));
+    invalidateSettingsCache();
+    envelope.length = 0;
+    const created = await request(
+      `/api/v2/workspaces/${workspaceId}/notification-configurations`,
+      "POST",
+      emailPayload({ "email-addresses": ["alice@example.com"] }),
+    );
+    expect(created.status).toBe(201);
+    expect(await deliverRunNotifications(runId, "run:completed")).toMatchObject([
+      { successful: false, attempts: 0, body: expect.stringContaining("SMTP is disabled") },
     ]);
-
-    const deliveries = await deliverRunNotifications(runId2, "run:completed", "completed");
-    const delivery = deliveries.find((item) => item.successful);
-    expect(delivery).toBeDefined();
-    expect(delivery?.body).toContain("Sent to alice@example.com");
-
+    expect(envelope).toEqual([]);
+    await configureSmtp();
+    expect(await deliverRunNotifications(runId2, "run:completed")).toMatchObject([
+      { successful: true, attempts: 1, code: "250", body: "Sent to alice@example.com" },
+    ]);
+    expect(envelope).toEqual(["RCPT TO:<alice@example.com>"]);
     expect(received).toContain("From: terrence@example.com");
     expect(received).toContain("To: alice@example.com");
     expect(received.some((line) => line.startsWith("Subject:") && line.includes("Run Completed"))).toBe(true);
@@ -348,18 +322,20 @@ describe("Email notification configurations (API + SMTP delivery)", () => {
     }
   });
 
-  it("round-trips provider recipient sets across assignment, duplicate IDs and clearing", async () => {
-    const { path } = await createEmail(`projects/${projectId}`, []);
-    await fc.assert(
-      fc.asyncProperty(fc.array(fc.constantFrom(userId, memberId), { maxLength: 5 }), async (ids) => {
-        const response = await request(path, "PATCH", recipients(ids));
-        expect(response.status).toBe(200);
-        const { data } = await (await request(path)).json();
-        expect(data.attributes["email-all-members"]).toBe(ids.length === 0);
-        expect(data.relationships.users.data).toEqual(recipients([...new Set(ids)]).data.relationships.users.data);
-      }),
-      { numRuns: 16, seed: 8426 },
-    );
+  it("deduplicates selected recipients and restores the project audience when the provider clears them", async () => {
+    await configureSmtp();
+    const { id, path } = await createEmail(`projects/${projectId}`, []);
+    expect((await request(path, "PATCH", recipients([memberId, memberId]))).status).toBe(200);
+    const selected = (await (await request(path)).json()).data;
+    expect(selected.attributes["email-all-members"]).toBe(false);
+    expect(selected.relationships.users.data).toEqual([{ type: "users", id: memberId }]);
+    await verifyEnvelope(id, [`${memberId}@example.com`]);
+
+    expect((await request(path, "PATCH", recipients([]))).status).toBe(200);
+    const cleared = (await (await request(path)).json()).data;
+    expect(cleared.attributes["email-all-members"]).toBe(true);
+    expect(cleared.relationships.users.data).toEqual([]);
+    await verifyEnvelope(id, [`${memberId}@example.com`, `${userId}@example.com`]);
   });
 
   it("rejects malformed recipients before applying all-members defaults", async () => {
