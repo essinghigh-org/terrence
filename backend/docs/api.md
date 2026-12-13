@@ -9,6 +9,10 @@ description: The JSON:API contract, authentication, errors, events, and the MCP 
 
 The API serves Terrence's WebUI and supported Terraform/OpenTofu remote workflows. It also implements the endpoints required by the official `hashicorp/tfe` provider. See [Compatibility contracts](compatibility.md) for the supported Terraform Enterprise workflows and limitations.
 
+Request `GET /openapi.json` from your Terrence host for the OpenAPI 3.1 document.
+It lists operations for the application and System API listeners. Some request
+and response schemas are partial.
+
 ## Base and format
 
 - Base path: `/api/v2`.
@@ -119,6 +123,10 @@ Revocation closes streams immediately. See [Security](security.md).
 For a read-only connection that works with local clients using either MCP handshake style, see [Connect an AI assistant](ai-assistants.md).
 
 Terrence exposes a stateless Model Context Protocol `2026-07-28` server at `POST /mcp`. The older `initialize` handshake, protocol sessions, `Mcp-Session-Id`, and standalone `GET /mcp` SSE transport are not supported.
+
+Send JSON-RPC 2.0 with `Content-Type: application/json` and
+`Accept: application/json, text/event-stream`. The OpenAPI document lists
+the required request metadata and routing headers.
 
 Clients authenticate each request with a bearer token and send the modern per-request `_meta` envelope plus the `MCP-Protocol-Version` and `Mcp-Method` routing headers (`Mcp-Name` is also required for `tools/call`). `server/discover` advertises the supported protocol revision and server capabilities. Tool discovery is filtered by the token's grants, and each tool reports MCP read-only, destructive, idempotent, and open-world annotations.
 

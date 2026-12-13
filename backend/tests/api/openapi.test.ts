@@ -1,7 +1,9 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { app, systemApiApp } from "../../src/app";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MCP_PROTOCOL_VERSION } from "../../src/lib/mcp/protocol";
 
 describe("openapi contract", () => {
   let spec: Record<string, unknown>;
@@ -76,6 +78,72 @@ describe("openapi contract", () => {
       unknown
     >;
     expect(spec).toEqual(artifact);
+  });
+
+  // Regression: b14800a
+  it("regenerates both listeners without writing to the configured database or storage", () => {
+    const dir = mkdtempSync(join(tmpdir(), "terrence-api-check-"));
+    try {
+      const deployment = join(dir, "deployment");
+      const database = join(dir, "deployment.db");
+      const generated = Bun.spawnSync([process.execPath, "--no-env-file", "scripts/generate-openapi.ts", "--check"], {
+        cwd: join(import.meta.dir, "../.."),
+        env: {
+          PATH: process.env["PATH"],
+          DATABASE_URL: `file:${database}`,
+          STORAGE_DIR: deployment,
+          PUBLIC_URL: "https://deployment.invalid",
+          SYSTEM_API_HOST: "system.invalid",
+        },
+      });
+      expect(generated.exitCode, generated.stderr.toString()).toBe(0);
+      expect(generated.stdout.toString()).toContain(`Verified ${Object.keys(paths).length} OpenAPI paths`);
+      expect(existsSync(database)).toBe(false);
+      expect(existsSync(deployment)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("preserves delegated creation, update, deletion and poll outcomes by verb", () => {
+    const statuses = (path: string, method: string): string[] => {
+      const operation = paths[`/api/${path}`]?.[method] as { responses: Record<string, unknown> };
+      return Object.keys(operation.responses).filter((code) => code.startsWith("2"));
+    };
+    expect(statuses("agent/jobs", "get")).toEqual(["200", "204"]);
+    expect(statuses("v2/organizations/{org_name}/provider-sets", "post")).toEqual(["201"]);
+    expect(statuses("v2/provider-sets/{provider_set_id}", "patch")).toEqual(["200"]);
+    expect(statuses("v2/provider-sets/{provider_set_id}", "delete")).toEqual(["204"]);
+    expect(statuses("v2/runs/{run_id}/explain", "post")).toEqual(["202"]);
+    for (const method of ["post", "delete"]) {
+      for (const target of ["workspaces", "projects", "stacks"]) {
+        expect(statuses(`v2/varsets/{varset_id}/relationships/${target}`, method)).toEqual(["204"]);
+      }
+      for (const target of ["policies", "stacks", "stack-exclusions"]) {
+        expect(statuses(`v2/policy-sets/{policy_set_id}/relationships/${target}`, method)).toEqual(["204"]);
+      }
+    }
+  });
+
+  it("describes the browser handoff and the POST-only MCP transport", async () => {
+    const login = paths["/api/v2/users/login/complete"]?.["post"];
+    expect(login).toMatchObject({ security: [], requestBody: { required: true } });
+    expect(JSON.stringify(login)).toContain("session-commit-token");
+    const get = await app.handle(new Request("http://terrence.test/mcp"));
+    expect(get.status).toBe(405);
+    expect(get.headers.get("allow")).toBe("POST");
+    expect(paths["/mcp"]?.["get"]).toMatchObject({
+      responses: { "405": { headers: { Allow: { schema: { const: "POST" } } } } },
+    });
+    const post = paths["/mcp"]?.["post"];
+    expect(post).toMatchObject({
+      requestBody: {
+        required: true,
+        content: { "application/json": { schema: { required: ["jsonrpc", "id", "method", "params"] } } },
+      },
+      responses: { "200": { content: { "application/json": { schema: { type: "object" } } } } },
+    });
+    expect(JSON.stringify(post)).toContain(MCP_PROTOCOL_VERSION);
   });
 
   it("documents audited policy enforcement changes and stale revision conflicts", () => {
@@ -293,20 +361,28 @@ describe("openapi contract", () => {
     expect(operation?.responses?.["200"]?.content?.["application/vnd.api+json"]).toBeUndefined();
   });
 
-  it("has no frontend catch-alls in the contract", () => {
-    expect(paths["/*"]).toBeUndefined();
-    expect(paths["*"]).toBeUndefined();
-    expect(paths["/"]).toBeUndefined();
+  // Regression: e079796
+  it("keeps the frontend shell and built assets out of the API contract", () => {
+    const staticPath = /^\/(?:app|assets|brand|fonts|login|register)(?:\/|$)|^\/favicon\./;
+    expect(Object.keys(paths).filter((path) => ["*", "/", "/*"].includes(path) || staticPath.test(path))).toEqual([]);
   });
 
-  it("uses OAS templated paths and declares path parameters", () => {
+  it("gives each operation a distinct ID and declares exactly its required path parameters", () => {
+    const ids = new Set<string>();
     for (const [path, methods] of Object.entries(paths)) {
       expect(path.includes(":")).toBe(false);
+      const names = (path.match(/\{[^}]+\}/g) ?? []).map((token) => token.slice(1, -1)).sort();
       for (const op of Object.values(methods)) {
-        const params = (op as { parameters?: { in: string }[] }).parameters;
-        if (path.includes("{")) {
-          expect(params?.some((p) => p.in === "path")).toBe(true);
-        }
+        const { operationId, parameters = [] } = op as {
+          operationId: string;
+          parameters?: { in: string; name: string; required?: boolean }[];
+        };
+        expect(operationId).toBeTruthy();
+        expect(ids.has(operationId)).toBe(false);
+        ids.add(operationId);
+        const declared = parameters.filter((p) => p.in === "path");
+        expect(declared.map((p) => p.name).sort()).toEqual(names);
+        expect(declared.every((p) => p.required === true)).toBe(true);
       }
     }
   });

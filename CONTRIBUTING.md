@@ -44,6 +44,19 @@ ln -sf ../../scripts/pre-commit .git/hooks/pre-commit
   - **Frontend**: React Testing Library with mocked `fetch` via `bun:test-mock`
   - **Flow tests**: `frontend/tests/flows.test.tsx` — integration-level UI flows
 
+### API reference
+
+After changing a route, run `bun --no-env-file backend/scripts/generate-openapi.ts`
+from the repository root and review the changes to `backend/openapi.json`.
+Run `bun --no-env-file backend/scripts/generate-openapi.ts --check` to compare
+both listeners against the checked-in document without writing it. Generation
+uses disposable SQLite storage. The check uses relative server URLs.
+
+When a helper sets a response status outside the route handler, add that
+method and path to the generator's `delegated` table and exercise the response
+in a route test. A shared write handler can return different statuses for
+creation, updates and deletion.
+
 ### Regression history
 
 Run `bun backend/scripts/regression-history.ts --summary` in a full clone to

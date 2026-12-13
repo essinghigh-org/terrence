@@ -286,7 +286,7 @@ function isJsonApiRequestPath(pathname: string): boolean {
 }
 
 /** Raw policy uploads and the signed approval webhook return non-JSON:API success documents. */
-function isJsonApiResponsePath(pathname: string): boolean {
+export function isJsonApiResponsePath(pathname: string): boolean {
   if (!isJsonApiEndpointPath(pathname)) return false;
   if (pathname === "/api/v2/webhooks/run-approval") return false;
   // Plan artifacts are ordinary JSON documents consumed by terraform show,

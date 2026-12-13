@@ -1,17 +1,40 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import {
+  MCP_CLIENT_CAPABILITIES_META_KEY,
+  MCP_PROTOCOL_VERSION,
+  MCP_PROTOCOL_VERSION_META_KEY,
+} from "../src/lib/mcp/protocol";
 
 const pkg = JSON.parse(await Bun.file(join(import.meta.dir, "../../package.json")).text()) as { version?: string };
 
 const version = pkg.version ?? "0.0.0";
 
-// Import app without triggering DB migration against a stale file: run with
-// a temp DB so drizzle's migrate does not fail on leftover schemas.
-process.env.DATABASE_URL ??= `file:${join(import.meta.dir, "../.tmp-openapi.db")}`;
-process.env.STORAGE_DIR ??= join(import.meta.dir, "../.tmp-openapi-storage");
+// Importing the application can run migrations. Never use deployment storage,
+// including when Bun has already loaded DATABASE_URL from a .env file.
+const scratch = mkdtempSync(join(tmpdir(), "terrence-openapi-"));
+process.on("exit", (): void => {
+  rmSync(scratch, { recursive: true, force: true });
+});
+process.env.DATABASE_URL = `file:${join(scratch, "terrence.db")}`;
+process.env.STORAGE_DIR = scratch;
+process.env.TERRENCE_BINARY_CACHE_DIR = join(scratch, "binaries");
 process.env.TERRENCE_DISABLE_WORKER = "1";
+const checkOnly = process.argv.includes("--check");
+if (checkOnly) {
+  // The tracked contract has relative servers. Do this before loading the
+  // listeners, which would otherwise validate the deployment's TLS files.
+  delete process.env.PUBLIC_URL;
+  delete process.env.PORT;
+  delete process.env.SYSTEM_API_HOST;
+  delete process.env.SYSTEM_API_PORT;
+  delete process.env.SYSTEM_API_TLS_CERT;
+  delete process.env.SYSTEM_API_TLS_KEY;
+}
 
-const { app, systemApiApp, handleAppError } = await import("../src/app");
+const { app, systemApiApp, isJsonApiResponsePath } = await import("../src/app");
 const { systemAuthError } = await import("../src/lib/system-api");
 
 // Collect every registered route from both listeners. The public application
@@ -140,96 +163,61 @@ function responseStatusCodes(source: string): Set<number> {
   return statuses;
 }
 
-function hasImplicitSuccessReturn(source: string): boolean {
-  // The compiled handler contains nested transaction/map callbacks. Their
-  // `return` values are not HTTP responses, so ignore returns in nested arrow
-  // or function scopes while retaining returns in route-level conditionals.
-  let functionDepth = 0;
-
-  let quote: "'" | '"' | "`" | null = null;
-  let escaped = false;
-  let lineComment = false;
-  let blockComment = false;
-  const functionBraces: boolean[] = [];
-  const routeReturns: { index: number; expression: string }[] = [];
-
-  for (let index = 0; index < source.length; index += 1) {
-    const character = source[index] ?? "";
-    const next = source[index + 1] ?? "";
-    if (lineComment) {
-      if (character === "\n") lineComment = false;
-      continue;
-    }
-    if (blockComment) {
-      if (character === "*" && next === "/") {
-        blockComment = false;
-        index += 1;
-      }
-      continue;
-    }
-    if (quote !== null) {
-      if (escaped) escaped = false;
-      else if (character === "\\") escaped = true;
-      else if (character === quote) quote = null;
-      continue;
-    }
-    if (character === "/" && next === "/") {
-      lineComment = true;
-      index += 1;
-      continue;
-    }
-    if (character === "/" && next === "*") {
-      blockComment = true;
-      index += 1;
-      continue;
-    }
-    if (character === "'" || character === '"' || character === "`") {
-      quote = character;
-      continue;
-    }
-    if (character === "{") {
-      const prefix = source.slice(Math.max(0, index - 8), index).replaceAll(/\s/g, "");
-      const isNestedFunction =
-        prefix.endsWith("=>") ||
-        /function(?:[A-Za-z_$][A-Za-z0-9_$]*)?\([^)]*\)$/.test(
-          source.slice(Math.max(0, index - 100), index).replaceAll(/\s/g, ""),
-        );
-      functionBraces.push(isNestedFunction);
-      if (isNestedFunction) functionDepth += 1;
-      continue;
-    }
-    if (character === "}") {
-      if (functionBraces.pop() === true) functionDepth -= 1;
-      continue;
-    }
-    if (functionDepth !== 1 || !source.startsWith("return", index)) continue;
-    const previous = index === 0 ? "" : (source[index - 1] ?? "");
-    if (/[A-Za-z0-9_$.]/.test(previous) || /[A-Za-z0-9_$]/.test(source[index + 6] ?? "")) continue;
-    const remainder = source.slice(index + 6).trim();
-    const expression = remainder.startsWith("{")
-      ? "object"
-      : remainder.startsWith(";") || remainder.startsWith("}")
-        ? ""
-        : (remainder.split(/[;}\n]/, 1)[0]?.trim() ?? "");
-    routeReturns.push({ index, expression });
-    index += 5;
+// The compiled handlers delegate these branches. Inspecting a wrapper alone
+// loses the status, or sees a DELETE branch shared by POST and PATCH. Key the
+// contract by verb and path, then require every key to resolve to a live route.
+const delegated = new Map<string, readonly number[]>([
+  ["get /api/agent/jobs", [200, 204, 503]],
+  ["get /users/saml/slo", [200, 302]],
+  ["get /users/oidc/auth", [200, 302]],
+  ["get /api/v2/runs/{run_id}/explain", [502]],
+  ["post /api/v2/runs/{run_id}/explain", [202, 503]],
+  ["post /api/v2/users/login", [503]],
+  ["post /api/v2/admin/smtp-settings/test", [502]],
+  ["post /api/v2/admin/twilio-settings/verify", [503]],
+  ["get /api/v2/admin/support-bundles/{id}", [410]],
+  ["post /api/v2/admin/users/actions/unimpersonate", [204]],
+  ["get /api/v2/oauth-clients/{oc_id}/callback", [502]],
+  ["get /api/v2/oauth-clients/{oc_id}/connect", [502]],
+  ["patch /api/v2/organizations/{org_name}/workspaces/{workspace_name}", [412]],
+  ["patch /api/v2/workspaces/{workspace_id}", [412]],
+  ["patch /api/v2/provider-sets/{provider_set_id}", [200]],
+]);
+for (const path of [
+  "registry-modules",
+  "organizations/{org_name}/registry-modules/vcs",
+  "organizations/{org_name}/explorer/bulk-actions",
+  "organizations/{org_name}/fleet-operations",
+  "organizations/{org_name}/policies",
+  "organizations/{org_name}/provider-sets",
+  "organizations/{org_name}/varsets",
+  "policy-sets/{policy_set_id}/policies",
+  "projects/{project_id}/notification-configurations",
+  "projects/{project_id}/tag-bindings",
+  "teams/{team_id}/notification-configurations",
+  "workspaces/{workspace_id}/notification-configurations",
+  "workspaces/{workspace_id}/configuration-versions",
+  "workspaces/{workspace_id}/state-versions",
+  "cidr-ranges",
+])
+  delegated.set(`post /api/v2/${path}`, [201]);
+for (const verb of ["post", "delete"]) {
+  for (const target of ["projects", "stacks", "workspaces"]) {
+    delegated.set(`${verb} /api/v2/varsets/{varset_id}/relationships/${target}`, [204]);
   }
-
-  return routeReturns.some(({ index, expression }) => {
-    if (expression === "" || /^(?:new\s+Response\b)/.test(expression)) return false;
-    if (
-      /\b[A-Za-z_$][A-Za-z0-9_$]*(?:Error|error|NotFound|Unauthorized|Conflict|unprocessable|hidden|denied|fencing)\s*\([^)]*\bset\b/.test(
-        expression,
-      )
-    )
-      return false;
-    const prefix = source.slice(Math.max(0, index - 180), index);
-    if (/\b(?:set|mutableSet|context\.set)\.status\s*=(?!=)[^;\n}]*;\s*$/.test(prefix)) return false;
-    return true;
-  });
+  for (const target of ["policies", "stacks", "stack-exclusions"]) {
+    delegated.set(`${verb} /api/v2/policy-sets/{policy_set_id}/relationships/${target}`, [204]);
+  }
+}
+for (const prefix of ["", "organizations/{org_name}/"]) {
+  for (const action of ["credential-doctor", "diagnostics"]) {
+    delegated.set(`post /api/v2/${prefix}oidc-configurations/{oidc_id}/${action}`, [503]);
+  }
 }
 
-const appErrorStatusCodes = responseStatusCodes(String(handleAppError));
+// These handlers run outside the route body. Their public contract survives
+// extraction into helpers, which Function.toString cannot follow.
+const sharedErrors = [400, 401, 404, 409, 413, 422, 500];
 const systemAuthStatusCodes = responseStatusCodes(String(systemAuthError));
 
 type Server = Readonly<{ url: string; description: string }>;
@@ -285,6 +273,85 @@ function uniqueOperationId(base: string): string {
   return id;
 }
 
+function jsonApiBody(data: Readonly<Record<string, unknown>>, required = true): Record<string, unknown> {
+  return {
+    required,
+    content: {
+      "application/vnd.api+json": {
+        schema: { type: "object", ...(required ? { required: ["data"] } : {}), properties: { data } },
+      },
+    },
+  };
+}
+
+function describeMcp(operation: Record<string, unknown>, responses: Record<string, unknown>, method: string): void {
+  const content = { "application/json": { schema: { type: "object" } } };
+  if (method === "get") {
+    operation.description = "Terrence accepts MCP over POST. Standalone SSE is unavailable.";
+    delete responses["200"];
+    responses["405"] = {
+      description: "Use POST",
+      headers: { Allow: { schema: { type: "string", const: "POST" } } },
+      content,
+    };
+    return;
+  }
+  operation.description =
+    "Send a JSON-RPC 2.0 request. Accept must allow application/json and text/event-stream. Match each MCP header to its request field.";
+  const methods = ["server/discover", "tools/list", "tools/call"];
+  operation.parameters = [
+    {
+      in: "header",
+      name: "MCP-Protocol-Version",
+      required: true,
+      schema: { type: "string", const: MCP_PROTOCOL_VERSION },
+    },
+    { in: "header", name: "Mcp-Method", required: true, schema: { type: "string", enum: methods } },
+    {
+      in: "header",
+      name: "Mcp-Name",
+      description: "Required for tools/call. Matches params.name.",
+      schema: { type: "string" },
+    },
+  ];
+  operation.requestBody = {
+    required: true,
+    content: {
+      "application/json": {
+        schema: {
+          type: "object",
+          required: ["jsonrpc", "id", "method", "params"],
+          properties: {
+            jsonrpc: { type: "string", const: "2.0" },
+            id: { type: ["string", "number"] },
+            method: { type: "string", enum: methods },
+            params: {
+              type: "object",
+              required: ["_meta"],
+              properties: {
+                _meta: {
+                  type: "object",
+                  required: [MCP_PROTOCOL_VERSION_META_KEY, MCP_CLIENT_CAPABILITIES_META_KEY],
+                  properties: {
+                    [MCP_PROTOCOL_VERSION_META_KEY]: { type: "string", const: MCP_PROTOCOL_VERSION },
+                    [MCP_CLIENT_CAPABILITIES_META_KEY]: { type: "object" },
+                  },
+                },
+                name: { type: "string" },
+                arguments: { type: "object" },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  // Errors from the shared request pipeline retain their normal envelope.
+  for (const code of [200, 400, 401, 403, 404, 406, 415]) {
+    responses[code] = { description: code === 200 ? "JSON-RPC result or error" : statusDescriptions[code], content };
+  }
+}
+
 for (const route of routes) {
   const { method, path } = route;
   // Exclude frontend shell / static fallbacks and the internal static wildcard.
@@ -317,14 +384,16 @@ for (const route of routes) {
   const handlerSource = typeof route.handler === "function" ? Function.prototype.toString.call(route.handler) : "";
   const hookSource = collectFunctionSources(route.hooks).join("\n");
   const responseStatuses = responseStatusCodes(handlerSource);
-  // Both registration paths delegate creation and validation to helpers.
-  // Include their actual responses when the handler isn't inlined.
-  if (
-    m === "post" &&
-    (openApiPath === "/api/v2/registry-modules" ||
-      openApiPath === "/api/v2/organizations/{org_name}/registry-modules/vcs")
-  ) {
-    for (const status of [201, 400, 401, 403, 404, 406, 409, 413, 415, 422, 500]) responseStatuses.add(status);
+  const key = `${m} ${openApiPath}`;
+  const contract = delegated.get(key);
+  if (contract) {
+    if (contract.some((code) => code >= 200 && code < 300)) {
+      for (const status of responseStatuses) {
+        if (status >= 200 && status < 300) responseStatuses.delete(status);
+      }
+    }
+    for (const status of contract) responseStatuses.add(status);
+    delegated.delete(key);
   }
   for (const status of responseStatusCodes(hookSource)) {
     // A composed hook can contain the default 200 fallback used while
@@ -336,11 +405,10 @@ for (const route of routes) {
   if (route.listener === "system") {
     for (const status of systemAuthStatusCodes) responseStatuses.add(status);
   }
-  const isApiPath = openApiPath === "/api" || openApiPath.startsWith("/api/");
-  if (isApiPath) {
-    for (const status of appErrorStatusCodes) {
-      if (status >= 400) responseStatuses.add(status);
-    }
+  for (const status of sharedErrors) responseStatuses.add(status);
+  if (route.listener === "application") {
+    if (isJsonApiResponsePath(path)) responseStatuses.add(406);
+    if (m === "get" && (path === "/api" || path.startsWith("/api/"))) responseStatuses.add(304);
   }
   const isPlanArtifact =
     m === "get" &&
@@ -355,7 +423,7 @@ for (const route of routes) {
       "/api/v2/admin/support-bundles/{id}/download",
     ].includes(openApiPath);
   const hasSuccessStatus = [...responseStatuses].some((status) => status >= 200 && status < 300);
-  if ((hasImplicitSuccessReturn(handlerSource) && !hasSuccessStatus) || isPlanArtifact || !hasSuccessStatus) {
+  if (isPlanArtifact || !hasSuccessStatus) {
     responseStatuses.add(200);
   }
   // The shared artifact responder is called from the handler and therefore
@@ -511,126 +579,103 @@ for (const route of routes) {
     if (m === "patch") {
       responses["409"] = { description: "Stale revision; reload and review before retrying" };
       responses["422"] = { description: "Missing reason, revision, or valid OPA/Sentinel boolean" };
-      operation.requestBody = {
-        required: true,
-        content: {
-          "application/vnd.api+json": {
-            schema: {
-              type: "object",
-              required: ["data"],
-              properties: {
-                data: {
-                  type: "object",
-                  required: ["attributes"],
-                  properties: {
-                    type: { const: "policy-enforcement" },
-                    attributes: {
-                      type: "object",
-                      additionalProperties: false,
-                      required: ["revision", "reason"],
-                      anyOf: [{ required: ["opa"] }, { required: ["sentinel"] }],
-                      properties: {
-                        revision: { type: "integer", minimum: 0 },
-                        reason: { type: "string", minLength: 1, maxLength: 2000, pattern: "\\S" },
-                        opa: { type: "boolean" },
-                        sentinel: { type: "boolean" },
-                      },
-                    },
-                  },
-                },
-              },
+      operation.requestBody = jsonApiBody({
+        type: "object",
+        required: ["attributes"],
+        properties: {
+          type: { const: "policy-enforcement" },
+          attributes: {
+            type: "object",
+            additionalProperties: false,
+            required: ["revision", "reason"],
+            anyOf: [{ required: ["opa"] }, { required: ["sentinel"] }],
+            properties: {
+              revision: { type: "integer", minimum: 0 },
+              reason: { type: "string", minLength: 1, maxLength: 2000, pattern: "\\S" },
+              opa: { type: "boolean" },
+              sentinel: { type: "boolean" },
             },
           },
         },
-      };
+      });
     }
   }
+  if (m === "post" && openApiPath === "/api/v2/users/login/complete") {
+    operation.description =
+      "Exchange a short-lived, single-use browser login handoff for an access token and HttpOnly refresh cookie. Invalid handoffs do not alter existing cookies.";
+    operation.security = [];
+    operation.requestBody = jsonApiBody({
+      type: "object",
+      required: ["attributes"],
+      properties: {
+        attributes: {
+          type: "object",
+          required: ["session-commit-token"],
+          properties: { "session-commit-token": { type: "string", minLength: 1, maxLength: 512 } },
+        },
+      },
+    });
+  }
+  if (m === "post" && openApiPath === "/api/v1/nodes/{id}/drain") {
+    operation.requestBody = jsonApiBody(
+      {
+        type: "object",
+        properties: {
+          type: { type: "string", const: "node-drains" },
+          attributes: { type: "object", properties: { reason: { type: "string" } } },
+        },
+      },
+      false,
+    );
+  }
+  if (openApiPath === "/mcp") describeMcp(operation, responses, m);
   if (m === "patch" && openApiPath === "/api/v2/admin/operations-center/settings") {
-    operation.requestBody = {
-      required: true,
-      content: {
-        "application/vnd.api+json": {
-          schema: {
-            type: "object",
-            required: ["data"],
-            properties: {
-              data: {
-                type: "object",
-                required: ["attributes"],
-                properties: {
-                  attributes: {
-                    type: "object",
-                    additionalProperties: false,
-                    required: ["rehearsal-max-age-days"],
-                    properties: {
-                      "rehearsal-max-age-days": { type: "integer", minimum: 1, maximum: 3650 },
-                    },
-                  },
-                },
-              },
-            },
+    operation.requestBody = jsonApiBody({
+      type: "object",
+      required: ["attributes"],
+      properties: {
+        attributes: {
+          type: "object",
+          additionalProperties: false,
+          required: ["rehearsal-max-age-days"],
+          properties: {
+            "rehearsal-max-age-days": { type: "integer", minimum: 1, maximum: 3650 },
           },
         },
       },
-    };
+    });
   }
   if (m === "patch" && openApiPath === "/api/v2/organization-memberships/{id}") {
-    operation.requestBody = {
-      required: true,
-      content: {
-        "application/vnd.api+json": {
-          schema: {
-            type: "object",
-            required: ["data"],
-            properties: {
-              data: {
-                type: "object",
-                required: ["attributes"],
-                properties: {
-                  attributes: {
-                    type: "object",
-                    anyOf: [{ required: ["status"] }, { required: ["role"] }],
-                    properties: {
-                      status: { type: "string", enum: ["active", "invited"] },
-                      role: { type: "string", enum: ["owner", "member"] },
-                    },
-                  },
-                },
-              },
-            },
+    operation.requestBody = jsonApiBody({
+      type: "object",
+      required: ["attributes"],
+      properties: {
+        attributes: {
+          type: "object",
+          anyOf: [{ required: ["status"] }, { required: ["role"] }],
+          properties: {
+            status: { type: "string", enum: ["active", "invited"] },
+            role: { type: "string", enum: ["owner", "member"] },
           },
         },
       },
-    };
+    });
   }
   if (m === "post" && openApiPath === "/api/v2/admin/users/{user_id}/actions/reset_password") {
-    operation.requestBody = {
-      required: true,
-      content: {
-        "application/vnd.api+json": {
-          schema: {
-            type: "object",
-            required: ["data"],
-            properties: {
-              data: {
-                type: "object",
-                required: ["attributes"],
-                properties: {
-                  attributes: {
-                    type: "object",
-                    required: ["password", "password-confirmation"],
-                    properties: {
-                      password: { type: "string", format: "password" },
-                      "password-confirmation": { type: "string", format: "password" },
-                    },
-                  },
-                },
-              },
-            },
+    operation.requestBody = jsonApiBody({
+      type: "object",
+      required: ["attributes"],
+      properties: {
+        attributes: {
+          type: "object",
+          required: ["password", "password-confirmation"],
+          properties: {
+            password: { type: "string", format: "password" },
+            "password-confirmation": { type: "string", format: "password" },
           },
         },
       },
-    };
+    });
   }
   if (m === "post" && openApiPath === "/api/webhooks/azure-devops/{clientId}") {
     operation.security = [{ azureDevOpsWebhookBasic: [] }];
@@ -643,6 +688,8 @@ for (const route of routes) {
   }
   paths[openApiPath][m] = operation;
 }
+
+if (delegated.size > 0) throw new Error(`Unknown delegated routes: ${[...delegated.keys()].join(", ")}`);
 
 const document = {
   openapi: "3.1.0",
@@ -665,6 +712,28 @@ const document = {
 };
 
 const outPath = join(import.meta.dir, "../openapi.json");
-writeFileSync(outPath, `${JSON.stringify(document, null, 2)}\n`);
-console.log(`Wrote ${Object.keys(paths).length} paths to ${outPath} (v${version})`);
+// A plugin reorder should not move thousands of unrelated lines in reviews.
+// Use only the old key order, never old definitions or old response codes.
+function ordered<T>(generated: Record<string, T>, previous: object = {}): Record<string, T> {
+  const keys = new Set([...Object.keys(previous), ...Object.keys(generated)]);
+  return Object.fromEntries(
+    [...keys].filter((key) => Object.hasOwn(generated, key)).map((key) => [key, generated[key]]),
+  );
+}
+const previous = existsSync(outPath) ? (JSON.parse(readFileSync(outPath, "utf8")) as typeof document) : undefined;
+if (checkOnly) {
+  if (!isDeepStrictEqual(previous, document)) {
+    throw new Error(
+      "OpenAPI is stale. Run bun --no-env-file backend/scripts/generate-openapi.ts and review the changes.",
+    );
+  }
+  console.log(`Verified ${Object.keys(paths).length} OpenAPI paths`);
+} else {
+  document.paths = ordered(paths, previous?.paths);
+  for (const [path, methods] of Object.entries(paths)) {
+    document.paths[path] = ordered(methods, previous?.paths[path]);
+  }
+  writeFileSync(outPath, `${JSON.stringify(document, null, 2)}\n`);
+  console.log(`Wrote ${Object.keys(paths).length} paths to ${outPath} (v${version})`);
+}
 process.exit(0);
