@@ -342,6 +342,22 @@ if (pgDb !== null) {
 export const db = (isPostgres ? pgDb : sqliteDb) as unknown as AppDb;
 
 // ---------------------------------------------------------------------------
+// Upgrades from a non-unique queue index can contain several jobs for
+// the same logical operation. Keep the active claim, then the newest
+// queued job. Losing the deduplication key does not discard the job.
+const reconcileJobKeys = `
+  WITH ranked AS (
+    SELECT id, row_number() OVER (
+      PARTITION BY kind, dedupe_key
+      ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
+        updated_at DESC, created_at DESC, id
+    ) AS row_rank
+    FROM durable_jobs WHERE dedupe_key IS NOT NULL
+  )
+  UPDATE durable_jobs SET dedupe_key = NULL
+  FROM ranked WHERE durable_jobs.id = ranked.id AND ranked.row_rank > 1
+`;
+
 // SQLite-only boot maintenance. All of it repairs legacy SQLite databases
 // (pre-squash journal islands, pre-id-format rows) and is a no-op on fresh
 // databases; the postgres backend always boots from the drizzle-pg
@@ -444,6 +460,13 @@ if (!isPostgres) {
       client.run(readFileSync(join(bundledFolder, "0002_add_runs_scheduled_at.sql"), "utf8"));
     }
   };
+  const repairSqliteJobKeys = (): void => {
+    const unique = client
+      .query(`SELECT 1 FROM pragma_index_list('durable_jobs')
+        WHERE name = 'durable_jobs_kind_dedupe_idx' AND "unique" = 1 AND partial = 0`)
+      .get();
+    if (unique === null) client.run(reconcileJobKeys);
+  };
   const reconcileSqliteMigrationJournal = client.transaction((): number => {
     if (
       client.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'").get() === null
@@ -502,6 +525,7 @@ if (!isPostgres) {
           AND NOT EXISTS (SELECT 1 FROM users WHERE id = 'created_by')`);
       }
     }
+    if (tables.has("durable_jobs")) repairSqliteJobKeys();
     if (tables.has("workspace_variables") && !indexes.has("workspace_variables_workspace_key_idx")) {
       client.run(`
         DELETE FROM workspace_variables WHERE rowid NOT IN (
@@ -955,26 +979,20 @@ export async function applyPgMigrations(): Promise<void> {
     const { migrate } = await import("drizzle-orm/bun-sql/migrator");
     const bundledFolder = join(import.meta.dir, "../../drizzle/pg");
     const stampedPg = await pg.begin(async (transaction): Promise<number> => {
-      const durableJobsTable = await transaction.unsafe<{ exists: boolean }[]>(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'durable_jobs') AS exists",
-      );
-      if (durableJobsTable[0]?.exists === true) {
-        await transaction.unsafe(`
-        WITH ranked AS (
-          SELECT id, row_number() OVER (
-            PARTITION BY kind, dedupe_key
-            ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
-              updated_at DESC, created_at DESC, id
-          ) AS row_rank
-          FROM durable_jobs
-          WHERE dedupe_key IS NOT NULL
+      // A valid unique index already guarantees there are no duplicates.
+      // Do not sort the entire queue or join all variables on every restart.
+      const pending = await transaction.unsafe<{ name: string }[]>(`
+        SELECT t.relname AS name FROM (VALUES
+          ('durable_jobs', 'durable_jobs_kind_dedupe_idx'),
+          ('workspace_variables', 'workspace_variables_workspace_key_idx')
+        ) AS expected(tbl, idx)
+        JOIN pg_class t ON t.relname = expected.tbl AND t.relnamespace = current_schema()::regnamespace
+        WHERE NOT EXISTS (
+          SELECT 1 FROM pg_index i WHERE i.indrelid = t.oid AND i.indexrelid = to_regclass(expected.idx)
+            AND i.indisvalid AND i.indisunique AND i.indpred IS NULL
         )
-        UPDATE durable_jobs
-        SET dedupe_key = NULL
-        FROM ranked
-        WHERE durable_jobs.id = ranked.id AND ranked.row_rank > 1
       `);
-      }
+      if (pending.some(({ name }): boolean => name === "durable_jobs")) await transaction.unsafe(reconcileJobKeys);
       // Reconcile a sparse journal before migrating (2026-08-23 prod incident,
       // sqlite parity): stamp journal rows for migrations whose objects already
       // exist outside the journal, so the migrator never replays them.
@@ -986,10 +1004,7 @@ export async function applyPgMigrations(): Promise<void> {
       hash text NOT NULL,
       created_at bigint
     )`);
-      const workspaceVariablesTable = await transaction.unsafe<{ exists: boolean }[]>(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'workspace_variables') AS exists",
-      );
-      if (workspaceVariablesTable[0]?.exists === true) {
+      if (pending.some(({ name }): boolean => name === "workspace_variables")) {
         await transaction.unsafe(`
         DELETE FROM workspace_variables AS duplicate
         USING workspace_variables AS keeper

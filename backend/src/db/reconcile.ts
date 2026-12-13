@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "path";
+import { databaseConstraint } from "../lib/database-errors";
 import { parseCreateTableSql } from "../lib/migration/ddl";
 
 /**
@@ -181,7 +182,7 @@ export type SparseJournalPlanEntry = {
  *     to crash drizzle's replay).
  *
  * Statement classification covers what generated migrations emit: ADD COLUMN,
- * CREATE TABLE, CREATE [UNIQUE] INDEX, and retired-table DROP TABLE. Anything
+ * CREATE TABLE, CREATE [UNIQUE] INDEX, DROP INDEX and DROP TABLE. Anything
  * else (data rewrites, other DROPs) always runs as-is; those remain the
  * migrator's job for fully-absent migrations, and for replays a plain rerun
  * matches the old behavior.
@@ -200,6 +201,8 @@ function planOneStatement(
     const present = facts.tables.has(dropTable[1]);
     return { sql, skip: !present };
   }
+  const dropIndex = DROP_INDEX_RE.exec(sql)?.[1];
+  if (dropIndex !== undefined) return { sql, skip: !facts.indexes.has(dropIndex) };
   // ADD COLUMN: skip exactly when the live column already exists.
   const addColumn = ADD_COLUMN_RE.exec(sql);
   if (addColumn !== null) {
@@ -292,20 +295,118 @@ export function sparseJournalReconcilePlan(
   return plan;
 }
 
+type PgTransaction = Readonly<Pick<Bun.TransactionSQL, "unsafe" | "savepoint">>;
+
+// A former planner mistook ADD CONSTRAINT for a column named CONSTRAINT.
+// After the first addition on a table, further keys could be stamped but
+// never installed. Only the generated definitions affected by that release
+// are eligible. Later drops must still win.
+function legacyKeys(folder: string, entries: readonly MigrationJournalEntry[]): ReadonlyMap<string, string> {
+  const tables = new Set<string>();
+  const keys = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.idx === 0) continue; // The baseline always ran through Drizzle.
+    const migration = readFileSync(join(folder, `${entry.tag}.sql`), "utf8");
+    for (const statement of migration.split("--> statement-breakpoint")) {
+      const sql = statement.trim();
+      const match = /^ALTER TABLE "(\w+)" (ADD|DROP) CONSTRAINT "(\w+)"/.exec(sql);
+      if (match?.[1] === undefined || match[3] === undefined) continue;
+      const table = match[1];
+      const key = `${table}.${match[3]}`;
+      if (match[2] === "DROP") {
+        keys.delete(key);
+        continue;
+      }
+      if (entry.idx <= 73 && tables.has(table)) keys.set(key, sql);
+      tables.add(table);
+    }
+  }
+  return keys;
+}
+
+// Compare relationships by their columns and target, not the generated name.
+// PostgreSQL truncates long identifiers and the migration wizard uses fk_*.
+function keyIdentity(table: string, definition: string): string {
+  return (
+    table +
+    "." +
+    definition
+      .replace(/\s+(?:MATCH |ON |NOT VALID).*/i, "")
+      .replaceAll('"', "")
+      .replaceAll("public.", "")
+      .replace(/[;\s]/g, "")
+  );
+}
+
+async function restoreKey(pg: PgTransaction, name: string, sql: string, foreignKey: boolean): Promise<void> {
+  try {
+    await pg.savepoint(async (tx): Promise<void> => {
+      await tx.unsafe(sql);
+    });
+  } catch (error) {
+    // Preserve historical orphans while enforcing all new writes, just as
+    // the migration wizard does. Never delete or rewrite a user's records.
+    const conflict = databaseConstraint(error);
+    if (conflict === "unique") {
+      throw new Error(`[terrence] Cannot restore ${name}. Reconcile duplicate values and restart.`);
+    }
+    if (!foreignKey || conflict !== "foreign-key") throw error;
+    await pg.unsafe(sql.replace(/;?$/, " NOT VALID"));
+    console.warn(`[terrence] ${name} has existing orphan records. Resolve the references and validate the constraint.`);
+  }
+}
+
+async function repairStampedKeys(
+  pg: PgTransaction,
+  folder: string,
+  entries: readonly MigrationJournalEntry[],
+): Promise<void> {
+  const installed = await pg.unsafe<{ source: string; definition: string | null }[]>(`
+    SELECT t.relname AS source, pg_get_constraintdef(c.oid) AS definition
+    FROM pg_class t LEFT JOIN pg_constraint c ON c.conrelid=t.oid AND c.contype IN ('f','u')
+    WHERE t.relnamespace=current_schema()::regnamespace AND t.relkind IN ('r','p')
+    UNION ALL
+    SELECT 'users', 'UNIQUE (email)' FROM pg_index i
+    JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
+    WHERE i.indrelid=to_regclass('users') AND a.attname='email' AND i.indisunique AND i.indisvalid
+      AND i.indnkeyatts=1 AND i.indpred IS NULL`);
+  const tables = new Set(installed.map((row): string => row.source));
+  const keys = new Set(installed.map((row): string => keyIdentity(row.source, row.definition ?? "")));
+  for (const [name, sql] of legacyKeys(folder, entries)) {
+    const key = /^ALTER TABLE "(\w+)" ADD CONSTRAINT "\w+" ((?:FOREIGN KEY|UNIQUE).*)/.exec(sql);
+    if (key?.[1] === undefined || key[2] === undefined || !tables.has(key[1]) || keys.has(keyIdentity(key[1], key[2])))
+      continue;
+    const target = /REFERENCES "public"\."(\w+)"/.exec(sql)?.[1];
+    if (target !== undefined && !tables.has(target)) continue;
+    // An additive boot repair may still need to supply an absent column,
+    // for example state_versions.created_by on a converted database.
+    const columns = /\(([^)]+)\)/.exec(key[2])?.[1]?.replaceAll('"', "").split(",");
+    if (columns === undefined) continue;
+    const found = await pg.unsafe<{ name: string }[]>(
+      "SELECT attname AS name FROM pg_attribute WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped",
+      [key[1]],
+    );
+    if (!columns.every((column): boolean => found.some(({ name }): boolean => name === column))) continue;
+    await restoreKey(pg, name, sql, target !== undefined);
+  }
+}
+
 /**
  * Reconcile only the unrecorded suffix, on the connection holding the
  * migration lock. The caller commits the repair and its journal together.
  */
-export async function reconcilePostgres(
-  pg: Readonly<Pick<Bun.TransactionSQL, "unsafe">>,
-  bundledFolder: string,
-): Promise<number> {
+export async function reconcilePostgres(pg: PgTransaction, bundledFolder: string): Promise<number> {
   const entries = readBundledMigrationJournal(bundledFolder);
   const applied = await pg.unsafe<{ hash: string; stamp: string | number }[]>(
     "SELECT hash, created_at AS stamp FROM drizzle.__drizzle_migrations ORDER BY created_at DESC",
   );
   const latest = applied[0];
-  if (latest === undefined || Number(latest.stamp) >= (entries.at(-1)?.when ?? 0)) return 0;
+  const current = entries.at(-1)?.when ?? 0;
+  if (latest === undefined || Number(latest.stamp) > current) return 0;
+  if (Number(latest.stamp) === current) {
+    await repairStampedKeys(pg, bundledFolder, entries);
+    return 0;
+  }
   const names = async (query: string): Promise<Set<string>> =>
     new Set((await pg.unsafe<{ name: string }[]>(query)).map((row): string => row.name));
   const plan = sparseJournalReconcilePlan(bundledFolder, entries, {
@@ -336,5 +437,6 @@ export async function reconcilePostgres(
       entry.when,
     ]);
   }
+  await repairStampedKeys(pg, bundledFolder, entries);
   return plan.length;
 }

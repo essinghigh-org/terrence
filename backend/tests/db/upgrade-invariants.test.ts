@@ -16,7 +16,9 @@ import { verifyArtifactReferences } from "../../src/lib/migration/artifacts";
 
 const postgres = process.env["DATABASE_URL"]?.startsWith("postgres") === true;
 const bundled = join(import.meta.dir, postgres ? "../../drizzle/pg" : "../../drizzle");
-const journal = JSON.parse(await readFile(join(bundled, "meta/_journal.json"), "utf8")) as { entries: unknown[] };
+const journal = JSON.parse(await readFile(join(bundled, "meta/_journal.json"), "utf8")) as {
+  entries: { when: number }[];
+};
 
 async function hasColumn(
   execute: (query: string, parameters?: readonly (string | number)[]) => Promise<unknown[]>,
@@ -51,7 +53,8 @@ async function tfectlVersion(): Promise<string> {
   return stdout.trim();
 }
 
-for (const count of new Set([1, Math.max(1, journal.entries.length - 2), Math.max(1, journal.entries.length - 1)])) {
+const beforeJobUniqueness = postgres ? 12 : 16;
+for (const count of [1, beforeJobUniqueness, journal.entries.length - 2, journal.entries.length - 1]) {
   test(`${postgres ? "PostgreSQL" : "SQLite"} upgrade from ${count} bundled migration(s) preserves state, secrets, artifacts and CLI behavior`, async () => {
     const folder = await mkdtemp(join(tmpdir(), "terrence-upgrade-"));
     const artifactRoot = await mkdtemp(join(tmpdir(), "terrence-upgrade-artifacts-"));
@@ -205,6 +208,24 @@ for (const count of new Set([1, Math.max(1, journal.entries.length - 2), Math.ma
         );
       }
 
+      if (count === beforeJobUniqueness) {
+        await execute(`INSERT INTO durable_jobs (id,kind,dedupe_key,status,run_after,created_at,updated_at) VALUES
+          ('running','notify','a','running',1,1,1),('queued','notify','a','queued',2,2,2),
+          ('older','notify','b','queued',3,3,3),('newer','notify','b','queued',4,4,4),
+          ('other','webhook','b','queued',5,5,5)`);
+      }
+      if (postgres && count === journal.entries.length - 2) {
+        // Fail on the final stamp, after the preceding migration has run.
+        await execute(`ALTER TABLE drizzle.__drizzle_migrations ADD CONSTRAINT interrupt_upgrade
+          CHECK (created_at < ${journal.entries.at(-1)?.when})`);
+        expect(() => {
+          bootDatabase(urlForBoot, artifactRoot);
+        }).toThrow(/interrupt_upgrade/);
+        expect(await execute("SELECT count(*)::int AS recorded FROM drizzle.__drizzle_migrations")).toEqual([
+          { recorded: count },
+        ]);
+        await execute("ALTER TABLE drizzle.__drizzle_migrations DROP CONSTRAINT interrupt_upgrade");
+      }
       bootDatabase(urlForBoot, artifactRoot);
       expect(
         await execute("SELECT parent_project_id, implicit_project_assignment FROM variable_sets WHERE id = $1", [
@@ -215,15 +236,51 @@ for (const count of new Set([1, Math.max(1, journal.entries.length - 2), Math.ma
         { hyok_enabled: postgres ? false : 0 },
       ]);
       await execute("UPDATE workspaces SET hyok_enabled = TRUE WHERE id = $1", [workspaceId]);
+      const skippedKeys = postgres && count === journal.entries.length - 1;
+      if (skippedKeys) {
+        // Old controllers stamped a whole migration after installing only the
+        // first key per table. Converted databases also use different names.
+        await execute("ALTER TABLE users DROP CONSTRAINT users_email_unique");
+        await execute("ALTER TABLE policy_set_policies DROP CONSTRAINT policy_set_policies_policy_id_policies_id_fk");
+        await execute(
+          "ALTER TABLE provider_set_workspaces RENAME CONSTRAINT provider_set_workspaces_workspace_id_workspaces_id_fk TO fk_provider_set_workspaces_1",
+        );
+        await execute("ALTER TABLE state_versions DROP CONSTRAINT state_versions_created_by_users_id_fk");
+        await execute("UPDATE state_versions SET created_by = 'removed-user' WHERE id = $1", [stateId]);
+      }
       bootDatabase(urlForBoot, artifactRoot);
       expect(await execute("SELECT hyok_enabled FROM workspaces WHERE id = $1", [workspaceId])).toEqual([
         { hyok_enabled: postgres ? true : 1 },
       ]);
+      if (count === beforeJobUniqueness) {
+        expect(await execute("SELECT id, dedupe_key FROM durable_jobs ORDER BY created_at")).toEqual([
+          { id: "running", dedupe_key: "a" },
+          { id: "queued", dedupe_key: null },
+          { id: "older", dedupe_key: null },
+          { id: "newer", dedupe_key: "b" },
+          { id: "other", dedupe_key: "b" },
+        ]);
+        const duplicate = await execute("UPDATE durable_jobs SET dedupe_key='a' WHERE id='queued'").catch(
+          databaseConstraint,
+        );
+        expect(duplicate).toBe("unique");
+      }
       if (admin !== undefined) {
+        if (skippedKeys) {
+          expect(await execute("SELECT created_by FROM state_versions WHERE id = $1", [stateId])).toEqual([
+            { created_by: "removed-user" },
+          ]);
+          const rejected = await execute("UPDATE state_versions SET created_by = 'other-missing-user' WHERE id = $1", [
+            stateId,
+          ]).catch(databaseConstraint);
+          expect(rejected).toBe("foreign-key");
+          await execute("UPDATE state_versions SET created_by = $1 WHERE id = $2", [userId, stateId]);
+          await execute("ALTER TABLE state_versions VALIDATE CONSTRAINT state_versions_created_by_users_id_fk");
+        }
         // Compare the actual installed constraints. A journal can be complete
         // even when a skipped foreign key silently allows orphan records.
         const keys = `SELECT conrelid::regclass::text AS source, pg_get_constraintdef(oid) AS definition
-          FROM pg_constraint WHERE contype = 'f' AND connamespace = current_schema()::regnamespace
+          FROM pg_constraint WHERE contype IN ('f','u') AND connamespace = current_schema()::regnamespace
           ORDER BY source, definition`;
         expect(Array.from(await execute(keys))).toEqual(Array.from(await admin.unsafe(keys)));
       }

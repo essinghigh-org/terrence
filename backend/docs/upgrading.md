@@ -48,6 +48,20 @@ bun test backend/tests/db/upgrade-invariants.test.ts backend/tests/db/domain-inv
 
 The fixture does not advertise downgrade safety. Migrations are forward-only; restore the pre-upgrade database and storage backup to return to an earlier release.
 
+## If an upgrade stops
+
+Terrence commits pending schema repairs and their journal entries together. Resolve the reported problem and restart the same version. Leave the migration journal intact. If an earlier controller already recorded a migration after skipping a PostgreSQL constraint, startup checks the installed keys against the generated definitions.
+
+- A duplicate email can prevent restoring the unique key. Check the affected accounts against your backup, resolve the duplicate and restart. Terrence cannot safely choose which account should own the address.
+- If startup reports existing orphan records, the restored foreign key checks new writes while preserving the older rows. Use the query below to find unvalidated keys. Inspect the relationship, restore the missing parent or correct the invalid reference, then validate the named constraint with PostgreSQL's [`VALIDATE CONSTRAINT`](https://www.postgresql.org/docs/current/sql-altertable.html). Rerun the query to confirm the key has left the list.
+
+```sql
+SELECT conrelid::regclass AS child_table, conname, pg_get_constraintdef(oid)
+FROM pg_constraint
+WHERE contype = 'f' AND NOT convalidated
+  AND connamespace = current_schema()::regnamespace;
+```
+
 ## Nightly tags
 
 Nightly builds track the default branch and may include unfinished migrations. Do not run nightly against data you cannot afford to rebuild; nightly-to-stable moves are upgrades like any other, but stable-to-nightly-to-stable round trips are not tested.
