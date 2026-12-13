@@ -59,7 +59,7 @@ console.log(JSON.stringify(out));
 
 async function runDiscovery(program: string, primary = "", fallback = ""): Promise<string> {
   const dir = await tempDir();
-  const result = Bun.spawnSync([Bun.which("bun")!, "-e", program], {
+  const result = Bun.spawnSync([process.execPath, "--no-env-file", "-e", program], {
     cwd: join(import.meta.dir, "../.."),
     env: {
       ...(process.env as Record<string, string>),
@@ -131,8 +131,8 @@ test("both release lookups send the preferred token only to GitHub, including la
         return Response.json({current_version: "1.2.3", versions: {"1.2.3": {}}});
       };
       for (const tool of ["tofu", "terraform"]) {
-        await resolveLatestVersion(tool);
-        await availableVersions(tool);
+        await Promise.all(Array.from({ length: 8 }, () => resolveLatestVersion(tool)));
+        await Promise.all(Array.from({ length: 8 }, () => availableVersions(tool)));
       }
       console.log(JSON.stringify(calls));
     `,
@@ -149,4 +149,38 @@ test("both release lookups send the preferred token only to GitHub, including la
       ["releases.hashicorp.com", null],
     ]);
   }
+});
+
+test("a rate limit on a later OpenTofu page preserves the last complete list without blocking Terraform", async () => {
+  const result = await runDiscovery(`
+    const file = process.env.STORAGE_DIR + "/version-cache.json";
+    const stale = {versions:["1.6.10", "1.6.5", "1.6.6"], fetchedAt: 1};
+    await Bun.write(file, JSON.stringify({tofu:stale}));
+    const {availableVersions,resolveVersionConstraint} = await import("./src/binaryManager");
+    const calls = [];
+    globalThis.fetch = async url => {
+      const {hostname, searchParams} = new URL(url);
+      const page = searchParams.get("page");
+      calls.push([hostname,page]);
+      if (page==="1") return Response.json(Array(100).fill({tag_name:"v1.9.0"}));
+      if (page==="2") return new Response(null,{status:403, headers:{"x-ratelimit-remaining":"0","x-ratelimit-reset":String(Math.floor(Date.now()/1000)+600)}});
+      return Response.json({versions:{"2.0.0":{},"1.8.1":{},"1.6.11":{}}});
+    };
+    const selected = await resolveVersionConstraint("tofu","~> 1.6.0, != 1.6.10");
+    const versions = await availableVersions("tofu");
+    const tf = await resolveVersionConstraint("terraform","~> 1.6");
+    const persisted = await Bun.file(file).json();
+    console.log(JSON.stringify({calls,selected,versions,tf,unchanged: Bun.deepEquals(persisted.tofu,stale)}));
+  `);
+  expect(JSON.parse(result)).toEqual({
+    calls: [
+      ["api.github.com", "1"],
+      ["api.github.com", "2"],
+      ["releases.hashicorp.com", null],
+    ],
+    selected: "1.6.6",
+    versions: ["1.6.5", "1.6.6", "1.6.10"],
+    tf: "1.8.1",
+    unchanged: true,
+  });
 });

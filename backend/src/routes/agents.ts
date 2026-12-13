@@ -266,7 +266,7 @@ function agentJobResource(details: DeepReadonly<ClaimedAgentJob>): Record<string
         name: workspace.name,
         "organization-id": workspace.orgId,
         "working-directory": workspace.workingDirectory,
-        "iac-binary": workspace.iacBinary,
+        "iac-binary": job.iacBinary,
       },
       configuration:
         configuration === null

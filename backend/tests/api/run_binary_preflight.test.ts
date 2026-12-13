@@ -1,213 +1,68 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { app } from "../../src/app";
-import {
-  availableVersions,
-  closestKnownVersion,
-  installedBinaryVersions,
-  knownAvailableVersions,
-} from "../../src/binaryManager";
-import { validTarGzip } from "./test-archives";
+import { expect, test } from "bun:test";
+import { isolatedProcess } from "../isolated-process";
 
-// Issue #602: run creation preflights an exact pinned version against the
-// local binary cache and the known release list, failing fast with the
-// closest known version instead of failing mid-run.
-const originalFetch = globalThis.fetch;
+// Each process owns a separate release index. No system engines are on PATH.
+const runIsolated = isolatedProcess();
 
-// Every terraform version other suites pin on runs or workspaces. Seeding the
-// shared in-memory discovery cache with this inclusive list keeps those
-// suites green regardless of file execution order.
-const KNOWN_TERRAFORM = [
-  "1.2.3",
-  "1.5.7",
-  "1.6.0",
-  "1.8.0",
-  "1.8.5",
-  "1.9.0",
-  "1.9.3",
-  "1.9.5",
-  "1.10.0",
-  "1.12.1",
-  "1.15.0",
-];
-
-beforeAll(async (): Promise<void> => {
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    if (url === "https://releases.hashicorp.com/terraform/index.json") {
-      const versions: Record<string, Record<string, never>> = {};
-      for (const version of KNOWN_TERRAFORM) versions[version] = {};
-      return new Response(JSON.stringify({ versions }), {
-        headers: { "Content-Type": "application/json" },
-      });
+test("run creation checks the effective engine pin against the local catalog without fetching releases (#602)", async () => {
+  const result = await runIsolated(`
+    const root = process.env.TEST_DIR;
+    process.env.PATH = root;
+    process.env.TERRENCE_BINARY_CACHE_DIR = root + "/binaries";
+    await Bun.write(process.env.STORAGE_DIR + "/version-cache.json",
+      JSON.stringify({terraform:{versions:["1.10.0","1.8.5"],fetchedAt:Date.now()}}));
+    const calls = [];
+    globalThis.fetch = async url => { calls.push(String(url)); throw new Error("offline"); };
+    const {app} = await import("./src/app");
+    const {db} = await import("./src/db");
+    const s = await import("./src/db/schema");
+    const {hashAuthenticationToken} = await import("./src/lib/token-service");
+    await db.insert(s.users).values({id:"user",username:"owner",passwordHash:"unused"});
+    await db.insert(s.organizations).values({id:"org",name:"test"});
+    await db.insert(s.organizationMemberships).values({id:"member",orgId:"org",userId:"user",role:"owner"});
+    await db.insert(s.apiTokens).values({id:"token",token:hashAuthenticationToken("offline-key"),userId:"user"});
+    const rows = [];
+    for (const [pin, override] of [
+      ["1.8.5"], ["1.9.0"], ["1.8.5","1.9.0"], ["1.9.0","1.10.0"],
+      ["1.8.5","0.9.1"], ["1.8.5","2.0.1"], ["1.8.5","1.9.0-rc.1"],
+      ["1.9.0","latest"], ["1.9.0","~> 1.8"], ["1.9.0",">= 1.8, < 2.0"], ["1.9.0",">= ..."],
+    ]) {
+      const id = "ws-" + rows.length;
+      const cv = "cv-" + rows.length;
+      await db.insert(s.workspaces).values({id,orgId:"org",name:id,iacBinary:"terraform",terraformVersion:pin});
+      await db.insert(s.configurationVersions).values({id:cv,workspaceId:id,status:"uploaded"});
+      const response = await app.handle(new Request("http://localhost/api/v2/runs",{
+        method:"POST",headers:{Authorization:"Bearer offline-key","Content-Type":"application/vnd.api+json"},
+        body:JSON.stringify({data:{type:"runs",attributes:{"terraform-version":override},relationships:{
+          workspace:{data:{type:"workspaces",id}},
+          "configuration-version":{data:{type:"configuration-versions",id:cv}},
+        }}}),
+      }));
+      const body = await response.json();
+      rows.push([response.status,body.errors?.[0]?.detail ?? null]);
     }
-    return originalFetch(input, init);
-  }) as unknown as typeof fetch;
-  // Seed the module-level discovery cache (memory + persisted file) so the
-  // preflight has affirmative knowledge without touching the network.
-  await availableVersions("terraform");
-});
-
-afterAll((): void => {
-  globalThis.fetch = originalFetch;
-});
-
-async function authHeaders(): Promise<Record<string, string>> {
-  const suffix = crypto.randomUUID();
-  const username = `preflight_${suffix}`;
-  const password = "SuperSecretPassword123!";
-  const regRes = await app.handle(
-    new Request("http://localhost/api/v2/users", {
-      method: "POST",
-      headers: { "Content-Type": "application/vnd.api+json" },
-      body: JSON.stringify({
-        data: { type: "users", attributes: { username, password, email: `${username}@example.com` } },
-      }),
-    }),
-  );
-  expect(regRes.status).toBe(201);
-  const loginRes = await app.handle(
-    new Request("http://localhost/api/v2/users/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/vnd.api+json" },
-      body: JSON.stringify({ data: { attributes: { username, password } } }),
-    }),
-  );
-  expect(loginRes.status).toBe(200);
-  const token = (await loginRes.json()).data.attributes.token as string;
-  return { Authorization: "Bearer " + token, "Content-Type": "application/vnd.api+json" };
-}
-
-async function setupWorkspace(
-  headers: Record<string, string>,
-  terraformVersion?: string,
-): Promise<{ workspaceId: string; cvId: string }> {
-  const suffix = crypto.randomUUID();
-  const orgRes = await app.handle(
-    new Request("http://localhost/api/v2/organizations", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        data: {
-          type: "organizations",
-          attributes: { name: `preflight-org-${suffix}`, email: "admin@example.internal" },
-        },
-      }),
-    }),
-  );
-  expect(orgRes.status).toBe(201);
-  const orgName = `preflight-org-${suffix}`;
-  const wsRes = await app.handle(
-    new Request(`http://localhost/api/v2/organizations/${orgName}/workspaces`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        data: {
-          type: "workspaces",
-          attributes: {
-            name: `preflight-ws-${suffix}`,
-            "iac-binary": "terraform",
-            ...(terraformVersion === undefined ? {} : { "terraform-version": terraformVersion }),
-          },
-        },
-      }),
-    }),
-  );
-  expect(wsRes.status).toBe(201);
-  const workspaceId = (await wsRes.json()).data.id as string;
-  const cvRes = await app.handle(
-    new Request(`http://localhost/api/v2/workspaces/${workspaceId}/configuration-versions`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        data: { type: "configuration-versions", attributes: { auto_queue_runs: false, speculative: false } },
-      }),
-    }),
-  );
-  expect(cvRes.status).toBe(201);
-  const cvId = (await cvRes.json()).data.id as string;
-  const uploadRes = await app.handle(
-    new Request(`http://localhost/api/v2/configuration-versions/${cvId}/upload`, {
-      method: "PUT",
-      headers: { ...headers, "Content-Type": "application/octet-stream" },
-      body: validTarGzip("preflight"),
-    }),
-  );
-  expect(uploadRes.status).toBe(200);
-  return { workspaceId, cvId };
-}
-
-async function createRun(
-  headers: Record<string, string>,
-  workspaceId: string,
-  cvId: string,
-  terraformVersion?: string,
-): Promise<Response> {
-  return app.handle(
-    new Request("http://localhost/api/v2/runs", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        data: {
-          type: "runs",
-          attributes: {
-            message: "Preflight check run",
-            ...(terraformVersion === undefined ? {} : { "terraform-version": terraformVersion }),
-          },
-          relationships: {
-            workspace: { data: { id: workspaceId, type: "workspaces" } },
-            "configuration-version": { data: { id: cvId, type: "configuration-versions" } },
-          },
-        },
-      }),
-    }),
-  );
-}
-
-describe("run creation binary preflight (#602)", (): void => {
-  test("rejects an unknown exact version naming the closest known one", async (): Promise<void> => {
-    const headers = await authHeaders();
-    const { workspaceId, cvId } = await setupWorkspace(headers);
-    const res = await createRun(headers, workspaceId, cvId, "9.9.9");
-    expect(res.status).toBe(422);
-    const body = (await res.json()) as { errors: { detail: string }[] };
-    expect(body.errors[0]?.detail).toContain("terraform version 9.9.9 is not available");
-    // Closest names the best locally known version, whether it comes from
-    // the seeded release list or a binary installed in this environment.
-    const expectedClosest = closestKnownVersion("9.9.9", [
-      ...(await installedBinaryVersions("terraform")),
-      ...knownAvailableVersions("terraform"),
-    ]);
-    expect(expectedClosest).toBeDefined();
-    expect(body.errors[0]?.detail).toContain(`closest known version: ${expectedClosest}`);
+    console.log(JSON.stringify({rows,calls,queued:(await db.select({id:s.runs.id}).from(s.runs)).length}));
+  `);
+  const accepted = [201, null];
+  const unavailable = (pin: string, closest: string) => [
+    422,
+    expect.stringContaining(`terraform version ${pin} is not available (closest known version: ${closest})`),
+  ];
+  expect(result).toEqual({
+    rows: [
+      accepted,
+      unavailable("1.9.0", "1.8.5"),
+      unavailable("1.9.0", "1.8.5"),
+      accepted,
+      unavailable("0.9.1", "1.10.0"),
+      unavailable("2.0.1", "1.10.0"),
+      accepted,
+      accepted,
+      accepted,
+      accepted,
+      [422, expect.any(String)],
+    ],
+    calls: [],
+    queued: 6,
   });
-
-  test("accepts a known but not-yet-installed version (worker downloads it)", async (): Promise<void> => {
-    const headers = await authHeaders();
-    const { workspaceId, cvId } = await setupWorkspace(headers);
-    const res = await createRun(headers, workspaceId, cvId, "1.9.0");
-    expect(res.status).toBe(201);
-  });
-
-  test("accepts latest (resolution needs the network)", async (): Promise<void> => {
-    const headers = await authHeaders();
-    const { workspaceId, cvId } = await setupWorkspace(headers);
-    const res = await createRun(headers, workspaceId, cvId, "latest");
-    expect(res.status).toBe(201);
-  });
-
-  test("preflights the workspace pin when the run sets no override", async (): Promise<void> => {
-    const headers = await authHeaders();
-    const { workspaceId, cvId } = await setupWorkspace(headers, "1.5.7");
-    const res = await createRun(headers, workspaceId, cvId);
-    expect(res.status).toBe(201);
-  });
-
-  test("rejects a workspace pin that names an unknown version", async (): Promise<void> => {
-    const headers = await authHeaders();
-    const { workspaceId, cvId } = await setupWorkspace(headers, "9.9.8");
-    const res = await createRun(headers, workspaceId, cvId);
-    expect(res.status).toBe(422);
-    const body = (await res.json()) as { errors: { detail: string }[] };
-    expect(body.errors[0]?.detail).toContain("terraform version 9.9.8 is not available");
-  });
-});
+}, 15000);

@@ -60,7 +60,7 @@ test("concurrent engine installs publish only a verified archive and repair a mi
   await writeFile(join(dir, "release.zip"), archive);
   const script = `
     import { join } from "node:path";
-    import { readdir, readFile, writeFile } from "node:fs/promises";
+    import { readdir, readFile, writeFile, stat } from "node:fs/promises";
     import { ensureBinary } from "./src/binaryManager";
     const cache = process.env.TERRENCE_BINARY_CACHE_DIR;
     const root = join(cache, "tofu");
@@ -69,11 +69,14 @@ test("concurrent engine installs publish only a verified archive and repair a mi
     const metadataPath = join(target, ".integrity.json");
     const archive = await readFile(join(cache,"release.zip"));
     const sha = new Bun.CryptoHasher("sha256").update(archive).digest("hex");
-    let requests = 0;
+    let requests = 0, manifests = 0;
     let filename;
     const visible = [];
     globalThis.fetch = async (url) => {
-      if (url.endsWith("SHA256SUMS")) return new Response(sha + "  " + filename);
+      if (url.endsWith("SHA256SUMS")) {
+        manifests++;
+        return new Response("0".repeat(64) + "  " + filename + ".sig\\n" + sha + "  " + filename);
+      }
       requests++;
       visible.push((await readdir(root)).includes(version));
       filename = url.split("/").at(-1);
@@ -82,6 +85,8 @@ test("concurrent engine installs publish only a verified archive and repair a mi
     const install = () => ensureBinary("tofu", version);
     const results = await Promise.all(Array.from({ length: 8 }, install));
     if (results.some(item => item?.binaryPath !== join(target, "tofu"))) throw Error("missing install");
+    const cached = await install();
+    const executable = ((await stat(cached.binaryPath)).mode & 0o111) !== 0;
     const metadata = await Bun.file(metadataPath).json();
     await writeFile(metadataPath, JSON.stringify({...metadata, tool:"terraform"}));
     const c = await install();
@@ -92,7 +97,7 @@ test("concurrent engine installs publish only a verified archive and repair a mi
       return new Response(archive);
     };
     const rejected = await ensureBinary("tofu", "1.10.0");
-    console.log(JSON.stringify({ requests, visible, repaired, rejected, binary: await Bun.file(c.binaryPath).text(), files: await readdir(root) }));
+    console.log(JSON.stringify({ requests, manifests, executable, visible, repaired, rejected, binary: await Bun.file(c.binaryPath).text(), files: await readdir(root) }));
   `;
   const child = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
     cwd: join(import.meta.dir, "../.."),
@@ -109,6 +114,8 @@ test("concurrent engine installs publish only a verified archive and repair a mi
   expect(child.exitCode, child.stderr.toString().slice(0, 800)).toBe(0);
   expect(JSON.parse(child.stdout.toString().trim().split("\n").at(-1) ?? "")).toEqual({
     requests: 2,
+    manifests: 2,
+    executable: true,
     rejected: null,
     visible: [false, true],
     files: ["1.9.3-rc.1"],

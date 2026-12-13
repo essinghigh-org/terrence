@@ -74,7 +74,17 @@ Auto-destroy creates a destroy run with auto-apply enabled. The scan runs every 
 
 ## Terraform version
 
-Each workspace runs a specific Terraform or OpenTofu binary. The version is selectable at creation and can be changed later. Terrence downloads the binary on demand and verifies its checksum. See [Execution](execution.md).
+Choose an engine and a version when creating the workspace. You can also set **Engine version** in the workspace settings. The same values work with the API’s `terraform-version` field for either engine.
+
+| Version | Release selection |
+| --- | --- |
+| `latest` | The latest release known to the selected engine. |
+| `1.6.10` | Only that version. Use an exact pin for a prerelease. |
+| `~> 1.6.0` | The newest stable patch in the 1.6 series. |
+| `~> 1.6` | The newest stable 1.x release starting at 1.6. |
+| `>= 1.6, < 2.0, != 1.7.0` | The newest stable release satisfying every condition. |
+
+Terrence uses the engine’s cached release list for ranges. See [binary management](execution.md#binary-management) for download behavior and the [Terraform workspace API](https://developer.hashicorp.com/terraform/cloud-docs/api-docs/workspaces) for the provider-facing setting.
 
 ## Tags
 

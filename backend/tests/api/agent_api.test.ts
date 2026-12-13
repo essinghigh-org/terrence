@@ -9,6 +9,12 @@ function runAgentApiScript(script: string): Promise<Record<string, unknown>> {
   const releases = String.raw`
       globalThis.fetch = async input => {
         const url = new URL(input instanceof Request ? input.url : input);
+        if (url.href === "https://releases.hashicorp.com/terraform/index.json")
+          return Response.json({versions: {"1.9.6": {}, "1.10.1": {}, "1.9.5": {}, "1.9.3": {}}});
+        if (url.origin === "https://api.github.com" && url.pathname === "/repos/opentofu/opentofu/releases")
+          return Response.json(["v1.11.0", "v1.9.10", "v1.9.9"].map(tag_name => ({tag_name})));
+        if (url.href === "https://github.com/opentofu/opentofu/releases/download/v1.9.10/tofu_1.9.10_SHA256SUMS")
+          return new Response("a".repeat(64) + "  tofu_1.9.10_linux_arm64.zip.sig\n" + "b".repeat(64) + "  tofu_1.9.10_linux_arm64.zip");
         const version = url.pathname.split("/")[2];
         if (url.origin !== "https://releases.hashicorp.com" || !["1.9.5", "1.17.1"].includes(version) ||
             url.pathname !== "/terraform/"+version+"/terraform_"+version+"_SHA256SUMS") throw new Error("Unexpected test URL");
@@ -58,7 +64,7 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
       orgId: "org",
       executionMode: "agent",
       agentPoolId: "apool",
-      terraformVersion: "1.9.5",
+      terraformVersion: "~> 1.9.0, != 1.9.6",
       createdAt: Date.now(),
     });
     await db.insert(workspaceVariables).values({
@@ -218,6 +224,7 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
     // run is now planning
     const runAfterClaim = await db.query.runs.findFirst({ where: eq(runs.id, "run1") });
     out.runStatusAfterClaim = runAfterClaim.status;
+    out.storedVersion = runAfterClaim.terraformVersion;
     out.runAgentVersion = runAfterClaim.agentVersion;
     out.runAgentProtocolVersion = runAfterClaim.agentProtocolVersion;
     out.runHasFencing = runAfterClaim.agentCapabilities.includes("lease.fencing");
@@ -385,6 +392,8 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
     // that identity even though the apply claim receives a fresh job ID.
     const { insertAgentApplyJobTx } = await import("./src/lib/agent-jobs.ts");
     await db.transaction(async tx => {
+      // Workspace edits affect the next plan, never an existing saved plan.
+      await tx.update(workspaces).set({ iacBinary: "tofu", terraformVersion: "1.10.1" }).where(eq(workspaces.id, "ws"));
       await tx.update(runs).set({ status: "confirmed" }).where(eq(runs.id, "run1"));
       await insertAgentApplyJobTx(tx, "run1", "apool", runAfterComplete.statusTimestamps);
     });
@@ -392,6 +401,7 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
       headers: { authorization: "Bearer " + agentToken, "tfc-agent-id": reg.id, "tfc-agent-accept": "apply" },
     }));
     const apply = await applyResponse.json();
+    out.applyEngine = [apply.data.iac_binary, apply.apply.terraform_version, apply.data.terraform_url, apply.data.terraform_checksum];
     out.applySource = [apply.type, apply.data.run_id, apply.data.plan_job_id, apply.job_id !== job.job_id];
 
     console.log(JSON.stringify(out));
@@ -429,6 +439,13 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
   expect(result["hasLogUrl"]).toBe(true);
   expect(result["planCurrentOperation"]).toBe("plan");
   expect(result["planTerraformVersion"]).toBe("1.9.5");
+  expect(result["storedVersion"]).toBe("1.9.5");
+  expect(result["applyEngine"]).toEqual([
+    "terraform",
+    "1.9.5",
+    "https://releases.hashicorp.com/terraform/1.9.5/terraform_1.9.5_linux_amd64.zip",
+    "a".repeat(64),
+  ]);
   expect(result["planVariables"]).toEqual({});
   expect(result["environment"]).toMatchObject({
     TF_VAR_OPENCODE_API_KEY: "secret-key-123",
@@ -555,7 +572,7 @@ test("agent request forwarding rejects unsafe queued destinations before deliver
   expect(result["safeAgentId"]).toBe(result["agentId"]);
 }, 30000);
 
-test("modern agent protocol: errored completion and apply job payload", async () => {
+test("an unsatisfiable range releases the agent for a matching OpenTofu run and records execution errors", async () => {
   const result = await runAgentApiScript(`
     const { createHash } = await import("node:crypto");
     const { and, eq } = await import("drizzle-orm");
@@ -578,26 +595,32 @@ test("modern agent protocol: errored completion and apply job payload", async ()
     await db.insert(organizations).values({ id: "org", name: "org" });
     await db.insert(agentPools).values({ id: "apool", orgId: "org", name: "pool", organizationScoped: true, createdAt: Date.now() });
     await db.insert(agentPoolTokens).values({ id: "atok", agentPoolId: "apool", token: createHash("sha256").update(agentToken).digest("hex"), createdAt: Date.now() });
-    await db.insert(workspaces).values({ id: "ws", name: "ws", orgId: "org", executionMode: "agent", agentPoolId: "apool", terraformVersion: "1.9.5", createdAt: Date.now() });
+    await db.insert(workspaces).values({ id: "ws", name: "ws", orgId: "org", executionMode: "agent", agentPoolId: "apool", iacBinary: "tofu", terraformVersion: "~> 1.9.0", createdAt: Date.now() });
+    await db.insert(runs).values({ id: "missing", workspaceId: "ws", agentPoolId: "apool", status: "plan_queued", terraformVersion: ">= 5.0, < 6.0", createdAt: 1 });
+    await db.insert(agentJobs).values({ id: "oldest", runId: "missing", agentPoolId: "apool", iacBinary: "tofu", phase:"plan", status: "queued", createdAt: 1 });
     await db.insert(runs).values({ id: "run1", planId: "run1", workspaceId: "ws", agentPoolId: "apool", status: "plan_queued", autoApply: false, createdAt: Date.now() });
-    await db.insert(agentJobs).values({ id: "ajob1", runId: "run1", agentPoolId: "apool", phase: "plan", status: "queued", createdAt: Date.now() });
+    await db.insert(agentJobs).values({ id: "ajob1", iacBinary: "tofu", runId: "run1", agentPoolId: "apool", phase: "plan", status: "queued", createdAt: Date.now() });
 
     const out: Record<string, unknown> = {};
 
     let res = await app.fetch(new Request(\`\${base}/api/agent/register\`, {
       method: "POST",
       headers: { authorization: \`Bearer \${agentToken}\`, "content-type": "application/json" },
-      body: JSON.stringify({ name: "hermes-test", arch: "amd64", os: "linux" }),
+      body: JSON.stringify({ name: "terrence-arm", arch: "arm64", os: "linux", iac_binaries: ["tofu"] }),
     }));
     const reg = await res.json();
+    out.impossible = (await app.fetch(new Request(base + "/api/agent/jobs", {
+      headers: {authorization: "Bearer " + agentToken, "tfc-agent-id": reg.id, "tfc-agent-accept":"plan"},
+    }))).status;
+    out.impossibleRun = (await db.query.runs.findFirst({ where: eq(runs.id, "missing") })).status;
 
     res = await app.fetch(new Request(\`\${base}/api/agent/jobs\`, {
       headers: { authorization: \`Bearer \${agentToken}\`, "tfc-agent-id": reg.id, "tfc-agent-accept": "plan,apply" },
     }));
     const job = await res.json();
+    if (!job.data) throw Error(JSON.stringify(job.errors));
     const fencingToken = String(job.data.fencing_token);
-    out.applyContainerAbsent = job.apply === undefined;
-    out.planContainerPresent = job.plan !== undefined;
+    out.engine = [job.data.iac_binary, job.plan.terraform_version, job.data.terraform_url, job.data.terraform_checksum];
 
     // errored completion -> run errored
     res = await app.fetch(new Request(\`\${base}/api/agent/status\`, {
@@ -605,7 +628,7 @@ test("modern agent protocol: errored completion and apply job payload", async ()
       headers: { authorization: \`Bearer \${agentToken}\`, "tfc-agent-id": reg.id, "tfc-agent-fencing-token": fencingToken, "content-type": "application/json" },
       body: JSON.stringify({
         status: "idle",
-        job: { type: "plan", status: "errored", error: "failed running terraform plan (exit 1)", data: { operation: "plan", run_id: "run1", run_type: "plan" } },
+        job: { type: "plan", status: "errored", error: "failed running tofu plan (exit 1)", data: { operation: "plan", run_id: "run1", run_type: "plan" } },
       }),
     }));
     out.erroredStatus = res.status;
@@ -619,12 +642,18 @@ test("modern agent protocol: errored completion and apply job payload", async ()
     process.exit(0);
   `);
 
-  expect(result["applyContainerAbsent"]).toBe(true);
-  expect(result["planContainerPresent"]).toBe(true);
+  expect(result["impossible"]).toBe(503);
+  expect(result["impossibleRun"]).toBe("errored");
+  expect(result["engine"]).toEqual([
+    "tofu",
+    "1.9.10",
+    "https://github.com/opentofu/opentofu/releases/download/v1.9.10/tofu_1.9.10_linux_arm64.zip",
+    "b".repeat(64),
+  ]);
   expect(result["erroredStatus"]).toBe(200);
   expect(result["runStatusAfterError"]).toBe("errored");
   expect(result["jobStatusAfterError"]).toBe("errored");
-  expect(result["jobError"]).toContain("failed running terraform plan");
+  expect(result["jobError"]).toContain("failed running tofu plan");
 }, 30000);
 
 const nativeAgentFixture = String.raw`

@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import type { configurationVersions, runs, workspaces } from "../db/schema";
-import { availableVersions, resolveLatestVersion, validateVersion } from "../binaryManager";
+import { resolveVersionConstraint } from "../binaryManager";
+import { engineArchive, releaseChecksum } from "./engine-release";
 import { mintRunToken } from "./run-token";
 import { executionVariables } from "./effective-variables";
 import { normalizeRunVariables } from "./run-variables";
@@ -67,116 +68,28 @@ export function agentApiBaseUrl(request: {
   throw new Error("PUBLIC_URL must be configured for agent artifact URLs");
 }
 
-// --- Terraform release info (upstream URL + sha256, cached) -----------------
-
-const releaseInfoCache = new Map<string, { url: string; checksum: string; at: number }>();
+const releaseInfoCache = new Map<string, { checksum: string; at: number }>();
 const RELEASE_INFO_TTL_MS = 60 * 60 * 1000;
 
-/** Resolve a terraform version constraint to an exact release URL + sha256. */
-export async function terraformReleaseInfo(
+/** The wire keys retain their Terraform names even for OpenTofu jobs. */
+export async function agentReleaseInfo(
+  tool: string,
   versionInput: string,
-  architecture = "amd64",
-): Promise<{ version: string; url: string; checksum: string } | null> {
-  const constraint = versionInput === "" || versionInput === null ? "latest" : versionInput;
-  const version = await resolveTerraformVersion(constraint);
-  if (version === null) return null;
-  const normalizedArchitecture =
-    architecture.toLowerCase() === "aarch64" || architecture.toLowerCase() === "arm64" ? "arm64" : "amd64";
-  const cacheKey = `${version}:${normalizedArchitecture}`;
-  const cached = releaseInfoCache.get(cacheKey);
+  architecture: string,
+): Promise<{ version: string; url: string; checksum: string }> {
+  if (tool !== "terraform" && tool !== "tofu") throw new Error("Unrecognized agent engine");
+  const version = await resolveVersionConstraint(tool, versionInput || "latest");
+  const arch = architecture === "aarch64" ? "arm64" : architecture;
+  const release = engineArchive(tool, version, "linux", arch);
+  const cached = releaseInfoCache.get(release.url);
   if (cached !== undefined && Date.now() - cached.at < RELEASE_INFO_TTL_MS) {
-    return { version, url: cached.url, checksum: cached.checksum };
+    return { version, url: release.url, checksum: cached.checksum };
   }
-  const zipName = `terraform_${version}_linux_${normalizedArchitecture}.zip`;
-  const url = `https://releases.hashicorp.com/terraform/${version}/${zipName}`;
-  try {
-    const sums = await fetch(`https://releases.hashicorp.com/terraform/${version}/terraform_${version}_SHA256SUMS`, {
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!sums.ok) return null;
-    const text = await sums.text();
-    const line = text.split("\n").find((l: string): boolean => l.includes(zipName));
-    const checksum = line?.split(/\s+/)[0];
-    if (checksum === undefined || !/^[0-9a-f]{64}$/.test(checksum)) return null;
-    releaseInfoCache.set(cacheKey, { url, checksum, at: Date.now() });
-    return { version, url, checksum };
-  } catch {
-    return null;
-  }
-}
-
-async function resolveTerraformVersion(constraint: string): Promise<string | null> {
-  if (constraint === "latest") return resolveLatestVersion("terraform");
-  if (validateVersion(constraint)) return constraint.replace(/^v/, "");
-  // Constraint expression (>=, ~>, !=): pick the highest satisfying release.
-  const releases = await availableVersions("terraform");
-  if (releases.length === 0) return null;
-  const candidates = releases.filter((v: string): boolean => satisfiesConstraint(v, constraint)).sort(compareVersions);
-  return candidates.length > 0 ? (candidates[candidates.length - 1] ?? null) : null;
-}
-
-function compareVersions(a: string, b: string): number {
-  const pa = a
-    .replace(/^v/, "")
-    .split(".")
-    .map((n: string): number => Number.parseInt(n, 10) || 0);
-  const pb = b
-    .replace(/^v/, "")
-    .split(".")
-    .map((n: string): number => Number.parseInt(n, 10) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (diff !== 0) return diff;
-  }
-  return 0;
-}
-
-function parseVersionParts(version: string): number[] {
-  return version
-    .replace(/^v/, "")
-    .split(".")
-    .map((n: string): number => Number.parseInt(n, 10) || 0);
-}
-
-function compareVersionParts(parts: readonly number[], target: readonly number[]): number {
-  for (let i = 0; i < Math.max(parts.length, target.length); i += 1) {
-    const diff = (parts[i] ?? 0) - (target[i] ?? 0);
-    if (diff !== 0) return diff;
-  }
-  return 0;
-}
-
-function satisfiesOperator(cmp: number, op: string, parts: readonly number[], target: readonly number[]): boolean {
-  if (op === ">=") return cmp >= 0;
-  if (op === "<=") return cmp <= 0;
-  if (op === ">") return cmp > 0;
-  if (op === "<") return cmp < 0;
-  if (op === "!=") return cmp !== 0;
-  if (op === "==") return cmp === 0;
-  if (op === "~>") {
-    if (cmp < 0 || parts[0] !== target[0]) return false;
-    if (target.length >= 3 && (parts[1] ?? 0) !== (target[1] ?? 0)) return false;
-    return true;
-  }
-  return false;
-}
-
-function satisfiesSingleClause(parts: readonly number[], clause: string): boolean {
-  const trimmed = clause.trim();
-  const match = /^(>=|<=|>|<|!=|~>|==)?\s*(.+)$/.exec(trimmed);
-  if (match === null) return false;
-  const op = match[1] ?? "==";
-  const target = parseVersionParts(match[2] ?? "0");
-  const cmp = compareVersionParts(parts, target);
-  return satisfiesOperator(cmp, op, parts, target);
-}
-
-function satisfiesConstraint(version: string, constraint: string): boolean {
-  const parts = parseVersionParts(version);
-  for (const clause of constraint.split(",")) {
-    if (!satisfiesSingleClause(parts, clause)) return false;
-  }
-  return true;
+  const checksum = await releaseChecksum(release);
+  if (checksum === undefined || !/^[0-9a-f]{64}$/.test(checksum))
+    throw new Error(`No verified checksum for ${release.filename}`);
+  releaseInfoCache.set(release.url, { checksum, at: Date.now() });
+  return { version, url: release.url, checksum };
 }
 
 // --- Job payload ------------------------------------------------------------

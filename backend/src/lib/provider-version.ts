@@ -1,3 +1,4 @@
+import { sharePending } from "./cache-lock";
 import { integerSetting } from "./runtime-config";
 import { join, resolve } from "node:path";
 import { isVersionCacheFresh, loadVersionCacheFile, saveVersionCacheFile } from "./version-cache";
@@ -10,10 +11,6 @@ import { isVersionCacheFresh, loadVersionCacheFile, saveVersionCacheFile } from 
 
 const STORAGE_DIR = resolve(process.env["STORAGE_DIR"] ?? join(import.meta.dir, "../../storage"));
 const CACHE_FILE = join(STORAGE_DIR, "version-cache.json");
-
-function resolveTtl(): number {
-  return integerSetting("TERRENCE_VERSION_CACHE_TTL_MS");
-}
 
 /** Raw GitHub lookup of the latest stable hashicorp/tfe release tag.
  * Never throws: non-OK responses, timeouts, and malformed payloads return
@@ -37,27 +34,30 @@ export async function fetchLatestTfeProviderVersion(): Promise<string | null> {
 }
 
 const FAILURE_BACKOFF_MS = 5 * 60 * 1000;
-let lastFailedAt = 0;
+let failure: { file: string; until: number } | undefined;
 
-/** Latest stable provider version, disk-cached under the version-cache TTL.
- * Never throws. Failed upstream lookups are held back in memory for
- * FAILURE_BACKOFF_MS so a flaky GitHub API cannot trigger a request on every
- * dashboard load. The cache file can be overridden for tests and scripts. */
-export async function getLatestTfeProviderVersion(): Promise<string | null> {
-  const file = process.env["TERRENCE_VERSION_CACHE_FILE"] ?? CACHE_FILE;
-  const ttl = resolveTtl();
+const refreshVersion = sharePending(async (file: string): Promise<string | null> => {
   const cached = loadVersionCacheFile(file)["tfe-provider"];
-  if (cached !== undefined && isVersionCacheFresh(cached, ttl)) {
-    return cached.versions[0] ?? null;
-  }
-  const now = Date.now();
-  if (now - lastFailedAt < FAILURE_BACKOFF_MS) return null;
+  const current = cached?.versions[0];
+  if (
+    current !== undefined &&
+    /^\d+\.\d+\.\d+$/.test(current) &&
+    isVersionCacheFresh(cached, integerSetting("TERRENCE_VERSION_CACHE_TTL_MS"))
+  )
+    return current;
+  if (failure?.file === file && Date.now() < failure.until) return null;
+
   const latest = await fetchLatestTfeProviderVersion();
   if (latest !== null) {
-    saveVersionCacheFile(file, "tfe-provider", { versions: [latest], fetchedAt: Date.now() });
-    lastFailedAt = 0;
+    await saveVersionCacheFile(file, "tfe-provider", { versions: [latest], fetchedAt: Date.now() });
+    if (failure?.file === file) failure = undefined;
   } else {
-    lastFailedAt = now;
+    failure = { file, until: Date.now() + FAILURE_BACKOFF_MS };
   }
   return latest;
+});
+
+/** Share simultaneous dashboard lookups, including reads of a warm cache. */
+export async function getLatestTfeProviderVersion(): Promise<string | null> {
+  return refreshVersion(process.env["TERRENCE_VERSION_CACHE_FILE"] ?? CACHE_FILE);
 }

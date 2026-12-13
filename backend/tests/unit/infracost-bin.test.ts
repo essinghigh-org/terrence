@@ -8,9 +8,7 @@ import { join } from "node:path";
 //
 // The module captures STORAGE_DIR / TERRENCE_BINARY_CACHE_DIR at import time
 // (module scope), so tests that exercise the managed download path run in a
-// child bun process with the env set BEFORE the import — the same pattern as
-// tests/worker/binaryManager.test.ts. fetch is always mocked inside the child
-// so no test ever contacts the real GitHub release endpoint.
+// child process with the environment set before import and an offline release fixture.
 // ---------------------------------------------------------------------------
 
 const BACKEND_ROOT = join(import.meta.dir, "../..");
@@ -37,8 +35,7 @@ async function runChild(script: string, env: { TEST_DIR: string } & Record<strin
   ]);
   if (exitCode !== 0) throw new Error(stderr || stdout);
   // The backend log module writes single-line JSON to stdout; the script's own
-  // console.log result is always the final line (same pattern as
-  // tests/worker/binaryManager.test.ts).
+  // console.log result is always the final line.
   return stdout.trim().split("\n").at(-1) ?? "";
 }
 

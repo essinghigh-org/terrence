@@ -31,7 +31,7 @@ describe("admin provider surface (kanban 11.18)", () => {
     // The freshness lookup is cached on disk; point it at a temp file and
     // seed the cache so the response is deterministic in tests without network.
     process.env["TERRENCE_VERSION_CACHE_FILE"] = cacheFile;
-    saveVersionCacheFile(cacheFile, "tfe-provider", { versions: ["0.80.0"], fetchedAt: Date.now() });
+    await saveVersionCacheFile(cacheFile, "tfe-provider", { versions: ["0.80.0"], fetchedAt: Date.now() });
 
     await db.insert(users).values([
       { id: adminId, username: adminId, passwordHash: "unused", isSiteAdmin: true },

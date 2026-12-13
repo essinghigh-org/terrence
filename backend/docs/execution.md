@@ -125,7 +125,9 @@ Terrence downloads Terraform and OpenTofu binaries on demand:
 - Binaries are checksum-verified before first use.
 - The binary cache lives in `TERRENCE_BINARY_CACHE_DIR` or the storage directory.
 
-A workspace pins its binary version. Unpinned workspaces use the latest available version.
+Choose an [exact version or range](workspaces.md#terraform-version) to control upgrades. A failed catalog refresh keeps the last complete release list. A temporary GitHub rate limit affects OpenTofu discovery independently of Terraform.
+
+For jobs delivered through `/api/agent/jobs`, the controller records the exact version before handing off the plan. Approving that saved plan uses its original engine and release, even after a workspace edit. To switch engines or versions, start a new plan. Native policy jobs use their [pinned runtime](tfpolicy-runtime.md).
 
 ## Run credentials
 

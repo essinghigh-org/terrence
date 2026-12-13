@@ -1,3 +1,4 @@
+import { NoMatchingRelease } from "../binaryManager";
 import { integrationSetting } from "../lib/runtime-config";
 import { CLIENT_ENCRYPTED_STATE_ERROR, isClientEncryptedState, decryptStatePayload } from "../lib/validation";
 import { newResourceId } from "../lib/resource-id";
@@ -24,6 +25,8 @@ import {
   appendAgentJobLog,
   authenticateAgent,
   claimAgentJob,
+  hasNativeEvaluation,
+  timestampsWithStatus,
   failAgentJobDelivery,
   failAgentJobDeliveryInTransaction,
   markAgentJobPayloadDelivered,
@@ -49,7 +52,7 @@ import {
   agentFilesystemPath,
   agentRunToken,
   buildAgentJobPayload,
-  terraformReleaseInfo,
+  agentReleaseInfo,
   type AgentJobDetails,
 } from "../lib/agent-api";
 import { persistUploadBody } from "../lib/upload-body";
@@ -84,12 +87,13 @@ const DEFAULT_AGENT_ACCEPT =
 const AGENT_WORKLOAD_TYPES = `${DEFAULT_AGENT_ACCEPT},ingress`.split(",");
 const AGENT_ARCHITECTURES = new Set(["amd64", "aarch64", "arm64", "386", "arm"]);
 
-async function releaseAgentClaim(claimed: ClaimedAgentJob): Promise<void> {
+async function releaseAgentClaim(claimed: ClaimedAgentJob, error: unknown): Promise<void> {
   const { job, run } = claimed;
   if (claimed.nativePolicy != null) {
     await failAgentJobDelivery(job, "Native agent payload construction failed");
     return;
   }
+  const unavailable = error instanceof NoMatchingRelease ? error.message : undefined;
   const queuedStatus = job.phase === "plan" ? "plan_queued" : "apply_queued";
   const owner = job.agentId === null ? isNull(agentJobs.agentId) : eq(agentJobs.agentId, job.agentId);
   await db.transaction(async (transaction: unknown): Promise<void> => {
@@ -108,12 +112,19 @@ async function releaseAgentClaim(claimed: ClaimedAgentJob): Promise<void> {
       .returning();
     const currentJob = rows[0];
     if (currentJob === undefined) return;
-    // Preparation may have used an earlier non-native snapshot. Never requeue
-    // a lease whose locked current identity is native, even without delivery
-    // metadata from older server versions.
-    if (typeof currentJob.result?.["nativePolicyEvaluationId"] === "string") {
+    // A concurrent preparation can attach native policy evidence after
+    // this poll began. That lease still needs the native recovery path.
+    const native = hasNativeEvaluation(currentJob);
+    // A failed retry must not revoke an ordinary lease already delivered.
+    if (!native && currentJob.result?.["payloadDeliveryToken"] === job.fencingToken) return;
+    if (native || unavailable !== undefined) {
       const currentRun = await t.query.runs.findFirst({ where: eq(runs.id, run.id) });
-      await failAgentJobDeliveryInTransaction(t, currentJob, currentRun, "Native agent payload construction failed");
+      await failAgentJobDeliveryInTransaction(
+        t,
+        currentJob,
+        currentRun,
+        unavailable ?? "Native agent payload construction failed",
+      );
       await t.update(runTokens).set({ revokedAt: Date.now() }).where(eq(runTokens.runId, run.id));
       if (job.agentId !== null) await t.update(agents).set({ status: "idle" }).where(eq(agents.id, job.agentId));
       return;
@@ -145,10 +156,7 @@ async function releaseAgentClaim(claimed: ClaimedAgentJob): Promise<void> {
       columns: { status: true, statusTimestamps: true },
     });
     if (current?.status !== (job.phase === "plan" ? "planning" : "applying")) return;
-    const timestamps: Record<string, string> =
-      current.statusTimestamps !== null && typeof current.statusTimestamps === "object"
-        ? { ...current.statusTimestamps, [`${queuedStatus.replace(/_/g, "-")}-at`]: new Date().toISOString() }
-        : { [`${queuedStatus.replace(/_/g, "-")}-at`]: new Date().toISOString() };
+    const timestamps = timestampsWithStatus(current.statusTimestamps, queuedStatus);
     const updatedRuns = await t
       .update(runs)
       .set({
@@ -1035,9 +1043,8 @@ async function buildClaimedJobPayload(
     const version = run.terraformVersion ?? workspace.terraformVersion ?? org.defaultTerraformVersion ?? "latest";
     const terraformInfo =
       claimed.nativePolicy == null
-        ? await terraformReleaseInfo(version, agent.architecture ?? "amd64")
+        ? await agentReleaseInfo(job.iacBinary, version, agent.architecture ?? "amd64")
         : { version: "1.17.1", url: "", checksum: "" };
-    if (terraformInfo === null) throw new Error("Unable to resolve Terraform release");
     const environment = await agentEnvironment(
       workspace.id,
       workspace.orgId,
@@ -1058,14 +1065,14 @@ async function buildClaimedJobPayload(
       nativePolicy: claimed.nativePolicy != null,
     };
     const payload = await buildAgentJobPayload(details, baseUrl, runToken, terraformInfo, runVars, environment);
-    await markAgentJobPayloadDelivered(job, claimed.nativePolicy != null);
+    await markAgentJobPayloadDelivered(job, claimed.nativePolicy != null, terraformInfo.version);
     return payload;
   } catch (error: unknown) {
     try {
       // Cancellation may have revoked earlier tokens before this build minted
       // its own. Revoke only this undelivered token, never a replacement lease.
       if (runToken !== undefined) await revokeRunTokenValue(runToken);
-      await releaseAgentClaim(claimed);
+      await releaseAgentClaim(claimed, error);
     } catch (releaseError: unknown) {
       log.error("Failed to release an agent claim after payload construction failed", {
         jobId: claimed.job.id,

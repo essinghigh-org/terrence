@@ -1,92 +1,75 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { fetchLatestTfeProviderVersion, getLatestTfeProviderVersion } from "../../src/lib/provider-version";
+import { integerSetting } from "../../src/lib/runtime-config";
+import { loadVersionCacheFile } from "../../src/lib/version-cache";
 
-// Latest-release lookup for the tfe provider (provider-surface freshness).
-// The GitHub fetch is stubbed; the disk cache is redirected to a temp file
-// via TERRENCE_VERSION_CACHE_FILE so real storage stays untouched.
-
-const originalFetch = globalThis.fetch;
-const originalCacheFile = process.env["TERRENCE_VERSION_CACHE_FILE"];
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+async function expectConcurrentLookups(expected: string | null) {
+  const requests = Array.from({ length: 8 }, () => getLatestTfeProviderVersion());
+  for (const result of await Promise.all(requests)) expect(result).toBe(expected);
 }
 
-function stubFetch(handler: () => Promise<Response>): void {
-  globalThis.fetch = mock(handler) as unknown as typeof fetch;
-}
+it("rejects prerelease tags when looking up the latest stable provider", async () => {
+  using upstream = spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ tag_name: "v0.80.0-rc.1" }));
+  expect(await fetchLatestTfeProviderVersion()).toBeNull();
+  expect(upstream.mock.calls[0]?.[0]).toBe(
+    "https://api.github.com/repos/hashicorp/terraform-provider-tfe/releases/latest",
+  );
+});
 
-describe("provider version lookup", () => {
-  let dir = "";
-  let cacheFile = "";
+describe("provider version cache", () => {
+  let dir: string;
+  let cacheFile: string;
+  let previousFile: string | undefined;
 
-  beforeAll(() => {
+  beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "terrence-prov-ver-"));
     cacheFile = join(dir, "version-cache.json");
+    previousFile = process.env["TERRENCE_VERSION_CACHE_FILE"];
     process.env["TERRENCE_VERSION_CACHE_FILE"] = cacheFile;
   });
 
-  afterAll(() => {
-    globalThis.fetch = originalFetch;
-    if (originalCacheFile === undefined) delete process.env["TERRENCE_VERSION_CACHE_FILE"];
-    else process.env["TERRENCE_VERSION_CACHE_FILE"] = originalCacheFile;
+  afterEach(() => {
+    if (previousFile === undefined) delete process.env["TERRENCE_VERSION_CACHE_FILE"];
+    else process.env["TERRENCE_VERSION_CACHE_FILE"] = previousFile;
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("parses the latest release tag from the GitHub API", async () => {
-    stubFetch(async (): Promise<Response> => jsonResponse({ tag_name: "v0.80.0" }));
-    expect(await fetchLatestTfeProviderVersion()).toBe("0.80.0");
-  });
+  it("shares a cold lookup across dashboard requests and refreshes only at expiry", async () => {
+    const fetchedAt = Date.now();
+    const expiresAt = fetchedAt + integerSetting("TERRENCE_VERSION_CACHE_TTL_MS");
+    using clock = spyOn(Date, "now").mockReturnValue(fetchedAt);
+    using upstream = spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ tag_name: "v0.80.0" }))
+      .mockResolvedValue(Response.json({ tag_name: "v0.81.0" }));
 
-  it("rejects malformed tags", async () => {
-    stubFetch(async (): Promise<Response> => jsonResponse({ tag_name: "not-a-version" }));
-    expect(await fetchLatestTfeProviderVersion()).toBeNull();
-  });
-
-  it("returns null when the upstream call fails", async () => {
-    stubFetch(async (): Promise<Response> => new Response("rate limited", { status: 403 }));
-    expect(await fetchLatestTfeProviderVersion()).toBeNull();
-  });
-
-  it("caches the resolved version and short-circuits later lookups", async () => {
-    let calls = 0;
-    stubFetch(async (): Promise<Response> => {
-      calls += 1;
-      return jsonResponse({ tag_name: "v0.80.0" });
-    });
-
+    await expectConcurrentLookups("0.80.0");
+    expect(loadVersionCacheFile(cacheFile)["tfe-provider"]).toEqual({ versions: ["0.80.0"], fetchedAt });
+    clock.mockReturnValue(expiresAt - 1);
     expect(await getLatestTfeProviderVersion()).toBe("0.80.0");
-    expect(calls).toBe(1);
-    // Second call hits the fresh on-disk cache; the network is untouched.
-    expect(await getLatestTfeProviderVersion()).toBe("0.80.0");
-    expect(calls).toBe(1);
+    expect(upstream).toHaveBeenCalledTimes(1);
+
+    clock.mockReturnValue(expiresAt);
+    await expectConcurrentLookups("0.81.0");
+    expect(upstream).toHaveBeenCalledTimes(2);
   });
 
-  it("persists a freshly cached entry for other consumers", async () => {
-    stubFetch(async (): Promise<Response> => jsonResponse({ tag_name: "v0.80.0" }));
-    expect(await getLatestTfeProviderVersion()).toBe("0.80.0");
-    const saved = JSON.parse(readFileSync(cacheFile, "utf8")) as Record<string, unknown>;
-    const entry = saved["tfe-provider"] as { versions?: string[]; fetchedAt?: unknown };
-    expect(Array.isArray(entry.versions)).toBe(true);
-    expect(entry.versions?.[0]).toBe("0.80.0");
-    expect(typeof entry.fetchedAt).toBe("number");
-  });
+  it("shares a rate-limited response, backs off and retries after five minutes", async () => {
+    const start = Date.now();
+    using clock = spyOn(Date, "now").mockReturnValue(start);
+    using upstream = spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("rate limited", { status: 403 }))
+      .mockResolvedValue(Response.json({ tag_name: "v0.81.0" }));
 
-  it("backs off repeated upstream calls after a failed lookup", async () => {
-    // Clear the disk cache so the lookup actually reaches the (stubbed) network.
-    rmSync(cacheFile, { force: true });
-    let calls = 0;
-    stubFetch(async (): Promise<Response> => {
-      calls += 1;
-      return new Response("rate limited", { status: 403 });
-    });
-    expect(await getLatestTfeProviderVersion()).toBeNull();
-    expect(calls).toBe(1);
-    // Within the failure backoff window the cached failure short-circuits.
-    expect(await getLatestTfeProviderVersion()).toBeNull();
-    expect(calls).toBe(1);
+    await expectConcurrentLookups(null);
+    clock.mockReturnValue(start + 60_000);
+    await expectConcurrentLookups(null);
+    expect(upstream).toHaveBeenCalledTimes(1);
+
+    clock.mockReturnValue(start + 5 * 60_000);
+    await expectConcurrentLookups("0.81.0");
+    expect(upstream).toHaveBeenCalledTimes(2);
   });
 });

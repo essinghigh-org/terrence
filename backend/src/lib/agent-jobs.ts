@@ -225,7 +225,7 @@ type AgentPolicyOutcome = Readonly<{
   softFailed: boolean;
 }>;
 
-function timestampsWithStatus(
+export function timestampsWithStatus(
   timestamps: Readonly<Record<string, string>> | null,
   status: string,
 ): Record<string, string> {
@@ -523,7 +523,7 @@ function isPostgresRecoveryRace(error: unknown): boolean {
 }
 
 function isNativeApply(job: AgentJob): boolean {
-  return job.phase === "apply" && typeof job.result?.["nativePolicyEvaluationId"] === "string";
+  return job.phase === "apply" && hasNativeEvaluation(job);
 }
 
 function nativeApplyWasAdmitted(job: AgentJob): boolean {
@@ -732,8 +732,8 @@ export async function recoverStaleAgentJobs(
       if (recovered !== null) {
         recoveredJobs.push(recovered);
         const lease = recovered.job;
-        if (typeof lease.result?.["nativePolicyEvaluationId"] === "string")
-          await revokeNativeAgentLease(lease.runId, lease.result["nativePolicyEvaluationId"], lease);
+        if (hasNativeEvaluation(lease))
+          await revokeNativeAgentLease(lease.runId, lease.result.nativePolicyEvaluationId, lease);
       }
     } catch (error: unknown) {
       if (error instanceof StaleAgentRecoveryRaceError || isPostgresRecoveryRace(error)) continue;
@@ -1055,7 +1055,7 @@ async function agentDispatchPolicyEvaluation(
 }
 
 function rejectNativePolicyDowngrade(job: AgentJob): void {
-  if (typeof job.result?.["nativePolicyEvaluationId"] === "string")
+  if (hasNativeEvaluation(job))
     throw new Error("Native policy configuration changed after agent dispatch; create a new plan");
 }
 
@@ -1142,8 +1142,18 @@ export async function failAgentJobDelivery(job: AgentJob, reason: string): Promi
   if (runStatus !== null) notifyRunStatus(job.runId, runStatus);
 }
 
+export function hasNativeEvaluation(
+  job: Pick<AgentJob, "result">,
+): job is { readonly result: { readonly nativePolicyEvaluationId: string } } {
+  return typeof job.result?.["nativePolicyEvaluationId"] === "string";
+}
+
 /** Persist the fence before returning any runnable payload. An uncertain HTTP delivery stays protected. */
-export async function markAgentJobPayloadDelivered(job: AgentJob, nativePolicy: boolean): Promise<void> {
+export async function markAgentJobPayloadDelivered(
+  job: AgentJob,
+  nativePolicy: boolean,
+  version?: string,
+): Promise<void> {
   await db.transaction(async (transaction) => {
     const database = transaction as unknown as Database;
     const rows = await database
@@ -1160,8 +1170,26 @@ export async function markAgentJobPayloadDelivered(job: AgentJob, nativePolicy: 
       .returning();
     const owned = rows[0];
     if (owned === undefined) throw new Error("Agent lease changed before payload delivery");
-    if (nativePolicy !== (typeof owned.result?.["nativePolicyEvaluationId"] === "string"))
+    if (nativePolicy !== hasNativeEvaluation(owned))
       throw new Error("Agent native execution mode changed before payload delivery");
+    if (version !== undefined && !nativePolicy && job.phase === "plan") {
+      // Persist the exact release before a plan can leave the controller.
+      // A second poll of this lease cannot replace an already delivered version.
+      const updated = await database
+        .update(runs)
+        .set({ terraformVersion: version })
+        .where(
+          and(
+            eq(runs.id, job.runId),
+            eq(runs.status, "planning"),
+            owned.result?.["payloadDeliveryToken"] === job.fencingToken
+              ? eq(runs.terraformVersion, version)
+              : undefined,
+          ),
+        )
+        .returning({ id: runs.id });
+      if (updated.length === 0) throw new Error("Run changed before agent payload delivery");
+    }
     await database
       .update(agentJobs)
       .set({ result: { ...owned.result, payloadDeliveryToken: job.fencingToken } })
@@ -1649,10 +1677,20 @@ export async function insertAgentApplyJobTx(
 ): Promise<AgentJob> {
   const run = await database.query.runs.findFirst({ where: eq(runs.id, runId) });
   if (run === undefined) throw new Error("Run disappeared while its agent apply job was queued");
-  const workspace = await database.query.workspaces.findFirst({ where: eq(workspaces.id, run.workspaceId) });
-  // Same resolution as the plan job: unset workspace binary means terraform
-  // for agent execution (tfc-agent contract), never the org default.
-  const iacBinary = workspace?.iacBinary ?? "terraform";
+  const plan = await database.query.agentJobs.findFirst({
+    where: and(eq(agentJobs.runId, runId), eq(agentJobs.phase, "plan")),
+    columns: { iacBinary: true },
+  });
+  // Older runs can lack a plan job. Otherwise, apply must use the plan engine.
+  const iacBinary =
+    plan?.iacBinary ??
+    (
+      await database.query.workspaces.findFirst({
+        where: eq(workspaces.id, run.workspaceId),
+        columns: { iacBinary: true },
+      })
+    )?.iacBinary ??
+    "terraform";
   const job: AgentJob = {
     id: newResourceId("ajob"),
     runId,
@@ -1848,9 +1886,7 @@ async function persistAgentJobCompletion(
       result: {
         ...job.result,
         ...agentOwnedCompletionResult(completion.result),
-        ...(job.phase === "apply" &&
-        typeof job.result?.["nativePolicyEvaluationId"] === "string" &&
-        completion.statePayload !== null
+        ...(job.phase === "apply" && hasNativeEvaluation(job) && completion.statePayload !== null
           ? { nativeStateRecovered: true }
           : {}),
       },
@@ -2053,16 +2089,12 @@ async function enqueueApplyAfterPlan(
   now: number,
 ): Promise<void> {
   if (completion.status !== "completed" || job.phase !== "plan" || runStatus !== "apply_queued") return;
-  const workspace = await database.query.workspaces.findFirst({
-    where: eq(workspaces.id, run.workspaceId),
-    columns: { iacBinary: true },
-  });
   await database.insert(agentJobs).values({
     id: newResourceId("ajob"),
     runId: run.id,
     agentPoolId: job.agentPoolId,
     phase: "apply",
-    iacBinary: workspace?.iacBinary ?? "terraform",
+    iacBinary: job.iacBinary,
     fencingToken: 0,
     status: "queued",
     createdAt: now,
@@ -2095,7 +2127,7 @@ async function acknowledgeCanceledAgentJob(
   if (job === undefined) return undefined;
   const run = await database.query.runs.findFirst({ where: eq(runs.id, job.runId) });
   if (run === undefined || (run.status !== "canceled" && run.status !== "force_canceled")) return undefined;
-  if (job.phase === "apply" && typeof job.result?.["nativePolicyEvaluationId"] === "string") {
+  if (job.phase === "apply" && hasNativeEvaluation(job)) {
     if (parseTerraformStatePayload(completion.statePayload) === null) return undefined;
     if (job.result["nativeStateRecovered"] !== true)
       await persistApplyStateVersion(database, job, run, completion, Date.now());
@@ -2351,7 +2383,7 @@ async function verifyNativeCompletion(
     if (run === undefined || workspace === undefined) return { completion, native: undefined };
     const context = await prepareAgentNativePolicy(job, run, workspace);
     if (context === null) {
-      if (typeof job.result?.["nativePolicyEvaluationId"] === "string")
+      if (hasNativeEvaluation(job))
         throw new Error("Native policy scope changed during execution; returned state retained");
       return { completion, native: undefined };
     }

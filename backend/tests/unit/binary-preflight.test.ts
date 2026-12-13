@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   BinaryDownloadError,
-  closestKnownVersion,
   fetchBinaryArchive,
   isRetryableBinaryDownloadError,
   resolveBinaryDownloadRetries,
@@ -32,102 +31,19 @@ afterEach((): void => {
   globalThis.fetch = originalFetch;
 });
 
-describe("resolveBinaryDownloadTimeoutMs", (): void => {
-  test("defaults to 120s", (): void => {
-    setEnv("TERRENCE_BINARY_DOWNLOAD_TIMEOUT_MS", undefined);
-    expect(resolveBinaryDownloadTimeoutMs()).toBe(120_000);
-  });
-
-  test("honors an explicit override", (): void => {
-    setEnv("TERRENCE_BINARY_DOWNLOAD_TIMEOUT_MS", "5000");
-    expect(resolveBinaryDownloadTimeoutMs()).toBe(5000);
-  });
-
-  test("rejects non-positive and non-numeric values", (): void => {
-    for (const value of ["0", "-1", "abc", ""]) {
-      setEnv("TERRENCE_BINARY_DOWNLOAD_TIMEOUT_MS", value);
-      expect(resolveBinaryDownloadTimeoutMs).toThrow("TERRENCE_BINARY_DOWNLOAD_TIMEOUT_MS must be");
+test("download configuration enforces retry and timeout bounds, including zero retries", () => {
+  for (const [key, read, defaults, valid, invalid] of [
+    [ENV_KEYS[0], resolveBinaryDownloadTimeoutMs, 120_000, "5000", ["0", "-1", "abc", ""]],
+    [ENV_KEYS[1], resolveBinaryDownloadRetries, 2, "0", ["99", "-1"]],
+  ] as const) {
+    setEnv(key, undefined);
+    expect(read()).toBe(defaults);
+    setEnv(key, valid);
+    expect(read()).toBe(Number(valid));
+    for (const bad of invalid) {
+      setEnv(key, bad);
+      expect(read).toThrow(`${key} must be`);
     }
-  });
-});
-
-describe("resolveBinaryDownloadRetries", (): void => {
-  test("defaults to 2", (): void => {
-    setEnv("TERRENCE_BINARY_DOWNLOAD_RETRIES", undefined);
-    expect(resolveBinaryDownloadRetries()).toBe(2);
-  });
-
-  test("honors 0 and small counts", (): void => {
-    setEnv("TERRENCE_BINARY_DOWNLOAD_RETRIES", "0");
-    expect(resolveBinaryDownloadRetries()).toBe(0);
-    setEnv("TERRENCE_BINARY_DOWNLOAD_RETRIES", "3");
-    expect(resolveBinaryDownloadRetries()).toBe(3);
-  });
-
-  test("rejects excessive and negative retry counts", (): void => {
-    setEnv("TERRENCE_BINARY_DOWNLOAD_RETRIES", "99");
-    expect(resolveBinaryDownloadRetries).toThrow("TERRENCE_BINARY_DOWNLOAD_RETRIES must be");
-    setEnv("TERRENCE_BINARY_DOWNLOAD_RETRIES", "-1");
-    expect(resolveBinaryDownloadRetries).toThrow("TERRENCE_BINARY_DOWNLOAD_RETRIES must be");
-  });
-});
-
-describe("closestKnownVersion", (): void => {
-  const candidates = ["1.9.0", "1.9.8", "1.10.0", "1.2.3"];
-
-  test("picks the highest version at or below the target", (): void => {
-    expect(closestKnownVersion("1.9.9", candidates)).toBe("1.9.8");
-  });
-
-  test("an exact hit resolves to itself", (): void => {
-    expect(closestKnownVersion("1.9.8", candidates)).toBe("1.9.8");
-  });
-
-  test("a target below everything falls back to the highest known", (): void => {
-    expect(closestKnownVersion("0.9.0", candidates)).toBe("1.10.0");
-  });
-
-  test("a target above everything picks the highest below", (): void => {
-    expect(closestKnownVersion("9.9.9", candidates)).toBe("1.10.0");
-  });
-
-  test("empty candidates resolve to undefined", (): void => {
-    expect(closestKnownVersion("1.9.9", [])).toBeUndefined();
-  });
-});
-
-test("preflight explains an unknown stable version but defers prerelease pins", async () => {
-  // Release discovery persists to disk and memory. A private cache and empty
-  // PATH keep the fixture independent of installed CLIs and other test files.
-  const dir = await mkdtemp(join(tmpdir(), "binary-discovery-"));
-  try {
-    const child = Bun.spawnSync(
-      [
-        process.execPath,
-        "--no-env-file",
-        "-e",
-        `
-      import { availableVersions, preflightBinaryAvailability } from "./src/binaryManager";
-      globalThis.fetch = async () => Response.json({ versions: { "1.8.5": {}, "1.10.0": {} } });
-      await availableVersions("terraform");
-      const checks = [];
-      for (const version of ["1.9.0-rc.1","1.10.0","1.9.0"]) checks.push(await preflightBinaryAvailability("terraform", version));
-      console.log(JSON.stringify(checks));
-    `,
-      ],
-      {
-        cwd: join(import.meta.dir, "../.."),
-        env: { ...process.env, STORAGE_DIR: dir, TERRENCE_BINARY_CACHE_DIR: join(dir, "cache"), PATH: dir },
-      },
-    );
-    expect(child.exitCode, child.stderr.toString()).toBe(0);
-    expect(JSON.parse(child.stdout.toString().trim().split("\n").at(-1) ?? "")).toEqual([
-      { ok: true },
-      { ok: true },
-      { ok: false, detail: expect.stringContaining("closest known version: 1.8.5") },
-    ]);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
   }
 });
 

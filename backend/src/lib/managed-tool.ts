@@ -2,6 +2,7 @@ import { createWriteStream } from "node:fs";
 import { chmod, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { withCacheLock } from "./cache-lock";
 import { sha256File } from "./file-hash";
 import { log } from "./log";
 
@@ -10,8 +11,7 @@ const configuredCache = process.env["TERRENCE_BINARY_CACHE_DIR"];
 export const managedToolCacheDir =
   configuredCache === undefined || configuredCache === "" ? join(storage, "binaries") : resolve(configuredCache);
 const integrityFile = ".integrity.json";
-const lockStaleMs = 10 * 60_000;
-const lockWaitMs = 5 * 60_000;
+const installLock = { waitMs: 5 * 60_000, staleMs: 10 * 60_000, retryMs: 200 };
 
 type Tool = "opa" | "infracost" | "tofu" | "terraform";
 type Installed = { binaryPath: string; version: string };
@@ -103,30 +103,6 @@ async function inspectInstall(dir: string, binary: Readonly<Installed>, tool: To
   }
 }
 
-// Keep lock and directory names stable while older workers share the cache.
-async function acquireLock(path: string): Promise<void> {
-  const deadline = Date.now() + lockWaitMs;
-  while (Date.now() < deadline) {
-    try {
-      await mkdir(path);
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
-    try {
-      if (Date.now() - (await stat(path)).mtimeMs > lockStaleMs) {
-        await rm(path, { recursive: true, force: true });
-        continue;
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw error;
-    }
-    await Bun.sleep(200);
-  }
-  throw new Error(`Timed out waiting for install lock ${path}`);
-}
-
 async function publish(spec: ToolSpec, version: string, target: string): Promise<void> {
   const staging = join(managedToolCacheDir, spec.tool, `.${spec.tool}-${version}.staging-${crypto.randomUUID()}`);
   await mkdir(staging, { mode: 0o700 });
@@ -146,16 +122,6 @@ async function publish(spec: ToolSpec, version: string, target: string): Promise
   }
 }
 
-async function withInstallLock<T>(root: string, tool: Tool, version: string, operation: () => Promise<T>): Promise<T> {
-  const lock = join(root, `.${tool}-${version}.lock`);
-  await acquireLock(lock);
-  try {
-    return await operation();
-  } finally {
-    await rm(lock, { recursive: true, force: true });
-  }
-}
-
 /** Validate only published engine versions. A fresh install has no cache yet. */
 export async function revalidateInstalledBinaries(baseDir: string = managedToolCacheDir): Promise<string[]> {
   const removed: string[] = [];
@@ -168,7 +134,7 @@ export async function revalidateInstalledBinaries(baseDir: string = managedToolC
         const target = join(root, version);
         const binary = { binaryPath: join(target, tool), version };
         if ((await inspectInstall(target, binary, tool)) !== "invalid") continue;
-        await withInstallLock(root, tool, version, async () => {
+        await withCacheLock(join(root, `.${tool}-${version}.lock`), installLock, async () => {
           // A concurrent installer could have repaired the cache already.
           if ((await inspectInstall(target, binary, tool)) !== "invalid") return;
           await rm(target, { recursive: true, force: true });
@@ -212,7 +178,7 @@ async function resolveInstall(spec: ToolSpec, version: string): Promise<Installe
   if (first === "verified" || first === "legacy") return binary;
   try {
     await mkdir(root, { recursive: true });
-    return await withInstallLock(root, tool, version, async () => {
+    return await withCacheLock(join(root, `.${tool}-${version}.lock`), installLock, async () => {
       const status = await inspectInstall(target, binary, tool);
       if (status === "invalid") {
         log.warn(`[terrence] Cached ${tool} v${version} failed integrity check. Fetching a replacement.`);

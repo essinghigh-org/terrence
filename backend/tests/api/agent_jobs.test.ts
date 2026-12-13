@@ -245,6 +245,7 @@ test("dispatches agent runs through authenticated atomic claim, logs, and comple
         change: { actions: ["no-op"], importing: { id: "existing-two" } },
       }],
     };
+    await db.update(workspaces).set({iacBinary: "tofu"}).where(eq(workspaces.id, "workspace"));
     const planCompletion = await request(winnerAgentId, "/jobs/" + jobId + "/complete", {
       fencingToken,
       body: {
@@ -266,6 +267,7 @@ test("dispatches agent runs through authenticated atomic claim, logs, and comple
 
     const applyClaim = await request(loserAgentId, "/jobs/poll");
     const applyData = (await applyClaim.json()).data;
+    await db.update(workspaces).set({iacBinary: null}).where(eq(workspaces.id, "workspace"));
     const applyFencingToken = applyData.attributes["fencing-token"];
     const applyLog = await request(loserAgentId, "/jobs/" + applyData.id + "/logs", {
       fencingToken: applyFencingToken,
@@ -434,6 +436,7 @@ test("dispatches agent runs through authenticated atomic claim, logs, and comple
       jobsAfterPlan: jobsAfterPlan.map(job => [job.phase, job.status]),
       applyClaimStatus: applyClaim.status,
       applyPhase: applyData.attributes.phase,
+      applyBinary: applyData.attributes.workspace["iac-binary"],
       applyPlanResult: applyData.attributes["plan-result"],
       applyLogStatus: applyLog.status,
       invalidApplyPlanJsonCompletion: invalidApplyPlanJsonCompletion.status,
@@ -504,6 +507,7 @@ test("dispatches agent runs through authenticated atomic claim, logs, and comple
     ],
     applyClaimStatus: 200,
     applyPhase: "apply",
+    applyBinary: "terraform",
     applyPlanResult: { "plan-handle": "saved-plan" },
     applyLogStatus: 201,
     invalidApplyPlanJsonCompletion: 422,
