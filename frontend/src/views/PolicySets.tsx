@@ -1,5 +1,7 @@
 import { EmptyState } from "../components/EmptyState";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { useOrganizationPermissions } from "@/hooks/useOrganizationPermissions";
+import { useNavigationSession } from "@/lib/navigation-data";
 import { Link, useParams } from "react-router-dom";
 import { fetchApi } from "../lib/api";
 import { Button } from "../components/ui/button";
@@ -23,6 +25,8 @@ import { HelpTooltip } from "@/components/ui/help-tooltip";
 import { Checkbox } from "../components/ui/checkbox";
 import { Select, SelectItem } from "../components/ui/select";
 import { ShieldCheck, Plus, Trash2 } from "lucide-react";
+import { PageControls } from "@/components/PageControls";
+import { usePolicyPage } from "./policy-api";
 import { PageHeader, PageShell } from "../components/PageHeader";
 
 type PolicySet = {
@@ -33,26 +37,88 @@ type PolicySet = {
     kind?: string;
     global?: boolean;
     overridable?: boolean;
+    "policy-count"?: number;
   };
   relationships?: {
     policies?: { data?: { id: string; type: string }[] };
     workspaces?: { data?: { id: string; type: string }[] };
     projects?: { data?: { id: string; type: string }[] };
+    stacks?: { data?: { id: string }[] };
+    "workspace-exclusions"?: { data?: { id: string }[] };
+    "stack-exclusions"?: { data?: { id: string }[] };
   };
 };
 
 export function PolicySets(): React.JSX.Element {
-  const { orgName: rawOrgName } = useParams<{ orgName: string }>();
-  const orgName = rawOrgName ?? "";
-  const orgPath = `/app/${encodeURIComponent(orgName)}`;
-  const [policySets, setPolicySets] = useState<PolicySet[]>([]);
-  const [manageableOrganizationName, setManageableOrganizationName] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const activeOrganizationName = useRef(orgName);
-  activeOrganizationName.current = orgName;
-  const canManage = orgName !== "" && manageableOrganizationName === orgName;
+  const { orgName = "" } = useParams<{ orgName: string }>();
+  const session = useNavigationSession();
+  const [retry, setRetry] = useState(0);
+  return (
+    <OrganizationPolicySets
+      key={JSON.stringify([orgName, session, retry])}
+      orgName={orgName}
+      retryAccess={(): void => {
+        setRetry((n): number => n + 1);
+      }}
+    />
+  );
+}
 
+function policyTargets({ attributes, relationships }: Readonly<PolicySet>): string {
+  const global = attributes.global === true;
+  const labels = global
+    ? ([
+        ["workspace-exclusions", "workspace exclusion"],
+        ["stack-exclusions", "stack exclusion"],
+      ] as const)
+    : ([
+        ["projects", "project"],
+        ["workspaces", "workspace"],
+        ["stacks", "stack"],
+      ] as const);
+  const summary = labels.flatMap(([key, label]): string[] => {
+    const count = relationships?.[key]?.data?.length ?? 0;
+    return count === 0 ? [] : [`${count} ${label}${count === 1 ? "" : "s"}`];
+  });
+  return summary.length > 0 ? summary.join(" · ") : global ? "All" : "—";
+}
+
+function usePolicySets(
+  orgName: string,
+  retryAccess: () => void,
+): ReturnType<typeof usePolicyPage<PolicySet>> & Readonly<{ canManage: boolean; setFailure: (error: string) => void }> {
+  const [failure, setFailure] = useState<string | null>(null);
+  const access = useOrganizationPermissions(orgName);
+  const canManage = access.has("can-manage-policies");
+  const canRead = canManage || access.has("can-read-policies");
+  const list = usePolicyPage<PolicySet>(canRead ? `/organizations/${encodeURIComponent(orgName)}/policy-sets` : null);
+  const denied = access.loaded && !canRead;
+  return {
+    ...list,
+    error:
+      access.error ??
+      (denied ? "You do not have permission to view policy sets for this organization." : (failure ?? list.error)),
+    loading: (!access.loaded && access.error === null) || list.loading,
+    canManage,
+    setFailure,
+    reload: (): void => {
+      if (!canRead) retryAccess();
+      else {
+        setFailure(null);
+        list.reload();
+      }
+    },
+  };
+}
+
+function OrganizationPolicySets({
+  orgName,
+  retryAccess,
+}: Readonly<{ orgName: string; retryAccess: () => void }>): React.JSX.Element {
+  const orgPath = `/app/${encodeURIComponent(orgName)}`;
+  const organization = `/organizations/${encodeURIComponent(orgName)}`;
+  const list = usePolicySets(orgName, retryAccess);
+  const { canManage, error, loading, data: policySets, setFailure } = list;
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState("");
@@ -60,60 +126,18 @@ export function PolicySets(): React.JSX.Element {
   const [description, setDescription] = useState("");
   const [kind, setKind] = useState("sentinel");
   const [global, setGlobal] = useState(false);
-  const [overridable, setOverridable] = useState(true);
+  const [overridable, setOverridable] = useState(false);
 
   const [setToDelete, setSetToDelete] = useState<PolicySet | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  useEffect((): void => {
-    setPolicySets([]);
-    setManageableOrganizationName("");
-    setCreateDialogOpen(false);
-    if (orgName !== "") void loadPolicySets();
-  }, [orgName]);
-
-  const loadPolicySets = async (): Promise<void> => {
-    const requestedOrganizationName = orgName;
-    setLoading(true);
-    setError("");
-    try {
-      // SAFETY: the endpoint contract returns the JSON:API envelope with this data shape.
-      const organizationResponse = (await fetchApi(
-        `/organizations/${encodeURIComponent(requestedOrganizationName)}`,
-      )) as {
-        data?: { attributes?: { permissions?: { "can-manage-policies"?: boolean; "can-read-policies"?: boolean } } };
-      };
-      if (activeOrganizationName.current !== requestedOrganizationName) return;
-      const permissions = organizationResponse.data?.attributes?.permissions;
-      if (permissions?.["can-manage-policies"] === true) {
-        setManageableOrganizationName(requestedOrganizationName);
-      } else if (permissions?.["can-read-policies"] !== true) {
-        setError("You do not have permission to view policy sets for this organization.");
-        return;
-      }
-      // SAFETY: the endpoint contract returns the JSON:API envelope with this data shape.
-      const response = (await fetchApi(
-        `/organizations/${encodeURIComponent(requestedOrganizationName)}/policy-sets`,
-      )) as { data?: PolicySet[] };
-      if (activeOrganizationName.current !== requestedOrganizationName) return;
-      setPolicySets(Array.isArray(response.data) ? response.data : []);
-    } catch (err: unknown) {
-      if (activeOrganizationName.current === requestedOrganizationName) {
-        setError(err instanceof Error ? err.message : "Failed to load policy sets");
-      }
-    } finally {
-      if (activeOrganizationName.current === requestedOrganizationName) setLoading(false);
-    }
-  };
-
   const handleCreate = async (e: React.SyntheticEvent): Promise<void> => {
     e.preventDefault();
-    if (!canManage) return;
+    if (!canManage || creating) return;
     setCreating(true);
     setFormError("");
     try {
-      // SAFETY: the endpoint contract returns the JSON:API envelope with this data shape.
-      const response = (await fetchApi(`/organizations/${encodeURIComponent(orgName)}/policy-sets`, {
+      await fetchApi(`${organization}/policy-sets`, {
         method: "POST",
         body: JSON.stringify({
           data: {
@@ -127,14 +151,13 @@ export function PolicySets(): React.JSX.Element {
             },
           },
         }),
-      })) as { data: PolicySet };
-      if (activeOrganizationName.current !== orgName) return;
-      setPolicySets((prev: PolicySet[]): PolicySet[] => [...prev, response.data]);
+      });
+      list.reload();
       setCreateDialogOpen(false);
       setName("");
       setDescription("");
       setGlobal(false);
-      setOverridable(true);
+      setOverridable(false);
     } catch (err: unknown) {
       setFormError(err instanceof Error ? err.message : "Failed to create policy set");
     } finally {
@@ -143,15 +166,13 @@ export function PolicySets(): React.JSX.Element {
   };
 
   const handleDelete = async (policySet: PolicySet): Promise<void> => {
-    if (!canManage) return;
+    if (!canManage || deleting) return;
     setDeleting(true);
-    setError("");
     try {
       await fetchApi(`/policy-sets/${encodeURIComponent(policySet.id)}`, { method: "DELETE" });
-      if (activeOrganizationName.current !== orgName) return;
-      setPolicySets((prev: PolicySet[]): PolicySet[] => prev.filter((p: PolicySet): boolean => p.id !== policySet.id));
+      list.reload();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Failed to delete policy set");
+      setFailure(err instanceof Error ? err.message : "Failed to delete policy set");
     } finally {
       setDeleting(false);
       setSetToDelete(null);
@@ -159,9 +180,8 @@ export function PolicySets(): React.JSX.Element {
   };
 
   const detailPath = (id: string): string => `${orgPath}/settings/policy-sets/${encodeURIComponent(id)}`;
-  const policyCount = (policySet: PolicySet): number => policySet.relationships?.policies?.data?.length ?? 0;
-  const workspaceCount = (policySet: PolicySet): number => policySet.relationships?.workspaces?.data?.length ?? 0;
-  const projectCount = (policySet: PolicySet): number => policySet.relationships?.projects?.data?.length ?? 0;
+  const policyCount = (policySet: PolicySet): number =>
+    policySet.attributes["policy-count"] ?? policySet.relationships?.policies?.data?.length ?? 0;
 
   return (
     <PageShell>
@@ -174,10 +194,10 @@ export function PolicySets(): React.JSX.Element {
         title={
           <span className="flex items-center gap-2">
             Policy sets
-            <HelpTooltip content="Rules checked against a plan before it can be applied. Written in Sentinel." />
+            <HelpTooltip content="A set groups policies that share a framework and scope." />
           </span>
         }
-        description="Policy sets are rules checked against a plan before it can be applied — for example, refusing to create a resource without a required tag. Optional: workspaces run fine without any."
+        description="Check plans before apply. For example, require every new resource to carry an owner tag."
         action={
           canManage ? (
             <Button
@@ -197,33 +217,26 @@ export function PolicySets(): React.JSX.Element {
           className="flex flex-wrap items-center justify-between gap-3 rounded-md bg-destructive/15 p-4 text-sm font-medium text-destructive"
         >
           <span>{error}</span>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={(): void => {
-              void loadPolicySets();
-            }}
-          >
+          <Button type="button" size="sm" variant="outline" onClick={list.reload}>
             Try again
           </Button>
         </div>
       )}
 
-      <Card>
-        <CardContent className="p-0">
-          <Table>
-            <TableHeader>
+      <Card className="gap-0 py-0">
+        <CardContent className="@container/policy-sets p-0">
+          <Table className="table-fixed @max-3xl/policy-sets:block">
+            <TableHeader className="@max-3xl/policy-sets:sr-only">
               <TableRow>
                 <TableHead>Name</TableHead>
-                <TableHead>Framework</TableHead>
-                <TableHead>Scope</TableHead>
-                <TableHead>Policies</TableHead>
-                <TableHead>Targets</TableHead>
-                <TableHead className="text-right">Actions</TableHead>
+                <TableHead className="w-28">Framework</TableHead>
+                <TableHead className="w-24">Scope</TableHead>
+                <TableHead className="w-20">Policies</TableHead>
+                <TableHead className="w-1/5">Targets</TableHead>
+                {canManage && <TableHead className="w-28 text-right">Actions</TableHead>}
               </TableRow>
             </TableHeader>
-            <TableBody>
+            <TableBody className="@max-3xl/policy-sets:block">
               {loading ? (
                 <TableRow>
                   <TableCell colSpan={6} className="p-0">
@@ -248,16 +261,19 @@ export function PolicySets(): React.JSX.Element {
               ) : (
                 policySets.map(
                   (policySet): React.JSX.Element => (
-                    <TableRow key={policySet.id}>
-                      <TableCell>
+                    <TableRow
+                      key={policySet.id}
+                      className="@max-3xl/policy-sets:flex @max-3xl/policy-sets:flex-wrap @max-3xl/policy-sets:items-center @max-3xl/policy-sets:gap-2 @max-3xl/policy-sets:p-4 @max-3xl/policy-sets:*:p-0"
+                    >
+                      <TableCell className="min-w-0 whitespace-normal [overflow-wrap:anywhere] @max-3xl/policy-sets:w-full">
                         <Link to={detailPath(policySet.id)} className="font-semibold hover:underline">
                           <div className="flex items-center gap-2">
-                            <ShieldCheck className="size-4 text-primary" />
+                            <ShieldCheck className="size-4 shrink-0 text-primary" />
                             {policySet.attributes.name}
                           </div>
                         </Link>
                         {policySet.attributes.description != null && policySet.attributes.description !== "" && (
-                          <div className="mt-0.5 max-w-md truncate text-xs text-muted-foreground">
+                          <div className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
                             {policySet.attributes.description}
                           </div>
                         )}
@@ -267,32 +283,34 @@ export function PolicySets(): React.JSX.Element {
                       </TableCell>
                       <TableCell>
                         <Badge variant={policySet.attributes.global === true ? "default" : "secondary"}>
-                          {policySet.attributes.global === true ? "Global" : "Policy set"}
+                          {policySet.attributes.global === true ? "Global" : "Targeted"}
                         </Badge>
                       </TableCell>
-                      <TableCell className="text-sm">{policyCount(policySet)}</TableCell>
-                      <TableCell className="text-sm text-muted-foreground">
-                        {projectCount(policySet) > 0
-                          ? `${projectCount(policySet)} project${projectCount(policySet) === 1 ? "" : "s"}`
-                          : ""}
-                        {projectCount(policySet) > 0 && workspaceCount(policySet) > 0 ? " · " : ""}
-                        {workspaceCount(policySet) > 0
-                          ? `${workspaceCount(policySet)} workspace${workspaceCount(policySet) === 1 ? "" : "s"}`
-                          : "—"}
+                      <TableCell className="text-sm">
+                        {policyCount(policySet)}
+                        <span className="@3xl/policy-sets:hidden">
+                          {" "}
+                          {policyCount(policySet) === 1 ? "policy" : "policies"}
+                        </span>
                       </TableCell>
-                      <TableCell className="text-right">
-                        {canManage && (
+                      <TableCell className="text-sm whitespace-normal text-muted-foreground @max-3xl/policy-sets:w-full">
+                        {policyTargets(policySet)}
+                      </TableCell>
+                      {canManage && (
+                        <TableCell className="text-right">
                           <Button
                             size="sm"
-                            variant="destructive"
+                            variant="ghost"
+                            className="text-destructive hover:text-destructive"
+                            aria-label={`Delete ${policySet.attributes.name}`}
                             onClick={(): void => {
                               setSetToDelete(policySet);
                             }}
                           >
                             <Trash2 className="size-3.5 mr-1" /> Delete
                           </Button>
-                        )}
-                      </TableCell>
+                        </TableCell>
+                      )}
                     </TableRow>
                   ),
                 )
@@ -300,6 +318,7 @@ export function PolicySets(): React.JSX.Element {
             </TableBody>
           </Table>
         </CardContent>
+        <PageControls page={list.page} pages={list.pages} onPage={list.setPage} />
       </Card>
 
       <Dialog open={createDialogOpen} onOpenChange={setCreateDialogOpen}>
@@ -307,9 +326,7 @@ export function PolicySets(): React.JSX.Element {
           <form onSubmit={handleCreate} noValidate>
             <DialogHeader>
               <DialogTitle>Create policy set</DialogTitle>
-              <DialogDescription>
-                Create a Sentinel policy set you can attach to projects and workspaces.
-              </DialogDescription>
+              <DialogDescription>Group Sentinel or OPA policies for projects and workspaces.</DialogDescription>
             </DialogHeader>
             {formError !== "" && (
               <div role="alert" className="rounded bg-destructive/15 p-3 text-xs font-medium text-destructive">
@@ -357,6 +374,7 @@ export function PolicySets(): React.JSX.Element {
                 </label>
                 <Select id="policy-set-kind" name="policy-set-kind" value={kind} onValueChange={setKind}>
                   <SelectItem value="sentinel">Sentinel</SelectItem>
+                  <SelectItem value="opa">Open Policy Agent (OPA)</SelectItem>
                 </Select>
               </div>
               <div className="flex flex-col gap-3">
@@ -378,9 +396,7 @@ export function PolicySets(): React.JSX.Element {
                       setOverridable(checked === true);
                     }}
                   />
-                  <span>
-                    Allow policy overrides <span className="text-xs text-muted-foreground">(recommended)</span>
-                  </span>
+                  <span>Allow authorized users to override mandatory policy denials</span>
                 </label>
               </div>
             </div>
@@ -411,9 +427,9 @@ export function PolicySets(): React.JSX.Element {
         title="Delete policy set"
         description={
           <>
-            Are you sure you want to delete policy set{" "}
-            <strong className="text-foreground">{setToDelete?.attributes.name}</strong>? Policies in this set will be
-            permanently removed and workspaces will no longer be checked against it.
+            Delete <strong className="text-foreground [overflow-wrap:anywhere]">{setToDelete?.attributes.name}</strong>?
+            This stops all checks from this set and removes its parameters and versions. Policies created in Terrence
+            stay in the organization. Other sets keep their policies.
           </>
         }
         confirmText="Delete policy set"

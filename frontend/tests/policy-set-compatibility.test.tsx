@@ -1,7 +1,8 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { PolicySetDetail } from "../src/views/PolicySetDetail";
+import { PolicySets } from "../src/views/PolicySets";
 
 const originalFetch = globalThis.fetch;
 afterEach((): void => {
@@ -172,4 +173,297 @@ test("tag selector creation preserves case-sensitive keys and values", async () 
   expect(JSON.parse(requests[0] ?? "{}")).toEqual({
     data: [{ "tag-key": "Production", "tag-value": "US-East", "is-exclude": false }],
   });
+});
+
+const setPath = "/api/v2/policy-sets/ps-1";
+const orgPath = "/api/v2/organizations/acme";
+
+function policy(id: string, sets: string[] = [], kind = "opa", managed = false) {
+  return {
+    id,
+    type: "policies",
+    attributes: {
+      name: id,
+      kind,
+      policy: "package terraform",
+      query: "data.terraform.allow",
+      "enforcement-level": "mandatory",
+      "source-managed": managed,
+      "policy-set-count": sets.length,
+    },
+    relationships: { "policy-sets": { data: sets.map((set) => ({ id: set, type: "policy-sets" })) } },
+  };
+}
+
+function policiesApi(mode: "shared" | "reader" | "versions" | "vcs" | "other-org" | "error" | "reject" = "shared") {
+  const requests: URL[] = [];
+  const changes: { method: string; path: string; body: unknown }[] = [];
+  const members = [policy("require-tags", ["ps-1", "ps-2"]), policy("max-size", ["ps-1"])];
+  const sets = [
+    {
+      id: "ps-1",
+      attributes: {
+        name: "Guardrails",
+        kind: "opa",
+        "allows-managed-policies": mode !== "versions",
+        "vcs-repo": mode === "vcs" ? { identifier: "acme/guardrails" } : null,
+      },
+      relationships: {
+        organization: { data: { id: mode === "other-org" ? "another-org" : "acme" } },
+        policies: { data: members.map(({ id }) => ({ id })) },
+      },
+    },
+    { id: "ps-2", attributes: { name: "Data safeguards", kind: "opa", "policy-count": 4 } },
+  ];
+  let failRead = mode === "error";
+  const respond = (value: unknown, status = 200) =>
+    new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/vnd.api+json" } });
+  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input, "http://localhost");
+    requests.push(url);
+    const path = url.pathname;
+    const p = Number(url.searchParams.get("page[number]") ?? "1");
+    const rows = (values: readonly unknown[]) =>
+      respond({
+        data: values.slice(p - 1, p),
+        meta: { pagination: { "total-pages": values.length, "total-count": values.length } },
+      });
+    const method = init?.method ?? "GET";
+    if (method !== "GET") {
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+      changes.push({ path, method, body });
+      if (mode === "reject") return respond({ errors: [{ detail: "Membership changed" }] }, 422);
+      if (path === setPath + "/relationships/policies" && method === "DELETE")
+        members.splice(
+          members.findIndex((m) => m.id === body.data[0].id),
+          1,
+        );
+      return new Response(null, { status: 204 });
+    }
+    if (path === orgPath)
+      return respond({
+        data: { attributes: { permissions: { "can-read-policies": true, "can-manage-policies": mode !== "reader" } } },
+      });
+    if (path === orgPath + "/policy-sets") return rows(sets);
+    if (path === setPath) return respond({ data: sets[0] });
+    if (path === "/api/v2/policy-sets/ps-2") return respond({ data: sets[1] });
+    if (path === "/api/v2/policy-sets/ps-2/policies") return rows([policy("from-source", ["ps-2"], "opa", true)]);
+    if (path === setPath + "/policies") {
+      if (failRead) {
+        failRead = false;
+        return respond({ errors: [{ detail: "Policy list unavailable" }] }, 422);
+      }
+      return rows(members);
+    }
+    if (path === orgPath + "/policies") {
+      if (url.searchParams.has("search[name]")) return rows([policy("max-budget")]);
+      const candidates = [
+        policy("already-here", ["ps-1"]),
+        policy("other-kind", [], "sentinel"),
+        policy("from-repository", [], "opa", true),
+      ];
+      return respond({
+        data: [p === 1 ? policy("drift-budget") : policy("daily-cost"), ...candidates],
+        meta: { pagination: { "total-pages": 2, "total-count": 11 } },
+      });
+    }
+    return respond({ data: [] });
+  }) as unknown as typeof fetch;
+  return { requests, changes };
+}
+
+test("linking existing policies pages and searches on demand without copying code or moving policies", async () => {
+  const api = policiesApi();
+  const view = page();
+  await view.findByText("require-tags");
+  expect(api.requests.map((r) => r.pathname).sort()).toEqual([orgPath, setPath, setPath + "/policies"].sort());
+  fireEvent.click(view.getByRole("button", { name: "Link existing" }));
+  const dialog = within(await view.findByRole("dialog"));
+  fireEvent.click(await dialog.findByRole("checkbox", { name: "drift-budget" }));
+  expect(dialog.queryByText(/already-here|other-kind|from-repository/)).toBeNull();
+  fireEvent.click(dialog.getByRole("button", { name: "Next" }));
+  fireEvent.click(await dialog.findByRole("checkbox", { name: "daily-cost" }));
+  fireEvent.input(dialog.getByLabelText("Search available policies"), { target: { value: "max & budget" } });
+  await dialog.findByText("max-budget");
+  const urls = api.requests.filter((r) => r.pathname === orgPath + "/policies");
+  expect(urls.map((r) => r.searchParams.get("page[number]"))).toEqual(["1", "2", "1"]);
+  expect(urls[2]?.searchParams.get("search[name]")).toBe("max & budget");
+  for (const { searchParams } of urls) {
+    expect(searchParams.get("filter[kind]")).toBe("opa");
+    expect(searchParams.get("filter[available-for-policy-set]")).toBe("ps-1");
+  }
+  fireEvent.click(dialog.getByRole("button", { name: "Link 2 policies" }));
+  await waitFor(() => {
+    expect(view.queryByRole("dialog")).toBeNull();
+  });
+  expect(api.changes).toEqual([
+    {
+      path: setPath + "/relationships/policies",
+      method: "POST",
+      body: {
+        data: [
+          { id: "drift-budget", type: "policies" },
+          { id: "daily-cost", type: "policies" },
+        ],
+      },
+    },
+  ]);
+});
+
+test("removing the last item on a page only unlinks that membership and reopens the previous page", async () => {
+  const api = policiesApi();
+  const view = page();
+  fireEvent.click(await view.findByRole("button", { name: "Next" }));
+  fireEvent.click(await view.findByRole("button", { name: "Remove from set, max-size" }));
+  expect(api.changes).toHaveLength(0);
+  expect(view.getByRole("dialog").textContent).toContain("stays in this organization");
+  fireEvent.click(within(view.getByRole("dialog")).getByRole("button", { name: "Remove from set" }));
+  await view.findByText("require-tags");
+  expect(view.queryByRole("button", { name: "Next" })).toBeNull();
+  expect(api.changes).toEqual([
+    {
+      method: "DELETE",
+      path: setPath + "/relationships/policies",
+      body: { data: [{ id: "max-size", type: "policies" }] },
+    },
+  ]);
+});
+
+test("editing shared policy code identifies the scope and preserves the OPA query", async () => {
+  const api = policiesApi();
+  const view = page();
+  await view.findByText("Used in 2 sets");
+  fireEvent.click(view.getByRole("button", { name: "Edit require-tags" }));
+  expect(view.getByRole("dialog").textContent).toContain("shared by 2 sets");
+  fireEvent.input(view.getByLabelText("Description"), { target: { value: "Enforce owner tags" } });
+  fireEvent.click(view.getByRole("button", { name: "Save for all sets" }));
+  await waitFor(() => {
+    expect(view.queryByRole("dialog")).toBeNull();
+  });
+  expect(api.changes).toEqual([
+    {
+      method: "PATCH",
+      path: "/api/v2/policies/require-tags",
+      body: {
+        data: {
+          type: "policies",
+          attributes: {
+            name: "require-tags",
+            description: "Enforce owner tags",
+            kind: "opa",
+            "enforcement-level": "mandatory",
+            query: "data.terraform.allow",
+            policy: "package terraform",
+          },
+        },
+      },
+    },
+  ]);
+});
+
+test.each(["reader", "versions", "vcs"] as const)(
+  "%s leaves policies visible without writing controls",
+  async (mode) => {
+    const api = policiesApi(mode);
+    const view = page();
+    await view.findByText("require-tags");
+    expect(
+      view.queryByRole("button", { name: /^(Link existing|Add policy|Edit require-tags|Remove from set)/ }),
+    ).toBeNull();
+    expect(api.changes).toHaveLength(0);
+  },
+);
+
+test("another organization's set cannot open a membership picker or request policy contents", async () => {
+  const api = policiesApi("other-org");
+  const view = page();
+  await view.findByText("Policy set not found in this organization.");
+  expect(api.requests.map((r) => r.pathname).sort()).toEqual([orgPath, setPath].sort());
+});
+
+test("failed membership reads cannot masquerade as an empty set", async () => {
+  policiesApi("error");
+  const view = page();
+  await view.findByText("Could not load policies");
+  expect(view.queryByText("No policies in this set.")).toBeNull();
+  fireEvent.click(view.getByRole("button", { name: "Retry" }));
+  await view.findByText("require-tags");
+});
+
+test("a rejected unlink keeps the policy and the confirmation accessible", async () => {
+  policiesApi("reject");
+  const view = page();
+  fireEvent.click(await view.findByRole("button", { name: "Remove from set, require-tags" }));
+  const dialog = within(view.getByRole("dialog"));
+  fireEvent.click(dialog.getByRole("button", { name: "Remove from set" }));
+  expect((await dialog.findByRole("alert")).textContent).toContain("Membership changed");
+  fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+  expect(view.getByText("require-tags")).toBeTruthy();
+});
+
+function policyIndex() {
+  return render(
+    <MemoryRouter initialEntries={["/app/acme/settings/policy-sets"]}>
+      <Routes>
+        <Route path="/app/:orgName/settings/policy-sets" element={<PolicySets />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+
+test("the set index pages and warns that deleting a set preserves manual policies", async () => {
+  policiesApi();
+  const view = policyIndex();
+  await view.findByRole("link", { name: "Guardrails" });
+  fireEvent.click(view.getByRole("button", { name: "Next" }));
+  await view.findByRole("link", { name: "Data safeguards" });
+  expect(view.getByText("4")).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Delete Data safeguards" }));
+  expect(view.getByRole("dialog").textContent).toContain("stay in the organization");
+});
+
+test("creating an OPA set leaves global scope and mandatory overrides opt-in", async () => {
+  const api = policiesApi();
+  const view = policyIndex();
+  fireEvent.click(await view.findByRole("button", { name: "Create policy set" }));
+  const dialog = within(view.getByRole("dialog"));
+  fireEvent.input(dialog.getByLabelText("Name"), { target: { value: "Data safeguards" } });
+  fireEvent.change(dialog.getByLabelText("Framework"), { target: { value: "opa" } });
+  fireEvent.click(dialog.getByRole("button", { name: "Create policy set" }));
+  await waitFor(() => {
+    expect(api.changes).toHaveLength(1);
+  });
+  expect(api.changes[0]?.body).toEqual({
+    data: {
+      type: "policy-sets",
+      attributes: {
+        kind: "opa",
+        name: "Data safeguards",
+        description: null,
+        global: false,
+        overridable: false,
+      },
+    },
+  });
+});
+
+test("switching sets closes old editors and a source-owned policy cannot be edited or removed", async () => {
+  const api = policiesApi();
+  const view = render(
+    <MemoryRouter initialEntries={["/app/acme/policy-sets/ps-1"]}>
+      <Link to="/app/acme/policy-sets/ps-2">Second policy set</Link>
+      <Routes>
+        <Route path="/app/:orgName/policy-sets/:policySetId" element={<PolicySetDetail section="policies" />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  const next = view.getByRole("link", { name: "Second policy set" });
+  fireEvent.click(await view.findByRole("button", { name: "Edit require-tags" }));
+  expect(view.getByRole("dialog")).toBeTruthy();
+  fireEvent.click(next);
+  await view.findByText("from-source");
+  expect(view.queryByRole("dialog")).toBeNull();
+  expect(view.queryByRole("button", { name: /Edit from-source|Remove from set/ })).toBeNull();
+  expect(api.changes).toHaveLength(0);
+  expect(api.requests.filter((request) => request.pathname === orgPath)).toHaveLength(1);
 });

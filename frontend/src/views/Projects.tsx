@@ -16,7 +16,8 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { ProjectPager, ProjectWorkspaces } from "./ProjectWorkspaces";
+import { PageControls } from "@/components/PageControls";
+import { ProjectWorkspaces } from "./ProjectWorkspaces";
 import { Spinner } from "@/components/ui/spinner";
 import { TableSkeleton } from "@/components/ui/table-skeleton";
 import { toast } from "@/components/ui/toast";
@@ -406,7 +407,7 @@ function OrganizationProjects({ orgName }: Readonly<{ orgName: string }>): React
               )}
             </ul>
           )}
-          <ProjectPager page={currentPage} pages={pages} onPage={setPage} />
+          <PageControls page={currentPage} pages={pages} onPage={setPage} />
         </Card>
       )}
 
