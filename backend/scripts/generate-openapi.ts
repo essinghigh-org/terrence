@@ -317,6 +317,15 @@ for (const route of routes) {
   const handlerSource = typeof route.handler === "function" ? Function.prototype.toString.call(route.handler) : "";
   const hookSource = collectFunctionSources(route.hooks).join("\n");
   const responseStatuses = responseStatusCodes(handlerSource);
+  // Both registration paths delegate creation and validation to helpers.
+  // Include their actual responses when the handler isn't inlined.
+  if (
+    m === "post" &&
+    (openApiPath === "/api/v2/registry-modules" ||
+      openApiPath === "/api/v2/organizations/{org_name}/registry-modules/vcs")
+  ) {
+    for (const status of [201, 400, 401, 403, 404, 406, 409, 413, 415, 422, 500]) responseStatuses.add(status);
+  }
   for (const status of responseStatusCodes(hookSource)) {
     // A composed hook can contain the default 200 fallback used while
     // serializing a response. It is not a route declaration, unlike all

@@ -113,8 +113,8 @@ describe("VCS-backed registry modules", () => {
 
     setExternalUrlTransportForTests(async (target): Promise<Response> => {
       const url = new URL(target.url);
-      if (url.pathname === "/api/v3/repos/acme/terraform-aws-networking") {
-        return Response.json({ full_name: "acme/terraform-aws-networking" }, { status: repositoryStatus });
+      if (["/api/v3/repos/acme/terraform-aws-networking", "/api/v3/repos/acme/alternate"].includes(url.pathname)) {
+        return Response.json({ full_name: url.pathname.slice("/api/v3/repos/".length) }, { status: repositoryStatus });
       }
       if (url.pathname.endsWith("/tags")) return Response.json(tags);
       if (url.pathname.includes("/branches/")) return Response.json({ commit: { sha: "sha-branch" } });
@@ -206,6 +206,109 @@ describe("VCS-backed registry modules", () => {
     ).toBeUndefined();
   });
 
+  test("publishes OAuth modules through go-tfe and persists nested provider updates without rewriting releases", async () => {
+    const createPath = "/api/v2/registry-modules";
+    const address = `/api/v2/organizations/${orgName}/registry-modules/private/${orgName}/sdk-network/aws`;
+    // go-tfe v1 posts OAuth tag modules here with an empty GitHub App identifier.
+    const repo = {
+      identifier: "acme/terraform-aws-networking",
+      "display-identifier": "acme/terraform-aws-networking",
+      "organization-name": orgName,
+      "oauth-token-id": oauthTokenId,
+      "github-app-installation-id": "",
+      "tag-prefix": "sdk-",
+      tags: true,
+    };
+    const payload = (vcs: Record<string, unknown>) => ({
+      data: { type: "registry-modules", attributes: { name: "sdk-network", provider: "aws", "vcs-repo": vcs } },
+    });
+    const patch = (vcs: Record<string, unknown>) => ({ data: { attributes: { "vcs-repo": vcs } } });
+    expect((await request(createPath, "POST", payload(repo), readerToken)).status).toBe(404);
+    expect((await request(createPath, "POST", payload({ ...repo, "organization-name": "other" }))).status).toBe(404);
+    const created = await request(createPath, "POST", payload(repo));
+    expect(created.status).toBe(201);
+    const { data } = await created.json();
+    expect(data.attributes["vcs-repo"]).toMatchObject({
+      "repository-http-url": "https://github.example/acme/terraform-aws-networking",
+      "oauth-token-id": oauthTokenId,
+      tags: true,
+    });
+    expect(data.attributes["vcs-repo"]["github-app-installation-id"]).toBeUndefined();
+    expect(data.relationships.organization.data.id).toBe(orgName);
+    // The v2 client sends data.attributes.vcs-repo without a resource type.
+    const fields = {
+      identifier: repo.identifier,
+      "oauth-token-id": oauthTokenId,
+      "source-directory": "modules/subnet",
+      "tag-prefix": "networking-",
+      tags: true,
+    };
+    expect((await request(address, "PATCH", patch(fields), readerToken)).status).toBe(404);
+    for (const invalid of [
+      { "source-directory": "../invalid" },
+      { "tag-prefix": "x".repeat(129) },
+      { "oauth-token-id": "unknown" },
+      { branch: "conflict", tags: true },
+    ]) {
+      expect((await request(address, "PATCH", patch({ ...fields, ...invalid }))).status).toBe(422);
+      expect((await (await request(address)).json()).data).toEqual(data);
+    }
+    const updated = await request(address, "PATCH", patch(fields));
+    expect(updated.status).toBe(200);
+    const { data: current } = await updated.json();
+    expect(current.attributes["vcs-repo"]).toMatchObject(fields);
+    for (const read of [address, `/api/v2/registry-modules/${data.id}`]) {
+      expect((await (await request(read)).json()).data).toEqual(current);
+    }
+    expect((await (await request(address, "PATCH", patch(fields))).json()).data).toEqual(current);
+    const resync = await request(`/api/v2/registry-modules/${data.id}/actions/resync`, "POST");
+    expect(resync.status).toBe(200);
+    expect((await resync.json()).meta.versions).toContain("1.2.3");
+    const versionsPath = `/api/v2/registry-modules/${data.id}/versions`;
+    const versions = (await (await request(versionsPath)).json()).data;
+    expect(versions[0].attributes["source-directory"]).toBe("modules/subnet");
+    const tag = { type: "tag-bindings", attributes: { key: "team", value: "network" } };
+    const tagged = await request(address, "PATCH", {
+      data: { type: "registry-modules", relationships: { "tag-bindings": { data: [tag] } } },
+    });
+    expect(tagged.status).toBe(200);
+    // v1 emits an empty tag relationship even when only settings were supplied.
+    const clear = await request(address, "PATCH", {
+      data: {
+        type: "registry-modules",
+        attributes: { "vcs-repo": { "source-directory": "", "tag-prefix": "" } },
+        relationships: { "tag-bindings": { data: [] } },
+      },
+    });
+    expect((await clear.json()).data.attributes["vcs-repo"]).toMatchObject({
+      "source-directory": "",
+      "tag-prefix": "",
+    });
+    const tagsResponse = await request(`/api/v2/registry-modules/${data.id}/tag-bindings`);
+    expect((await tagsResponse.json()).data).toMatchObject([tag]);
+    const changed = await request(
+      address,
+      "PATCH",
+      patch({ identifier: "acme/alternate", branch: "main", tags: false }),
+    );
+    expect((await changed.json()).data.attributes).toMatchObject({
+      "publishing-workflow": "branch",
+      "vcs-repo": {
+        identifier: "acme/alternate",
+        "repository-http-url": "https://github.example/acme/alternate",
+        "oauth-token-id": oauthTokenId,
+        branch: "main",
+        tags: false,
+      },
+      permissions: { "can-resync": false },
+    });
+    const restored = await request(address, "PATCH", patch(fields));
+    expect((await restored.json()).data.attributes["vcs-repo"]).toMatchObject({ ...fields, branch: "" });
+    expect((await (await request(versionsPath)).json()).data).toEqual(versions);
+    expect((await request(address, "DELETE")).status).toBe(204);
+    expect((await request(address)).status).toBe(404);
+  });
+
   test("imports prefixed tags from a source directory and resyncs idempotently", async () => {
     const created = await request(
       `/api/v2/organizations/${orgName}/registry-modules/vcs`,
@@ -279,9 +382,12 @@ describe("VCS-backed registry modules", () => {
     const payload = vcsPayload("branch-networking", { version: "2.0.0" });
     const vcsRepo = payload.data.attributes["vcs-repo"] as Record<string, unknown>;
     vcsRepo["branch"] = "release";
+    vcsRepo["github-app-installation-id"] = "";
     const created = await request(`/api/v2/organizations/${orgName}/registry-modules/vcs`, "POST", payload);
     expect(created.status).toBe(201);
-    const moduleId = (await created.json()).data.id as string;
+    const module = (await created.json()).data;
+    expect(module.attributes["vcs-repo"]).toMatchObject({ tags: false, branch: "release" });
+    const moduleId = module.id as string;
     const versions = await request(`/api/v2/registry-modules/${moduleId}/versions`);
     expect((await versions.json()).data[0].attributes).toMatchObject({
       version: "2.0.0",

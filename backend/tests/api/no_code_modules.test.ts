@@ -15,6 +15,7 @@ import {
   organizations,
   registryModules,
   registryModuleVersions,
+  registryPartnerships,
   teams,
   users,
 } from "../../src/db/schema";
@@ -221,6 +222,30 @@ variable "enable_monitoring" {
       },
     });
     const noCodeId = createdBody.data.id as string;
+    const modulePath = `/api/v2/organizations/${orgName}/registry-modules`;
+    const moduleAddress = `${modulePath}/private/${orgName}/network/aws`;
+    const moduleDocument = (await (await request(moduleAddress)).json()).data;
+    expect(moduleDocument).toMatchObject({
+      attributes: { "no-code": true },
+      relationships: { "no-code-modules": { data: [{ id: noCodeId, type: "no-code-modules" }] } },
+    });
+    expect((await (await request(`${modulePath}?include=no-code-modules`)).json()).data).toEqual([moduleDocument]);
+    const partnershipId = crypto.randomUUID();
+    await db.insert(registryPartnerships).values({
+      id: partnershipId,
+      producerOrgId: orgId,
+      consumerOrgId: otherOrgId,
+      modules: true,
+    });
+    try {
+      for (const path of [modulePath, moduleAddress, `/api/v2/registry-modules/${moduleId}`]) {
+        const shared = await request(path, "GET", undefined, otherUserToken);
+        expect(shared.status).toBe(200);
+        expect(await shared.text()).not.toContain(noCodeId);
+      }
+    } finally {
+      await db.delete(registryPartnerships).where(eq(registryPartnerships.id, partnershipId));
+    }
 
     const listed = await request(`/api/v2/organizations/${orgName}/no-code-modules`, "GET", undefined, orgToken);
     expect(listed.status).toBe(200);
@@ -235,6 +260,7 @@ variable "enable_monitoring" {
     const updatedBody = await updated.json();
     expect(updatedBody.data.id).toBe(noCodeId);
     expect(updatedBody.data.attributes).toEqual({ enabled: false, "version-pin": "3.0.0" });
+    expect((await (await request(moduleAddress)).json()).data.attributes["no-code"]).toBe(false);
     const stored = await db.query.noCodeModules.findFirst({ where: eq(noCodeModules.id, noCodeId) });
     expect(stored?.versionId).toBe(versionThreeId);
 

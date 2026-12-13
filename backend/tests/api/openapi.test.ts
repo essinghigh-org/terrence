@@ -116,6 +116,17 @@ describe("openapi contract", () => {
     expect(operation?.responses?.["200"]).toBeUndefined();
   });
 
+  it("describes both OAuth module registration paths with the same creation contract", () => {
+    const create = paths["/api/v2/registry-modules"]?.["post"] as { responses?: Record<string, unknown> };
+    const scoped = paths["/api/v2/organizations/{org_name}/registry-modules/vcs"]?.["post"] as {
+      responses?: Record<string, unknown>;
+    };
+    expect(create.responses).toEqual(scoped.responses);
+    expect(create.responses?.["201"]).toBeDefined();
+    expect(create.responses?.["200"]).toBeUndefined();
+    expect(create.responses?.["422"]).toBeDefined();
+  });
+
   it("derives route-specific success and error responses", () => {
     const createOperation = paths["/api/v2/organizations"]?.["post"] as
       | { responses?: Record<string, unknown> }

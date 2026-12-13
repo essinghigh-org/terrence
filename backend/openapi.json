@@ -17827,6 +17827,57 @@
         }
       }
     },
+    "/api/v2/registry-modules": {
+      "post": {
+        "operationId": "post-api-v2-registry-modules",
+        "tags": [
+          "registry-modules"
+        ],
+        "summary": "POST /api/v2/registry-modules",
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/vnd.api+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
+          "415": {
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          }
+        }
+      }
+    },
     "/api/v2/organizations/{org_name}/registry-modules/vcs": {
       "post": {
         "operationId": "post-api-v2-organizations-org-name-registry-modules-vcs",

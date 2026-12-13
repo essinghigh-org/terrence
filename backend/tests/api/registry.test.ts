@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import * as fc from "fast-check";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq, inArray } from "drizzle-orm";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -25,6 +26,7 @@ describe("Private Module & Provider Registries API contract", () => {
   const orgId = `org-${suffix}`;
   const orgName = `registry-org-${suffix}`;
   const token = `user-token-${suffix}`;
+  const orgToken = `org-token-${suffix}`;
   let fixtureDirectory = "";
   let moduleArchive = "";
 
@@ -47,7 +49,10 @@ describe("Private Module & Provider Registries API contract", () => {
     await db.insert(users).values([{ id: userId, username: userId, passwordHash: "unused" }]);
     await db.insert(organizations).values([{ id: orgId, name: orgName }]);
     await db.insert(organizationMemberships).values([{ id: crypto.randomUUID(), userId, orgId, role: "owner" }]);
-    await db.insert(apiTokens).values([{ id: crypto.randomUUID(), token: hashAuthenticationToken(token), userId }]);
+    await db.insert(apiTokens).values([
+      { id: crypto.randomUUID(), token: hashAuthenticationToken(token), userId },
+      { id: crypto.randomUUID(), token: hashAuthenticationToken(orgToken), orgId },
+    ]);
   });
 
   afterAll(async () => {
@@ -171,10 +176,129 @@ describe("Private Module & Provider Registries API contract", () => {
       `/api/v2/organizations/${orgName}/registry-modules?q=search&sort=name&page[size]=10`,
     );
     expect((await sortedResponse.json()).data.map(({ id }: { id: string }): string => id)).toEqual([manualId, vcsId]);
+    for (const filter of ["filter[registry_name]=public", "filter[organization_name]=other"]) {
+      const page = await (await request(`/api/v2/organizations/${orgName}/registry-modules?${filter}`)).json();
+      expect(page.data).toEqual([]);
+      expect(page.meta.pagination["total-count"]).toBe(0);
+    }
 
     const providersResponse = await request(`/api/v2/organizations/${orgName}/registry-providers`);
     expect((await providersResponse.json()).meta["total-count"]).toBe(0);
     await db.delete(registryModules).where(inArray(registryModules.id, [manualId, vcsId]));
+  });
+
+  it("returns complete, stable provider pages after filtering by registry, name and namespace", async () => {
+    const path = `/api/v2/organizations/${orgName}/registry-providers`;
+    const list = (url: string) => request(url, "GET", undefined, orgToken);
+    const otherOrgId = `other-${suffix}`;
+    const rows = Array.from({ length: 29 }, (_, index) => ({
+      id: `prov-${index}-${suffix}`,
+      orgId,
+      namespace: index % 3 === 0 ? `publisher-${suffix}` : orgName,
+      type: `${index % 2 === 0 ? "cloud" : "network"}-${String(index).padStart(2, "0")}`,
+      registryName: index % 3 === 0 ? "public" : "private",
+      createdAt: 1000,
+    }));
+    await db.insert(organizations).values({ id: otherOrgId, name: otherOrgId });
+    try {
+      await db
+        .insert(registryProviders)
+        .values([
+          ...rows,
+          { id: `foreign-${suffix}`, orgId: otherOrgId, namespace: otherOrgId, type: "cloud-foreign" },
+        ]);
+      // The registry UI still loads the complete collection in one bare request.
+      const all = await (await list(path)).json();
+      expect(all.data).toHaveLength(rows.length);
+      expect(all.meta["total-count"]).toBe(rows.length);
+      expect((await (await list(`${path}?filter[organization_name]=${otherOrgId}`)).json()).data).toEqual([]);
+      expect((await list(`/api/v2/organizations/${otherOrgId}/registry-providers`)).status).toBe(404);
+
+      await fc.assert(
+        fc.asyncProperty(
+          fc.constantFrom("private", "public", ""),
+          fc.constantFrom("CLOUD", "network", "publisher", "%", "_", ""),
+          fc.integer({ min: 8, max: 12 }),
+          async (registry, search, size) => {
+            const expected = rows
+              .filter((row) => registry === "" || row.registryName === registry)
+              .filter((row) => `${row.namespace}/${row.type}`.includes(search.toLowerCase()))
+              .sort((left, right) => left.type.localeCompare(right.type))
+              .map((row) => row.id);
+            const query = new URLSearchParams({
+              q: search,
+              "filter[registry_name]": registry,
+              "page[size]": String(size),
+            });
+            const seen: string[] = [];
+            const pages = Math.max(1, Math.ceil(expected.length / size));
+            for (let number = 1; number <= pages; number++) {
+              query.set("page[number]", String(number));
+              const result = await (await list(`${path}?${query.toString()}`)).json();
+              expect(result.meta.pagination).toMatchObject({
+                "current-page": number,
+                "next-page": number < pages ? number + 1 : null,
+                "total-pages": pages,
+                "total-count": expected.length,
+              });
+              expect(result.data.length).toBeLessThanOrEqual(size);
+              seen.push(...result.data.map(({ id }: { id: string }) => id));
+            }
+            expect(seen).toEqual(expected);
+          },
+        ),
+        {
+          numRuns: 14,
+          seed: 840,
+          examples: [
+            ["public", "publisher", 8],
+            ["private", "CLOUD", 8],
+            ["", "", 9],
+          ],
+        },
+      );
+    } finally {
+      await db.delete(registryProviders).where(
+        inArray(
+          registryProviders.id,
+          rows.map((row) => row.id),
+        ),
+      );
+      await db.delete(organizations).where(eq(organizations.id, otherOrgId));
+    }
+  });
+
+  it("uses the complete provider identity for import, refresh and deletion", async () => {
+    const path = `/api/v2/organizations/${orgName}/registry-providers`;
+    const create = (attributes: Record<string, unknown>) =>
+      request(path, "POST", { data: { type: "registry-providers", id: "registry-providers", attributes } });
+    for (const invalid of [
+      { name: "cloud", namespace: "other" },
+      { name: "cloud", "registry-name": "public" },
+      { name: "cloud", "registry-name": "other" },
+      { name: "cloud/invalid" },
+    ]) {
+      expect((await create(invalid)).status).toBe(422);
+    }
+    for (const registry of ["private", "public"]) {
+      const namespace = registry === "private" ? orgName : `publisher-${suffix}`;
+      const fields = { name: "cloud", namespace, "registry-name": registry };
+      const created = await create(fields);
+      expect(created.status).toBe(201);
+      const { data } = await created.json();
+      expect(data.attributes).toMatchObject({ ...fields, "updated-at": data.attributes["created-at"] });
+      expect(data.relationships.organization.data.id).toBe(orgName);
+      const address = `${path}/${registry}/${namespace}/cloud`;
+      const wrong = `${path}/${registry === "private" ? "public" : "private"}/${namespace}/cloud`;
+      expect((await create(fields)).status).toBe(422);
+      expect((await request(wrong)).status).toBe(404);
+      expect((await request(wrong, "DELETE")).status).toBe(404);
+      for (const read of [address, `/api/v2/registry-providers/${data.id}`, address]) {
+        expect((await (await request(read)).json()).data).toEqual(data);
+      }
+      expect((await request(address, "DELETE")).status).toBe(204);
+      expect((await request(address)).status).toBe(404);
+    }
   });
 
   it("serves only consumable module lifecycle states", async () => {
