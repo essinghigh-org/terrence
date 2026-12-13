@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { open, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { gzipSync } from "node:zlib";
 import { eq } from "drizzle-orm";
@@ -16,7 +16,7 @@ import {
 import { isStorageDegraded, resetStorageHealthForTests } from "../../src/lib/storage-health";
 import { cleanupSeed, persistSeed, seedOrg } from "./compat_contract_helpers";
 
-test("indexed archives select chunks, preserve byte windows and legacy data, and publish atomically", async () => {
+test("indexed archives select chunks, preserve byte windows and publish atomically", async () => {
   const seed = seedOrg("archive-format");
   const workspaceId = `ws-${seed.suffix}`;
   const runId = `run-${seed.suffix}`;
@@ -134,12 +134,6 @@ test("indexed archives select chunks, preserve byte windows and legacy data, and
     const error: unknown = await readRunLogsPage(runId, { number: 1, size: 20 }).catch((error: unknown) => error);
     expect(error).toBeInstanceOf(Error);
 
-    for (const legacy of [rows, { version: 1, totalCount: rows.length, truncated: false, logs: rows }]) {
-      await writeFile(path, gzipSync(JSON.stringify(legacy)));
-      await checkRanges();
-      expect((await readRunLogsPage(runId, { number: 2, size: 20 })).logs).toEqual(rows.slice(20, 40));
-      expect(Buffer.from((await readRunLogSlice(runId, "apply", 1, 17)).bytes)).toEqual(bytes.subarray(1, 18));
-    }
     const previous = await readFile(path);
     await db.insert(logs).values({ ...rows[0]!, outputText: "x".repeat(1024 * 1024 + 1) });
     const oversize: unknown = await archiveRunLogs(runId).catch((error: unknown) => error);
@@ -157,5 +151,40 @@ test("indexed archives select chunks, preserve byte windows and legacy data, and
     await db.delete(runs).where(eq(runs.id, runId));
     await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
     await cleanupSeed(seed);
+  }
+});
+
+test("distinguishes missing legacy logs from damaged or misplaced backups", async () => {
+  const runId = `run-${crypto.randomUUID()}`;
+  const path = runLogArchivePath(runId);
+  const page = () => readRunLogsPage(runId, { number: 1, size: 1 }, "apply");
+  const plan = { id: "1", runId, phase: "plan", outputText: "plan", createdAt: 1 };
+  const apply = { ...plan, id: "2", phase: "apply", outputText: "héllo" };
+  const rows = [plan, apply];
+  const envelope = { version: 1, totalCount: rows.length, truncated: false, logs: rows };
+  const encode = (data: unknown) => gzipSync(JSON.stringify(data));
+  await mkdir(dirname(path), { recursive: true });
+  try {
+    expect((await page()).logs).toEqual([]);
+    for (const backup of [rows, envelope]) {
+      await writeFile(path, encode(backup));
+      expect(await page()).toEqual({ logs: [apply], totalCount: 1, truncated: false });
+      expect(Buffer.from((await readRunLogSlice(runId, "apply", 2, 2)).bytes)).toEqual(
+        Buffer.from(apply.outputText).subarray(2, 4),
+      );
+    }
+    await writeFile(path, encode(envelope).subarray(0, 18));
+    expect(page()).rejects.toThrow();
+    for (const damaged of [
+      { ...envelope, totalCount: 1 },
+      { ...envelope, truncated: "false" },
+      [{ ...apply, runId: "another-run" }],
+      { ...envelope, logs: [plan, { ...apply, id: plan.id }] },
+    ]) {
+      await writeFile(path, encode(damaged));
+      expect(page()).rejects.toThrow("Invalid run log archive format");
+    }
+  } finally {
+    await deleteRunLogArchive(runId);
   }
 });

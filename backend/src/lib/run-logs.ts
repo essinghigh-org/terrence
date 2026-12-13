@@ -395,6 +395,7 @@ async function readV2Archive(
 
 async function readLegacyArchive(
   file: Readonly<Pick<Awaited<ReturnType<typeof open>>, "read" | "writeFile">>,
+  runId: string,
   size: number,
   select: ArchiveSelection,
 ): Promise<RunLogArchiveEnvelope> {
@@ -409,13 +410,25 @@ async function readLegacyArchive(
         version: 1,
         truncated: parsed.length >= MAX_RUN_LOGS_PER_RUN,
         totalCount: Math.min(parsed.length, MAX_RUN_LOGS_PER_RUN),
-        logs: (parsed as StoredRunLog[]).slice(0, MAX_RUN_LOGS_PER_RUN),
+        logs: parsed as StoredRunLog[],
       }
     : parsed;
+  // A backup restored under the wrong filename must never serve another
+  // run's output. Duplicate IDs could also return rows from another phase.
   const rows = envelope.logs.slice(0, MAX_RUN_LOGS_PER_RUN);
-  const sizes = rows.map(
-    (row): ArchiveRow => ({ id: row.id, phase: row.phase, length: Buffer.byteLength(row.outputText) }),
-  );
+  const ids = new Set<string>();
+  const sizes = rows.map((row): ArchiveRow => {
+    if (
+      row?.runId !== runId ||
+      typeof row.id !== "string" ||
+      ids.has(row.id) ||
+      typeof row.phase !== "string" ||
+      typeof row.outputText !== "string"
+    )
+      throw new Error("Invalid run log archive format");
+    ids.add(row.id);
+    return { id: row.id, phase: row.phase, length: Buffer.byteLength(row.outputText) };
+  });
   const selected = new Set(select(indexLogRows(sizes)).map((row): string => row.id));
   return { ...envelope, logs: rows.filter((row): boolean => selected.has(row.id)) };
 }
@@ -434,7 +447,7 @@ async function readArchivedRunLogs(runId: string, select: ArchiveSelection): Pro
         const directory = await readArchiveDirectory(file, identity, size);
         // Await both branches before closing the handle.
         if (directory !== undefined) return await readV2Archive(file, runId, select, directory);
-        return await readLegacyArchive(file, size, select);
+        return await readLegacyArchive(file, runId, size, select);
       } finally {
         await file.close();
       }

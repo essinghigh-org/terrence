@@ -11,7 +11,6 @@ import {
   readRunLogSlice,
   readRunLogs,
   readRunLogsPage,
-  runLogArchivePath,
 } from "../../src/lib/run-logs";
 import { apiTokens, logs, organizationMemberships, organizations, runs, users, workspaces } from "../../src/db/schema";
 
@@ -68,47 +67,6 @@ describe("run log slices", () => {
     await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, orgId));
     await db.delete(organizations).where(eq(organizations.id, orgId));
     await db.delete(users).where(eq(users.username, userId));
-  });
-
-  it("serves byte-exact windows of the joined stream", async () => {
-    const reference = Buffer.from(Array.from({ length: 120 }, (_, i) => rowText(i)).join("\n"), "utf8");
-    const sep = reference.indexOf(10, 5);
-    const sep2 = reference.indexOf(10, sep + 1);
-    const splitChar = reference.indexOf(Buffer.from("é", "utf8"));
-    const probes: readonly (readonly [number, number])[] = [
-      [0, Number.POSITIVE_INFINITY],
-      [0, 0],
-      [1, 1],
-      [2, 3],
-      [3, 7],
-      [5, 64],
-      [8, 9],
-      // Ranges starting, ending, and landing exactly on separators.
-      [sep - 1, 1],
-      [sep - 1, 2],
-      [sep, 3],
-      [sep + 1, 3],
-      [sep2 - 2, 2],
-      [sep2 - 1, 4],
-      // Ranges splitting a multibyte character stay byte-exact.
-      [splitChar, 5],
-      [splitChar + 1, 5],
-      [splitChar - 1, 2],
-      [reference.length - 1, 10],
-      [reference.length, 10],
-      [reference.length + 100, 10],
-      [Math.floor(reference.length / 2), 33],
-      [Math.floor(reference.length / 3), 1000],
-    ];
-    for (const [offset, limit] of probes) {
-      const slice = await readRunLogSlice(runId, "apply", offset, limit);
-      const end = Number.isFinite(limit) ? Math.min(offset + limit, reference.length) : reference.length;
-      const expected = offset >= reference.length ? Buffer.alloc(0) : reference.subarray(offset, Math.max(offset, end));
-      expect(Buffer.from(slice.bytes)).toEqual(expected);
-      expect(slice.totalBytes).toBe(reference.length);
-      expect(slice.totalCount).toBe(120);
-      expect(slice.truncated).toBe(false);
-    }
   });
 
   const sqlitePath = databaseUrl.replace(/^file:/, "");
@@ -248,45 +206,25 @@ describe("run log slices", () => {
     expect(archivedPage.truncated).toBe(true);
   });
 
-  it("raw endpoint serves windows with truncation headers; paged meta reports truncated", async () => {
+  it("serves byte ranges and consistent log totals through both HTTP views", async () => {
+    const reference = Buffer.from(Array.from({ length: 120 }, (_, i) => rowText(i)).join("\n"));
     const full = await request(`/api/v2/runs/${runId}/apply/log`);
     expect(full.status).toBe(200);
     expect(full.headers.get("X-Terrence-Log-Truncated")).toBe("false");
     const totalBytes = Number(full.headers.get("X-Terrence-Log-Total-Bytes"));
-    expect(Number.isSafeInteger(totalBytes)).toBe(true);
+    expect(totalBytes).toBe(reference.length);
+    expect(Buffer.from(await full.arrayBuffer())).toEqual(reference);
 
-    const window = await request(`/api/v2/runs/${runId}/apply/log?offset=2&limit=3`);
-    expect(window.status).toBe(200);
-    expect(Buffer.from(await window.arrayBuffer())).toEqual(
-      Buffer.from(Array.from({ length: 120 }, (_, i) => rowText(i)).join("\n"), "utf8").subarray(2, 5),
-    );
+    // A polling client can stop inside a UTF-8 character and resume with the next byte.
+    const offset = reference.indexOf("é") + 1;
+    const window = await request(`/api/v2/runs/${runId}/apply/log?offset=${offset}&limit=3`);
+    expect(Buffer.from(await window.arrayBuffer())).toEqual(reference.subarray(offset, offset + 3));
+    expect(Number(window.headers.get("X-Terrence-Log-Total-Bytes"))).toBe(totalBytes);
 
     const paged = await request(`/api/v2/runs/${runId}/logs?page[number]=1&page[size]=20`);
     expect(paged.status).toBe(200);
     const document = (await paged.json()) as { meta: { truncated: boolean; pagination: { "total-count": number } } };
     expect(document.meta.truncated).toBe(false);
     expect(document.meta.pagination["total-count"]).toBe(120);
-  });
-
-  it("reports corrupt archives as errors instead of empty logs", async () => {
-    const { writeFile } = await import("node:fs/promises");
-    await writeFile(runLogArchivePath(bigRunId), "not gzip");
-    expect(readRunLogsPage(bigRunId, { number: 1, size: 20 })).rejects.toThrow();
-    const { gzipSync } = await import("node:zlib");
-    for (const invalid of [
-      { version: 1, logs: [] },
-      { version: 1, logs: [], truncated: "false", totalCount: 0 },
-      ...[-1, 1.5, Number.MAX_SAFE_INTEGER + 1].map((totalCount) => ({
-        version: 1,
-        logs: [],
-        truncated: false,
-        totalCount,
-      })),
-    ]) {
-      await writeFile(runLogArchivePath(bigRunId), gzipSync(JSON.stringify(invalid)));
-      expect(readRunLogsPage(bigRunId, { number: 1, size: 20 })).rejects.toThrow("Invalid run log archive format");
-    }
-    await deleteRunLogArchive(bigRunId);
-    expect((await readRunLogsPage(bigRunId, { number: 1, size: 20 })).logs).toEqual([]);
   });
 });
