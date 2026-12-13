@@ -237,17 +237,9 @@ describe("Admin Operations API contract", () => {
     expect(getRes.status).toBe(404);
   });
 
-  it("persists general settings and issues scoped, expiring impersonation tokens", async () => {
+  it("issues scoped, expiring impersonation tokens", async () => {
     const targetId = `impersonation-target-${crypto.randomUUID()}`;
     await db.insert(users).values({ id: targetId, username: targetId, passwordHash: "unused", isSiteAdmin: false });
-    const setting = await request("/api/v2/admin/general-settings", "PATCH", {
-      data: { attributes: { "api-rate-limit": 77 } },
-    });
-    expect(setting.status).toBe(200);
-    expect((await setting.json()).data.attributes["api-rate-limit"]).toBe(77);
-    const stored = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "general") });
-    expect(stored?.values["api-rate-limit"]).toBe(77);
-
     const impersonate = await request(`/api/v2/admin/users/${targetId}/actions/impersonate`, "POST");
     expect(impersonate.status).toBe(200);
     const tokenValue = (await impersonate.json()).data.attributes.token as string;
@@ -259,8 +251,18 @@ describe("Admin Operations API contract", () => {
     await db.delete(users).where(eq(users.id, targetId));
   });
 
+  async function saveSettings(...groups: string[]) {
+    const where = inArray(adminSettings.id, groups);
+    const rows = await db.query.adminSettings.findMany({ where });
+    return async () => {
+      await db.delete(adminSettings).where(where);
+      if (rows.length) await db.insert(adminSettings).values(rows);
+      invalidateSettingsCache();
+    };
+  }
+
   it("reports effective inherited logging values and explicit sink disablement", async () => {
-    const original = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "logging") });
+    const restore = await saveSettings("logging");
     const oldLevel = process.env["LOG_LEVEL"];
     const oldTargets = process.env["TERRENCE_SYSLOG_TARGETS"];
     const oldTarget = process.env["TERRENCE_SYSLOG_TARGET"];
@@ -302,50 +304,52 @@ describe("Admin Operations API contract", () => {
         if (value === undefined) Reflect.deleteProperty(process.env, name);
         else process.env[name] = value;
       }
-      if (original === undefined) await db.delete(adminSettings).where(eq(adminSettings.id, "logging"));
-      else await db.update(adminSettings).set({ values: original.values }).where(eq(adminSettings.id, "logging"));
-      invalidateSettingsCache();
+      await restore();
     }
   });
 
-  it("rejects invalid settings without persisting or reflecting supplied values", async () => {
-    const before = await getSettings("general");
-    for (const attributes of [
-      { "plan-timeout": -1 },
-      { "api-rate-limit": "private-marker" },
-      { "private-marker": true },
-    ]) {
-      const response = await request("/api/v2/admin/general-settings", "PATCH", { data: { attributes } });
-      expect(response.status).toBe(422);
-      expect(await response.text()).not.toContain("private-marker");
-    }
-    expect(await getSettings("general")).toEqual(before);
-  });
-
-  it("fails closed on invalid persisted settings and permits a corrective update", async () => {
-    const before = await getSettings("general");
+  it("keeps valid settings through rejected edits and repairs a corrupt persisted value", async () => {
+    const restore = await saveSettings("general");
+    const path = "/api/v2/admin/general-settings";
+    const patch = (attributes: Record<string, unknown>) => request(path, "PATCH", { data: { attributes } });
     try {
+      const setting = await patch({ "api-rate-limit": 77 });
+      expect(setting.status).toBe(200);
+      expect((await setting.json()).data.attributes["api-rate-limit"]).toBe(77);
+      for (const attributes of [
+        { "plan-timeout": -1 },
+        { "api-rate-limit": "private-marker" },
+        { "private-marker": true },
+      ]) {
+        const response = await patch(attributes);
+        expect(response.status).toBe(422);
+        expect(await response.text()).not.toContain("private-marker");
+      }
+      const where = eq(adminSettings.id, "general");
+      const stored = await db.query.adminSettings.findFirst({ where });
+      expect(stored?.values["api-rate-limit"]).toBe(77);
+      expect(stored?.values).not.toHaveProperty("private-marker");
+      expect(stored?.values["plan-timeout"]).not.toBe(-1);
+
       await db
         .update(adminSettings)
-        .set({ values: { ...before, "plan-timeout": -1 } })
-        .where(eq(adminSettings.id, "general"));
+        .set({ values: { ...stored?.values, "plan-timeout": -1 } })
+        .where(where);
       invalidateSettingsCache();
-      const invalid = await request("/api/v2/admin/general-settings");
-      expect(invalid.status).toBe(503);
-      const repaired = await request("/api/v2/admin/general-settings", "PATCH", {
-        data: { attributes: { "plan-timeout": 3600 } },
-      });
+      expect((await request(path)).status).toBe(503);
+      expect((await patch({ "plan-timeout": 2765 })).status).toBe(200);
+      invalidateSettingsCache();
+      const repaired = await request(path);
       expect(repaired.status).toBe(200);
-      expect((await getSettings("general"))["plan-timeout"]).toBe(3600);
+      expect((await repaired.json()).data.attributes).toMatchObject({ "plan-timeout": "2765s", "api-rate-limit": 77 });
     } finally {
-      await db.update(adminSettings).set({ values: before }).where(eq(adminSettings.id, "general"));
-      invalidateSettingsCache();
+      await restore();
     }
   });
 
   // Regression: 4cc0f07
   it("preserves a replica's newer settings and both concurrent admin patches", async () => {
-    const original = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "site") });
+    const restore = await saveSettings("site");
     const patch = (attributes: Record<string, boolean>) =>
       request("/api/v2/admin/settings", "PATCH", { data: { attributes } });
     try {
@@ -367,13 +371,7 @@ describe("Admin Operations API contract", () => {
         "opa-enabled": false,
       });
     } finally {
-      if (original === undefined) await db.delete(adminSettings).where(eq(adminSettings.id, "site"));
-      else
-        await db
-          .update(adminSettings)
-          .set({ values: original.values, updatedAt: original.updatedAt })
-          .where(eq(adminSettings.id, "site"));
-      invalidateSettingsCache();
+      await restore();
     }
   });
 
@@ -390,9 +388,7 @@ describe("Admin Operations API contract", () => {
   });
 
   it("never returns cost, Twilio, or SMTP credential material from admin settings", async () => {
-    const originalCost = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "cost") });
-    const originalTwilio = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "twilio") });
-    const originalSmtp = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "smtp") });
+    const restore = await saveSettings("cost", "twilio", "smtp");
     const forgedInfracost = `enc:v1:${Buffer.alloc(12).toString("base64")}:${Buffer.alloc(16).toString("base64")}:plaintext-cost-secret`;
     try {
       const costPatch = await request("/api/v2/admin/cost-estimation-settings", "PATCH", {
@@ -462,30 +458,12 @@ describe("Admin Operations API contract", () => {
       expect(await decryptSecret(storedSmtpPassword as string)).toBe("secret-smtp");
       expect(storedSmtp?.values["sender-email"]).toBe("provider@example.com");
     } finally {
-      if (originalCost === undefined) await db.delete(adminSettings).where(eq(adminSettings.id, "cost"));
-      else
-        await db
-          .update(adminSettings)
-          .set({ values: originalCost.values, updatedAt: originalCost.updatedAt })
-          .where(eq(adminSettings.id, "cost"));
-      if (originalTwilio === undefined) await db.delete(adminSettings).where(eq(adminSettings.id, "twilio"));
-      else
-        await db
-          .update(adminSettings)
-          .set({ values: originalTwilio.values, updatedAt: originalTwilio.updatedAt })
-          .where(eq(adminSettings.id, "twilio"));
-      if (originalSmtp === undefined) await db.delete(adminSettings).where(eq(adminSettings.id, "smtp"));
-      else
-        await db
-          .update(adminSettings)
-          .set({ values: originalSmtp.values, updatedAt: originalSmtp.updatedAt })
-          .where(eq(adminSettings.id, "smtp"));
-      invalidateSettingsCache();
+      await restore();
     }
   });
 
   it("requires an explicit SMTP transport policy and preserves port-465 TLS defaults", async () => {
-    const originalSmtp = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "smtp") });
+    const restore = await saveSettings("smtp");
     try {
       await db.delete(adminSettings).where(eq(adminSettings.id, "smtp"));
       invalidateSettingsCache();
@@ -514,13 +492,7 @@ describe("Admin Operations API contract", () => {
       expect(legacyPort465.status).toBe(200);
       expect((await legacyPort465.json()).data.attributes.encryption).toBe("tls");
     } finally {
-      if (originalSmtp === undefined) await db.delete(adminSettings).where(eq(adminSettings.id, "smtp"));
-      else
-        await db
-          .update(adminSettings)
-          .set({ values: originalSmtp.values, updatedAt: originalSmtp.updatedAt })
-          .where(eq(adminSettings.id, "smtp"));
-      invalidateSettingsCache();
+      await restore();
     }
   });
 });
