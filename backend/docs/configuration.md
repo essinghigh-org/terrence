@@ -32,6 +32,7 @@ Read [Quick start](quickstart.md) for first boot, [Operations](operations.md) fo
 |---|---|---|
 | `PORT` | `3000` | HTTP listen port. |
 | `NODE_ENV` | `development` | Set `production` for production behavior. |
+| `TERRENCE_ALLOWED_HOSTS` | none | Additional DNS names for the public listener, separated by commas. Enter exact hostnames without schemes, paths, ports or wildcards. |
 | `PUBLIC_URL` | derived | Public URL of the instance. Used for webhook callbacks, redirects, and registry hostname resolution. |
 | `DATABASE_URL` | `file:<storage>/terrence.db` | Database connection. PostgreSQL strings select the PostgreSQL backend. `<storage>` is `STORAGE_DIR`, default `<repo>/backend/storage`. |
 | `STORAGE_DIR` | `<repo>/backend/storage` | Directory for archives, state, binaries, and the version cache. `/app/backend/storage` in the container. Must persist. |
@@ -83,6 +84,11 @@ Read [Quick start](quickstart.md) for first boot, [Operations](operations.md) fo
 | Variable | Default | Purpose |
 |---|---|---|
 | `TERRENCE_RUN_SANDBOX` | enabled | Run sandbox mode. Enabled by default. `false` disables the Landlock requirement. |
+| `TERRENCE_RUN_CGROUP_ROOT` | auto | Writable cgroup v2 directory delegated to the worker. An explicit path takes precedence over automatic detection. |
+| `TERRENCE_RUN_CGROUPS_DISABLED` | off | Set to `true` to skip automatic detection when no root is configured. |
+| `TERRENCE_RUN_CGROUP_MEMORY_MAX` | `2147483648` | Per-run memory limit in bytes, or `max` for no additional limit. |
+| `TERRENCE_RUN_CGROUP_PIDS_MAX` | `512` | Maximum concurrent tasks per run. |
+| `TERRENCE_RUN_CGROUP_CPU_WEIGHT` | `100` | Relative CPU weight for competing runs. |
 | `TERRENCE_LANDLOCK_RUNNER` | bundled | Path to the landlock runner binary. |
 | `TERRENCE_SANDBOX_EXTRA_RW_PATHS` | none | Extra read-write paths for the sandbox. |
 | `TERRENCE_SANDBOX_EXTRA_RW_ALLOWED` | off | Allow the extra paths to be specified. |

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { assertKnownEnvironmentNames } from "../../src/lib/environment-names";
+import { parseRuntimeConfiguration } from "../../src/lib/runtime-config";
 
 // Issues #389/#390: every environment variable the server reads must be
 // documented in backend/docs/configuration.md or .env.example, so the two
@@ -45,11 +47,13 @@ function sourceFiles(): string[] {
 }
 
 function referencedEnvVars(): Set<string> {
+  const parsed = parseRuntimeConfiguration({});
   const pattern =
-    /(?:process\.env|Bun\.env)\.([A-Z][A-Z0-9_]+)|(?:process\.env|Bun\.env)\[["']([A-Z][A-Z0-9_]+)["']\]|(?:readEnv|envFlag)\(["']([A-Z][A-Z0-9_]+)["']\)/g;
+    /(?:process\.env|Bun\.env)\.([A-Z][A-Z0-9_]+)|(?:env|environment)\[["'](TERRENCE_[A-Z0-9_]+)["']\]|(?:process\.env|Bun\.env)\[["']([A-Z][A-Z0-9_]+)["']\]|(?:readEnv|envFlag)\(["']([A-Z][A-Z0-9_]+)["']\)/g;
   const vars = new Set<string>();
   for (const file of sourceFiles()) {
     const source = readFileSync(file, "utf8");
+    const server = file.startsWith(join(REPO_ROOT, "backend/src")) || file === join(REPO_ROOT, "backend/index.ts");
     // Dynamic computed lookups (prefix scans, reflective access) are not
     // static configuration names; they are covered by the INFRACOST_* family
     // documentation instead.
@@ -58,7 +62,8 @@ function referencedEnvVars(): Set<string> {
       pattern.lastIndex = 0;
       let match: RegExpExecArray | null;
       while ((match = pattern.exec(line)) !== null) {
-        const name = match[1] ?? match[2] ?? match[3];
+        const name = match[1] ?? match[2] ?? match[3] ?? match[4];
+        if (server && name !== undefined) assertKnownEnvironmentNames({ [name]: "" }, parsed);
         if (name !== undefined && !ALLOWLIST.has(name)) vars.add(name);
       }
     }
@@ -67,7 +72,7 @@ function referencedEnvVars(): Set<string> {
 }
 
 describe("env documentation coverage (389/390)", () => {
-  it("every referenced env var is documented in configuration.md or .env.example", () => {
+  it("the server accepts its own configuration names and operators can look them up", () => {
     const config = readFileSync(CONFIG_DOC, "utf8");
     const example = readFileSync(ENV_EXAMPLE, "utf8");
     // A documented NAME_SUFFIX cannot stand in for NAME.
