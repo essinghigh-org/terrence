@@ -20,6 +20,7 @@ import {
   acquireUploadTempLease,
   readUploadTempLease,
   releaseUploadTempLease,
+  uploadTempLeaseMutationLockPath,
   uploadTempLeasePath,
   withUploadTempLeaseMutationLock,
 } from "../../src/lib/upload-temp-lease";
@@ -46,7 +47,8 @@ describe("sweepUploadTemps", (): void => {
     if (root !== "") await rm(root, { recursive: true, force: true });
   });
 
-  test("removes temps, unclaimed archives, partial exports, and orphans", async (): Promise<void> => {
+  // Regression: 603d29b
+  test("repeated sweeps remove only abandoned files, preserving even old referenced archives", async (): Promise<void> => {
     root = await mkdtemp(join(tmpdir(), "terrence-upload-sweep-"));
     const stateUploadsDir = join(root, "state-uploads");
     const cvDir = join(root, "cv");
@@ -140,6 +142,8 @@ describe("sweepUploadTemps", (): void => {
       moduleUpload,
       orphanCvArchive,
       orphanModuleArchive,
+      keptCvArchive,
+      keptModuleArchive,
       partialExport,
       garbageExport,
       validExport,
@@ -159,6 +163,13 @@ describe("sweepUploadTemps", (): void => {
       unclaimedArchives: 1,
       invalidExports: 2,
       orphanedModuleArchives: 1,
+    });
+    expect(await sweepUploadTemps(root)).toEqual({
+      stateUploads: 0,
+      cvTemps: 0,
+      unclaimedArchives: 0,
+      invalidExports: 0,
+      orphanedModuleArchives: 0,
     });
     for (const gone of [
       stateTemp,
@@ -189,6 +200,39 @@ describe("sweepUploadTemps", (): void => {
   });
 });
 
+// Regression: 59959ff
+test("concurrent lease mutations stay exclusive and release the lock after failures", async (): Promise<void> => {
+  const dir = await mkdtemp(join(tmpdir(), "terrence-lease-mutations-"));
+  try {
+    const target = join(dir, "config-race.tar.gz");
+    const interrupted = new Error("interrupted upload");
+    for (const failures of [[true], [true, false], [false, true, false, true]]) {
+      let active = 0;
+      let peak = 0;
+      const attempts = failures.map((fail) =>
+        withUploadTempLeaseMutationLock(target, async () => {
+          peak = Math.max(peak, ++active);
+          try {
+            await Bun.sleep(1);
+            if (fail) throw interrupted;
+          } finally {
+            active--;
+          }
+        }),
+      );
+      const results = await Promise.allSettled(attempts);
+      results.forEach((result, index) => {
+        expect(result.status).toBe(failures[index] ? "rejected" : "fulfilled");
+        if (result.status === "rejected") expect(result.reason).toBe(interrupted);
+      });
+      expect(peak).toBe(1);
+      expect(await Bun.file(uploadTempLeaseMutationLockPath(target)).exists()).toBe(false);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("lease acquisition waits for orphan cleanup of the same target", async (): Promise<void> => {
   const dir = await mkdtemp(join(tmpdir(), "terrence-upload-lease-race-"));
   try {
@@ -217,6 +261,29 @@ test("lease acquisition waits for orphan cleanup of the same target", async (): 
 });
 
 describe("checkSqliteExport", (): void => {
+  // Regression: 603d29b
+  test("a single torn byte invalidates an export for every supported SQLite page size", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "terrence-export-pages-"));
+    try {
+      for (let size = 512; size <= 65536; size *= 2) {
+        const path = join(dir, `${size}.db`);
+        const db = new Database(path, { create: true });
+        try {
+          db.exec(`PRAGMA page_size=${size}; CREATE TABLE t(x);`);
+        } finally {
+          db.close();
+        }
+        const full = await readFile(path);
+        expect(full.readUInt16BE(16)).toBe(size === 65536 ? 1 : size);
+        expect(await checkSqliteExport(path)).toBe("valid");
+        await writeFile(path, full.subarray(0, -1));
+        expect(await checkSqliteExport(path)).toBe("invalid");
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("separates valid, invalid, and uninspectable files", async (): Promise<void> => {
     const dir = await mkdtemp(join(tmpdir(), "terrence-export-check-"));
     try {

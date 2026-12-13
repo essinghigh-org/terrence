@@ -400,6 +400,7 @@ describe("Admin Operations API contract", () => {
     }
   });
 
+  // Regression: 4cc0f07
   it("preserves unrelated concurrent site settings patches", async () => {
     const original = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "site") });
     const settingsQuery = db.query.adminSettings as unknown as {
@@ -426,17 +427,23 @@ describe("Admin Operations API contract", () => {
         .values({ id: "site", values: initialValues, updatedAt: Date.now() })
         .onConflictDoUpdate({ target: adminSettings.id, set: { values: initialValues, updatedAt: Date.now() } });
       invalidateSettingsCache();
-      const [left, right] = await Promise.all([
-        request("/api/v2/admin/settings", "PATCH", { data: { attributes: { "sentinel-enabled": false } } }),
-        request("/api/v2/admin/settings", "PATCH", { data: { attributes: { "opa-enabled": false } } }),
-      ]);
-      expect(left.status).toBe(200);
-      expect(right.status).toBe(200);
-      invalidateSettingsCache();
-      const stored = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "site") });
-      expect(stored?.values["agent-enabled"]).toBe(true);
-      expect(stored?.values["sentinel-enabled"]).toBe(false);
-      expect(stored?.values["opa-enabled"]).toBe(false);
+      for (const sentinel of [false, true]) {
+        for (const opa of [false, true]) {
+          const patches = [{ "sentinel-enabled": sentinel }, { "opa-enabled": opa }];
+          if (opa) patches.reverse();
+          const results = await Promise.all(
+            patches.map((attributes) => request("/api/v2/admin/settings", "PATCH", { data: { attributes } })),
+          );
+          expect(results.map((response) => response.status)).toEqual([200, 200]);
+          invalidateSettingsCache();
+          const stored = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "site") });
+          expect(stored?.values).toMatchObject({
+            "agent-enabled": true,
+            "sentinel-enabled": sentinel,
+            "opa-enabled": opa,
+          });
+        }
+      }
     } finally {
       settingsQuery.findFirst = originalFindFirst;
       if (original === undefined) {

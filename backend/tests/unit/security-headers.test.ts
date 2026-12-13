@@ -18,11 +18,21 @@ describe("buildContentSecurityPolicy", (): void => {
 });
 
 describe("shouldSendHsts", (): void => {
-  it("honors an HTTPS PUBLIC_URL behind a plaintext reverse-proxy hop", (): void => {
+  // Regression: 600cc9e
+  it("requires HTTPS on the public origin or request regardless of unbound proxy headers", (): void => {
     const previous = process.env["PUBLIC_URL"];
-    process.env["PUBLIC_URL"] = "https://terraform.example.test";
     try {
-      expect(shouldSendHsts(new Request("http://127.0.0.1:3000/api/v2/ping"))).toBeTrue();
+      for (const origin of ["", "malformed", "http://example.test", " https://example.test "]) {
+        process.env["PUBLIC_URL"] = origin;
+        for (const scheme of ["http", "https"]) {
+          for (const forwarded of ["http", "https"]) {
+            const request = new Request(`${scheme}://127.0.0.1:3000/api/v2/ping`, {
+              headers: { "X-Forwarded-Proto": forwarded },
+            });
+            expect(shouldSendHsts(request)).toBe(scheme === "https" || origin.trim().startsWith("https://"));
+          }
+        }
+      }
     } finally {
       if (previous === undefined) delete process.env["PUBLIC_URL"];
       else process.env["PUBLIC_URL"] = previous;

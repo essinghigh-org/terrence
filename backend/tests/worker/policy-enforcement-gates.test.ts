@@ -17,7 +17,9 @@ import {
 import {
   captureWorkspacePolicyEvaluation,
   completeWorkspacePolicyEvaluation,
+  policyFailureIsOverridable,
   workspacePolicyExecutionError,
+  workspacePolicyPlanningError,
 } from "../../src/lib/workspace-policy-gate";
 import { executeApply } from "../../src/worker";
 
@@ -47,6 +49,37 @@ async function fixture(kind = "opa", enforcementLevel = "mandatory", overridable
   });
   return { id, workspace: { id, orgId: id } };
 }
+
+// Regression: 383eb47
+test("planning admits only supported policy runtimes before handoff", async () => {
+  for (const kind of ["opa", "sentinel", "tfpolicy", "unknown"]) {
+    const { workspace } = await fixture(kind);
+    for (const nativeSupported of [true, false]) {
+      const reason = await workspacePolicyPlanningError(db, workspace, nativeSupported);
+      if (kind === "unknown" || (kind === "tfpolicy" && !nativeSupported)) {
+        expect(reason).toStartWith(`Plan blocked: ${kind} policy set`);
+      } else {
+        expect(reason).toBeNull();
+      }
+    }
+  }
+});
+
+// Regression: 58962ca
+test("mandatory denials need explicit override permission except soft-mandatory Sentinel", () => {
+  for (const kind of ["opa", "sentinel", "tfpolicy", "unknown"]) {
+    for (const overridable of [null, false, true]) {
+      const allowed = (enforcementLevel: string) =>
+        policyFailureIsOverridable({ enforcementLevel }, { kind, overridable });
+      const explicit = (kind === "opa" || kind === "sentinel") && overridable === true;
+      expect(allowed("mandatory")).toBe(explicit);
+      expect(allowed("hard-mandatory")).toBe(explicit);
+      expect(allowed("soft-mandatory")).toBe(kind === "sentinel" || explicit);
+      expect(allowed("advisory")).toBe(false);
+      expect(allowed("unknown")).toBe(false);
+    }
+  }
+});
 
 async function evaluated(
   f: Awaited<ReturnType<typeof fixture>>,

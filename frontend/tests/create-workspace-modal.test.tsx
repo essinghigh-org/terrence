@@ -125,20 +125,25 @@ test("stays quiet about pools when they exist", async () => {
   expect(view.queryByText(/No agent pools are available/)).toBeNull();
 });
 
-test("submits the selected agent pool", async () => {
+// Regression: b846ee7
+test.each(["agent", "remote", "local", "inherit"])("submits only the pool applicable to %s execution", async (mode) => {
   const posted: unknown[] = [];
   installFetch("list", posted);
   const view = renderModal();
   fireEvent.change(modeSelect(view), { target: { value: "agent" } });
   fireEvent.change(await view.findByLabelText("Agent pool"), { target: { value: "pool-1" } });
+  if (mode !== "agent") {
+    fireEvent.change(modeSelect(view), { target: { value: mode } });
+    expect(view.queryByLabelText("Agent pool")).toBeNull();
+  }
   fireEvent.input(view.getByLabelText("Workspace name"), { target: { value: "infra" } });
   fireEvent.click(view.getByRole("button", { name: "Create Workspace" }));
   await waitFor((): void => {
     expect(posted).toHaveLength(1);
   });
   const body = posted[0] as { data: { attributes: Record<string, unknown> } };
-  expect(body.data.attributes["execution-mode"]).toBe("agent");
-  expect(body.data.attributes["agent-pool-id"]).toBe("pool-1");
+  expect(body.data.attributes["execution-mode"]).toBe(mode === "inherit" ? undefined : mode);
+  expect(body.data.attributes["agent-pool-id"]).toBe(mode === "agent" ? "pool-1" : undefined);
 });
 
 test.each([

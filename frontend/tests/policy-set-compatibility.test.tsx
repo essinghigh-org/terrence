@@ -70,8 +70,14 @@ function page(section: "policies" | "tags" = "policies"): ReturnType<typeof rend
   );
 }
 
-test("tfpolicy keeps its identity and cannot open the Sentinel editor", async () => {
-  fixture("tfpolicy");
+// Regression: 5e1b98e 84649ec
+test.each([
+  ["1.17.0", "manager"],
+  ["1.17.0", "reader"],
+  ["managed", "manager"],
+  ["managed", "reader"],
+] as const)("native %s guidance stays accurate for a %s", async (version, role) => {
+  fixture("tfpolicy", "any", role === "manager", false, version);
   const view = page();
   await view.findByText("Terraform policy requires a configured native runtime");
   expect(view.getByText(/This page does not verify runtime readiness/)).toBeTruthy();
@@ -83,17 +89,14 @@ test("tfpolicy keeps its identity and cannot open the Sentinel editor", async ()
     "/app/docs/tfpolicy-runtime",
   );
   expect(view.getByText("TFPOLICY")).toBeTruthy();
-  expect(view.getByText("Configured version: 1.17.0")).toBeTruthy();
+  expect(view.getByText(`Configured version: ${version}`)).toBeTruthy();
   expect(view.queryByRole("button", { name: "Add policy" })).toBeNull();
   expect(view.queryByText(/Sentinel policies checked/)).toBeNull();
-});
-
-test("managed native selection explains its required source file and immutable pin", async () => {
-  fixture("tfpolicy", "any", true, false, "managed");
-  const view = page();
-  expect(await view.findByText(/Managed selection requires a repository-root .tfpolicy-version file/)).toBeTruthy();
-  expect(view.getByText(/The resolved version must match the installed plugin pin/)).toBeTruthy();
-  expect(view.getByText("Configured version: managed")).toBeTruthy();
+  const source = view.queryByText(/Managed selection requires a repository-root \.tfpolicy-version file/);
+  expect(source !== null).toBe(version === "managed");
+  if (version === "managed") {
+    expect(view.getByText(/The resolved version must match the installed plugin pin/)).toBeTruthy();
+  }
 });
 
 test("unknown policy kinds are not silently treated as Sentinel", async () => {

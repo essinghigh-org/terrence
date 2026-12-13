@@ -17,7 +17,8 @@ afterEach((): void => {
   globalThis.fetch = originalFetch;
 });
 
-test("shows searchable resources and redacts sensitive outputs", async () => {
+// Regression: 8764e6d
+test("searches resources, redacts sensitive outputs and navigates both ends of a graph edge", async () => {
   const requests: string[] = [];
   // SAFETY: the mock's handling mirrors the backend contract for this test.
   globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
@@ -139,20 +140,20 @@ test("shows searchable resources and redacts sensitive outputs", async () => {
   expect(view.queryByLabelText("Resource details")).toBeNull();
 
   const canvas = view.getByRole("region", { name: "Terraform resource dependency graph" });
-  const edge = canvas.querySelector('.react-flow__edge[data-id="aws_vpc.main->aws_subnet.web"]');
-  expect(edge).not.toBeNull();
-  if (edge !== null) fireEvent.click(edge);
-  await waitFor((): void => {
-    const dependencyDetails = view.getByLabelText("Dependency details");
-    expect(within(dependencyDetails).getByText("aws_vpc.main")).toBeTruthy();
-    expect(within(dependencyDetails).getByText("View source")).toBeTruthy();
-  });
-
-  fireEvent.click(within(view.getByLabelText("Dependency details")).getByRole("button", { name: "View target" }));
-  await waitFor((): void => {
-    const resourceDetails = view.getByLabelText("Resource details");
-    expect(within(resourceDetails).getByText("aws_subnet.web")).toBeTruthy();
-  });
+  for (const [action, address] of [
+    ["View source", "aws_vpc.main"],
+    ["View target", "aws_subnet.web"],
+  ] as const) {
+    const edge = canvas.querySelector('.react-flow__edge[data-id="aws_vpc.main->aws_subnet.web"]');
+    if (edge === null) throw new Error("Dependency edge disappeared after selection");
+    fireEvent.click(edge);
+    const dependency = within(await view.findByLabelText("Dependency details"));
+    expect(dependency.getByText(address)).toBeTruthy();
+    fireEvent.click(dependency.getByRole("button", { name: action }));
+    const details = within(await view.findByLabelText("Resource details"));
+    expect(details.getByText(address)).toBeTruthy();
+    fireEvent.click(details.getByRole("button", { name: "Close details" }));
+  }
 });
 
 test("paginates resources and outputs independently", async () => {

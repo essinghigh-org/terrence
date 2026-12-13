@@ -10,6 +10,7 @@ import {
   storeSsoChallenge,
 } from "../../src/lib/sso-challenges";
 import { invalidateSettingsCache } from "../../src/lib/settings";
+import { setExternalUrlTransportForTests } from "../../src/lib/url-safety";
 import { resetOidcCaches } from "../../src/routes/oidc";
 import { db } from "../../src/db";
 import { adminSettings, apiTokens, users } from "../../src/db/schema";
@@ -385,6 +386,34 @@ describe("OIDC SSO flow", () => {
     );
     expect(untrusted.status).toBe(400);
   });
+
+  // Regression: 9db3229
+  test.each(["GET", "POST"] as const)(
+    "uses the resolved transport for every backchannel request during %s callback",
+    async (method) => {
+      const requests: string[] = [];
+      setExternalUrlTransportForTests(async (target, init): Promise<Response> => {
+        const url = new URL(target.url);
+        expect(url.origin).toBe(baseUrl());
+        expect(target.address).toBe("127.0.0.1");
+        expect(init.maxResponseBytes).toBe(1024 * 1024);
+        requests.push(`${init.method} ${url.pathname}`);
+        return fetch(url, {
+          method: init.method,
+          headers: init.headers ?? {},
+          body: init.body ?? null,
+          redirect: "error",
+        });
+      });
+      try {
+        const { response } = await completeFlow(method);
+        expect(response.status).toBe(200);
+        expect(requests).toEqual(["GET /.well-known/openid-configuration", "POST /token", "GET /jwks"]);
+      } finally {
+        setExternalUrlTransportForTests(undefined);
+      }
+    },
+  );
 
   test("completes the callback, verifies the ID token, and provisions a user", async () => {
     const { response } = await completeFlow();

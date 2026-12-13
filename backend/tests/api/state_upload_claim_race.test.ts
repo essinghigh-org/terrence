@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
+import { decodeStatePayload } from "../../src/lib/validation";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
@@ -72,22 +73,34 @@ describe("state-version deferred-upload claim race", () => {
     await db.delete(users).where(eq(users.username, userId));
   });
 
-  it("only one of two simultaneous state uploads wins; the index matches the winner", async () => {
-    const svId = await createPending(11);
-    const [a, b] = await Promise.all([
-      request(`/api/v2/state-versions/${svId}/upload`, "PUT", statePayload("a", 11)),
-      request(`/api/v2/state-versions/${svId}/upload`, "PUT", statePayload("b", 11)),
-    ]);
-    const statuses = [a.status, b.status].sort();
-    expect(statuses).toEqual([200, 409]);
-
-    const row = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, svId) });
-    expect(row?.status).toBe("finalized");
-    const winner = a.status === 200 ? "a" : "b";
-    expect(row?.statePayload).not.toBeNull();
-
-    const indexRows = await db.query.stateOutputIndex.findMany({ where: eq(stateOutputIndex.stateVersionId, svId) });
-    expect(indexRows.map((indexRow) => indexRow.name).sort()).toEqual([`out_${winner}`]);
+  // Regression: bd71bb0
+  it("keeps exactly the winning bytes and output names across competing uploads and retries", async () => {
+    for (const tags of [
+      ["a", "b"],
+      ["b", "a", "c"],
+      ["d", "b", "a", "c"],
+    ]) {
+      const serial = 7 + tags.length;
+      const svId = await createPending(serial);
+      const upload = (tag: string) =>
+        request(`/api/v2/state-versions/${svId}/upload`, "PUT", statePayload(tag, serial));
+      await db
+        .insert(stateOutputIndex)
+        .values({ outputId: `stale-${svId}`, stateVersionId: svId, workspaceId, name: "stale" });
+      const attempts = await Promise.all(tags.map(upload));
+      const statuses = attempts.map((response) => response.status);
+      expect(statuses.filter((status) => status === 200)).toHaveLength(1);
+      const winner = tags[statuses.indexOf(200)]!;
+      for (const [index, tag] of tags.entries()) {
+        expect(statuses[index]).toBe(tag === winner ? 200 : 409);
+        expect((await upload(tag)).status).toBe(tag === winner ? 200 : 409);
+      }
+      const row = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, svId) });
+      expect(row?.status).toBe("finalized");
+      expect(decodeStatePayload(row!.statePayload!)).toBe(statePayload(winner, serial));
+      const indexRows = await db.query.stateOutputIndex.findMany({ where: eq(stateOutputIndex.stateVersionId, svId) });
+      expect(indexRows.map((indexRow) => indexRow.name)).toEqual([`out_${winner}`]);
+    }
   });
 
   it("only one of two simultaneous json uploads wins", async () => {

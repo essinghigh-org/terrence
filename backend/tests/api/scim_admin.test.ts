@@ -20,7 +20,7 @@ import {
   users,
 } from "../../src/db/schema";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { reconcileScimSiteAdmins } from "../../src/routes/scim-admin";
+import { lockScimSiteRoleReconciliation, reconcileScimSiteAdmins } from "../../src/routes/scim-admin";
 
 const DAY_MS = 86_400_000;
 const postgresTest = isPostgres ? test : test.skip;
@@ -549,7 +549,18 @@ test("implements the documented admin SCIM lifecycle and linked-team restriction
     groupId: engineeringGroupId,
     scimUserId: `scim-user-${suffix}`,
   });
-  expect((await request("DELETE", `/api/v2/admin/teams/${teamId}/scim-group-mapping`, adminToken)).status).toBe(204);
+  // Regression: 55298ae
+  // A destroy may delete the team before the mapping, or replay either request.
+  for (const id of [teamId, `team-removed-${suffix}`]) {
+    const path = `/api/v2/admin/teams/${id}/scim-group-mapping`;
+    expect((await request("DELETE", path, ownerToken)).status).toBe(404);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect((await request("DELETE", path, adminToken)).status).toBe(204);
+      expect(
+        await db.query.teamScimGroupMappings.findFirst({ where: eq(teamScimGroupMappings.teamId, id) }),
+      ).toBeUndefined();
+    }
+  }
   expect(
     (
       await request("POST", `/api/v2/teams/${teamId}/relationships/users`, ownerToken, {
@@ -622,7 +633,7 @@ test("implements the documented admin SCIM lifecycle and linked-team restriction
   expect(await db.query.apiTokens.findFirst({ where: eq(apiTokens.id, teamTokenId) })).toBeDefined();
 });
 
-postgresTest("serializes site-role reconciliation across PostgreSQL transactions", async () => {
+async function expectReconciliationToBlock(contender: typeof reconcileScimSiteAdmins): Promise<void> {
   let releaseFirst!: () => void;
   const holdFirst = new Promise<void>((resolve): void => {
     releaseFirst = resolve;
@@ -646,7 +657,7 @@ postgresTest("serializes site-role reconciliation across PostgreSQL transactions
   let secondFinished = false;
   const second = db.transaction(async (tx): Promise<void> => {
     markSecondStarted();
-    await reconcileScimSiteAdmins(tx);
+    await contender(tx);
     secondFinished = true;
   });
   await secondStarted;
@@ -660,4 +671,10 @@ postgresTest("serializes site-role reconciliation across PostgreSQL transactions
 
   await Promise.all([first, second]);
   expect(secondFinished).toBeTrue();
+}
+
+// Regression: 0b114b8
+postgresTest("serializes site-role reconciliation and mutation locks across PostgreSQL transactions", async () => {
+  await expectReconciliationToBlock(reconcileScimSiteAdmins);
+  await expectReconciliationToBlock(lockScimSiteRoleReconciliation);
 });

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { formatRunStatus, formatRunStatusForUi } from "../src/lib/run-labels";
 import { resolveRunDisplay } from "../src/lib/run-status";
 
 const statuses = [
@@ -72,12 +73,21 @@ test("policy rejection and execution failure remain distinct", () => {
   expect(failed.outcomeLabel).toBe("Execution failed");
 });
 
-test("human and policy waits identify the responsible actor", () => {
-  const approval = resolveRunDisplay({ status: "needs_confirmation", "status-timestamps": {} });
-  expect(approval.waitingLabel).toBe("Needs confirmation");
-  expect(approval.responsible).toContain("authorized reviewer");
-
-  const policy = resolveRunDisplay({ status: "policy_soft_failed", "status-timestamps": {} });
-  expect(policy.waitingLabel).toBe("Waiting for a policy decision");
-  expect(policy.responsible).toBe("A policy reviewer");
+// Regression: 0bf6a73 6e649b4
+test("approval aliases share a label across views and plan-only runs never require approval", () => {
+  for (const status of ["planned", "needs_confirmation"]) {
+    const approval = resolveRunDisplay({ status });
+    expect(approval.waitingLabel).toBe("Needs confirmation");
+    expect(approval.waitingLabel).toBe(formatRunStatus(status));
+    expect(approval.waitingLabel).toBe(formatRunStatusForUi(status));
+    expect(approval.responsible).toContain("authorized reviewer");
+    const speculative = resolveRunDisplay({ status, "plan-only": true });
+    expect(speculative.waitingLabel).toBeNull();
+    expect(speculative.outcome).toBe("succeeded");
+  }
+  for (const status of ["policy_soft_failed", "policy_override"]) {
+    const policy = resolveRunDisplay({ status });
+    expect(policy.waitingLabel).toBe("Waiting for a policy decision");
+    expect(policy.responsible).toBe("A policy reviewer");
+  }
 });

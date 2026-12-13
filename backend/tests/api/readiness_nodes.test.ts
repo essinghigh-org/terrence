@@ -81,6 +81,8 @@ describe("Readiness & Nodes API (the reference format Parity)", () => {
     expect(Array.isArray(json.data)).toBe(true);
     expect(json.data[0]).toEqual({ id: "terrence-node-1", type: "nodes" });
   });
+
+  // Regression: 265b8e8
   test("remote HA-3 drain reports the target phase and preserves heartbeat ownership", async () => {
     const heartbeatAt = Date.now() - 2_000;
     const nodeId = await seedRemoteNode({ protocolVersion: HA_PROTOCOL_VERSION, heartbeatAt });
@@ -127,10 +129,16 @@ describe("Readiness & Nodes API (the reference format Parity)", () => {
     expect(active?.drainRequestedAt).toBeNull();
     expect(active?.lastHeartbeatAt).toBe(heartbeatAt);
 
-    const noRecordedDrain = await systemRequest(`/api/v1/nodes/${nodeId}/drain`, { method: "DELETE" });
-    expect(noRecordedDrain.status).toBe(404);
-    const missingBody = await noRecordedDrain.json();
-    expect(missingBody.errors?.[0]?.detail).toContain("unknown or has no recorded drain request");
+    // Retrying cancellation must leave a previously drained, legacy or unknown node untouched.
+    for (const id of [nodeId, await seedRemoteNode({ protocolVersion: null }), crypto.randomUUID()]) {
+      const read = () => db.query.controlPlaneNodes.findFirst({ where: inArray(controlPlaneNodes.id, [id]) });
+      const before = await read();
+      const response = await systemRequest(`/api/v1/nodes/${id}/drain`, { method: "DELETE" });
+      expect(response.status).toBe(404);
+      const body = await response.json();
+      expect(body.errors?.[0]?.detail).toContain("unknown or has no recorded drain request");
+      expect(await read()).toEqual(before);
+    }
   });
 
   test("remote drain rejects a live pre-HA3 node instead of recording ignored intent", async () => {

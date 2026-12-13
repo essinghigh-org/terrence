@@ -73,7 +73,8 @@ describe("state-version serial safety", () => {
     await cleanupSeed(seed);
   });
 
-  it("rejects a lower serial even when a run relationship is supplied", async () => {
+  // Regression: 32ea21d
+  it("rejects lower and equal serials from a related run in both upload modes", async () => {
     const initial = stateForSerial(1);
     expect(
       (await expectSuccessResponse(await createStateVersion(1, { state: initial }), 201, "state-versions")).attributes[
@@ -81,9 +82,43 @@ describe("state-version serial safety", () => {
       ],
     ).toBe(1);
 
-    const stale = await createStateVersion(0, { runId });
-    expect(stale.status).toBe(409);
-    expect((await stale.json()).errors[0].detail).toContain("serial must advance");
+    for (const serial of [0, 1]) {
+      const state = stateForSerial(serial);
+      for (const options of [{ runId }, { state, runId }]) {
+        const stale = await createStateVersion(serial, options);
+        expect(stale.status).toBe(409);
+        expect((await stale.json()).errors[0].detail).toContain("serial must advance");
+      }
+    }
+    expect(await db.query.stateVersions.findMany({ where: eq(stateVersions.workspaceId, workspaceId) })).toHaveLength(
+      1,
+    );
+  });
+
+  // Regression: 70da5e9
+  it("checks all lock fields before accepting inline or deferred writes, even with a related run", async () => {
+    const lock = await db.query.workspaces.findFirst({
+      where: eq(workspaces.id, workspaceId),
+      columns: { locked: true, lockOwnerType: true, lockOwnerId: true },
+    });
+    if (!lock) throw new Error("Missing workspace");
+    try {
+      for (const [changed, options] of [
+        [{ locked: false }, { runId }],
+        [{ lockOwnerType: "team" }, { runId, state: stateForSerial(2) }],
+        [{ lockOwnerId: "other-user" }, { runId }],
+      ] as const) {
+        await db
+          .update(workspaces)
+          .set({ ...lock, ...changed })
+          .where(eq(workspaces.id, workspaceId));
+        const response = await createStateVersion(2, options);
+        expect(response.status).toBe(409);
+        expect((await response.json()).errors[0].detail).toContain("locked by the caller");
+      }
+    } finally {
+      await db.update(workspaces).set(lock).where(eq(workspaces.id, workspaceId));
+    }
   });
 
   it("maps a duplicate serial hidden by a pending row to 409", async () => {

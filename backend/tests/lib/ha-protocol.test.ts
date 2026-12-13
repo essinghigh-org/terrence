@@ -52,6 +52,25 @@ describe("HA protocol version parsing", () => {
 });
 
 describe("cluster compatibility", () => {
+  // Regression: ad88bcd
+  test("joining either way requires a shared protocol and adjacent or equal releases", () => {
+    const windows = [[1], [1, 2], [2], [2, 3], [3]];
+    const releases = ["1.3.9", "1.4.0", "1.5.1", "1.6.0", "1.7.0", "2.5.0", "dev"];
+    for (const left of windows) {
+      for (const right of windows) {
+        const shared = left.some((version) => right.includes(version));
+        for (const release of releases) {
+          const expected = shared && ["1.4.0", "1.5.1", "1.6.0", "dev"].includes(release);
+          const a = local(Math.max(...left), Math.min(...left));
+          const b = local(Math.max(...right), Math.min(...right), release);
+          // A replacement can reuse its predecessor's node ID.
+          expect(evaluateClusterCompatibility(a, [b]).compatible).toBe(expected);
+          expect(evaluateClusterCompatibility(b, [a]).compatible).toBe(expected);
+        }
+      }
+    }
+  });
+
   test("accepts a peer one protocol version behind inside the supported window", () => {
     const result = evaluateClusterCompatibility(local(2, 1), [peer("node-old", 1, 1, "1.4.0")]);
     expect(result.compatible).toBe(true);

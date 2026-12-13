@@ -583,17 +583,21 @@ test("removes the abort listener after every explainer retry delay", async () =>
   expect(removeCount).toBe(3);
 });
 
-test("keeps semantic inline markdown keys stable when earlier text changes", () => {
-  const before = inlineMarkdown("**same**");
-  const after = inlineMarkdown("prefix **same**");
-  const beforeElements = Array.isArray(before) ? before.filter(isValidElement) : [];
-  const afterElements = Array.isArray(after) ? after.filter(isValidElement) : [];
-
-  expect(beforeElements).toHaveLength(1);
-  expect(afterElements).toHaveLength(1);
-  expect(afterElements[0]?.key).toBe(beforeElements[0]?.key);
-  expect(String(afterElements[0]?.key)).toContain("inline:");
-});
+// Regression: b683822
+test.each(["**same**", "`same`", "[same](https://example.test)"])(
+  "keeps repeated %s keys stable across edits",
+  (token) => {
+    const keys = (prefix: string): string[] => {
+      const nodes = inlineMarkdown(`${prefix}${token} and ${token}`);
+      return Array.isArray(nodes) ? nodes.filter(isValidElement).map((node) => String(node.key)) : [];
+    };
+    const before = keys("");
+    expect(before).toHaveLength(2);
+    expect(new Set(before).size).toBe(2);
+    for (const key of before) expect(key).toContain("inline:");
+    expect(keys("prefix ")).toEqual(before);
+  },
+);
 
 test("ignores a clipboard completion after PlanOutput unmounts", async () => {
   let resolveWrite: (() => void) | undefined;

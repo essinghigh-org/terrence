@@ -250,9 +250,23 @@ describe("native source version admission", () => {
       "enabled version catalog",
     );
   });
-  test("conflicting source versions cannot select a different binary for the run", async () => {
-    expect(
-      prepare(await fixture([{ file: installed }, { file: "0.3.0" }], [catalogRow(), catalogRow("0.3.0")])),
-    ).rejects.toThrow("installed pinned plugin");
+  // Regression: 84649ec
+  test("the pinned version must satisfy every source regardless of set order or archive layout", async () => {
+    const catalog = [catalogRow(), catalogRow("0.3.0")];
+    const pinned = { selection: installed, file: "0.3.0" };
+    const latest = { file: "latest" };
+    for (const wrapped of [false, true]) {
+      const managed = { wrapped, nested: true, nestedFile: installed, file: "0.3.0" };
+      for (const sources of [
+        [pinned, managed],
+        [managed, pinned],
+        [latest, managed],
+        [managed, latest],
+      ]) {
+        expect(prepare(await fixture(sources, catalog))).rejects.toThrow("installed pinned plugin");
+      }
+      const compatible = { ...managed, file: "latest", nestedFile: "0.3.0" };
+      expect((await prepare(await fixture([pinned, compatible], catalog)))?.roots).toHaveLength(2);
+    }
   });
 });

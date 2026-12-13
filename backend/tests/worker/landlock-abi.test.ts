@@ -1,5 +1,5 @@
 import { describe, expect, it, afterAll } from "bun:test";
-import { writeFile, mkdir, mkdtemp, rm } from "fs/promises";
+import { writeFile, mkdir, mkdtemp, realpath, rm, symlink } from "fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -130,6 +130,62 @@ describe("landlock runner probe contract", () => {
     expect(proc.exitCode).toBe(0);
     expect(proc.stdout.toString()).toMatch(/^landlock-runner \d+\.\d+\.\d+ \(Landlock ABI \d+\)\s*$/);
   });
+});
+
+// Regression: b04d0d2 6d09bb2 c2abd95
+it("scopes command rules to canonical paths and enforces network policy at the ABI boundary", async () => {
+  const root = await mkdtemp(join(tmpdir(), "terrence-rules-"));
+  const previous = {
+    TERRENCE_RUN_NET_POLICY: process.env["TERRENCE_RUN_NET_POLICY"],
+    TERRENCE_RUN_SANDBOX: process.env["TERRENCE_RUN_SANDBOX"],
+  };
+  try {
+    process.env["TERRENCE_RUN_SANDBOX"] = "true";
+    const work = join(root, "work");
+    const alias = join(root, "alias");
+    await mkdir(work);
+    await symlink(work, alias);
+    const canonical = await realpath(work);
+    for (const abi of [3, 4, 6]) {
+      // Print the invocation only. The command after "--" never runs.
+      const runner = join(root, `runner-${abi}`);
+      await writeFile(runner, `#!/bin/sh\nif [ "$1" = --probe ]; then echo ${abi}; else printf '%s\\n' "$@"; fi\n`, {
+        mode: 0o755,
+      });
+      process.env["TERRENCE_LANDLOCK_RUNNER"] = runner;
+      resetLandlockAbiCache();
+      const sandbox = new RunSandbox();
+      for (const policy of ["allow", "deny"]) {
+        process.env["TERRENCE_RUN_NET_POLICY"] = policy;
+        const spawn = () => sandbox.spawnGeneric(["/bin/true"], { cwd: alias, env: {} });
+        if (policy === "deny" && abi < 4) {
+          expect(spawn).toThrow("requires Landlock ABI >= 4");
+          continue;
+        }
+        const child = spawn();
+        const [exitCode, out] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+        expect(exitCode).toBe(0);
+        const rules = out.trimEnd().split("\n");
+        expect(rules.includes("--deny-net")).toBe(policy === "deny");
+        expect(rules.filter((rule) => rule.startsWith("--rwx="))).toEqual([`--rwx=${canonical}`]);
+        expect(rules).not.toContain("--ro=/etc");
+        if (existsSync("/etc/resolv.conf")) expect(rules).toContain(`--ro=${await realpath("/etc/resolv.conf")}`);
+        expect(rules.filter((rule) => rule.startsWith("--rw-files="))).toEqual(
+          ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/full", "/dev/tty"]
+            .filter(existsSync)
+            .map((file) => `--rw-files=${file}`),
+        );
+      }
+    }
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) Reflect.deleteProperty(process.env, key);
+      else process.env[key] = value;
+    }
+    restoreRunnerEnv();
+    resetLandlockAbiCache();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 describe("landlock fail-closed on ABI-0 hosts", () => {

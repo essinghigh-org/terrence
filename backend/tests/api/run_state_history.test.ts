@@ -4,7 +4,7 @@ import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import * as fc from "fast-check";
-import { insertStateVersionWithSerialRetry } from "../../src/lib/state-serial";
+import { insertStateVersionWithSerialRetry, insertStateVersionWithSerialTx } from "../../src/lib/state-serial";
 import { encryptStatePayload, encryptStateFields, CLIENT_ENCRYPTED_STATE_ERROR } from "../../src/lib/validation";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
@@ -584,6 +584,67 @@ describe("workspace run history and state metadata", () => {
       expect((await response.json()).data.attributes).toMatchObject({ name, value: "hello" });
     } finally {
       await db.delete(stateVersions).where(eq(stateVersions.id, id));
+    }
+  });
+
+  // Regression: 0f4bd58
+  it("rolls back the apply serial, state and output index when the enclosing transaction aborts", async () => {
+    const id = `aborted-${suffix}`;
+    for (const outputs of [{}, state.outputs]) {
+      const raw = JSON.stringify({ ...state, serial: 1, outputs });
+      const values = {
+        id,
+        workspaceId: otherWorkspaceId,
+        runId: otherWorkspaceRunId,
+        statePayload: await encryptStatePayload(raw),
+      };
+      const abort = new Error("abort after state publication");
+      const result = await db
+        .transaction(async (tx) => {
+          expect(await insertStateVersionWithSerialTx(tx, values)).toBe(1);
+          const index = await tx.select().from(stateOutputIndex).where(eq(stateOutputIndex.stateVersionId, id));
+          expect(index.map((row) => row.name).sort()).toEqual(Object.keys(outputs).sort());
+          throw abort;
+        })
+        .catch((error: unknown) => error);
+      expect(result).toBe(abort);
+      expect(await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, id) })).toBeUndefined();
+      expect(await db.query.stateOutputIndex.findMany({ where: eq(stateOutputIndex.stateVersionId, id) })).toEqual([]);
+    }
+  });
+
+  // Regression: 4f8279c
+  it("keeps the run's submitted commit and engine metadata consistent in state history and details", async () => {
+    const id = `provenance-${suffix}`;
+    for (const vcsCommitSha of ["a".repeat(40), null]) {
+      const vcsCommitUrl = vcsCommitSha && `https://git.example.test/commit/${vcsCommitSha}`;
+      const raw = JSON.stringify({ ...state, serial: 1 });
+      await insertStateVersionWithSerialRetry({
+        id,
+        workspaceId: otherWorkspaceId,
+        runId: otherWorkspaceRunId,
+        statePayload: await encryptStatePayload(raw),
+        vcsCommitSha,
+        vcsCommitUrl,
+        terraformVersion: state.terraform_version,
+      });
+      try {
+        const history = await request(`/api/v2/workspaces/${otherWorkspaceId}/state-versions`);
+        const details = await request(`/api/v2/state-versions/${id}`);
+        for (const entry of [(await history.json()).data[0], (await details.json()).data]) {
+          expect(entry).toMatchObject({
+            id,
+            attributes: {
+              "vcs-commit-sha": vcsCommitSha,
+              "vcs-commit-url": vcsCommitUrl,
+              "terraform-version": state.terraform_version,
+            },
+            relationships: { run: { data: { id: otherWorkspaceRunId } } },
+          });
+        }
+      } finally {
+        await db.delete(stateVersions).where(eq(stateVersions.id, id));
+      }
     }
   });
 

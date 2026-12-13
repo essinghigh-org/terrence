@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import {
+  AGENT_PROTOCOL_CAPABILITIES,
+  LEGACY_AGENT_CAPABILITIES,
+  NATIVE_AGENT_CAPABILITY,
+} from "../../src/lib/agent-protocol";
 
 const read = (path: string): string => readFileSync(new URL(`../../../${path}`, import.meta.url), "utf8");
 const runtime = read("backend/docs/tfpolicy-runtime.md");
@@ -10,11 +15,14 @@ const example = read(".env.example");
 // Documentation is the contract under test. Runtime admission and real-plugin
 // behavior have separate owner/API tests; text assertions cannot establish them.
 describe("published native policy support boundaries", () => {
+  // Regression: 5e1b98e
   test("public entry points describe opt-in hosted and capable-agent execution", () => {
+    expect(AGENT_PROTOCOL_CAPABILITIES).toContain(NATIVE_AGENT_CAPABILITY);
+    expect(LEGACY_AGENT_CAPABILITIES).not.toContain(NATIVE_AGENT_CAPABILITY);
     for (const source of [runtime, compatibility, supervisor]) {
       expect(source).toContain("opt-in");
       expect(source).toContain("hosted");
-      expect(source).toContain("operation.native-policy.v2");
+      expect([...new Set(source.match(/operation\.native-policy\.v\d+/g))]).toEqual([NATIVE_AGENT_CAPABILITY]);
       expect(source).not.toMatch(/does not yet execute|metadata compatibility, not Terraform policy execution/i);
       expect(source).not.toMatch(/current agents remain blocked/i);
     }

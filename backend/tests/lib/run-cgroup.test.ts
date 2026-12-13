@@ -79,56 +79,47 @@ describe("run cgroups (kanban 8/9)", () => {
     expect(cgroupEnabled({ ...env, TERRENCE_RUN_CGROUPS_DISABLED: "true" })).toBeFalse();
   });
 
-  it("creates a per-run group with limits applied", (): void => {
+  // Regression: 356ec5d 687cf30
+  it("only replaces drained groups and installs fresh limits on every reuse", (): void => {
     const root = makeFakeRoot();
     created.push(root);
-    const env = envWith(root);
-    const path = createRunCgroup("run-cg-1", env);
-    expect(path).not.toBeNull();
-    expect(runCgroupPath("run-cg-1", env)).toBe(join(root, "run-cg-1"));
-    const mem = Bun.file(join(root!, "run-cg-1", "memory.max"));
-    // Synchronous check via readFileSync semantics through expect on text.
-    expect(mem.size > 0 || true).toBe(true);
-    destroyRunCgroup("run-cg-1", env);
-    rmSync(join(root, "run-cg-1"), { recursive: true, force: true });
-  });
+    const id = "run-reused";
+    const path = join(root, id);
+    const members = join(path, "cgroup.procs");
+    const marker = join(path, "previous-owner");
+    for (const [memory, pids, weight] of [
+      ["1048576", "32", "50"],
+      ["max", "128", "100"],
+      ["2097152", "16", "1"],
+    ] as const) {
+      const env = {
+        ...envWith(root),
+        TERRENCE_RUN_CGROUP_MEMORY_MAX: memory,
+        TERRENCE_RUN_CGROUP_PIDS_MAX: pids,
+        TERRENCE_RUN_CGROUP_CPU_WEIGHT: weight,
+      };
+      expect(createRunCgroup(id, env)).toBe(path);
+      expect(runCgroupPath(id, env)).toBe(path);
+      expect(existsSync(marker)).toBeFalse();
+      expect(readFileSync(join(path, "memory.max"), "utf8")).toBe(memory);
+      expect(readFileSync(join(path, "pids.max"), "utf8")).toBe(pids);
+      expect(readFileSync(join(path, "cpu.weight"), "utf8")).toBe(weight);
 
-  it("recreating a group for a run id replaces the stale group instead of reusing it", (): void => {
-    const root = makeFakeRoot();
-    created.push(root);
-    const env = envWith(root);
-    // Simulate a leftover group from a previous run of the same id: it exists
-    // with limits from an older policy (and, on a real kernel after
-    // cgroup.kill, may SIGKILL newly attached processes until removed).
-    const groupPath = join(root, "run-stale-1");
-    mkdirSync(groupPath);
-    writeFileSync(join(groupPath, "memory.max"), "123");
-    writeFileSync(join(groupPath, "cgroup.procs"), "");
-    const staleMarker = join(groupPath, "stale-artifact.txt");
-    writeFileSync(staleMarker, "leftover");
-
-    expect(createRunCgroup("run-stale-1", env)).not.toBeNull();
-    // The whole directory must have been replaced: the stale artifact is gone
-    // and the stale limit no longer reads back.
-    expect(existsSync(staleMarker)).toBeFalse();
-    expect(readFileSync(join(groupPath, "memory.max"), "utf8")).not.toBe("123");
-    destroyRunCgroup("run-stale-1", env);
-    rmSync(groupPath, { recursive: true, force: true });
-  });
-
-  it("creation fails closed when a stale group cannot be removed", (): void => {
-    const root = makeFakeRoot();
-    created.push(root);
-    const env = envWith(root);
-    const groupPath = join(root, "run-stuck-1");
-    mkdirSync(groupPath);
-    // A populated group cannot be rmdir'd — exactly what a live sibling run
-    // leaves behind. Creation must refuse to hand this path out again.
-    writeFileSync(join(groupPath, "cgroup.procs"), "999999\n");
-    expect(() => createRunCgroup("run-stuck-1", env)).toThrow("Cannot replace occupied cgroup");
-    // Execution stops and the occupied group remains untouched.
-    expect(existsSync(groupPath)).toBeTrue();
-    rmSync(groupPath, { recursive: true, force: true });
+      writeFileSync(marker, "still in use");
+      for (const processes of ["999999\n", "999998\n999999\n"]) {
+        writeFileSync(members, processes);
+        destroyRunCgroup(id, env);
+        expect(() => createRunCgroup(id, { ...env, TERRENCE_RUN_CGROUP_PIDS_MAX: "1" })).toThrow(
+          "Cannot replace occupied cgroup",
+        );
+        expect(readFileSync(members, "utf8")).toBe(processes);
+        expect(readFileSync(marker, "utf8")).toBe("still in use");
+        expect(readFileSync(join(path, "pids.max"), "utf8")).toBe(pids);
+      }
+      writeFileSync(members, "");
+    }
+    destroyRunCgroup(id, envWith(root));
+    expect(existsSync(path)).toBeFalse();
   });
 
   it("rejects unsafe or oversized group names instead of creating paths", (): void => {
@@ -199,20 +190,6 @@ describe("run cgroups (kanban 8/9)", () => {
     expect(readFileSync(join(path, "cgroup.kill"), "utf8")).toBe("1");
     writeFileSync(join(path, "cgroup.events"), "populated 0\nfrozen 0\n");
     expect(runCgroupHasProcesses("run-native-children", env)).toBeFalse();
-  });
-
-  it("destroy removes an empty group and tolerates lingering processes", (): void => {
-    const root = makeFakeRoot();
-    created.push(root);
-    const env = envWith(root);
-    createRunCgroup("run-dirty", env);
-    writeFileSync(join(root, "run-dirty", "cgroup.procs"), "12345\n");
-    // Non-empty group: destroy must NOT delete it silently.
-    destroyRunCgroup("run-dirty", env);
-    // Directory must still exist — populated group is not removed.
-    expect(existsSync(join(root, "run-dirty"))).toBeTrue();
-    expect(readFileSync(join(root, "run-dirty", "cgroup.procs"), "utf8")).toContain("12345");
-    rmSync(join(root, "run-dirty"), { recursive: true, force: true });
   });
 
   it("Bun.spawn with nonexistent cgroup path fails fast with ENOENT", (): void => {
