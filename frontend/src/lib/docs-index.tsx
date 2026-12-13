@@ -85,6 +85,11 @@ export function DocsIndexProvider({
         const parsed = result["data"]
           .map((item): DocSummary | null => (isRecord(item) ? parseDocSummary(item["attributes"]) : null))
           .filter((item): item is DocSummary => item !== null);
+        // The API groups categories alphabetically. Open on the overview,
+        // preserving the published order within each section.
+        parsed.sort(
+          (a, b): number => Number(b.category === "Getting started") - Number(a.category === "Getting started"),
+        );
         setState({ index: parsed, error: false });
       })
       .catch(unavailable);

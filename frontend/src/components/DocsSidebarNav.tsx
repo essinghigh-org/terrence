@@ -26,6 +26,7 @@ export function DocsSidebarNav({ index, selectedSlug, collapsed, onNavigate }: D
   const [expanded, setExpanded] = useState<Set<string>>(
     (): Set<string> => new Set(activeCategory === undefined ? [] : [activeCategory]),
   );
+  const activeVisible = activeCategory !== undefined && expanded.has(activeCategory);
   const activeRef = useRef<HTMLAnchorElement | null>(null);
 
   // Reveal the active document's category once the index arrives or the
@@ -36,14 +37,14 @@ export function DocsSidebarNav({ index, selectedSlug, collapsed, onNavigate }: D
     setExpanded(
       (previous): Set<string> => (previous.has(activeCategory) ? previous : new Set(previous).add(activeCategory)),
     );
-  }, [activeCategory, index]);
+  }, [activeCategory, index, selectedSlug]);
 
   // Keep the active document visible after navigation and after the index
   // arrives (the sidebar has its own scroll area).
   useEffect((): void => {
-    if (index === null || activeRef.current === null) return;
+    if (!activeVisible || activeRef.current === null) return;
     activeRef.current.scrollIntoView({ block: "nearest" });
-  }, [index, selectedSlug]);
+  }, [activeVisible, selectedSlug]);
 
   if (collapsed) {
     return (
@@ -93,7 +94,7 @@ export function DocsSidebarNav({ index, selectedSlug, collapsed, onNavigate }: D
                     toggleCategory(group.category);
                   }}
                   aria-expanded={open}
-                  aria-controls={listId}
+                  aria-controls={open ? listId : undefined}
                   className={cn(
                     "flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
                     open ? "text-foreground" : "text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -103,7 +104,7 @@ export function DocsSidebarNav({ index, selectedSlug, collapsed, onNavigate }: D
                     aria-hidden="true"
                     className={cn("size-4 shrink-0 transition-transform", open && "rotate-90 text-primary")}
                   />
-                  <span className="truncate">{group.category}</span>
+                  <span className="min-w-0 text-pretty leading-5">{group.category}</span>
                 </button>
                 {open && (
                   <ul id={listId} className="mt-0.5 space-y-0.5 pb-1">
@@ -123,7 +124,7 @@ export function DocsSidebarNav({ index, selectedSlug, collapsed, onNavigate }: D
                                 : "text-muted-foreground hover:bg-muted hover:text-foreground",
                             )}
                           >
-                            <span className="truncate">{doc.title}</span>
+                            <span className="min-w-0 text-pretty leading-5">{doc.title}</span>
                           </Link>
                         </li>
                       );
