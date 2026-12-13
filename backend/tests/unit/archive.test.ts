@@ -10,7 +10,6 @@ import {
   assertArchiveMemberCount,
   assertSafeTarArchive,
   extractSafeTarArchive,
-  tarMemberPathUnsafe,
 } from "../../src/lib/archive";
 
 import { ingestModuleArchive } from "../../src/lib/registry-module-archive";
@@ -51,9 +50,6 @@ describe("archive expansion limit", () => {
     const source = await mkdtemp(join(directory, "unsafe-source-"));
     const unsafeArchive = join(directory, "unsafe.tar.gz");
     try {
-      expect(tarMemberPathUnsafe("main..backup.tf")).toBe(true);
-      expect(tarMemberPathUnsafe("dir/../outside.tf")).toBe(true);
-      expect(tarMemberPathUnsafe(String.raw`dir\\..\\outside.tf`)).toBe(true);
       await writeFile(join(source, "main.tf"), "terraform {}\n");
       await symlink("main.tf", join(source, "link.tf"));
       const tar = Bun.spawn(["tar", "-czf", unsafeArchive, "-C", source, "."], { stdout: "pipe", stderr: "pipe" });

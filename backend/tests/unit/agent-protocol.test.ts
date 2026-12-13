@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { throws } from "node:assert/strict";
 import {
   AGENT_PROTOCOL_VERSION,
+  NATIVE_AGENT_CAPABILITY,
   LEGACY_AGENT_CAPABILITIES,
   AgentProtocolNegotiationError,
   agentSupportsPhase,
@@ -22,6 +24,7 @@ describe("agent protocol compatibility contract", () => {
     expect(negotiated.legacy).toBe(true);
     expect(negotiated.capabilities).toEqual(LEGACY_AGENT_CAPABILITIES);
     expect(negotiated.unsupportedCapabilities).toEqual([]);
+    expect(negotiated.capabilities).not.toContain(NATIVE_AGENT_CAPABILITY);
   });
 
   test("pins the immutable pre-negotiation baseline independently of future features", () => {
@@ -64,7 +67,19 @@ describe("agent protocol compatibility contract", () => {
     expect(negotiated.unsupportedCapabilities).toEqual(["future.artifact.v2"]);
   });
 
-  test("rejects an unknown required capability without changing the offer", () => {
+  test("negotiates native policy execution only with an explicit offer", () => {
+    const offered = parseAgentProtocolOffer(
+      {
+        protocol_version: "1",
+        capabilities: [NATIVE_AGENT_CAPABILITY],
+        required_capabilities: [NATIVE_AGENT_CAPABILITY],
+      },
+      headers({}),
+    );
+    expect(negotiateAgentProtocol(offered).capabilities).toEqual([NATIVE_AGENT_CAPABILITY]);
+  });
+
+  test("rejects an unknown required capability with a typed protocol error", () => {
     const offer = parseAgentProtocolOffer(
       {
         protocol_version: "1",
@@ -73,15 +88,18 @@ describe("agent protocol compatibility contract", () => {
       },
       headers({}),
     );
-    expect(() => negotiateAgentProtocol(offer)).toThrow(AgentProtocolNegotiationError);
-    try {
-      negotiateAgentProtocol(offer);
-    } catch (error: unknown) {
-      expect(error).toBeInstanceOf(AgentProtocolNegotiationError);
-      expect((error as AgentProtocolNegotiationError).status).toBe(422);
-      expect((error as AgentProtocolNegotiationError).code).toBe("unsupported-capability");
-      expect((error as AgentProtocolNegotiationError).capabilities).toEqual(["future.artifact.v2"]);
-    }
+    throws(
+      () => negotiateAgentProtocol(offer),
+      (error: unknown) => {
+        expect(error).toBeInstanceOf(AgentProtocolNegotiationError);
+        expect(error).toMatchObject({
+          status: 422,
+          code: "unsupported-capability",
+          capabilities: ["future.artifact.v2"],
+        });
+        return true;
+      },
+    );
   });
 
   test("rejects an old server-incompatible future-only version", () => {

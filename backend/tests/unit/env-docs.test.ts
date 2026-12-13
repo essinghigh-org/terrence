@@ -49,12 +49,7 @@ function referencedEnvVars(): Set<string> {
     /(?:process\.env|Bun\.env)\.([A-Z][A-Z0-9_]+)|(?:process\.env|Bun\.env)\[["']([A-Z][A-Z0-9_]+)["']\]|(?:readEnv|envFlag)\(["']([A-Z][A-Z0-9_]+)["']\)/g;
   const vars = new Set<string>();
   for (const file of sourceFiles()) {
-    let source: string;
-    try {
-      source = readFileSync(file, "utf8");
-    } catch {
-      continue;
-    }
+    const source = readFileSync(file, "utf8");
     // Dynamic computed lookups (prefix scans, reflective access) are not
     // static configuration names; they are covered by the INFRACOST_* family
     // documentation instead.
@@ -75,7 +70,8 @@ describe("env documentation coverage (389/390)", () => {
   it("every referenced env var is documented in configuration.md or .env.example", () => {
     const config = readFileSync(CONFIG_DOC, "utf8");
     const example = readFileSync(ENV_EXAMPLE, "utf8");
-    const undocumented = [...referencedEnvVars()].filter((name) => !config.includes(name) && !example.includes(name));
-    expect(`undocumented env vars: ${undocumented.sort().join(", ")}`).toBe("undocumented env vars: ");
+    // A documented NAME_SUFFIX cannot stand in for NAME.
+    const documented = new Set(`${config}\n${example}`.match(/\b[A-Z][A-Z0-9_]+\b/g));
+    expect([...referencedEnvVars()].filter((name) => !documented.has(name)).sort()).toEqual([]);
   });
 });

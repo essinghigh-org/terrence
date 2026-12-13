@@ -1543,14 +1543,21 @@ test("queues one run per unlocked idle workspace without resolving a binary in s
     const { exists } = await import("fs/promises");
     const { join } = await import("path");
     const { db } = await import("./src/db/index.ts");
-    const { organizations, runs, workspaces } = await import("./src/db/schema.ts");
+    const { organizations, projects, runs, workspaces } = await import("./src/db/schema.ts");
     const { pollWorkerQueue } = await import("./src/worker.ts");
 
-    await db.insert(organizations).values({ id: "org", name: "org" });
+    await db.insert(organizations).values([
+      { id: "org", name: "org" },
+      { id: "isolated", name: "isolated", requireHardIsolation: true },
+    ]);
+    await db.insert(projects).values({ id: "agent-only", orgId: "org", name: "agent-only", allowedExecutionModes: "agent" });
     await db.insert(workspaces).values([
       { id: "queue-workspace", name: "queue", orgId: "org", autoApply: true },
       { id: "locked-workspace", name: "locked", orgId: "org", autoApply: true, locked: true },
       { id: "active-workspace", name: "active", orgId: "org", autoApply: true },
+      { id: "untrusted-workspace", name: "untrusted", orgId: "org", trustedExecution: false },
+      { id: "restricted-workspace", name: "restricted", orgId: "org", projectId: "agent-only" },
+      { id: "isolated-workspace", name: "isolated", orgId: "isolated" },
     ]);
     await db.insert(runs).values([
       { id: "first", workspaceId: "queue-workspace", status: "pending", autoApply: true, createdAt: 1 },
@@ -1558,6 +1565,9 @@ test("queues one run per unlocked idle workspace without resolving a binary in s
       { id: "locked", workspaceId: "locked-workspace", status: "pending", createdAt: 3 },
       { id: "active", workspaceId: "active-workspace", status: "planned", createdAt: 4 },
       { id: "blocked", workspaceId: "active-workspace", status: "pending", createdAt: 5 },
+      { id: "untrusted", workspaceId: "untrusted-workspace", status: "pending", createdAt: 6 },
+      { id: "restricted", workspaceId: "restricted-workspace", status: "pending", createdAt: 7 },
+      { id: "isolated", workspaceId: "isolated-workspace", status: "pending", createdAt: 8 },
     ]);
 
     const claimed = await pollWorkerQueue();
@@ -1582,6 +1592,9 @@ test("queues one run per unlocked idle workspace without resolving a binary in s
       locked: "pending",
       active: "planned",
       blocked: "pending",
+      untrusted: "errored",
+      restricted: "errored",
+      isolated: "errored",
     },
     binaryCacheCreated: false,
   });
