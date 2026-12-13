@@ -225,9 +225,25 @@ function patchCollaboratorAuthPolicy(value: unknown, current: string): string | 
   return typeof value === "string" && ["password", "sso"].includes(value) ? value : undefined;
 }
 
-function patchDefaultAgentPoolId(value: unknown, current: string | null): string | null | undefined {
-  if (value === undefined) return current;
+function patchDefaultAgentPoolId(
+  value: unknown,
+  current: string | null,
+  mode: string | null | undefined,
+): string | null | undefined {
+  // The provider resets to remote by sending only the execution mode.
+  if (value === undefined) return mode === "agent" ? current : null;
   if (value === null) return null;
+  if (mode !== "agent") {
+    throw new OrgPatchError(422, {
+      errors: [
+        {
+          status: "422",
+          title: "Unprocessable Entity",
+          detail: "Default agent pool must not be specified unless using 'agent' execution mode",
+        },
+      ],
+    });
+  }
   return typeof value === "string" && value !== "" ? value : undefined;
 }
 
@@ -236,23 +252,33 @@ function patchExecutionMode(value: unknown, current: string | null): string | nu
   return typeof value === "string" ? value : undefined;
 }
 
+function patchObject(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
 function parsePatchAttributes(body: unknown): Record<string, unknown> {
-  const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
-  const data: Record<string, unknown> | undefined =
-    typeof payload["data"] === "object" && payload["data"] !== null
-      ? (payload["data"] as Record<string, unknown>)
-      : undefined;
-  if (data !== undefined && "type" in data && data["type"] !== undefined && data["type"] !== "organizations") {
+  const data = patchObject(patchObject(body)["data"]);
+  if (data["type"] !== undefined && data["type"] !== "organizations") {
     throw new OrgPatchError(422, {
       errors: [{ status: "422", title: "Unprocessable Entity", detail: "Invalid type" }],
     });
   }
-  return typeof data?.["attributes"] === "object" && data["attributes"] !== null
-    ? (data["attributes"] as Record<string, unknown>)
-    : {};
+  const attributes = patchObject(data["attributes"]);
+  const pool = patchObject(data["relationships"])["default-agent-pool"];
+  if (pool === undefined) return attributes;
+  const linkage = patchObject(pool)["data"];
+  if (linkage === null) return { ...attributes, "default-agent-pool-id": null };
+  const { type, id } = patchObject(linkage);
+  if (type !== "agent-pools" || typeof id !== "string" || id === "") {
+    throw new OrgPatchError(422, {
+      errors: [{ status: "422", title: "Unprocessable Entity", detail: "Invalid default-agent-pool relationship" }],
+    });
+  }
+  return { ...attributes, "default-agent-pool-id": id };
 }
 
 function parseOrganizationPatch(attributes: Record<string, unknown>, org: OrgRow) {
+  const defaultExecutionMode = patchExecutionMode(attributes["default-execution-mode"], org.defaultExecutionMode);
   return {
     newName: patchRequiredName(attributes["name"], org.name),
     defaultIacBinary: patchStringOrCurrent(attributes["default-iac-binary"], org.defaultIacBinary ?? "terraform"),
@@ -286,8 +312,12 @@ function parseOrganizationPatch(attributes: Record<string, unknown>, org: OrgRow
       org.collaboratorAuthPolicy,
     ),
     userTokensEnabled: patchFlag(attributes["user-tokens-enabled"], org.userTokensEnabled),
-    defaultAgentPoolId: patchDefaultAgentPoolId(attributes["default-agent-pool-id"], org.defaultAgentPoolId),
-    defaultExecutionMode: patchExecutionMode(attributes["default-execution-mode"], org.defaultExecutionMode),
+    defaultAgentPoolId: patchDefaultAgentPoolId(
+      attributes["default-agent-pool-id"],
+      org.defaultAgentPoolId,
+      defaultExecutionMode,
+    ),
+    defaultExecutionMode,
   };
 }
 
