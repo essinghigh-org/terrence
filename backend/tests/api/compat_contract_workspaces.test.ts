@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
   cleanupSeed,
   expectCollection,
@@ -14,9 +14,9 @@ import {
 } from "./compat_contract_helpers";
 
 describe("remote-workflow workspaces contract", () => {
-  const seed = seedOrg("ws");
-  const headers = jsonHeaders(seed.token);
-  const collection = `/api/v2/organizations/${seed.orgName}/workspaces`;
+  let seed: ReturnType<typeof seedOrg>;
+  let headers: ReturnType<typeof jsonHeaders>;
+  let collection: string;
   const create = async (name: string) =>
     expectSuccessResponse(
       await request(collection, {
@@ -28,8 +28,13 @@ describe("remote-workflow workspaces contract", () => {
       "workspaces",
     );
 
-  beforeAll(() => persistSeed(seed));
-  afterAll(() => cleanupSeed(seed));
+  beforeEach(async () => {
+    seed = seedOrg("ws");
+    headers = jsonHeaders(seed.token);
+    collection = `/api/v2/organizations/${seed.orgName}/workspaces`;
+    await persistSeed(seed);
+  });
+  afterEach(() => cleanupSeed(seed));
 
   it("exposes the same workspace by ID, name and filtered list until deletion", async () => {
     const name = "network-prod";
@@ -107,18 +112,29 @@ describe("remote-workflow workspaces contract", () => {
     const workspace = await create("retention");
     for (const parent of [org, `/api/v2/workspaces/${workspace.id}`]) {
       const path = parent + "/relationships/data-retention-policy";
-      let id: string | undefined;
-      for (const days of [30, 7, 7]) {
-        const data = { type: "data-retention-policy-delete-olders", attributes: { "delete-older-than-n-days": days } };
-        const policy = await expectSuccessResponse(
-          await request(path, { method: "POST", headers, body: JSON.stringify({ data }) }),
-          id === undefined ? 201 : 200,
-          data.type,
-        );
-        id ??= policy.id;
-        expect(policy.id).toBe(id);
-        expect(policy.attributes["delete-older-than-n-days"]).toBe(days);
+      const type = "data-retention-policy-delete-olders";
+      const save = (attributes: object) => {
+        const data = "delete-older-than-n-days" in attributes ? { type, attributes } : { attributes };
+        return request(path, { method: "POST", headers, body: JSON.stringify({ data }) });
+      };
+      const initial = { "delete-older-than-n-days": 30, "state-versions-count": 10 };
+      const [left, right] = await Promise.all([save(initial), save(initial)]);
+      const first = await expectSuccessResponse(left.status === 201 ? left : right, 201, type);
+      const retry = await expectSuccessResponse(left.status === 201 ? right : left, 200, type);
+      expect(first.id).toBe(retry.id);
+      for (const bad of [-1, 0.5, "2", Number.MAX_SAFE_INTEGER + 1]) {
+        for (const key of Object.keys(initial)) await expectErrorResponse(await save({ ...initial, [key]: bad }), 422);
       }
+      const read = () => request(path, { headers }).then((response) => expectSuccessResponse(response, 200, type));
+      expect((await read()).attributes).toMatchObject(initial);
+      const ageOnly = { "delete-older-than-n-days": 7, "state-versions-count": null };
+      // Independent clients may change one rule each. Neither may roll the other back.
+      const updates = await Promise.all([
+        save({ "delete-older-than-n-days": 7 }),
+        save({ "state-versions-count": null }),
+      ]);
+      for (const response of updates) expect((await expectSuccessResponse(response, 200, type)).id).toBe(first.id);
+      expect((await read()).attributes).toMatchObject(ageOnly);
     }
   });
 
