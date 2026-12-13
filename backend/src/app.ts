@@ -952,6 +952,7 @@ type AuthBeforeHandleContext = {
   readonly teamId?: string | null;
   readonly run?: { readonly runId: string } | null;
   readonly systemToken?: { readonly id: string } | null;
+  readonly auditToken?: { readonly id: string; readonly orgId: string };
   readonly set: unknown;
 };
 
@@ -1084,11 +1085,12 @@ export const app = new Elysia()
       teamId,
       run,
       systemToken,
+      auditToken,
       set,
     }: AuthBeforeHandleContext): Record<string, unknown> | undefined => {
       const scopesError = publishTokenScopes(token, set);
       if (scopesError !== undefined) return scopesError;
-      publishAuditPrincipal(token, user, orgId, teamId, run, systemToken);
+      publishAuditPrincipal(auditToken ?? token, user, auditToken?.orgId ?? orgId, teamId, run, systemToken);
       const pathname = new URL(request.url).pathname;
       return rejectScopedSiteAdminAccess(pathname, set);
     },

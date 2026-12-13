@@ -14,6 +14,7 @@ type AuthToken = {
   orgId: string | null;
   expiresAt: number | null;
   lastUsedAt: number | null;
+  tokenType: string;
   scopes?: string | null;
   refreshFamilyId?: string | null;
 };
@@ -34,7 +35,7 @@ export function authenticatedRateLimitKey(request: object): string | undefined {
   return rateLimitPrincipals.get(request);
 }
 
-export function rememberRateLimitPrincipal(request: object, token: Readonly<AuthToken>): void {
+function rememberRateLimitPrincipal(request: object, token: Readonly<AuthToken>): void {
   const principal =
     token.userId !== null
       ? `user:${token.userId}`
@@ -54,6 +55,7 @@ type DerivedAuthContext = {
   tokenError: string | null;
   run: { runId: string; workspaceId: string; organizationId: string } | null;
   systemToken?: SystemAuthToken | null;
+  auditToken?: Readonly<{ id: string; orgId: string }>;
 };
 
 type BearerParse = { kind: "none" } | { kind: "invalid" } | { kind: "token"; tokenString: string };
@@ -205,6 +207,13 @@ async function touchApiTokenLastUsed(token: Readonly<AuthToken>, now: number): P
   }
 }
 
+// Keep audit-only credentials out of both the generic organization principal
+// and the API token consumed by MCP and the authentication macros.
+function resolveAuditToken(token: Readonly<AuthToken>): DerivedAuthContext {
+  if (token.orgId === null || token.teamId !== null || token.userId !== null) return anonymousAuth("invalid");
+  return { ...anonymousAuth(null), auditToken: { id: token.id, orgId: token.orgId } };
+}
+
 async function resolveUserToken(
   userId: string,
   user: Readonly<typeof users.$inferSelect> | null,
@@ -298,6 +307,7 @@ export const authPlugin = new Elysia({ name: "auth" })
     const usedToken: AuthToken = { ...token, lastUsedAt: now };
     rememberRateLimitPrincipal(request, token);
 
+    if (token.tokenType === "audit-trails") return resolveAuditToken(token);
     if (token.userId !== null) {
       return await resolveUserToken(token.userId, user, usedToken);
     }

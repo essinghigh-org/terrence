@@ -61,13 +61,8 @@ type ParamCtx = Readonly<{
   params: Readonly<Record<string, string>>;
   body?: unknown;
   user?: Readonly<typeof users.$inferSelect> | null;
-  token?: Readonly<{
-    id: string;
-    orgId: string | null;
-    teamId: string | null;
-    tokenType?: string;
-    scopes?: string | null;
-  }> | null;
+  token?: Readonly<{ id: string }> | null;
+  auditToken?: Readonly<{ orgId: string }>;
   orgId: string | null;
   teamId: string | null;
   request: Readonly<{ url: string }>;
@@ -373,27 +368,13 @@ async function auditLogOrgIdsForUser(user: Readonly<typeof users.$inferSelect>):
 }
 
 async function auditLogsForPrincipal(
-  user: Readonly<typeof users.$inferSelect> | null | undefined,
-  token:
-    | Readonly<{ id: string; orgId: string | null; teamId: string | null; tokenType?: string; scopes?: string | null }>
-    | null
-    | undefined,
+  { user, token, auditToken }: Pick<ParamCtx, "user" | "token" | "auditToken">,
   page: AuditLogPage,
 ): Promise<AuditLogResult> {
   let orgIds: string[];
-  if (user === null || user === undefined) {
-    // The dedicated organization audit-trails token intentionally has no user
-    // principal. It is scoped to exactly one organization by the token row.
-    if (token === null || token === undefined) return null;
-    if (
-      token.orgId === null ||
-      token.orgId === undefined ||
-      token.teamId !== null ||
-      token.tokenType !== "audit-trails"
-    ) {
-      return AUDIT_LOG_ACCESS_DENIED;
-    }
-    orgIds = [token.orgId];
+  if (user == null) {
+    if (auditToken === undefined) return token == null ? null : AUDIT_LOG_ACCESS_DENIED;
+    orgIds = [auditToken.orgId];
   } else {
     orgIds = await auditLogOrgIdsForUser(user);
   }
@@ -402,9 +383,10 @@ async function auditLogsForPrincipal(
   return pagedAuditLogs(inArray(auditLogs.orgId, uniqueOrgIds), page);
 }
 
-async function auditTrailAliasResponse({ user, token, request, set }: ParamCtx): Promise<unknown> {
+async function auditTrailAliasResponse(context: ParamCtx): Promise<unknown> {
+  const { request, set } = context;
   const page = pageRequest(request);
-  const result = await auditLogsForPrincipal(user, token, page);
+  const result = await auditLogsForPrincipal(context, page);
   if (result === null || result === AUDIT_LOG_ACCESS_DENIED) {
     const status = result === AUDIT_LOG_ACCESS_DENIED ? 403 : 401;
     (set as { status: number }).status = status;
@@ -1062,7 +1044,8 @@ export const miscRoutes = new Elysia({ name: "misc" })
   })
   .get(
     "/api/v2/organizations/:org_name/audit-logs",
-    async ({ params, user, orgId: tokenOrgId, request, set }: ParamCtx): Promise<unknown> => {
+    async ({ params, user, orgId, auditToken, request, set }: ParamCtx): Promise<unknown> => {
+      const tokenOrgId = auditToken?.orgId ?? orgId;
       if ((user === null || user === undefined) && tokenOrgId === null) {
         (set as { status: number }).status = 401;
         return { errors: [{ status: "401", title: "Unauthorized" }] };
