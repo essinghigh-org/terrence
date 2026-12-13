@@ -155,11 +155,11 @@ function PhaseDiagnostics({ phase, status, log }: Pick<RunPhaseProps, "phase" | 
   return (
     <>
       {errors.length > 0 ? (
-        <DiagnosticsBanner severity="error" diagnostics={errors} collapsible />
+        <DiagnosticsBanner severity="error" diagnostics={errors} />
       ) : (
         phase === "apply" && <ApplyDiagnosticsFallback applyStatus={status} />
       )}
-      {warnings.length > 0 && <DiagnosticsBanner severity="warning" diagnostics={warnings} collapsible />}
+      {warnings.length > 0 && <DiagnosticsBanner severity="warning" diagnostics={warnings} />}
     </>
   );
 }

@@ -1557,13 +1557,9 @@ export async function cancelAgentJobsForRun(runId: string): Promise<void> {
   }
 }
 
-/** ANSI escape sequences: CSI (colors/cursor), OSC (titles/hyperlinks), Fe escapes. */
-const ANSI_ESCAPE_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
-
-/** Strip ANSI escape sequences so stored run logs render as plain text. */
-export function stripAnsiEscape(text: string): string {
-  return text.replace(ANSI_ESCAPE_RE, "");
-}
+// Stop OSC at the first BEL or ESC + backslash. Consuming the closing
+// hyperlink sequence too would erase the visible filename from stored logs.
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 
 export async function appendAgentJobLog(
   agentId: string,
@@ -1572,7 +1568,7 @@ export async function appendAgentJobLog(
   outputText: string,
   stream?: Readonly<{ sequence: string | null; terminal: boolean }>,
 ): Promise<boolean> {
-  const text = stripAnsiEscape(outputText);
+  const text = outputText.includes("\x1b") ? outputText.replace(ANSI_ESCAPE_RE, "") : outputText;
   return db.transaction(async (transaction): Promise<boolean> => {
     const database = transaction as unknown as Database;
     const claimed = await database

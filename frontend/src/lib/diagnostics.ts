@@ -38,8 +38,9 @@ export type TerraformDiagnostic = Readonly<{
 
 // CSI / OSC / FE escape sequences. Older stored logs and third-party
 // producers may still carry color codes around the box glyphs; strip them
-// so block detection sees plain text.
-const ANSI_ESCAPE_RE = /\u001b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\u0007]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
+// so block detection sees plain text. Stop at the first OSC terminator
+// to retain a hyperlink’s visible label between the opening and closing codes.
+const ANSI_ESCAPE_RE = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b\r\n]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
 
 const BLOCK_OPEN = "\u2577"; // ╷
 const BLOCK_CLOSE = "\u2575"; // ╵
@@ -92,7 +93,7 @@ function parseBoxedDiagnostic(
   const body = content
     .slice(labelIndex + 1)
     .join("\n")
-    .replace(/\s+$/, "");
+    .trimEnd();
   return { diagnostic: { severity, title, body }, nextIndex: index };
 }
 
@@ -127,7 +128,7 @@ function consumeBodyParagraph(
 
 function assembleDiagnosticBody(blankLineAfterHeader: boolean, bodyLines: readonly string[]): string {
   const prefix = blankLineAfterHeader && bodyLines.length > 0 ? "\n" : "";
-  return prefix + bodyLines.join("\n").replace(/\s+$/, "");
+  return prefix + bodyLines.join("\n").trimEnd();
 }
 
 /**

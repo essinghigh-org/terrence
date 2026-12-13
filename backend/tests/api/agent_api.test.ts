@@ -288,7 +288,7 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
     res = await app.fetch(new Request(\`\${base}/api/agent/jobs/ajob1/log\`, {
       method: "PATCH",
       headers: { authorization: \`Bearer \${agentToken}\`, "tfc-agent-id": reg.id, "tfc-agent-fencing-token": fencingToken, "content-type": "application/json" },
-      body: "\\u001b[1m\\u001b[32mTerraform v1.9.5\\u001b[0m\\nInitializing...\\n\\u001b[33mWarning: deprecated\\u001b[0m",
+      body: "\\u001b[1m\\u001b[32mTerraform v1.9.5\\u001b[0m\\nInitializing...\\n\\u001b[33mWarning: deprecated\\u001b[0m in \\u001b]8;;file:///config/home.tf\\u001b\\\\home.tf\\u001b]8;;\\u001b\\\\ on line 6",
     }));
     out.logPatchStatus = res.status;
     const storedLog = await db.query.logs.findFirst({ where: eq(logs.runId, "run1") });
@@ -478,7 +478,7 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
   expect(result["staleSchemaStatus"]).toBe(401);
   expect(result["keptSchemas"]).toEqual({ format_version: "1.0", provider_schemas: {} });
   expect(result["logPatchStatus"]).toBe(200);
-  expect(result["logStoredText"]).toBe("Terraform v1.9.5\nInitializing...\nWarning: deprecated");
+  expect(result["logStoredText"]).toBe("Terraform v1.9.5\nInitializing...\nWarning: deprecated in home.tf on line 6");
   expect(result["encryptedCompletion"]).toBe(422);
   expect(result["jobAfterEncrypted"]).toBe("claimed");
   expect(result["completeStatus"]).toBe(200);
