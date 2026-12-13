@@ -55,6 +55,7 @@ import {
   type ModuleTestEnvironmentFactory,
 } from "../lib/module-tests";
 import { cachedOrgByName } from "../lib/cached-lookups";
+import { encryptSecret, isEncryptedSecret } from "../lib/secrets";
 import { isUniqueConstraintError } from "../lib/validation";
 import { cancelDurableJobs, enqueueDurableJob } from "../lib/durable-jobs";
 import {
@@ -1588,6 +1589,20 @@ async function findTestVarsModule(
 }
 
 type TestVariableRow = DeepReadonly<typeof testVariables.$inferSelect>;
+type TestVariableFields = Partial<
+  Pick<typeof testVariables.$inferSelect, "key" | "value" | "sensitive" | "hcl" | "category" | "description">
+>;
+
+async function testVariableFieldsForWrite(
+  input: Readonly<TestVariableFields>,
+  previous?: TestVariableRow,
+): Promise<Readonly<TestVariableFields>> {
+  if (!(input.sensitive ?? previous?.sensitive)) return input;
+  // Preserve a sealed value on metadata edits. Legacy plaintext is protected
+  // on the next edit, and newly supplied values are always treated as plaintext.
+  if (input.value === undefined && previous?.sensitive && isEncryptedSecret(previous.value)) return input;
+  return { ...input, value: await encryptSecret(input.value ?? previous?.value ?? "", { force: true }) };
+}
 
 async function resolveTestVariableForWrite(
   params: TestVarsParams,
@@ -1792,22 +1807,8 @@ function assembleTestVariableResult(
   key: unknown,
   category: unknown,
   cat: string,
-): {
-  key?: string;
-  value?: string;
-  sensitive?: boolean;
-  hcl?: boolean;
-  category?: string;
-  description?: string | null;
-} {
-  const result: {
-    key?: string;
-    value?: string;
-    sensitive?: boolean;
-    hcl?: boolean;
-    category?: string;
-    description?: string | null;
-  } = {};
+): TestVariableFields {
+  const result: TestVariableFields = {};
   // Only set category when the caller provided it, so a PATCH that omits
   // category preserves the stored one (create defaults to "terraform").
   if (typeof category === "string") result.category = cat;
@@ -2750,16 +2751,7 @@ function resolveTestConfigConfiguration(
 function testVariableInput(
   body: unknown,
   requireKey: boolean,
-):
-  | Readonly<{
-      key?: string;
-      value?: string;
-      sensitive?: boolean;
-      hcl?: boolean;
-      category?: string;
-      description?: string | null;
-    }>
-  | Readonly<{ error: string }> {
+): Readonly<TestVariableFields> | Readonly<{ error: string }> {
   const envelope = testVariableAttributes(body);
   if ("error" in envelope) return envelope;
   if (envelope.attrs["sensitive"] !== undefined && typeof envelope.attrs["sensitive"] !== "boolean")
@@ -4975,11 +4967,9 @@ export const registryRoutes = new Elysia({ name: "registry" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const input = testVariableInput(body, true);
-      if ("error" in input) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: input.error }] };
-      }
+      const parsed = testVariableInput(body, true);
+      if ("error" in parsed) return registryInvalid(set, parsed.error);
+      const input = await testVariableFieldsForWrite(parsed);
       const id = newResourceId("var");
       const now = Date.now();
       const created = {
@@ -5020,25 +5010,29 @@ export const registryRoutes = new Elysia({ name: "registry" })
       if ("failure" in resolved) return resolved.failure;
       const { variable } = resolved;
       const input = testVariableInput(body, false);
-      if ("error" in input) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: input.error }] };
-      }
+      if ("error" in input) return registryInvalid(set, input.error);
       if (input.key?.trim() === "") return registryInvalid(set, "key must not be empty");
-      const updates = { ...input, updatedAt: Date.now() };
-      // Do not publish the stored value on a metadata-only PATCH, including
-      // when a concurrent writer marks the value sensitive after our read.
-      if (input.sensitive === false && input.value === undefined) {
-        if (variable.sensitive) return registryInvalid(set, "A replacement value is required to remove sensitivity");
-        delete updates.sensitive;
-      }
+      if (variable.sensitive && input.sensitive === false && input.value === undefined)
+        return registryInvalid(set, "A replacement value is required to remove sensitivity");
+      const fields = await testVariableFieldsForWrite(input, variable);
+      // Encryption depends on the value and sensitivity we read. Reject a stale
+      // PATCH, including two writers arriving in the same millisecond.
+      const updatedAt = Math.max(Date.now(), variable.updatedAt + 1);
       try {
         const [updated] = await db
           .update(testVariables)
-          .set(updates)
-          .where(eq(testVariables.id, variable.id))
+          .set({ ...fields, updatedAt })
+          .where(
+            and(
+              eq(testVariables.id, variable.id),
+              eq(testVariables.sensitive, variable.sensitive),
+              eq(testVariables.updatedAt, variable.updatedAt),
+            ),
+          )
           .returning();
-        return updated === undefined ? registryNotFound(set) : { data: testVariableResource(updated) };
+        if (updated !== undefined) return { data: testVariableResource(updated) };
+        (set as { status: number }).status = 409;
+        return { errors: [{ status: "409", title: "Conflict", detail: "Test variable changed. Refresh and retry." }] };
       } catch (error: unknown) {
         if (!isUniqueConstraintError(error)) throw error;
         return registryInvalid(set, "A test variable with this key already exists");

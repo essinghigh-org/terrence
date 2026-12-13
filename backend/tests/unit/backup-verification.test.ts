@@ -6,6 +6,7 @@ import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import { createCipheriv, randomBytes } from "node:crypto";
+import * as pgSchema from "../../src/db/schema-pg";
 import * as schema from "../../src/db/schema-sqlite";
 import { storageDir } from "../../src/db/driver";
 import { isPostgres } from "../../src/db";
@@ -49,6 +50,31 @@ async function restoreBackupStatus(): Promise<void> {
   else await writeFile(backupStatusPath, originalBackupStatus, { mode: 0o600 });
 }
 
+// Generate the snapshot independently of the application's encryption code.
+function encryptedFixture(key: Buffer): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const ciphertext = Buffer.concat([cipher.update("backup-secret", "utf8"), cipher.final()]);
+  return [
+    "enc",
+    "v1",
+    iv.toString("base64"),
+    cipher.getAuthTag().toString("base64"),
+    ciphertext.toString("base64"),
+  ].join(":");
+}
+
+const registryModule = { id: "mod-backup", orgId: "org-backup", namespace: "backup", name: "network", provider: "aws" };
+
+function registryVariables(key: Buffer) {
+  const moduleId = registryModule.id;
+  return [
+    { id: "var-private", moduleId, key: "PRIVATE", sensitive: true, value: encryptedFixture(key) },
+    // An application-encrypted public string cannot be opened with the backup key.
+    { id: "var-public", moduleId, key: "PUBLIC", sensitive: false, value: encryptedFixture(randomBytes(32)) },
+  ];
+}
+
 describe("backup verification and restore rehearsal", () => {
   let work: string | undefined;
 
@@ -65,16 +91,6 @@ describe("backup verification and restore rehearsal", () => {
     // Build a complete SQLite fixture independently of the shared application
     // DB, which can be PostgreSQL and contains intentionally broken test data.
     const key = randomBytes(32);
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", key, iv);
-    const ciphertext = Buffer.concat([cipher.update("backup-secret", "utf8"), cipher.final()]);
-    const encrypted = [
-      "enc",
-      "v1",
-      iv.toString("base64"),
-      cipher.getAuthTag().toString("base64"),
-      ciphertext.toString("base64"),
-    ].join(":");
     await writeFile(join(backupStorage, ".encryption-key"), key.toString("base64"), { mode: 0o600 });
     const archivePath = join(backupStorage, "configuration.tar.gz");
     await writeFile(archivePath, "backup archive fixture", { mode: 0o600 });
@@ -92,9 +108,11 @@ describe("backup verification and restore rehearsal", () => {
         workspaceId: "ws-backup",
         key: "secret",
         value: "",
-        valueEncrypted: encrypted,
+        valueEncrypted: encryptedFixture(key),
         sensitive: true,
       });
+      await fixture.insert(schema.registryModules).values(registryModule);
+      await fixture.insert(schema.testVariables).values(registryVariables(key));
     } finally {
       sqlite.close();
     }
@@ -105,6 +123,7 @@ describe("backup verification and restore rehearsal", () => {
     expect(created.manifest.version).toBe(1);
     expect(created.manifest.manifestSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(created.manifest.database.driver).toBe("sqlite");
+    expect(created.manifest.encryptedTestVariables).toBe(1);
     expect(created.manifest.database.tables["users"]).toBeGreaterThanOrEqual(0);
     expect(created.manifest.storage.fileCount).toBeGreaterThan(0);
     expect(JSON.stringify(created.manifest)).not.toContain("ENCRYPTION_PASSWORD");
@@ -115,7 +134,7 @@ describe("backup verification and restore rehearsal", () => {
     expect(report.checks.find((check) => check.name === "database-integrity")?.status).toBe("pass");
     expect(report.checks.find((check) => check.name === "key-identifiers")?.status).toBe("pass");
     expect(report.checks.find((check) => check.name === "encrypted-records")?.detail).toBe(
-      "1 selected encrypted record(s) decrypted",
+      "2 selected encrypted record(s) decrypted",
     );
     expect(report.checks.find((check) => check.name === "artifact-references")?.detail).toBe(
       "1 referenced artifact(s) are readable",
@@ -242,25 +261,18 @@ it.skipIf(!isPostgres)(
       await admin.unsafe(`CREATE DATABASE "${databaseName}"`);
       url.pathname = `/${databaseName}`;
       restored = new Bun.SQL(url.toString());
-      await migratePostgres(postgresDrizzle(restored), { migrationsFolder: join(import.meta.dir, "../../drizzle/pg") });
+      const fixture = postgresDrizzle(restored);
+      await migratePostgres(fixture, { migrationsFolder: join(import.meta.dir, "../../drizzle/pg") });
       const backupStorage = join(folder, "storage");
       await mkdir(backupStorage);
       const key = randomBytes(32);
       await writeFile(join(backupStorage, ".encryption-key"), key.toString("base64"), { mode: 0o600 });
       const archivePath = join(backupStorage, "configuration.tar.gz");
       await writeFile(archivePath, "postgres archive fixture");
-      // Retain the IV independently so the backup is an external crypto fixture.
-      const iv = randomBytes(12);
-      const encryptor = createCipheriv("aes-256-gcm", key, iv);
-      const ciphertext = Buffer.concat([encryptor.update("restored secret", "utf8"), encryptor.final()]);
-      const encrypted = [
-        "enc",
-        "v1",
-        iv.toString("base64"),
-        encryptor.getAuthTag().toString("base64"),
-        ciphertext.toString("base64"),
-      ].join(":");
+      const encrypted = encryptedFixture(key);
       await restored.unsafe("INSERT INTO organizations (id, name) VALUES ($1, $2)", ["org-backup", "backup"]);
+      await fixture.insert(pgSchema.registryModules).values(registryModule);
+      await fixture.insert(pgSchema.testVariables).values(registryVariables(key));
       await restored.unsafe("INSERT INTO workspaces (id, org_id, name, created_at) VALUES ($1, $2, $3, $4)", [
         "ws-backup",
         "org-backup",
@@ -284,6 +296,7 @@ it.skipIf(!isPostgres)(
       const source = { sourcePath: folder, postgresTargetUrl: url.toString() };
       const created = await createBackupManifestForSource(source, { outputDirectory: folder });
       expect(created.manifest.database.driver).toBe("postgres");
+      expect(created.manifest.encryptedTestVariables).toBe(1);
       expect(JSON.stringify(created.manifest)).not.toContain(password);
       const success = await runRestoreRehearsal({ source });
       expect(success.checks.filter((check) => check.status === "fail")).toEqual([]);
@@ -291,7 +304,7 @@ it.skipIf(!isPostgres)(
       expect(success.databaseDriver).toBe("postgres");
       expect(success.checks.find((check) => check.name === "schema-migration")?.status).toBe("pass");
       expect(success.checks.find((check) => check.name === "encrypted-records")?.detail).toBe(
-        "1 selected encrypted record(s) decrypted",
+        "2 selected encrypted record(s) decrypted",
       );
       const status = await readBackupStatus();
       expect(status.lastVerifiedDatabaseDriver).toBe("postgres");
@@ -310,6 +323,10 @@ it.skipIf(!isPostgres)(
       await writeFile(join(backupStorage, ".encryption-key"), randomBytes(32).toString("base64"));
       await failed("encrypted-records");
       await writeFile(join(backupStorage, ".encryption-key"), key.toString("base64"));
+      // Row counts stay the same even if all protected registry values disappear.
+      await restored.unsafe("UPDATE test_variables SET sensitive = FALSE WHERE id = 'var-private'");
+      await failed("encrypted-counts");
+      await restored.unsafe("UPDATE test_variables SET sensitive = TRUE WHERE id = 'var-private'");
       await restored.unsafe("DELETE FROM workspace_variables WHERE id = $1", ["var-backup"]);
       await failed("table-counts");
       await restored.unsafe(
