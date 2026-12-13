@@ -1,374 +1,289 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { describe, expect, it } from "bun:test";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { assertStorageWritable } from "../../src/lib/bootstrap";
+import { isolatedProcess } from "../isolated-process";
 
-const testDirs: string[] = [];
-const backendDir = join(import.meta.dir, "../..");
-
-async function runProbe(
-  source: string,
-  password: string,
-  env: Record<string, string> = {},
-): Promise<Record<string, unknown>> {
-  const testDir = await mkdtemp(join(tmpdir(), "terrence-admin-bootstrap-"));
-  testDirs.push(testDir);
-  const child = Bun.spawn([process.execPath, "--no-env-file", "-e", source], {
-    cwd: backendDir,
-    env: {
-      ...process.env,
-      DATABASE_URL: `file:${join(testDir, "terrence.db")}`,
-      STORAGE_DIR: join(testDir, "storage"),
-      ADMIN_PASSWORD: password,
-      ...env,
-    },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [exitCode, stdout, stderr] = await Promise.all([
-    child.exited,
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-  ]);
-  expect(exitCode, stderr).toBe(0);
-  return JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Record<string, unknown>;
-}
-
-afterEach(async () => {
-  await Promise.all(
-    testDirs.splice(0).map(async (dir: string): Promise<void> => {
-      await rm(dir, { recursive: true, force: true });
-    }),
-  );
+// First-admin election requires an empty instance. The shared fixture migrates
+// once and gives every test its own storage and a private copy of that schema.
+const isolated = isolatedProcess({
+  ADMIN_USERNAME: "admin",
+  ADMIN_ORGANIZATION: "default",
+  ADMIN_EMAIL: "",
+  ADMIN_PASSWORD: "",
+  IACT_TOKEN: "",
+  IACT_QUERY_TOKEN_ENABLED: "0",
+  TERRENCE_ADMIN_PASSWORD_RESET: "0",
+  TERRENCE_PASSWORD_MIN_LENGTH: "10",
+  TERRENCE_PASSWORD_REQUIRE_UPPER: "0",
+  TERRENCE_PASSWORD_REQUIRE_LOWER: "0",
+  TERRENCE_PASSWORD_REQUIRE_DIGIT: "0",
+  TERRENCE_PASSWORD_REQUIRE_SYMBOL: "0",
+  TERRENCE_PASSWORD_DISALLOW_USERNAME: "0",
 });
 
-describe("initial administrator bootstrap", () => {
-  it("creates one forced-change site admin and unlocks it after password rotation", async () => {
-    const result = await runProbe(
-      `
-      const { bootstrapInitialAdmin } = await import("./src/lib/bootstrap.ts");
-      const { db } = await import("./src/db/index.ts");
-      const { organizationMemberships, organizations, users } = await import("./src/db/schema.ts");
-      const { app } = await import("./src/app.ts");
-
-      const first = await bootstrapInitialAdmin();
-      const envCleared = process.env.ADMIN_PASSWORD === undefined;
-      process.env.ADMIN_PASSWORD = "ignored-second-password";
-      const second = await bootstrapInitialAdmin();
-      const stored = await db.query.users.findMany();
-      const storedOrganizations = await db.query.organizations.findMany();
-      const storedMemberships = await db.query.organizationMemberships.findMany();
-
-      const request = (path, init = {}) => app.handle(new Request("http://localhost" + path, init));
-      const loginResponse = await request("/api/v2/users/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({ data: { attributes: { username: "admin", password: "temporary-admin-password" } } }),
-      });
-      const login = await loginResponse.json();
-      const token = login.data.attributes.token;
-      const auth = { Authorization: "Bearer " + token };
-
-      const otherLoginResponse = await request("/api/v2/users/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({ data: { attributes: { username: "admin", password: "temporary-admin-password" } } }),
-      });
-      const otherToken = (await otherLoginResponse.json()).data.attributes.token;
-      const detailsResponse = await request("/api/v2/account/details", { headers: auth });
-      const details = await detailsResponse.json();
-      const blocked = await request("/api/v2/organizations", { headers: auth });
-
-      const changed = await request("/api/v2/account/password", {
-        method: "PATCH",
-        headers: { ...auth, "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({
-          data: {
-            type: "users",
-            attributes: {
-              current_password: "temporary-admin-password",
-              password: "permanent-admin-password",
-              password_confirmation: "permanent-admin-password",
-            },
-          },
-        }),
-      });
-      const currentSession = await request("/api/v2/organizations", { headers: auth });
-      const revokedSession = await request("/api/v2/account/details", {
-        headers: { Authorization: "Bearer " + otherToken },
-      });
-      const oldPassword = await request("/api/v2/users/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({ data: { attributes: { username: "admin", password: "temporary-admin-password" } } }),
-      });
-      const newPassword = await request("/api/v2/users/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({ data: { attributes: { username: "admin", password: "permanent-admin-password" } } }),
-      });
-      const updated = await db.query.users.findFirst();
-
-      console.log(JSON.stringify({
-        first,
-        second,
-        envCleared,
-        count: stored.length,
-        organizationCount: storedOrganizations.length,
-        organizationName: storedOrganizations[0]?.name,
-        organizationOwner: storedMemberships[0]?.role,
-        username: stored[0]?.username,
-        siteAdmin: stored[0]?.isSiteAdmin,
-        loginStatus: loginResponse.status,
-        loginRequiresChange: login.data.attributes["must-change-password"],
-        detailsStatus: detailsResponse.status,
-        detailsRequiresChange: details.data.attributes["must-change-password"],
-        blockedStatus: blocked.status,
-        changeStatus: changed.status,
-        currentSessionStatus: currentSession.status,
-        revokedSessionStatus: revokedSession.status,
-        oldPasswordStatus: oldPassword.status,
-        newPasswordStatus: newPassword.status,
-        cleared: updated?.mustChangePassword === false,
-      }));
-      process.exit(0);
-    `,
-      "temporary-admin-password",
-    );
-
-    expect(result).toEqual({
-      first: "created",
-      second: "skipped",
-      envCleared: true,
-      count: 1,
-      organizationCount: 1,
-      organizationName: "default",
-      organizationOwner: "owner",
-      username: "admin",
-      siteAdmin: true,
-      loginStatus: 200,
-      loginRequiresChange: true,
-      detailsStatus: 200,
-      detailsRequiresChange: true,
-      blockedStatus: 403,
-      changeStatus: 200,
-      currentSessionStatus: 200,
-      revokedSessionStatus: 401,
-      oldPasswordStatus: 401,
-      newPasswordStatus: 200,
-      cleared: true,
+const probe = (steps: string, env: Record<string, string>) =>
+  isolated(
+    `
+    const { db, closeDatabase } = await import("./src/db");
+    const { app } = await import("./src/app");
+    const { bootstrapInitialAdmin, resetAdminPassword } = await import("./src/lib/bootstrap");
+    const request = (method, path, body, headers = {}) => app.handle(new Request("http://localhost" + path, {
+      method,
+      headers: {
+        ...headers,
+        ...(body ? { "Content-Type": path.startsWith("/admin/") ? "application/json" : "application/vnd.api+json" } : {}),
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    }));
+    const auth = token => ({ Authorization: "Bearer " + token });
+    const login = (password, browser = false) => request("POST", "/api/v2/users/login", {
+      data: { attributes: { username: "admin", password, "browser-session": browser } },
     });
-  });
-
-  it("rejects an unsafe bootstrap password without creating a user", async () => {
-    const result = await runProbe(
-      `
-      const { bootstrapInitialAdmin } = await import("./src/lib/bootstrap.ts");
-      const { db } = await import("./src/db/index.ts");
-      let error = "";
-      try {
-        await bootstrapInitialAdmin();
-      } catch (caught) {
-        error = caught instanceof Error ? caught.message : String(caught);
-      }
-      console.log(JSON.stringify({ error, count: (await db.query.users.findMany()).length }));
-      process.exit(0);
-    `,
-      "too-short",
+    const details = token => request("GET", "/api/v2/account/details", undefined, auth(token));
+    const organizations = token => request("GET", "/api/v2/organizations", undefined, auth(token));
+    const rotatePassword = (token, current, password) => request("PATCH", "/api/v2/account/password", {
+      data: { type: "password", attributes: { current_password: current, password, password_confirmation: password } },
+    }, auth(token));
+    const installer = (token, body, query = false) => request(
+      "POST", "/admin/initial-admin-user" + (query ? "?token=" + encodeURIComponent(token) : ""), body,
+      query ? {} : { "x-iact-token": token },
     );
+    const ownership = async () => {
+      const users = await db.query.users.findMany();
+      const orgs = await db.query.organizations.findMany();
+      const memberships = await db.query.organizationMemberships.findMany();
+      return {
+        users: users.map(({ username, isSiteAdmin }) => ({ username, isSiteAdmin })),
+        organizations: orgs.map(org => org.name),
+        memberships: memberships.map(({ role, userId, orgId }) => ({
+          role, correctUser: userId === users[0]?.id, correctOrg: orgId === orgs[0]?.id,
+        })),
+      };
+    };
+    const result = await (async () => { ${steps} })();
+    await closeDatabase();
+    console.log(JSON.stringify(result));
+  `,
+    env,
+  );
 
+const oneOwner = {
+  users: [{ username: "admin", isSiteAdmin: true }],
+  organizations: ["default"],
+  memberships: [{ role: "owner", correctUser: true, correctOrg: true }],
+};
+
+describe("initial administrator bootstrap", () => {
+  it("consumes an unsafe password without leaving a partial account or organization", async () => {
+    const result = await probe(
+      `
+      let error;
+      try { await bootstrapInitialAdmin(); } catch (caught) { error = caught.message; }
+      return { error, consumed: process.env.ADMIN_PASSWORD === undefined, ...await ownership() };
+    `,
+      { ADMIN_PASSWORD: "too-short" },
+    );
     expect(result).toEqual({
       error: "ADMIN_PASSWORD must be at least 10 characters",
-      count: 0,
+      consumed: true,
+      users: [],
+      organizations: [],
+      memberships: [],
     });
   });
 
-  it("creates the first administrator through the IACT-compatible API exactly once", async () => {
-    const result = await runProbe(
+  it("creates one owner and limits the temporary password to recovery until it is changed", async () => {
+    const result = await probe(
       `
-      const { app } = await import("./src/app.ts");
-      const { db } = await import("./src/db/index.ts");
-
-      // Header form is the default bootstrap flow (todo 142/143); the query
-      // form requires IACT_QUERY_TOKEN_ENABLED.
-      const request = (token, body) => app.handle(new Request(
-        "http://localhost/admin/initial-admin-user",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-iact-token": token },
-          body: JSON.stringify(body),
-        },
-      ));
-      const attributes = {
-        username: "owner",
-        email: "owner@example.test",
-        password: "chosen-admin-password",
+      const temporary = process.env.ADMIN_PASSWORD;
+      const first = await bootstrapInitialAdmin();
+      const consumed = process.env.ADMIN_PASSWORD === undefined;
+      process.env.ADMIN_PASSWORD = "ignored-second-password";
+      const repeated = await bootstrapInitialAdmin();
+      const loginResponse = await login(temporary);
+      const account = (await loginResponse.json()).data.attributes;
+      const other = (await (await login(temporary)).json()).data.attributes.token;
+      const before = await details(account.token);
+      const blocked = await organizations(account.token);
+      const permanent = "permanent-admin-password";
+      const changed = await rotatePassword(account.token, temporary, permanent);
+      return {
+        first, consumed, repeated, ...await ownership(),
+        login: loginResponse.status,
+        loginRequiresChange: account["must-change-password"],
+        details: before.status,
+        detailsRequireChange: (await before.json()).data.attributes["must-change-password"],
+        blocked: blocked.status,
+        blockedReason: (await blocked.json()).errors[0].title,
+        change: changed.status,
+        stillSignedIn: (await organizations(account.token)).status,
+        previousSession: (await details(other)).status,
+        oldPassword: (await login(temporary)).status,
+        newPasswordRequiresChange: (await (await login(permanent)).json()).data.attributes["must-change-password"],
       };
-      const query = await app.handle(new Request(
-        "http://localhost/admin/initial-admin-user?token=initial-admin-token",
-        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(attributes) },
-      ));
-      const denied = await request("wrong", attributes);
-      const invalid = await request("initial-admin-token", { username: "owner" });
-      const created = await request("initial-admin-token", attributes);
-      const createdBody = await created.json();
-      const details = await app.handle(new Request("http://localhost/api/v2/account/details", {
-        headers: { Authorization: "Bearer " + createdBody.token },
-      }));
-      process.env.IACT_TOKEN = "initial-admin-token";
-      const repeated = await request("initial-admin-token", attributes);
-
-      console.log(JSON.stringify({
-        query: query.status,
-        denied: denied.status,
-        invalid: invalid.status,
-        created: created.status,
-        responseStatus: createdBody.status,
-        details: details.status,
-        repeated: repeated.status,
-        users: (await db.query.users.findMany()).length,
-        organizations: (await db.query.organizations.findMany()).length,
-        memberships: (await db.query.organizationMemberships.findMany()).length,
-      }));
-      process.exit(0);
     `,
-      "unused-admin-password",
-      { IACT_TOKEN: "initial-admin-token" },
+      { ADMIN_PASSWORD: "temporary-admin-password" },
     );
-
     expect(result).toEqual({
-      query: 404,
+      first: "created",
+      consumed: true,
+      repeated: "skipped",
+      ...oneOwner,
+      login: 200,
+      loginRequiresChange: true,
+      details: 200,
+      detailsRequireChange: true,
+      blocked: 403,
+      blockedReason: "Password Change Required",
+      change: 200,
+      stillSignedIn: 200,
+      previousSession: 401,
+      oldPassword: 401,
+      newPasswordRequiresChange: false,
+    });
+  }, 10_000);
+
+  it.each(["header", "opt-in query"])("accepts the IACT %s only before an administrator exists", async (transport) => {
+    const result = await probe(
+      `
+      const token = process.env.IACT_TOKEN;
+      const query = process.env.IACT_QUERY_TOKEN_ENABLED === "1";
+      const body = { username: "admin", email: "owner@example.test", password: "chosen-admin-password" };
+      const queryByDefault = query ? null : (await installer(token, body, true)).status;
+      const denied = await installer("wrong", body, query);
+      const invalid = await installer(token, { username: "admin" }, query);
+      const created = await installer(token, body, query);
+      const response = await created.json();
+      const consumed = process.env.IACT_TOKEN === undefined;
+      process.env.IACT_TOKEN = token;
+      const repeated = await installer(token, body, query);
+      return {
+        queryByDefault, denied: denied.status, invalid: invalid.status,
+        created: created.status, result: response.status, consumed,
+        details: (await details(response.token)).status, repeated: repeated.status,
+        ...await ownership(),
+      };
+    `,
+      { IACT_TOKEN: "initial-admin-token", IACT_QUERY_TOKEN_ENABLED: transport === "header" ? "0" : "1" },
+    );
+    expect(result).toEqual({
+      queryByDefault: transport === "header" ? 404 : null,
       denied: 404,
       invalid: 422,
       created: 200,
-      responseStatus: "created",
+      result: "created",
+      consumed: true,
       details: 200,
       repeated: 404,
-      users: 1,
-      organizations: 1,
-      memberships: 1,
+      ...oneOwner,
     });
   });
 
-  it("accepts a bootstrap query token only when IACT_QUERY_TOKEN_ENABLED is set", async () => {
-    const optInResult = await runProbe(
-      `
-      const { app } = await import("./src/app.ts");
-      const { db } = await import("./src/db/index.ts");
-
-      const attributes = {
-        username: "owner",
-        email: "owner@example.test",
-        password: "chosen-admin-password",
-      };
-      const body = JSON.stringify(attributes);
-      const queryForm = await app.handle(new Request(
-        "http://localhost/admin/initial-admin-user?token=initial-admin-token",
-        { method: "POST", headers: { "Content-Type": "application/json" }, body },
-      ));
-      console.log(JSON.stringify({
-        queryForm: queryForm.status,
-        users: (await db.query.users.findMany()).length,
-      }));
-      process.exit(0);
-    `,
-      "unused-admin-password",
-      { IACT_TOKEN: "initial-admin-token", IACT_QUERY_TOKEN_ENABLED: "1" },
-    );
-    expect(optInResult).toEqual({ queryForm: 200, users: 1 });
-  });
-
-  it("resets a solo admin password with TERRENCE_ADMIN_PASSWORD_RESET=1 (issue #631)", async () => {
-    const result = await runProbe(
-      `
-      const { bootstrapInitialAdmin, resetAdminPassword, assertStorageWritable } = await import("./src/lib/bootstrap.ts");
-      const { db } = await import("./src/db/index.ts");
-      const { app } = await import("./src/app.ts");
-      const { join } = await import("node:path");
-      const login = (password) => app.handle(new Request("http://localhost/api/v2/users/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({ data: { attributes: { username: "admin", password } } }),
-      })).then((r) => r.status);
-
-      const bootstrapped = await bootstrapInitialAdmin();
-      const beforeReset = await login("original-admin-password");
-      const { apiTokens, refreshSessions, users } = await import("./src/db/schema.ts");
-      const { eq, and, isNull } = await import("drizzle-orm");
-      const { putOAuthHandshakeState, peekOAuthHandshakeState } = await import("./src/lib/oauth-handshake.ts");
-      const admin = (await db.query.users.findMany())[0];
-      const previousToken = await db.query.apiTokens.findFirst({ where: eq(apiTokens.userId, admin.id) });
-      await db.insert(refreshSessions).values({ id: "reset-fixture-session", familyId: "reset-fixture-family", tokenHash: "reset-fixture-hash", userId: admin.id, accessTokenId: previousToken.id, expiresAt: Date.now()+60000, createdAt: Date.now() });
-      await putOAuthHandshakeState("tf-code:reset-fixture", Date.now()+60000, { userId: admin.id });
-      await putOAuthHandshakeState("tf-code:unrelated-fixture", Date.now()+60000, { userId: "unrelated-fixture" });
-      process.env.TERRENCE_ADMIN_PASSWORD_RESET = "1";
-      process.env.ADMIN_PASSWORD = "recovery-admin-password";
-      const reset = await resetAdminPassword();
-      const previousTokens = await db.query.apiTokens.findMany({ where: eq(apiTokens.userId, admin.id) });
-      const previousSessions = await db.query.refreshSessions.findMany({ where: and(eq(refreshSessions.userId, admin.id), isNull(refreshSessions.revokedAt)) });
-      const previousCode = await peekOAuthHandshakeState("tf-code:reset-fixture");
-      const unrelatedCode = await peekOAuthHandshakeState("tf-code:unrelated-fixture");
-      const oldLogin = await login("original-admin-password");
-      const newLogin = await login("recovery-admin-password");
-      const stored = (await db.query.users.findMany())[0];
-      delete process.env.TERRENCE_ADMIN_PASSWORD_RESET;
-      process.env.ADMIN_PASSWORD = "another-password";
-      const withoutFlag = await resetAdminPassword();
-
-      // Same recovery configuration after a restart must not reset again.
-      process.env.TERRENCE_ADMIN_PASSWORD_RESET = "1";
-      process.env.ADMIN_PASSWORD = "recovery-admin-password";
-      const replay = await resetAdminPassword();
-      const { existsSync } = await import("node:fs");
-      const markerConsumed = existsSync(join(process.env.STORAGE_DIR ?? "", ".admin-password-reset-consumed"));
-
+  it("recovers a solo admin once and honors the consumed marker across process restarts (#631)", async () => {
+    // Use the same database, storage and recovery configuration in two fresh
+    // processes. Startup performs recovery before initial-admin election.
+    const startup = `
+      const { assertStorageWritable, bootstrapInitialAdmin, resetAdminPassword } = await import("./src/lib/bootstrap");
+      const { closeDatabase } = await import("./src/db");
       assertStorageWritable();
-      const { writeFileSync } = await import("node:fs");
-      const filePath = join(process.env.STORAGE_DIR ?? "", "probe-file");
-      writeFileSync(filePath, "x");
-      let storageError = "";
-      try {
-        assertStorageWritable(filePath);
-      } catch (error) {
-        storageError = error instanceof Error ? error.message : String(error);
-      }
+      const reset = await resetAdminPassword();
+      const bootstrap = await bootstrapInitialAdmin();
+      await closeDatabase();
+      console.log(JSON.stringify({ reset, bootstrap, consumed: process.env.ADMIN_PASSWORD === undefined }));
+    `;
+    const result = await probe(
+      `
+      const { join } = await import("node:path");
+      const { putOAuthHandshakeState, peekOAuthHandshakeState } = await import("./src/lib/oauth-handshake");
+      const recovery = process.env.ADMIN_PASSWORD;
+      const restart = async () => {
+        const child = Bun.spawn([process.execPath, "--no-env-file", "-e", ${JSON.stringify(startup)}], {
+          env: { ...process.env, TERRENCE_ADMIN_PASSWORD_RESET: "1", ADMIN_PASSWORD: recovery },
+          stdout: "pipe", stderr: "pipe",
+        });
+        const [status, stdout, stderr] = await Promise.all([
+          child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+        ]);
+        if (status !== 0) throw new Error(stderr || stdout);
+        return JSON.parse(stdout.trim().split("\\n").at(-1));
+      };
 
-      console.log(JSON.stringify({
-        bootstrapped,
-        beforeReset,
-        reset,
-        previousTokens: previousTokens.length,
-        previousSessions: previousSessions.length,
-        previousCodeRemoved: previousCode === undefined,
-        unrelatedCodeRetained: unrelatedCode !== undefined,
-        oldLogin,
-        newLogin,
-        mustChangePassword: stored?.mustChangePassword ?? null,
-        withoutFlag,
-        replay,
-        markerConsumed,
-        storageErrorHasFix: storageError.includes("chown -R") && storageError.includes("STORAGE_DIR is not writable"),
-      }));
-      process.exit(0);
+      // The installer creates an ordinary, fully activated admin. Recovery
+      // must turn on the password-change requirement and revoke both access
+      // credentials and the existing browser refresh cookie.
+      const original = "original-admin-password";
+      const install = await installer(process.env.IACT_TOKEN, {
+        username: "admin", email: "owner@example.test", password: original,
+      });
+      const apiToken = (await install.json()).token;
+      const admin = (await (await details(apiToken)).json()).data;
+      const browser = await login(original, true);
+      const cookie = browser.headers.get("set-cookie").split(";", 1)[0];
+      const browserToken = (await browser.json()).data.attributes.token;
+      await putOAuthHandshakeState("tf-code:owner", Date.now() + 60000, { userId: admin.id });
+      await putOAuthHandshakeState("tf-code:other", Date.now() + 60000, { userId: "other" });
+      const withoutFlag = await resetAdminPassword();
+      const before = (await organizations(browserToken)).status;
+      const first = await restart();
+      const marker = await Bun.file(join(process.env.STORAGE_DIR, ".admin-password-reset-consumed")).exists();
+      // Check here because changing the password also invalidates outstanding codes.
+      const codeRemoved = (await peekOAuthHandshakeState("tf-code:owner")) === undefined;
+      const unrelatedCode = (await peekOAuthHandshakeState("tf-code:other"))?.payload.userId;
+      const previousApi = (await details(apiToken)).status;
+      const previousBrowser = (await details(browserToken)).status;
+      const previousRefresh = await request("POST", "/api/v2/users/refresh", undefined, { Cookie: cookie });
+      const oldLogin = await login(original);
+      const recovered = await login(recovery);
+      const account = (await recovered.json()).data.attributes;
+      const changed = await rotatePassword(account.token, recovery, "permanent-admin-password");
+      const repeated = await restart();
+      return {
+        withoutFlag, before, first, repeated, marker, codeRemoved, unrelatedCode,
+        previousApi, previousBrowser, previousRefresh: previousRefresh.status,
+        oldLogin: oldLogin.status, newLogin: recovered.status, forcedChange: account["must-change-password"],
+        changed: changed.status, stillSignedIn: (await organizations(account.token)).status,
+        permanentLogin: (await login("permanent-admin-password")).status,
+      };
     `,
-      "original-admin-password",
+      { IACT_TOKEN: "initial-admin-token", ADMIN_PASSWORD: "recovery-admin-password" },
     );
-
     expect(result).toEqual({
-      bootstrapped: "created",
-      beforeReset: 200,
-      reset: "reset",
-      previousTokens: 0,
-      previousSessions: 0,
-      previousCodeRemoved: true,
-      unrelatedCodeRetained: true,
+      withoutFlag: "disabled",
+      before: 200,
+      first: { reset: "reset", bootstrap: "disabled", consumed: true },
+      repeated: { reset: "disabled", bootstrap: "skipped", consumed: true },
+      marker: true,
+      previousApi: 401,
+      previousBrowser: 401,
+      previousRefresh: 401,
+      codeRemoved: true,
+      unrelatedCode: "other",
       oldLogin: 401,
       newLogin: 200,
-      mustChangePassword: true,
-      withoutFlag: "disabled",
-      replay: "disabled",
-      markerConsumed: true,
-      storageErrorHasFix: true,
+      forcedChange: true,
+      changed: 200,
+      stillSignedIn: 200,
+      permanentLogin: 200,
     });
-  });
+  }, 15_000);
+});
+
+it("checks storage with a removable file and gives an actionable ownership error for an invalid path (#631)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "terrence-bootstrap-storage-"));
+  try {
+    assertStorageWritable(root);
+    expect(await readdir(root)).toEqual([]);
+    const invalid = join(root, "file");
+    await writeFile(invalid, "unrelated data");
+    const check = () => {
+      assertStorageWritable(invalid);
+    };
+    expect(check).toThrow(`STORAGE_DIR is not writable: ${invalid}`);
+    expect(check).toThrow("chown -R");
+    expect(await Bun.file(invalid).text()).toBe("unrelated data");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
