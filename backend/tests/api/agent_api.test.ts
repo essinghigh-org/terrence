@@ -13,7 +13,18 @@ async function thawTestDirectories(path: string): Promise<void> {
 async function runAgentApiScript(script: string): Promise<Record<string, unknown>> {
   const testDir = await mkdtemp(join(tmpdir(), "terrence-agent-api-"));
   try {
-    const child = Bun.spawn([Bun.which("bun")!, "-e", script], {
+    // Claims resolve release checksums, even when no engine is launched.
+    // Keep requests deterministic and fail closed on other external URLs.
+    const releases = String.raw`
+      globalThis.fetch = async input => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        const version = url.pathname.split("/")[2];
+        if (url.origin !== "https://releases.hashicorp.com" || !["1.9.5", "1.17.1"].includes(version) ||
+            url.pathname !== "/terraform/"+version+"/terraform_"+version+"_SHA256SUMS") throw new Error("Unexpected test URL");
+        return new Response(["amd64","arm64"].map(arch => "a".repeat(64) + "  terraform_" + version + "_linux_" + arch + ".zip").join("\n"));
+      };
+    `;
+    const child = Bun.spawn([Bun.which("bun")!, "--no-env-file", "-e", releases + script], {
       cwd: join(import.meta.dir, "../.."),
       env: {
         ...Bun.env,
@@ -299,33 +310,42 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
     const storedLog = await db.query.logs.findFirst({ where: eq(logs.runId, "run1") });
     out.logStoredText = storedLog?.outputText ?? "";
 
-    // configuration version download (no archive file yet -> 404)
-    res = await app.fetch(new Request(\`\${base}/api/agent/jobs/ajob1/configuration-version\`, {
-      headers: { authorization: \`Bearer \${agentToken}\`, "tfc-agent-id": reg.id, "tfc-agent-fencing-token": fencingToken },
+    // Configuration layouts must survive a workspace path change on a later
+    // run. Never reuse a flattened copy keyed only by the configuration ID.
+    const configurationDownload = () => app.fetch(new Request(base + "/api/agent/jobs/ajob1/configuration-version", {
+      headers: { authorization: "Bearer " + agentToken, "tfc-agent-id": reg.id, "tfc-agent-fencing-token": fencingToken },
     }));
-    out.configVersionStatus = res.status;
-
-    // write a VCS-style archive (single top-level repo dir), then it serves
-    // flattened (repo dir stripped)
-    const cvDir = join(process.env.TEST_DIR, "storage", "cv");
-    await mkdir(cvDir, { recursive: true });
-    const vcsDir = join(process.env.TEST_DIR, "vcs-repo");
-    await mkdir(join(vcsDir, "my-repo-abc123"), { recursive: true });
-    await writeFile(join(vcsDir, "my-repo-abc123", "main.tf"), 'output "x" { value = "1" }');
-    const archiveProc = Bun.spawnSync(["tar", "-czf", join(cvDir, "config-cv1.tar.gz"), "-C", vcsDir, "."]);
-    if (archiveProc.exitCode !== 0) throw new Error("tar failed");
-    await db.update(configurationVersions)
-      .set({ archivePath: join(cvDir, "config-cv1.tar.gz") })
-      .where(eq(configurationVersions.id, "cv1"));
-    res = await app.fetch(new Request(\`\${base}/api/agent/jobs/ajob1/configuration-version\`, {
-      headers: { authorization: \`Bearer \${agentToken}\`, "tfc-agent-id": reg.id, "tfc-agent-fencing-token": fencingToken },
-    }));
-    out.configVersionServedStatus = res.status;
-    const flattenedDir = join(process.env.TEST_DIR, "flattened-check");
-    await mkdir(flattenedDir, { recursive: true });
-    await writeFile(join(process.env.TEST_DIR, "served-archive.tar.gz"), Buffer.from(await res.arrayBuffer()));
-    const listProc = Bun.spawnSync(["tar", "-tzf", join(process.env.TEST_DIR, "served-archive.tar.gz")]);
-    out.configVersionMembers = listProc.stdout.toString();
+    out.configVersionStatus = (await configurationDownload()).status;
+    const source = join(process.env.TEST_DIR, "vcs-repo");
+    const archive = join(process.env.TEST_DIR, "config-cv1.tar.gz");
+    await mkdir(join(source, "infra"), { recursive: true });
+    await writeFile(join(source, "infra", "main.tf"), 'output "x" { value = "1" }');
+    function pack() {
+      const tar = Bun.spawnSync(["tar", "-czf", archive, "-C", source, "."]);
+      if (tar.exitCode !== 0) throw new Error(tar.stderr.toString());
+    }
+    async function members() {
+      const response = await configurationDownload();
+      const bytes = Buffer.from(await response.arrayBuffer());
+      if (response.status !== 200 || response.headers.get("content-type") !== "application/gzip" ||
+          Number(response.headers.get("content-length")) !== bytes.length) throw new Error("configuration download failed");
+      const tar = Bun.spawnSync(["tar", "-tzf", "-"], {stdin: bytes});
+      if (tar.exitCode !== 0) throw new Error(tar.stderr.toString());
+      return tar.stdout.toString().trim().split("\\n").sort();
+    }
+    pack();
+    await db.update(configurationVersions).set({ archivePath: archive }).where(eq(configurationVersions.id, "cv1"));
+    out.wrapper = await members();
+    await db.update(workspaces).set({workingDirectory:"infra"}).where(eq(workspaces.id,"ws"));
+    out.explicitDirectory = await members();
+    await db.update(workspaces).set({workingDirectory:""}).where(eq(workspaces.id,"ws"));
+    await db.update(configurationVersions).set({ingressAttributes:{vcsProvider:"azure_devops"}}).where(eq(configurationVersions.id,"cv1"));
+    out.azureRoot = await members();
+    await writeFile(join(source, "README.md"), "Changed source");
+    pack();
+    out.replaced = await members();
+    await db.update(configurationVersions).set({ingressAttributes:null}).where(eq(configurationVersions.id,"cv1"));
+    out.duplicate = await Bun.file(join(process.env.STORAGE_DIR,"agent-cv","cv1.tar.gz")).exists();
 
     // filesystem round-trip
     res = await app.fetch(new Request(\`\${base}/api/agent/jobs/ajob1/filesystem\`, {
@@ -472,9 +492,11 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
   expect(result["planArtifactAfterDuplicate"]).toBe("1.2");
   expect(result["applySource"]).toEqual(["apply", "run1", "ajob1", true]);
   expect(result["configVersionStatus"]).toBe(404);
-  expect(result["configVersionServedStatus"]).toBe(200);
-  expect(result["configVersionMembers"]).toContain("./main.tf");
-  expect(result["configVersionMembers"]).not.toContain("my-repo-abc123/");
+  expect(result["wrapper"]).toEqual(["./", "./main.tf"]);
+  expect(result["explicitDirectory"]).toEqual(["./", "./infra/", "./infra/main.tf"]);
+  expect(result["azureRoot"]).toEqual(result["explicitDirectory"]);
+  expect(result["replaced"]).toEqual(["./", "./README.md", "./infra/", "./infra/main.tf"]);
+  expect(result["duplicate"]).toBe(false);
   expect(result["fsPutStatus"]).toBe(200);
   expect(result["fsGetStatus"]).toBe(200);
   expect(result["fsGetBytes"]).toBe("fs-archive-bytes");

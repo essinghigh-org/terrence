@@ -107,8 +107,8 @@ function assertVerboseMemberSize(line: string, maxFileBytes: number | undefined)
   }
 }
 
-/** Validate every safety property before a tar archive is extracted. */
-export async function assertSafeTarArchive(path: string, options: ArchiveOptions = {}): Promise<void> {
+/** Return the canonical member names only after all size and safety checks pass. */
+export async function assertSafeTarArchive(path: string, options: ArchiveOptions = {}): Promise<ReadonlySet<string>> {
   const signal = AbortSignal.any([
     AbortSignal.timeout(30_000),
     ...(options.signal === undefined ? [] : [options.signal]),
@@ -131,6 +131,7 @@ export async function assertSafeTarArchive(path: string, options: ArchiveOptions
     assertVerboseMemberSize(line, options.maxFileBytes);
   }
   await assertArchiveLogicalSize(path, MAX_EXPANDED_ARCHIVE_BYTES, signal);
+  return seen;
 }
 
 async function assertExtractionDirectory(destination: string, signal: Readonly<AbortSignal>): Promise<void> {

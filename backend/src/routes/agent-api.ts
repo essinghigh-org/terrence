@@ -3,7 +3,7 @@ import { CLIENT_ENCRYPTED_STATE_ERROR, isClientEncryptedState, decryptStatePaylo
 import { newResourceId } from "../lib/resource-id";
 import { Elysia } from "elysia";
 import { tokenHashCandidates } from "../lib/token-service";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { and, asc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import { db } from "../db";
@@ -57,7 +57,7 @@ import { log } from "../lib/log";
 import { runConfigurationTrusted } from "../lib/run-trust";
 import { revokeRunTokenValue } from "../lib/run-token";
 import { validSignedApiURL, type DeepReadonly } from "../lib/utils";
-import { assertSafeTarArchive } from "../lib/archive";
+import { agentConfigurationResponse, gzipFileResponse } from "../lib/agent-archive";
 import { resolveExternalUrl } from "../lib/url-safety";
 import { isAgentPoolTokenActive } from "../lib/agent-token";
 import {
@@ -400,7 +400,7 @@ async function artifactLease(ctx: AgentCtx, jobId: string) {
 
 async function claimedJobForArtifact(ctx: AgentCtx, jobId: string): Promise<ClaimedAgentJob | undefined> {
   const lease = await artifactLease(ctx, jobId);
-  return lease === undefined ? undefined : findClaimedAgentJob(lease.agentId, jobId, lease.fencingToken);
+  return lease === undefined ? undefined : findClaimedAgentJob(lease.agentId, jobId, lease.fencingToken, "artifact");
 }
 
 async function nativeLeaseCurrent(details: DeepReadonly<ClaimedAgentJob>): Promise<boolean> {
@@ -448,81 +448,6 @@ function storageRoot(): string {
 
 function sideArtifactPath(runId: string, kind: string, ext: string): string {
   return resolve(storageRoot(), "plan-json", `${runId}.${kind}.${ext}`);
-}
-
-async function configurationArchivePath(cvId: string): Promise<string> {
-  // VCS-ingested archives live under configuration_versions/<cvId>.tar.gz;
-  // API-uploaded archives under cv/config-<id>.tar.gz. Check both.
-  const root = storageRoot();
-  const candidates = [
-    // VCS-ingested archives: configuration_versions/<cvId>.tar.gz (the id
-    // already carries the cv- prefix).
-    join(root, "configuration_versions", `${cvId}.tar.gz`),
-    // API-uploaded archives: cv/config-<cvId>.tar.gz.
-    join(root, "cv", `config-${cvId}.tar.gz`),
-  ];
-  for (const candidate of candidates) {
-    try {
-      await readFile(candidate);
-      return candidate;
-    } catch {
-      // try next
-    }
-  }
-  return candidates[0] ?? join(root, "cv", `config-${cvId}.tar.gz`);
-}
-
-async function tarOutput(
-  args: readonly string[],
-): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
-  const process = Bun.spawn(["tar", ...args], { stdout: "pipe", stderr: "pipe" });
-  const [exitCode, stdout, stderr] = await Promise.all([
-    process.exited,
-    new Response(process.stdout).text(),
-    new Response(process.stderr).text(),
-  ]);
-  return { exitCode, stdout, stderr };
-}
-
-async function tarRun(args: readonly string[]): Promise<void> {
-  const result = await tarOutput(args);
-  if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "tar command failed");
-}
-
-async function flattenedConfigurationArchive(cvId: string, sourcePath?: string): Promise<string> {
-  const cacheDir = join(storageRoot(), "agent-cv");
-  const cached = join(cacheDir, `${cvId}.tar.gz`);
-  try {
-    if (!(await Bun.file(cached).exists())) throw new Error("cache miss");
-    await assertSafeTarArchive(cached);
-    return cached;
-  } catch {
-    await rm(cached, { force: true });
-  }
-  const source = sourcePath ?? (await configurationArchivePath(cvId));
-  await assertSafeTarArchive(source);
-  const tmp = await mkdtemp(join(storageRoot(), ".agent-cv-"));
-  try {
-    await tarRun(["-x", "-o", "-z", "-f", source, "-C", tmp]);
-    const entries = await readdir(tmp, { withFileTypes: true });
-    const hasTfInRoot = entries.some(
-      (e): boolean => e.isFile() && (e.name.endsWith(".tf") || e.name.endsWith(".tf.json")),
-    );
-    const singleDir = entries.length === 1 && entries[0] !== undefined && entries[0].isDirectory() ? entries[0] : null;
-    if (!hasTfInRoot && singleDir !== null) {
-      // Move the single top-level directory's contents up (git archive layout).
-      const inner = join(tmp, singleDir.name);
-      for (const entry of await readdir(inner)) {
-        await rename(join(inner, entry), join(tmp, entry));
-      }
-      await rm(inner, { recursive: true, force: true });
-    }
-    await mkdir(cacheDir, { recursive: true });
-    await tarRun(["-c", "-z", "-f", cached, "-C", tmp, "."]);
-    return cached;
-  } finally {
-    await rm(tmp, { recursive: true, force: true });
-  }
 }
 
 function numberOrNull(value: unknown): number | null {
@@ -1520,8 +1445,12 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
         details.job,
         value,
         async () =>
-          (await findClaimedAgentJob(details.job.agentId ?? "", details.job.id, details.job.fencingToken)) !==
-          undefined,
+          (await findClaimedAgentJob(
+            details.job.agentId ?? "",
+            details.job.id,
+            details.job.fencingToken,
+            "artifact",
+          )) !== undefined,
       );
       return {};
     } catch (error: unknown) {
@@ -1540,9 +1469,8 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
       set.status = 401;
       return { errors: [{ status: "401", title: "Unauthorized" }] };
     }
-    const run = await db.query.runs.findFirst({ where: eq(runs.id, details.job.runId) });
-    const cvId = run?.configurationVersionId;
-    if (cvId === null || cvId === undefined) {
+    const cvId = details.run.configurationVersionId;
+    if (cvId === null) {
       set.status = 404;
       return { errors: [{ status: "404", title: "Not Found" }] };
     }
@@ -1559,9 +1487,12 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
       return { errors: [{ status: "404", title: "Not Found" }] };
     }
     try {
-      const data = await readFile(await flattenedConfigurationArchive(cvId, configuration.archivePath));
-      set.headers = { "content-type": "application/gzip", "content-length": String(data.byteLength) };
-      return new Response(data);
+      return await agentConfigurationResponse(configuration.archivePath, {
+        storage: storageRoot(),
+        workingDirectory: details.workspace.workingDirectory,
+        preserveRoot: configuration.ingressAttributes?.vcsProvider === "azure_devops",
+        signal: ctx.request.signal,
+      });
     } catch {
       set.status = 404;
       return { errors: [{ status: "404", title: "Not Found" }] };
@@ -1576,9 +1507,7 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
       return { errors: [{ status: "401", title: "Unauthorized" }] };
     }
     try {
-      const data = await readFile(agentFilesystemPath(details.job.runId));
-      set.headers = { "content-type": "application/gzip", "content-length": String(data.byteLength) };
-      return new Response(data);
+      return await gzipFileResponse(agentFilesystemPath(details.job.runId));
     } catch {
       set.status = 404;
       return { errors: [{ status: "404", title: "Not Found" }] };
@@ -1601,8 +1530,12 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
         path,
         MAX_AGENT_FILESYSTEM_BYTES,
         async (): Promise<boolean> =>
-          (await findClaimedAgentJob(details.job.agentId ?? "", details.job.id, details.job.fencingToken)) !==
-          undefined,
+          (await findClaimedAgentJob(
+            details.job.agentId ?? "",
+            details.job.id,
+            details.job.fencingToken,
+            "artifact",
+          )) !== undefined,
       );
     } catch (error: unknown) {
       if (error instanceof Error && error.message === "stale-agent-lease") return fencingConflict(set);
@@ -1637,8 +1570,12 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
         details.job.runId,
         planJson,
         async (): Promise<boolean> =>
-          (await findClaimedAgentJob(details.job.agentId ?? "", details.job.id, details.job.fencingToken)) !==
-          undefined,
+          (await findClaimedAgentJob(
+            details.job.agentId ?? "",
+            details.job.id,
+            details.job.fencingToken,
+            "artifact",
+          )) !== undefined,
       );
     } catch (error: unknown) {
       if (error instanceof Error && error.message === "stale-agent-lease") return fencingConflict(set);
@@ -1754,7 +1691,12 @@ async function storeSideArtifact(ctx: AgentCtx, kind: string, ext: string): Prom
   const temporary = `${path}.${crypto.randomUUID()}.tmp`;
   try {
     await writeFile(temporary, raw, { mode: 0o600, flag: "wx" });
-    const stillClaimed = await findClaimedAgentJob(details.job.agentId ?? "", details.job.id, details.job.fencingToken);
+    const stillClaimed = await findClaimedAgentJob(
+      details.job.agentId ?? "",
+      details.job.id,
+      details.job.fencingToken,
+      "artifact",
+    );
     if (stillClaimed === undefined) return fencingConflict(set);
     await rename(temporary, path);
   } finally {

@@ -1225,7 +1225,10 @@ async function sourcePlan(job: AgentJob): Promise<Pick<ClaimedAgentJob, "planJob
   return { planJobId: plan?.status === "completed" ? plan.id : null, planResult: plan?.result ?? null };
 }
 
-async function claimedJobDetails(job: AgentJob): Promise<ClaimedAgentJob | undefined> {
+async function claimedJobDetails(
+  job: AgentJob,
+  purpose: "payload" | "artifact" = "payload",
+): Promise<ClaimedAgentJob | undefined> {
   const run = await db.query.runs.findFirst({ where: eq(runs.id, job.runId) });
   if (run === undefined || !(await runConfigurationTrusted(run))) return undefined;
   const [workspace, configuration, inputState, planJob] = await Promise.all([
@@ -1235,15 +1238,19 @@ async function claimedJobDetails(job: AgentJob): Promise<ClaimedAgentJob | undef
       : db.query.configurationVersions.findFirst({
           where: eq(configurationVersions.id, run.configurationVersionId),
         }),
-    db.query.stateVersions.findFirst({
-      where: and(
-        eq(stateVersions.workspaceId, run.workspaceId),
-        eq(stateVersions.status, "finalized"),
-        eq(stateVersions.intermediate, false),
-      ),
-      orderBy: [desc(stateVersions.serial)],
-    }),
-    sourcePlan(job),
+    // Keep admission, trust and policy checks on every artifact. Only the
+    // job payload (including native execution) needs state and prior results.
+    purpose === "artifact"
+      ? undefined
+      : db.query.stateVersions.findFirst({
+          where: and(
+            eq(stateVersions.workspaceId, run.workspaceId),
+            eq(stateVersions.status, "finalized"),
+            eq(stateVersions.intermediate, false),
+          ),
+          orderBy: [desc(stateVersions.serial)],
+        }),
+    purpose === "artifact" ? { planJobId: null, planResult: null } : sourcePlan(job),
   ]);
   if (workspace === undefined) return undefined;
   if (!(await admitAgentJobDelivery(job, workspace))) return undefined;
@@ -1613,6 +1620,7 @@ export async function findClaimedAgentJob(
   agentId: string,
   jobId: string,
   fencingToken: number,
+  purpose: "payload" | "artifact" = "payload",
 ): Promise<ClaimedAgentJob | undefined> {
   const job = await db.query.agentJobs.findFirst({
     where: and(
@@ -1622,7 +1630,7 @@ export async function findClaimedAgentJob(
       eq(agentJobs.status, "claimed"),
     ),
   });
-  return job === undefined ? undefined : claimedJobDetails(job);
+  return job === undefined ? undefined : claimedJobDetails(job, purpose);
 }
 
 /**
