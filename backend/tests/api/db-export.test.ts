@@ -7,7 +7,7 @@
 // integrity check, foreign_key_check, sample values).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { inArray } from "drizzle-orm";
@@ -101,7 +101,10 @@ async function waitForJob(
   }
 }
 
-let postgresAvailable = false;
+// Parallel invocations can share a configured STORAGE_DIR.
+const output = `export-${crypto.randomUUID()}.db`;
+const forcedOutput = `forced-${crypto.randomUUID()}.db`;
+const exportPath = (name: string) => join(storageDir, "exports", name);
 
 beforeAll(async (): Promise<void> => {
   await seedAdmin();
@@ -211,16 +214,13 @@ beforeAll(async (): Promise<void> => {
     } finally {
       await client.close();
     }
-    postgresAvailable = true;
   } catch (error: unknown) {
-    if (isPostgresEnv) throw new Error("Required PostgreSQL migration fixture failed to initialize", { cause: error });
-    postgresAvailable = false;
+    throw new Error("Required PostgreSQL migration fixture failed to initialize", { cause: error });
   }
 });
 
 afterAll(async (): Promise<void> => {
-  // Only the local (sqlite) seeds need cleanup; the PG seed lives in the
-  // source database, which is dropped below.
+  for (const name of [output, forcedOutput]) rmSync(exportPath(name), { force: true });
   await db.delete(apiTokens).where(inArray(apiTokens.id, [adminTokenId]));
   await db.delete(users).where(inArray(users.id, [adminId]));
   if (sourceUrl !== "") {
@@ -239,7 +239,6 @@ afterAll(async (): Promise<void> => {
 
 describe.skipIf(!isPostgresEnv)("Postgres -> SQLite database export", (): void => {
   test("test-connection accepts a seeded Terrence database", async (): Promise<void> => {
-    if (!postgresAvailable) return;
     const response = await app.handle(
       adminRequest("/api/v2/admin/db-export/test-connection", "POST", {
         data: { attributes: { "postgres-url": sourceUrl } },
@@ -251,7 +250,6 @@ describe.skipIf(!isPostgresEnv)("Postgres -> SQLite database export", (): void =
   });
 
   test("test-connection rejects a database without the Terrence schema", async (): Promise<void> => {
-    if (!postgresAvailable) return;
     const { SQL } = await import("bun");
     const emptyName = makeTestDbName("terrence_empty");
     const admin = new SQL(PG_ADMIN_URL);
@@ -293,18 +291,17 @@ describe.skipIf(!isPostgresEnv)("Postgres -> SQLite database export", (): void =
     expect(response.status).toBe(422);
   });
 
-  test("exports the database, verifies it, and lands a portable sqlite file", async (): Promise<void> => {
-    if (!postgresAvailable) return;
+  test("exports portable SQLite, refuses an overwrite, downloads the original bytes and deletes the file", async (): Promise<void> => {
     const { id } = await startExport({
-      data: { attributes: { "postgres-url": sourceUrl, "output-name": "export-main.db" } },
+      data: {
+        attributes: { "postgres-url": sourceUrl, "output-name": output, "sample-limit": 10, "full-digest-limit": 50 },
+      },
     });
     const job = await waitForJob(id);
     expect(job.error).toBeUndefined();
     expect(job.status).toBe("done");
 
-    const exportDir = join(storageDir, "exports");
-    const filePath = join(exportDir, "export-main.db");
-    expect(existsSync(filePath)).toBe(true);
+    const filePath = exportPath(output);
 
     // The file is a self-contained SQLite database with the full schema.
     const exported = new Database(filePath, { readonly: true });
@@ -335,62 +332,32 @@ describe.skipIf(!isPostgresEnv)("Postgres -> SQLite database export", (): void =
     } finally {
       exported.close();
     }
-  }, 30_000);
 
-  test("lists and downloads the export file, then deletes it", async (): Promise<void> => {
-    if (!postgresAvailable) return;
+    const original = readFileSync(filePath);
+    const duplicate = await startExport({
+      data: { attributes: { "postgres-url": sourceUrl, "output-name": output } },
+    });
+    expect(await waitForJob(duplicate.id)).toMatchObject({ status: "failed", error: { code: "exists" } });
     const list = await app.handle(adminRequest("/api/v2/admin/db-export"));
     expect(list.status).toBe(200);
     const listBody = (await list.json()) as { data: { id: string; attributes: { "size-bytes": number } }[] };
-    const entry = listBody.data.find((file): boolean => file.id === "export-main.db");
-    expect(entry).toBeDefined();
-    expect(entry?.attributes["size-bytes"] ?? 0).toBeGreaterThan(0);
+    const entry = listBody.data.find((file): boolean => file.id === output);
+    expect(entry?.attributes["size-bytes"]).toBe(original.length);
 
-    const download = await app.handle(adminRequest("/api/v2/admin/db-export/files/export-main.db"));
+    const download = await app.handle(adminRequest(`/api/v2/admin/db-export/files/${output}`));
     expect(download.status).toBe(200);
     expect(download.headers.get("content-type")).toBe("application/octet-stream");
-    const bytes = new Uint8Array(await download.arrayBuffer());
-    expect(bytes.length).toBe(entry?.attributes["size-bytes"] ?? 0);
-    // SQLite header magic ("SQLite format 3\0").
-    expect(
-      String.fromCharCode(
-        bytes[0] ?? 0,
-        bytes[1] ?? 0,
-        bytes[2] ?? 0,
-        bytes[3] ?? 0,
-        bytes[4] ?? 0,
-        bytes[5] ?? 0,
-        bytes[6] ?? 0,
-        bytes[7] ?? 0,
-      ),
-    ).toBe("SQLite f");
+    expect(original.equals(new Uint8Array(await download.arrayBuffer()))).toBe(true);
 
-    const deleted = await app.handle(adminRequest("/api/v2/admin/db-export/files/export-main.db", "DELETE"));
+    const deleted = await app.handle(adminRequest(`/api/v2/admin/db-export/files/${output}`, "DELETE"));
     expect(deleted.status).toBe(204);
     const after = (await (await app.handle(adminRequest("/api/v2/admin/db-export"))).json()) as {
       data: { id: string }[];
     };
-    expect(after.data.some((file): boolean => file.id === "export-main.db")).toBe(false);
-  }, 30_000);
-
-  test("a duplicate output name fails the job with an exists error", async (): Promise<void> => {
-    if (!postgresAvailable) return;
-    const { id } = await startExport({
-      data: { attributes: { "postgres-url": sourceUrl, "output-name": "export-dupe.db" } },
-    });
-    const first = await waitForJob(id);
-    expect(first.status).toBe("done");
-
-    const second = await startExport({
-      data: { attributes: { "postgres-url": sourceUrl, "output-name": "export-dupe.db" } },
-    });
-    const job = await waitForJob(second.id);
-    expect(job.status).toBe("failed");
-    expect(job.error?.code).toBe("exists");
+    expect(after.data.some((file): boolean => file.id === output)).toBe(false);
   }, 30_000);
 
   test("an invalid output name fails the job", async (): Promise<void> => {
-    if (!postgresAvailable) return;
     // Traversal prefixes are sanitized away; a name outside the safe charset
     // or extension is a hard job failure.
     const { id } = await startExport({
@@ -401,7 +368,6 @@ describe.skipIf(!isPostgresEnv)("Postgres -> SQLite database export", (): void =
   }, 30_000);
 
   test("an active run blocks the export unless force is set", async (): Promise<void> => {
-    if (!postgresAvailable) return;
     const { SQL } = await import("bun");
     const client = new SQL(sourceUrl);
     try {
@@ -413,18 +379,19 @@ describe.skipIf(!isPostgresEnv)("Postgres -> SQLite database export", (): void =
       `;
       try {
         const blocked = await startExport({
-          data: { attributes: { "postgres-url": sourceUrl, "output-name": "export-blocked.db" } },
+          data: { attributes: { "postgres-url": sourceUrl, "output-name": forcedOutput } },
         });
         const job = await waitForJob(blocked.id);
         expect(job.status).toBe("failed");
         expect(job.error?.code).toBe("active-runs");
+        expect(existsSync(exportPath(forcedOutput))).toBe(false);
 
         const forced = await startExport({
-          data: { attributes: { "postgres-url": sourceUrl, "output-name": "export-forced.db", force: true } },
+          data: { attributes: { "postgres-url": sourceUrl, "output-name": forcedOutput, force: true } },
         });
         const forcedJob = await waitForJob(forced.id);
         expect(forcedJob.status).toBe("done");
-        expect(existsSync(join(storageDir, "exports", "export-forced.db"))).toBe(true);
+        expect(existsSync(exportPath(forcedOutput))).toBe(true);
       } finally {
         await client`DELETE FROM runs WHERE id = ${activeRunId}`;
       }
@@ -432,7 +399,9 @@ describe.skipIf(!isPostgresEnv)("Postgres -> SQLite database export", (): void =
       await client.close();
     }
   }, 30_000);
+});
 
+describe("database export validation", (): void => {
   test("an unknown job id returns 404", async (): Promise<void> => {
     const response = await app.handle(adminRequest("/api/v2/admin/db-export/jobs/does-not-exist"));
     expect(response.status).toBe(404);
@@ -460,7 +429,6 @@ describe.skipIf(!isPostgresEnv)("Postgres -> SQLite database export", (): void =
 
   test("defaultOutputName is a timestamped bare file name", (): void => {
     const name = defaultOutputName(new Date("2026-08-14T03:04:05Z"));
-    expect(name).toMatch(/^terrence-export-\d{8}-\d{6}\.db$/);
     expect(name).toBe("terrence-export-20260814-030405.db");
   });
 });
@@ -478,21 +446,5 @@ describe("db-export verification bounds", (): void => {
       const response = await app.handle(adminRequest("/api/v2/admin/db-export", "POST", { data: { attributes } }));
       expect(response.status).toBe(422);
     }
-  });
-
-  test("accepts valid verification bounds and starts the job", async (): Promise<void> => {
-    const started = await app.handle(
-      adminRequest("/api/v2/admin/db-export", "POST", {
-        data: {
-          attributes: { "postgres-url": "postgres://127.0.0.1:1/nope", "sample-limit": 10, "full-digest-limit": 50 },
-        },
-      }),
-    );
-    expect(started.status).toBe(202);
-    const id = ((await started.json()) as { data: { id: string } }).data.id;
-    // The unreachable source fails the job; the point is that validation
-    // passed and execution began.
-    const terminal = await waitForJob(id, 30_000);
-    expect(terminal.status).toBe("failed");
   });
 });

@@ -1,14 +1,12 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { eq } from "drizzle-orm";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { db } from "../../src/db";
-import { teams, teamWorkspaces, workspaces } from "../../src/db/schema";
+import { workspaces } from "../../src/db/schema";
 import {
   cleanupSeed,
   expectCollection,
   expectErrorResponse,
   expectNoContent,
   expectPaginationMeta,
-  expectResource,
   expectSuccessResponse,
   jsonHeaders,
   persistSeed,
@@ -20,152 +18,117 @@ describe("remote-workflow teams contract", () => {
   const seed = seedOrg("team");
   const headers = jsonHeaders(seed.token);
   const workspaceId = `workspace-${seed.suffix}`;
-  let teamId = "";
-  let workspaceAccessId = "";
 
-  beforeAll(async () => {
+  const collection = `/api/v2/organizations/${seed.orgName}/teams`;
+  const name = `contract-team-${seed.suffix}`;
+  const post = (path: string, data?: object) =>
+    request(path, { method: "POST", headers, body: data === undefined ? null : JSON.stringify({ data }) });
+  const createTeam = async () =>
+    expectSuccessResponse(await post(collection, { type: "teams", attributes: { name } }), 201, "teams");
+  const remove = async (path: string) => {
+    await expectNoContent(await request(path, { method: "DELETE", headers }));
+    await expectErrorResponse(await request(path, { headers }), 404);
+  };
+
+  beforeEach(async () => {
     await persistSeed(seed);
-    await db.insert(workspaces).values({ id: workspaceId, name: `teams-${seed.suffix}`, orgId: seed.orgId });
   });
-
-  afterAll(async () => {
-    await db.delete(teamWorkspaces).where(eq(teamWorkspaces.teamId, teamId));
-    await db.delete(teams).where(eq(teams.id, teamId));
-    await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
+  afterEach(async () => {
     await cleanupSeed(seed);
   });
 
-  it("creates a team with the documented shape", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/organizations/${seed.orgName}/teams`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          data: {
-            type: "teams",
-            attributes: { name: `contract-team-${seed.suffix}` },
-          },
-        }),
-      }),
-      201,
-      "teams",
-    );
-    teamId = resource.id;
-    expect(teamId.startsWith("team-")).toBe(true);
-    expect(resource.attributes["name"]).toBe(`contract-team-${seed.suffix}`);
-    expect(resource.attributes["visibility"]).toBe("organization");
-    expect(resource.attributes["users-count"]).toBe(0);
-    expect(resource.attributes["sso-team-id"]).toBeNull();
-    expect(resource.attributes["organization-access"]).toMatchObject({
-      "manage-policies": false,
-      "manage-policy-overrides": false,
-      "manage-run-tasks": false,
-      "manage-workspaces": false,
-      "manage-vcs-settings": false,
+  it("shows a new team, adds its first member and removes the team", async () => {
+    const created = await createTeam();
+    expect(created.id).toMatch(/^team-/);
+    expect(created.attributes).toMatchObject({
+      name,
+      visibility: "organization",
+      "users-count": 0,
+      "sso-team-id": null,
+      "organization-access": {
+        "manage-policies": false,
+        "manage-policy-overrides": false,
+        "manage-run-tasks": false,
+        "manage-workspaces": false,
+        "manage-vcs-settings": false,
+      },
+      permissions: { "can-update": true, "can-destroy": true },
     });
-    expect(resource.attributes["permissions"]).toMatchObject({
-      "can-update": true,
-      "can-destroy": true,
+    expect(created.relationships?.["users"]).toEqual({ data: [] });
+    const path = `/api/v2/teams/${created.id}`;
+    const shown = await expectSuccessResponse(await request(path, { headers }), 200, "teams");
+    expect(shown).toMatchObject({ id: created.id, attributes: { name, "users-count": 0 } });
+    const user = { type: "users", id: seed.userId };
+    await expectNoContent(await post(`${path}/relationships/users`, [user]));
+    const team = await expectSuccessResponse(await request(`${path}?include=users`, { headers }), 200, "teams");
+    expect(team).toMatchObject({
+      id: created.id,
+      attributes: { "users-count": 1 },
+      relationships: { users: { data: [user] } },
     });
-    expect(resource.relationships?.["users"]).toMatchObject({
-      data: [],
-    });
-  });
 
-  it("shows a team", async () => {
-    const resource = await expectSuccessResponse(await request(`/api/v2/teams/${teamId}`, { headers }), 200, "teams");
-    expect(resource.attributes["name"]).toBe(`contract-team-${seed.suffix}`);
-    expect(resource.attributes["users-count"]).toBe(0);
-  });
-
-  it("lists teams with pagination metadata", async () => {
-    const response = await request(`/api/v2/organizations/${seed.orgName}/teams?page[number]=1&page[size]=10`, {
-      headers,
-    });
+    const response = await request(`${collection}?page[number]=1&page[size]=10`, { headers });
     expect(response.status).toBe(200);
     const body = await response.json();
-    const items = expectCollection(body, "teams");
-    expect(items.map((t) => t.id)).toContain(teamId);
     expectPaginationMeta(body);
+    const teams = expectCollection(body, "teams");
+    expect(teams.find((row) => row.id === created.id)).toMatchObject({ attributes: { name, "users-count": 1 } });
+    await remove(path);
   });
 
-  it("adds a user to the team", async () => {
-    const response = await request(`/api/v2/teams/${teamId}/relationships/users`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        data: [{ type: "users", id: seed.userId }],
-      }),
-    });
-    expect(response.status).toBe(204);
-    const team = await expectSuccessResponse(await request(`/api/v2/teams/${teamId}`, { headers }), 200, "teams");
-    expect(team.attributes["users-count"]).toBe(1);
-  });
+  it("grants workspace access and revokes the team token without revealing it on reads", async () => {
+    await db.insert(workspaces).values({ id: workspaceId, name: `teams-${seed.suffix}`, orgId: seed.orgId });
+    const team = await createTeam();
+    const path = `/api/v2/teams/${team.id}`;
+    const tokenPath = `${path}/authentication-token`;
+    const created = await expectSuccessResponse(await post(tokenPath), 201, "authentication-tokens");
+    expect(created.attributes["token"]).toMatch(/^team-tok-.+/);
+    const token = created.attributes["token"] as string;
+    const shown = await expectSuccessResponse(await request(tokenPath, { headers }), 200, "authentication-tokens");
+    expect(shown.id).toBe(created.id);
+    expect(shown.attributes["created-at"]).toBeTypeOf("string");
+    expect(shown.attributes["token"] ?? null).toBeNull();
+    expect(JSON.stringify(shown)).not.toContain(token);
+    const workspace = () => request(`/api/v2/workspaces/${workspaceId}`, { headers: jsonHeaders(token) });
+    await expectErrorResponse(await workspace(), 404);
 
-  it("creates a team workspace access relationship", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/team-workspaces`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          data: {
-            type: "team-workspaces",
-            attributes: { access: "write" },
-            relationships: {
-              team: { data: { type: "teams", id: teamId } },
-              workspace: { data: { type: "workspaces", id: workspaceId } },
-            },
-          },
-        }),
-      }),
+    const relationships = {
+      team: { data: { type: "teams", id: team.id } },
+      workspace: { data: { type: "workspaces", id: workspaceId } },
+    };
+    const grants = "/api/v2/team-workspaces";
+    const grant = await expectSuccessResponse(
+      await post(grants, { type: "team-workspaces", attributes: { access: "write" }, relationships }),
       201,
       "team-workspaces",
     );
-    workspaceAccessId = resource.id;
-    expect(resource.attributes["access"]).toBe("write");
-    expect(resource.relationships?.["team"]).toMatchObject({ data: { type: "teams", id: teamId } });
-    expect(resource.relationships?.["workspace"]).toMatchObject({ data: { type: "workspaces", id: workspaceId } });
-  });
-
-  it("shows and lists team workspace access", async () => {
-    const shown = await expectSuccessResponse(
-      await request(`/api/v2/team-workspaces/${workspaceAccessId}`, { headers }),
+    const detail = await expectSuccessResponse(
+      await request(`${grants}/${grant.id}`, { headers }),
       200,
       "team-workspaces",
     );
-    expect(shown.attributes["access"]).toBe("write");
-
-    const response = await request(`/api/v2/team-workspaces?filter[workspace][id]=${workspaceId}`, { headers });
+    const response = await request(`${grants}?filter[workspace][id]=${workspaceId}`, { headers });
     expect(response.status).toBe(200);
     const body = await response.json();
-    expectResource((body as { data: unknown[] }).data[0], "team-workspaces");
-  });
-
-  it("creates and shows a team token", async () => {
-    const created = await expectSuccessResponse(
-      await request(`/api/v2/teams/${teamId}/authentication-token`, { method: "POST", headers }),
-      201,
-      "authentication-tokens",
-    );
-    expect(created.attributes["token"]).toBeTypeOf("string");
-    expect(created.attributes["token"]).not.toBeNull();
-
-    const shown = await expectSuccessResponse(
-      await request(`/api/v2/teams/${teamId}/authentication-token`, { headers }),
-      200,
-      "authentication-tokens",
-    );
-    expect(shown.attributes["token"] === null || shown.attributes["token"] === undefined).toBe(true);
-    expect(shown.attributes["created-at"]).toBeTypeOf("string");
-  });
-
-  it("deletes the team token", async () => {
-    await expectNoContent(await request(`/api/v2/teams/${teamId}/authentication-token`, { method: "DELETE", headers }));
-    await expectErrorResponse(await request(`/api/v2/teams/${teamId}/authentication-token`, { headers }), 404);
-  });
-
-  it("destroys a team", async () => {
-    await expectNoContent(await request(`/api/v2/teams/${teamId}`, { method: "DELETE", headers }));
-    await expectErrorResponse(await request(`/api/v2/teams/${teamId}`, { headers }), 404);
+    const items = expectCollection(body, "team-workspaces");
+    expect(items).toHaveLength(1);
+    for (const resource of [grant, detail, ...items]) {
+      expect(resource).toMatchObject({
+        id: grant.id,
+        attributes: { access: "write", runs: "apply", variables: "write" },
+        relationships,
+      });
+    }
+    const visible = await expectSuccessResponse(await workspace(), 200, "workspaces");
+    expect(visible.id).toBe(workspaceId);
+    expect(visible.attributes["permissions"]).toMatchObject({
+      "can-queue-apply": true,
+      "can-update-variable": true,
+      "can-update": false,
+    });
+    await remove(tokenPath);
+    await expectErrorResponse(await workspace(), 404);
+    await remove(path);
+    await expectErrorResponse(await request(`${grants}/${grant.id}`, { headers }), 404);
   });
 });

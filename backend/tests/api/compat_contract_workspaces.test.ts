@@ -1,7 +1,4 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { eq } from "drizzle-orm";
-import { db } from "../../src/db";
-import { workspaces } from "../../src/db/schema";
 import {
   cleanupSeed,
   expectCollection,
@@ -19,108 +16,74 @@ import {
 describe("remote-workflow workspaces contract", () => {
   const seed = seedOrg("ws");
   const headers = jsonHeaders(seed.token);
-  const workspaceName = `ws-${seed.suffix}`;
-
-  beforeAll(async () => {
-    await persistSeed(seed);
-  });
-
-  afterAll(async () => {
-    await db.delete(workspaces).where(eq(workspaces.orgId, seed.orgId));
-    await cleanupSeed(seed);
-  });
-
-  it("creates a workspace with the documented shape", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/organizations/${seed.orgName}/workspaces`, {
+  const collection = `/api/v2/organizations/${seed.orgName}/workspaces`;
+  const create = async (name: string) =>
+    expectSuccessResponse(
+      await request(collection, {
         method: "POST",
         headers,
-        body: JSON.stringify({
-          data: {
-            type: "workspaces",
-            attributes: { name: workspaceName },
-          },
-        }),
+        body: JSON.stringify({ data: { type: "workspaces", attributes: { name } } }),
       }),
       201,
       "workspaces",
     );
-    // the reference format emits ids prefixed with "ws-"; Terrence uses bare UUIDs (opaque to clients).
-    expect(resource.id).toBeTypeOf("string");
-    expect(resource.id).not.toBe("");
-    expect(resource.attributes["name"]).toBe(workspaceName);
-    expect(resource.attributes["auto-apply"]).toBe(false);
-    expect(resource.attributes["locked"]).toBe(false);
-    expect(resource.attributes["operations"]).toBe(true);
-    expect(resource.attributes["execution-mode"]).toBe("remote");
-    expect(resource.attributes["created-at"]).toBeTypeOf("string");
-    expect(resource.attributes["permissions"]).toMatchObject({
-      "can-queue-run": true,
-      "can-update": true,
-      "can-lock": true,
+
+  beforeAll(() => persistSeed(seed));
+  afterAll(() => cleanupSeed(seed));
+
+  it("exposes the same workspace by ID, name and filtered list until deletion", async () => {
+    const name = "network-prod";
+    const resource = await create(name);
+    const byId = `/api/v2/workspaces/${resource.id}`;
+    const byName = `${collection}/${name}`;
+    expect(resource.attributes).toMatchObject({
+      name,
+      "auto-apply": false,
+      locked: false,
+      operations: true,
+      "execution-mode": "remote",
+      "created-at": expect.any(String),
+      permissions: { "can-queue-run": true, "can-update": true, "can-lock": true },
     });
     expect(resource.relationships?.["organization"]).toMatchObject({
       data: { id: seed.orgName, type: "organizations" },
     });
     expectSelfLink(resource, "/api/v2/workspaces/");
-  });
+    for (const path of [byName, byId]) {
+      const read = await expectSuccessResponse(await request(path, { headers }), 200, "workspaces");
+      expect(read.id).toBe(resource.id);
+      expect(read.attributes).toMatchObject({ name, "auto-apply": false });
+      expect(read.relationships?.["organization"]).toEqual(resource.relationships?.["organization"]);
+    }
 
-  it("shows a workspace by id", async () => {
-    const listResponse = await request(`/api/v2/organizations/${seed.orgName}/workspaces`, { headers });
-    const [workspace] = expectCollection(await listResponse.json(), "workspaces");
-    expect(workspace).toBeDefined();
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/workspaces/${workspace!.id}`, { headers }),
-      200,
-      "workspaces",
-    );
-    expect(resource.attributes["name"]).toBe(workspaceName);
-    expect(resource.relationships?.["organization"]).toMatchObject({
-      data: { id: seed.orgName, type: "organizations" },
-    });
-  });
-
-  it("shows a workspace by organization name and workspace name", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/organizations/${seed.orgName}/workspaces/${workspaceName}`, { headers }),
-      200,
-      "workspaces",
-    );
-    expect(resource.attributes["name"]).toBe(workspaceName);
-    expect(resource.attributes["auto-apply"]).toBe(false);
-  });
-
-  it("lists workspaces with pagination metadata", async () => {
-    const response = await request(`/api/v2/organizations/${seed.orgName}/workspaces?page[number]=1&page[size]=20`, {
-      headers,
-    });
+    await create("network-dev");
+    const response = await request(`${collection}?search[name]=prod&page[number]=1&page[size]=1`, { headers });
     expect(response.status).toBe(200);
     const body = await response.json();
-    const items = expectCollection(body, "workspaces");
-    expect(items.length).toBeGreaterThanOrEqual(1);
+    expect(expectCollection(body, "workspaces")).toMatchObject([{ id: resource.id, attributes: { name } }]);
     expectPaginationMeta(body);
+    expect(body.meta.pagination["total-count"]).toBe(1);
+    await expectNoContent(await request(byId, { method: "DELETE", headers }));
+    for (const path of [byName, byId]) await expectErrorResponse(await request(path, { headers }), 404);
   });
 
-  it("filters workspaces with search[name]", async () => {
-    const response = await request(`/api/v2/organizations/${seed.orgName}/workspaces?search[name]=${workspaceName}`, {
-      headers,
-    });
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    const items = expectCollection(body, "workspaces");
-    expect(items.length).toBe(1);
-    expect(items[0]!.attributes["name"]).toBe(workspaceName);
+  it("hides a real workspace from another organization's owner by ID, name and list", async () => {
+    const other = seedOrg("other-workspaces");
+    try {
+      await persistSeed(other);
+      const workspace = await create("private-network");
+      await expectErrorResponse(await request(collection, { headers: jsonHeaders(other.token) }), 403);
+      const paths = [`${collection}/private-network`, `/api/v2/workspaces/${workspace.id}`];
+      for (const path of paths)
+        await expectErrorResponse(await request(path, { headers: jsonHeaders(other.token) }), 404);
+    } finally {
+      await cleanupSeed(other);
+    }
   });
 
-  it("does not leak workspaces from other organizations", async () => {
-    const response = await request(`/api/v2/organizations/other-org-${seed.suffix}/workspaces`, { headers });
-    await expectErrorResponse(response, 404);
-  });
-
-  // Regression: 6f399a4
   it("rejects stale updates through either workspace alias without changing the accepted edit", async () => {
-    const named = `/api/v2/organizations/${seed.orgName}/workspaces/${workspaceName}`;
-    const initial = await expectSuccessResponse(await request(named, { headers }), 200, "workspaces");
+    const initial = await create("concurrent");
+    const named = `${collection}/concurrent`;
     for (const path of [named, `/api/v2/workspaces/${initial.id}`]) {
       const patch = (match: string, description: string) =>
         request(path, {
@@ -137,14 +100,9 @@ describe("remote-workflow workspaces contract", () => {
     }
   });
 
-  // Regression: 1ccea37
   it("returns created once per retention scope and keeps the ID stable on replacement", async () => {
     const org = `/api/v2/organizations/${seed.orgName}`;
-    const workspace = await expectSuccessResponse(
-      await request(`${org}/workspaces/${workspaceName}`, { headers }),
-      200,
-      "workspaces",
-    );
+    const workspace = await create("retention");
     for (const parent of [org, `/api/v2/workspaces/${workspace.id}`]) {
       const path = parent + "/relationships/data-retention-policy";
       let id: string | undefined;
@@ -164,15 +122,7 @@ describe("remote-workflow workspaces contract", () => {
 
   it("persists provider HYOK metadata and forbids reversing enablement", async () => {
     const name = `hyok-${seed.suffix}`;
-    const created = await expectSuccessResponse(
-      await request(`/api/v2/organizations/${seed.orgName}/workspaces`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ data: { type: "workspaces", attributes: { name } } }),
-      }),
-      201,
-      "workspaces",
-    );
+    const created = await create(name);
     const byId = `/api/v2/workspaces/${created.id}`;
     const byName = `/api/v2/organizations/${seed.orgName}/workspaces/${name}`;
     const patch = (path: string, attributes: Readonly<Record<string, unknown>>): Promise<Response> =>
@@ -206,66 +156,29 @@ describe("remote-workflow workspaces contract", () => {
     expect(responses.map((response): number => response.status)).toEqual([200, 200, 422]);
     for (const path of [byId, byName]) {
       const resource = await expectSuccessResponse(await request(path, { headers }), 200, "workspaces");
-      expect(resource.attributes["hyok-enabled"]).toBe(true);
+      expect(resource.attributes).toMatchObject({
+        "hyok-enabled": true,
+        "global-remote-state": true,
+        description: "retained enablement",
+      });
     }
-    const persisted = await db.query.workspaces.findFirst({ where: eq(workspaces.id, created.id) });
-    expect(persisted?.hyokEnabled).toBe(true);
-    expect(persisted?.globalRemoteState).toBe(true);
-    expect(persisted?.description).not.toBe("must not save");
   });
 
-  // Regression: 2d03c97
-  it("validates and persists lock reasons and only releases each lock once", async () => {
-    const lockWorkspaceId = `lock-workspace-${seed.suffix}`;
-    await db.insert(workspaces).values({ id: lockWorkspaceId, name: `lock-${seed.suffix}`, orgId: seed.orgId });
-    try {
-      const response = await request(`/api/v2/workspaces/${lockWorkspaceId}/actions/lock`, {
+  it("validates go-tfe lock reasons and rejects repeated releases", async () => {
+    const workspace = await create("lock");
+    const act = (action: string, reason?: string) =>
+      request(`/api/v2/workspaces/${workspace.id}/actions/${action}`, {
         method: "POST",
         headers,
-        body: JSON.stringify({ reason: "x".repeat(301) }),
+        ...(reason === undefined ? {} : { body: JSON.stringify({ reason }) }),
       });
-      await expectErrorResponse(response, 422);
-
-      const locked = await expectSuccessResponse(
-        await request(`/api/v2/workspaces/${lockWorkspaceId}/actions/lock`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ reason: "Migrating state" }),
-        }),
-        200,
-        "workspaces",
-      );
-      expect(locked.attributes["locked"]).toBe(true);
-      expect(locked.attributes["locked-reason"]).toBe("Migrating state");
-
-      const unlocked = await expectSuccessResponse(
-        await request(`/api/v2/workspaces/${lockWorkspaceId}/actions/unlock`, { method: "POST", headers }),
-        200,
-        "workspaces",
-      );
-      expect(unlocked.attributes["locked"]).toBe(false);
-      expect(unlocked.attributes["locked-reason"]).toBeNull();
-      const act = (action: string) =>
-        request(`/api/v2/workspaces/${lockWorkspaceId}/actions/${action}`, { method: "POST", headers });
-      for (const release of ["unlock", "force-unlock"]) {
-        await expectErrorResponse(await act(release), 409);
-        expect((await act("lock")).status).toBe(200);
-        expect((await act(release)).status).toBe(200);
-        await expectErrorResponse(await act(release), 409);
-      }
-    } finally {
-      await db.delete(workspaces).where(eq(workspaces.id, lockWorkspaceId));
+    await expectErrorResponse(await act("lock", "x".repeat(301)), 422);
+    for (const release of ["unlock", "force-unlock"]) {
+      const locked = await expectSuccessResponse(await act("lock", "Migrating state"), 200, "workspaces");
+      expect(locked.attributes).toMatchObject({ locked: true, "locked-reason": "Migrating state" });
+      const unlocked = await expectSuccessResponse(await act(release), 200, "workspaces");
+      expect(unlocked.attributes).toMatchObject({ locked: false, "locked-reason": null });
+      await expectErrorResponse(await act(release), 409);
     }
-  });
-
-  it("destroys a workspace with 204 and empty body", async () => {
-    const createResponse = await request(`/api/v2/organizations/${seed.orgName}/workspaces`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ data: { type: "workspaces", attributes: { name: `delete-me-${seed.suffix}` } } }),
-    });
-    const created = (await createResponse.json()).data as { id: string };
-    await expectNoContent(await request(`/api/v2/workspaces/${created.id}`, { method: "DELETE", headers }));
-    await expectErrorResponse(await request(`/api/v2/workspaces/${created.id}`, { headers }), 404);
   });
 });

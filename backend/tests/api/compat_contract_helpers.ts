@@ -3,6 +3,7 @@ import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
+import { deleteOrganization } from "../../src/lib/lifecycle";
 import {
   apiTokens,
   organizationMemberships,
@@ -68,8 +69,9 @@ export async function persistSeed(seed: OrgSeed): Promise<void> {
 export async function cleanupSeed(seed: OrgSeed): Promise<void> {
   await db.delete(systemApiTokens).where(eq(systemApiTokens.id, seed.systemTokenId));
   await db.delete(apiTokens).where(eq(apiTokens.id, seed.tokenId));
-  await db.delete(organizationMemberships).where(eq(organizationMemberships.id, seed.membershipId));
-  await db.delete(organizations).where(eq(organizations.id, seed.orgId));
+  // Use the application order. PostgreSQL must delete runs before policy
+  // references can be nulled by the organization cascade.
+  await deleteOrganization(seed.orgId);
   await db.delete(users).where(eq(users.id, seed.userId));
 }
 

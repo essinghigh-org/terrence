@@ -1,7 +1,4 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { eq } from "drizzle-orm";
-import { db } from "../../src/db";
-import { projects } from "../../src/db/schema";
 import {
   cleanupSeed,
   expectCollection,
@@ -19,102 +16,89 @@ import {
 describe("remote-workflow projects contract", () => {
   const seed = seedOrg("prj");
   const headers = jsonHeaders(seed.token);
-  let projectId = "";
-
-  beforeAll(async () => {
-    await persistSeed(seed);
-  });
-
-  afterAll(async () => {
-    await db.delete(projects).where(eq(projects.id, projectId));
-    await cleanupSeed(seed);
-  });
-
-  it("creates a project with the documented shape", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/organizations/${seed.orgName}/projects`, {
+  const collection = `/api/v2/organizations/${seed.orgName}/projects`;
+  const create = async (name: string) =>
+    expectSuccessResponse(
+      await request(collection, {
         method: "POST",
         headers,
-        body: JSON.stringify({
-          data: {
-            type: "projects",
-            attributes: { name: `contract-project-${seed.suffix}` },
-          },
-        }),
+        body: JSON.stringify({ data: { type: "projects", attributes: { name } } }),
       }),
       201,
       "projects",
     );
-    projectId = resource.id;
-    expect(projectId.startsWith("prj-")).toBe(true);
-    expect(resource.attributes["name"]).toBe(`contract-project-${seed.suffix}`);
+
+  beforeAll(() => persistSeed(seed));
+  afterAll(() => cleanupSeed(seed));
+
+  it("creates, lists, updates and deletes the same project by its provider ID", async () => {
+    const name = "Infrastructure";
+    const resource = await create(name);
+    const path = `/api/v2/projects/${resource.id}`;
+    expect(resource.id).toStartWith("prj-");
+    expect(resource.attributes).toMatchObject({
+      name,
+      "workspace-count": 0,
+      "team-count": 0,
+      "default-execution-mode": "remote",
+      "setting-overwrites": { "execution-mode": false },
+      permissions: { "can-update": true, "can-destroy": true, "can-create-workspace": true },
+    });
     expect(resource.attributes["description"] === "" || resource.attributes["description"] === null).toBe(true);
-    expect(resource.attributes["workspace-count"]).toBe(0);
-    expect(resource.attributes["team-count"]).toBe(0);
-    expect(resource.attributes["default-execution-mode"]).toBe("remote");
-    expect(resource.attributes["setting-overwrites"]).toMatchObject({
-      "execution-mode": false,
-    });
-    expect(resource.attributes["permissions"]).toMatchObject({
-      "can-update": true,
-      "can-destroy": true,
-      "can-create-workspace": true,
-    });
     expect(resource.relationships?.["organization"]).toMatchObject({
       data: { id: seed.orgName, type: "organizations" },
     });
     expectSelfLink(resource, "/api/v2/projects/");
-  });
 
-  it("shows a project", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/projects/${projectId}`, { headers }),
+    const response = await request(`${collection}?page[number]=1&page[size]=10`, { headers });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(expectCollection(body, "projects").map((item) => item.id)).toContain(resource.id);
+    expectPaginationMeta(body);
+
+    const description = "Core infrastructure";
+    const updated = await expectSuccessResponse(
+      await request(path, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ data: { type: "projects", id: resource.id, attributes: { description } } }),
+      }),
       200,
       "projects",
     );
-    expect(resource.attributes["name"]).toBe(`contract-project-${seed.suffix}`);
-    expect(resource.relationships?.["organization"]).toMatchObject({
-      data: { id: seed.orgName, type: "organizations" },
-    });
+    expect(updated.attributes).toMatchObject({ name, description });
+    const read = await expectSuccessResponse(await request(path, { headers }), 200, "projects");
+    expect(read).toEqual(updated);
+    expect(read.relationships?.["organization"]).toEqual(resource.relationships?.["organization"]);
+    await expectNoContent(await request(path, { method: "DELETE", headers }));
+    await expectErrorResponse(await request(path, { headers }), 404);
   });
 
-  it("lists projects with pagination metadata", async () => {
-    const response = await request(`/api/v2/organizations/${seed.orgName}/projects?page[number]=1&page[size]=10`, {
-      headers,
-    });
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    const items = expectCollection(body, "projects");
-    expect(items.map((p) => p.id)).toContain(projectId);
-    expectPaginationMeta(body);
-  });
-
-  // Regression: 19d7edb
-  it("rejects mismatched resource types and blank project names without a partial rename", async () => {
-    const path = `/api/v2/projects/${projectId}`;
+  it("rejects mismatched resource types and blank names without a partial edit", async () => {
+    const project = await create("Network");
+    const path = `/api/v2/projects/${project.id}`;
     for (const [type, name] of [
       ["workspaces", "invalid-rename"],
       ["projects", ""],
       ["projects", " \t"],
     ]) {
-      const body = JSON.stringify({ data: { type, attributes: { name } } });
+      const body = JSON.stringify({ data: { type, attributes: { name, description: "unauthorized change" } } });
       await expectErrorResponse(await request(path, { method: "PATCH", headers, body }), 422);
     }
-    expect((await (await request(path, { headers })).json()).data.attributes.name).toBe(
-      `contract-project-${seed.suffix}`,
-    );
+    const read = await expectSuccessResponse(await request(path, { headers }), 200, "projects");
+    expect(read.attributes).toMatchObject({ name: "Network", description: project.attributes["description"] });
   });
 
-  // Regression: aafead7
-  it("applies the same validation to POST and PATCH without saving partial tag lists", async () => {
-    const path = `/api/v2/projects/${projectId}/tag-bindings`;
+  it("rejects malformed or duplicate bindings without saving the valid part of the request", async () => {
+    const project = await create("Applications");
+    const path = `/api/v2/projects/${project.id}/tag-bindings`;
     const valid = { type: "tag-bindings", attributes: { key: "region", value: "west" } };
     for (const method of ["POST", "PATCH"]) {
       for (const invalid of [
         valid,
         valid.attributes,
-        { attributes: { key: "", value: "v" } },
-        { attributes: { key: "name", value: null } },
+        { type: "tag-bindings", attributes: { key: "", value: "v" } },
+        { type: "tag-bindings", attributes: { key: "name", value: null } },
       ]) {
         await expectErrorResponse(
           await request(path, { method, headers, body: JSON.stringify({ data: [valid, invalid] }) }),
@@ -123,28 +107,5 @@ describe("remote-workflow projects contract", () => {
       }
       expect((await (await request(path, { headers })).json()).data).toEqual([]);
     }
-  });
-
-  it("updates a project", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/projects/${projectId}`, {
-        method: "PATCH",
-        headers,
-        body: JSON.stringify({
-          data: {
-            type: "projects",
-            attributes: { description: "updated description" },
-          },
-        }),
-      }),
-      200,
-      "projects",
-    );
-    expect(resource.attributes["description"]).toBe("updated description");
-  });
-
-  it("destroys a project", async () => {
-    await expectNoContent(await request(`/api/v2/projects/${projectId}`, { method: "DELETE", headers }));
-    await expectErrorResponse(await request(`/api/v2/projects/${projectId}`, { headers }), 404);
   });
 });
