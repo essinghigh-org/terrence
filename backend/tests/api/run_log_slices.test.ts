@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
-import { db } from "../../src/db";
+import { db, getQueryCount, resetQueryCount } from "../../src/db";
 import {
   archiveRunLogs,
   deleteRunLogArchive,
@@ -109,6 +109,7 @@ describe("run log slices", () => {
     }
   });
 
+  // Regression: 9952f23
   it("bounds default responses and slices a large row before loading it", async () => {
     const largeRunId = `run-logslice-large-row-${suffix}`;
     const output = "ordinary log output ".repeat(100_000);
@@ -126,8 +127,12 @@ describe("run log slices", () => {
       expect(first.length).toBe(1024 * 1024);
       expect(first).toEqual(Buffer.from(output).subarray(0, first.length));
       expect(response.headers.get("X-Terrence-Log-Truncated")).toBe("true");
-      const continuation = await readRunLogSlice(largeRunId, "apply", first.length, 32);
-      expect(Buffer.from(continuation.bytes)).toEqual(Buffer.from(output).subarray(first.length, first.length + 32));
+      for (const limit of [first.length, first.length + 1, Number.MAX_SAFE_INTEGER]) {
+        const continuation = await readRunLogSlice(largeRunId, "apply", first.length, limit);
+        expect(Buffer.concat([first, continuation.bytes])).toEqual(Buffer.from(output));
+        expect(continuation.totalBytes).toBe(output.length);
+        expect(continuation.truncated).toBe(false);
+      }
       const empty = await readRunLogSlice(largeRunId, "apply", 0, 0);
       expect(empty.bytes.length).toBe(0);
       expect(empty.totalBytes).toBe(Buffer.byteLength(output));
@@ -138,6 +143,7 @@ describe("run log slices", () => {
     }
   });
 
+  // Regression: 2d02794 c59d4c3
   it("reports the true total on over-cap runs and marks archived truncation", async () => {
     const base = Date.now();
     const total = 10005;
@@ -172,8 +178,22 @@ describe("run log slices", () => {
       Array.from({ length: total }, (_, i) => `line-${i}`).join("\n"),
     );
 
-    expect(await archiveRunLogs(bigRunId)).toBe(true);
+    const previous = process.env["TERRENCE_QUERY_COUNT"];
+    process.env["TERRENCE_QUERY_COUNT"] = "1";
+    try {
+      resetQueryCount();
+      expect(await archiveRunLogs(bigRunId)).toBe(true);
+      // Count, size snapshot and payload, independent of the chunk count.
+      expect(getQueryCount()).toBeGreaterThan(0);
+      expect(getQueryCount()).toBeLessThanOrEqual(3);
+    } finally {
+      if (previous === undefined) delete process.env["TERRENCE_QUERY_COUNT"];
+      else process.env["TERRENCE_QUERY_COUNT"] = previous;
+    }
     await db.delete(logs).where(eq(logs.runId, bigRunId));
+    for (const phase of [undefined, "apply"]) {
+      expect(await readRunLogs(bigRunId, phase)).toEqual(boundedLiveRows);
+    }
 
     const archived = await readRunLogSlice(bigRunId, "apply", 0, Number.POSITIVE_INFINITY);
     expect(archived.truncated).toBe(true);

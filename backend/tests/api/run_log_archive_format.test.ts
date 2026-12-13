@@ -3,6 +3,7 @@ import { open, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { gzipSync } from "node:zlib";
 import { eq } from "drizzle-orm";
+import * as fc from "fast-check";
 import { db } from "../../src/db";
 import { logs, runs, workspaces } from "../../src/db/schema";
 import {
@@ -20,17 +21,44 @@ test("indexed archives select chunks, preserve byte windows and legacy data, and
   const workspaceId = `ws-${seed.suffix}`;
   const runId = `run-${seed.suffix}`;
   const rows = Array.from({ length: 83 }, (_, i) => ({
-    id: `log-${seed.suffix}-${i}`,
+    id: `log-${seed.suffix}-${String(i).padStart(3, "0")}`,
     runId,
     phase: i % 3 === 0 ? "plan" : "apply",
     outputText: i % 7 === 0 ? "" : `${i}:héllo-✓`,
-    createdAt: i,
+    createdAt: Math.floor(i / 5),
   }));
+  // Regression: 22ae619
+  // Replay identical ranges on SQL and indexed archives. Tied timestamps,
+  // empty lines and split UTF-8 characters must survive either storage path.
+  const checkRanges = async (): Promise<void> => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom("plan", "apply"),
+        fc.nat(700),
+        fc.nat(180),
+        fc.integer({ min: 1, max: 34 }),
+        async (phase, offset, limit, size) => {
+          const phaseRows = rows.filter((row) => row.phase === phase);
+          const stream = Buffer.from(phaseRows.map((row) => row.outputText).join("\n"));
+          const window = await readRunLogSlice(runId, phase, offset, limit);
+          expect(Buffer.from(window.bytes)).toEqual(stream.subarray(offset, offset + limit));
+          expect(window.totalBytes).toBe(stream.length);
+          expect(window.totalCount).toBe(phaseRows.length);
+          const number = 1 + (offset % (Math.ceil(phaseRows.length / size) + 1));
+          const page = await readRunLogsPage(runId, { number, size }, phase);
+          expect(page.logs).toEqual(phaseRows.slice((number - 1) * size, number * size));
+          expect(page.totalCount).toBe(phaseRows.length);
+        },
+      ),
+      { seed: 670, numRuns: 20 },
+    );
+  };
   try {
     await persistSeed(seed);
     await db.insert(workspaces).values({ id: workspaceId, name: workspaceId, orgId: seed.orgId });
     await db.insert(runs).values({ id: runId, workspaceId, status: "errored", createdAt: Date.now() });
-    await db.insert(logs).values(rows);
+    await db.insert(logs).values([...rows].reverse());
+    await checkRanges();
     expect(await archiveRunLogs(runId)).toBe(true);
     const path = runLogArchivePath(runId);
     const original = await readFile(path);
@@ -64,6 +92,7 @@ test("indexed archives select chunks, preserve byte windows and legacy data, and
     expect((await readdir(dirname(path))).filter((name) => name.startsWith(`${runId}.json.gz.`))).toEqual([]);
     expect((await readRunLogsPage(runId, { number: 1, size: 100 })).logs).toHaveLength(83);
     await db.delete(logs).where(eq(logs.runId, runId));
+    await checkRanges();
 
     const applyRows = rows.filter((row) => row.phase === "apply");
     expect((await readRunLogsPage(runId, { number: 2, size: 20 }, "apply")).logs).toEqual(applyRows.slice(20, 40));
@@ -86,6 +115,7 @@ test("indexed archives select chunks, preserve byte windows and legacy data, and
 
     for (const legacy of [rows, { version: 1, totalCount: rows.length, truncated: false, logs: rows }]) {
       await writeFile(path, gzipSync(JSON.stringify(legacy)));
+      await checkRanges();
       expect((await readRunLogsPage(runId, { number: 2, size: 20 })).logs).toEqual(rows.slice(20, 40));
       expect(Buffer.from((await readRunLogSlice(runId, "apply", 1, 17)).bytes)).toEqual(bytes.subarray(1, 18));
     }

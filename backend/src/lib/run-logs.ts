@@ -429,14 +429,18 @@ export async function readRunLogsPage(
     return { logs: liveLogs, totalCount: liveTotal, truncated: false };
   }
 
+  let matchingRows = 0;
   const archived = await readArchivedRunLogs(runId, (sizes): readonly string[] => {
     const filtered = phase === undefined ? sizes : sizes.filter((row): boolean => row.phase === phase);
+    matchingRows = filtered.length;
     const offset = pageOffset(page, filtered.length);
     return offset === null ? [] : filtered.slice(offset, offset + page.size).map((row): string => row.id);
   });
   return {
     logs: archived.logs,
-    totalCount: archived.totalCount,
+    // A truncated index has no phase data for evicted rows. Preserve the
+    // original run-wide count and truncation marker in that case.
+    totalCount: phase === undefined || archived.truncated ? archived.totalCount : matchingRows,
     truncated: archived.truncated,
   };
 }
@@ -462,7 +466,7 @@ export type RunLogSlice = Readonly<{
   bytes: Uint8Array;
   /** Total bytes of the whole stream (all rows joined). */
   totalBytes: number;
-  /** True row count behind the stream. */
+  /** Phase row count, or the original run-wide count for a retention-truncated archive. */
   totalCount: number;
   /** True when the stream does not cover every row ever written. */
   truncated: boolean;
@@ -596,8 +600,10 @@ async function readArchivedLogSlice(
     : MAX_LOG_SLICE_BYTES;
   let totalBytes = 0;
   let rowStart = 0;
+  let matchingRows = 0;
   const archived = await readArchivedRunLogs(runId, (sizes): readonly string[] => {
     const filtered = sizes.filter((row): boolean => row.phase === phase);
+    matchingRows = filtered.length;
     totalBytes = logStreamTotalBytes(filtered);
     const window = locateLogWindow(filtered, offsetBytes, offsetBytes + limit);
     rowStart = window?.rowStart ?? offsetBytes;
@@ -611,7 +617,7 @@ async function readArchivedLogSlice(
   return {
     bytes: prefix.length === 0 ? body : Buffer.concat([prefix, body]),
     totalBytes,
-    totalCount: archived.totalCount,
+    totalCount: archived.truncated ? archived.totalCount : matchingRows,
     truncated: archived.truncated || prefix.length + body.length < Math.min(limitBytes, totalBytes - offsetBytes),
   };
 }
