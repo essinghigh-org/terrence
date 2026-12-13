@@ -26,7 +26,7 @@ import {
 import { Select, SelectItem } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { fetchApi } from "@/lib/api";
+import { fetchAllApiPages, fetchApi } from "@/lib/api";
 
 type AccessLevel = "read" | "plan" | "write" | "admin" | "custom";
 
@@ -91,30 +91,30 @@ export function WorkspaceTeamAccess({
   const [pendingRemove, setPendingRemove] = useState<TeamWorkspace | null>(null);
 
   useEffect((): (() => void) => {
-    let active = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     setLoading(true);
     setPageError("");
     Promise.all([
-      fetchApi(`/organizations/${encodeURIComponent(orgName)}/teams`),
-      fetchApi(`/team-workspaces?filter%5Bworkspace%5D%5Bid%5D=${encodeURIComponent(workspaceId)}`),
+      fetchAllApiPages<Team>(`/organizations/${encodeURIComponent(orgName)}/teams?page[size]=100`, signal),
+      fetchAllApiPages<TeamWorkspace>(
+        `/team-workspaces?filter[workspace][id]=${encodeURIComponent(workspaceId)}&page[size]=100`,
+        signal,
+      ),
     ])
-      .then(([teamResponse, accessResponse]: unknown[]): void => {
-        if (!active) return;
-        // SAFETY: the fixture matches the JSON:API envelope the component consumes.
-        const teamData = (teamResponse as { data?: Team[] }).data;
-        // SAFETY: the fixture matches the JSON:API envelope the component consumes.
-        const accessData = (accessResponse as { data?: TeamWorkspace[] }).data;
-        setTeams(Array.isArray(teamData) ? teamData : []);
-        setRelationships(Array.isArray(accessData) ? accessData : []);
+      .then(([teamData, accessData]): void => {
+        if (signal.aborted) return;
+        setTeams(teamData);
+        setRelationships(accessData);
       })
       .catch((error: unknown): void => {
-        if (active) setPageError(messageFrom(error, "Failed to load team access"));
+        if (!signal.aborted) setPageError(messageFrom(error, "Failed to load team access"));
       })
       .finally((): void => {
-        if (active) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       });
     return (): void => {
-      active = false;
+      controller.abort();
     };
   }, [orgName, workspaceId]);
 

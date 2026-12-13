@@ -2,9 +2,9 @@ import { newResourceId } from "../lib/resource-id";
 import { Elysia } from "elysia";
 import { db } from "../db";
 import { teamProjects, teams, projects, type users } from "../db/schema";
-import { and, eq } from "drizzle-orm";
+import { and, asc, count, eq, inArray, isNull, or } from "drizzle-orm";
 import { authPlugin } from "../auth";
-import { checkProjectPermission } from "../lib/utils";
+import { checkProjectPermission, pageRequest, pagination } from "../lib/utils";
 
 type SetObj = Readonly<{ status?: number | string; headers: Record<string, string | number> }>;
 
@@ -89,7 +89,7 @@ const defaultAccessLevels: Record<string, AccessLevel> = {
 };
 
 const FALLBACK_ACCESS: AccessLevel = {
-  projectAccess: { settings: "read", teams: "none" },
+  projectAccess: { settings: "read", teams: "none", "variable-sets": "none" },
   workspaceAccess: {
     create: false,
     move: false,
@@ -104,7 +104,7 @@ const FALLBACK_ACCESS: AccessLevel = {
   },
 };
 const ACCESS_LEVELS = new Set(["read", "write", "maintain", "admin", "custom"]);
-const PROJECT_ACCESS_KEYS = new Set(["settings", "teams"]);
+const PROJECT_ACCESS_KEYS = new Set(["settings", "teams", "variable-sets"]);
 const WORKSPACE_ACCESS_KEYS = new Set([
   "create",
   "move",
@@ -137,7 +137,8 @@ function validProjectAccessMap(project: Record<string, unknown>): boolean {
   return (
     Object.keys(project).every((key): boolean => PROJECT_ACCESS_KEYS.has(key)) &&
     optionalAccessLevel(project["settings"], ["read", "update", "delete"]) &&
-    optionalAccessLevel(project["teams"], ["none", "read", "manage"])
+    optionalAccessLevel(project["teams"], ["none", "read", "manage"]) &&
+    optionalAccessLevel(project["variable-sets"], ["none", "read", "write"])
   );
 }
 
@@ -156,7 +157,11 @@ function validWorkspaceAccessMap(workspace: Record<string, unknown>): boolean {
   );
 }
 
-function normalizedCustomAccess(projectAccess: unknown, workspaceAccess: unknown): AccessLevel | undefined {
+function normalizedCustomAccess(
+  projectAccess: unknown,
+  workspaceAccess: unknown,
+  current?: TeamProjectItem,
+): AccessLevel | undefined {
   const rawProject = projectAccess ?? {};
   const rawWorkspace = workspaceAccess ?? {};
   if (
@@ -169,9 +174,19 @@ function normalizedCustomAccess(projectAccess: unknown, workspaceAccess: unknown
   const project = rawProject as Record<string, unknown>;
   const workspace = rawWorkspace as Record<string, unknown>;
   if (!validProjectAccessMap(project) || !validWorkspaceAccessMap(workspace)) return undefined;
+  // go-tfe sends both maps on PATCH, often with one empty. Keep omitted
+  // fields, including explicit false values, until the caller clears a map.
   return {
-    projectAccess: { ...FALLBACK_ACCESS.projectAccess, ...project } as Record<string, string>,
-    workspaceAccess: { ...FALLBACK_ACCESS.workspaceAccess, ...workspace },
+    projectAccess: {
+      ...FALLBACK_ACCESS.projectAccess,
+      ...(projectAccess === null ? null : current?.projectAccess),
+      ...project,
+    } as Record<string, string>,
+    workspaceAccess: {
+      ...FALLBACK_ACCESS.workspaceAccess,
+      ...(workspaceAccess === null ? null : current?.workspaceAccess),
+      ...workspace,
+    },
   };
 }
 
@@ -211,47 +226,24 @@ function parseTeamProjectCreate(
 
 function resolveTeamProjectAccess(
   attributes: Record<string, unknown>,
+  current?: TeamProjectItem,
 ): { access: string; customAccess: AccessLevel | undefined } | { failure: AccessFailure } {
-  const access = typeof attributes["access"] === "string" ? attributes["access"] : "";
-  if (!ACCESS_LEVELS.has(access)) {
+  const access = attributes["access"] === undefined ? current?.access : attributes["access"];
+  if (typeof access !== "string" || !ACCESS_LEVELS.has(access)) {
     return { failure: accessFailure(422, "Invalid access level") };
   }
   const customAccess =
     access === "custom"
-      ? normalizedCustomAccess(attributes["project-access"], attributes["workspace-access"])
+      ? normalizedCustomAccess(
+          attributes["project-access"],
+          attributes["workspace-access"],
+          current?.access === "custom" ? current : undefined,
+        )
       : undefined;
   if (access === "custom" && customAccess === undefined) {
     return { failure: accessFailure(422, "Invalid custom permission map") };
   }
   return { access, customAccess };
-}
-
-function resolvePatchAccess(
-  tp: TeamProjectItem,
-  attributes: Record<string, unknown>,
-): { access: string; customAccess: AccessLevel | undefined } | { failure: AccessFailure } {
-  const nextAccess = typeof attributes["access"] === "string" ? attributes["access"] : tp.access;
-  if (!ACCESS_LEVELS.has(nextAccess)) {
-    return { failure: accessFailure(422, "Invalid access level") };
-  }
-  const nextProjectAccess =
-    attributes["project-access"] !== undefined
-      ? attributes["project-access"]
-      : tp.access === "custom"
-        ? tp.projectAccess
-        : undefined;
-  const nextWorkspaceAccess =
-    attributes["workspace-access"] !== undefined
-      ? attributes["workspace-access"]
-      : tp.access === "custom"
-        ? tp.workspaceAccess
-        : undefined;
-  const customAccess =
-    nextAccess === "custom" ? normalizedCustomAccess(nextProjectAccess, nextWorkspaceAccess) : undefined;
-  if (nextAccess === "custom" && customAccess === undefined) {
-    return { failure: accessFailure(422, "Invalid custom permission map") };
-  }
-  return { access: nextAccess, customAccess };
 }
 
 async function findOrCreateTeamProject(
@@ -335,11 +327,26 @@ export const teamProjectRoutes = new Elysia({ name: "team-projects" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const list = await db.query.teamProjects.findMany({ where: eq(teamProjects.projectId, project.id) });
+      const { number, size } = pageRequest(request);
+      const teamId = url.searchParams.get("filter[team][id]");
+      const where = and(
+        eq(teamProjects.projectId, project.id),
+        teamId === null ? undefined : eq(teamProjects.teamId, teamId),
+        or(isNull(teamProjects.organizationId), eq(teamProjects.organizationId, project.orgId)),
+        inArray(teamProjects.teamId, db.select({ id: teams.id }).from(teams).where(eq(teams.orgId, project.orgId))),
+      );
+      const [list, counts] = await Promise.all([
+        db.query.teamProjects.findMany({
+          where,
+          orderBy: [asc(teamProjects.id)],
+          limit: size,
+          offset: (number - 1) * size,
+        }),
+        db.select({ total: count() }).from(teamProjects).where(where),
+      ]);
       return {
-        data: list
-          .filter((tp): boolean => tp.organizationId === null || tp.organizationId === project.orgId)
-          .map((tp) => teamProjectResource(tp)),
+        data: list.map(teamProjectResource),
+        ...pagination(request, number, size, counts[0]?.total ?? 0),
       };
     },
   )
@@ -439,7 +446,7 @@ export const teamProjectRoutes = new Elysia({ name: "team-projects" })
         (set as { status: number }).status = parsed.failure.status;
         return parsed.failure.body;
       }
-      const resolved = resolvePatchAccess(tp, parsed.attributes);
+      const resolved = resolveTeamProjectAccess(parsed.attributes, tp);
       if ("failure" in resolved) {
         (set as { status: number }).status = resolved.failure.status;
         return resolved.failure.body;

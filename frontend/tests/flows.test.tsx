@@ -677,10 +677,27 @@ test("manages workspace run triggers and custom team access", async () => {
       triggers.splice(0);
       return new Response(null, { status: 204 });
     }
-    if (url === "/api/v2/organizations/acme/teams") {
-      return json({ data: [{ id: "team-1", attributes: { name: "Platform" } }] });
+    if (url.startsWith("/api/v2/organizations/acme/teams?")) {
+      const page = new URL(url, "https://example.test").searchParams.get("page[number]");
+      return page === "2"
+        ? json({
+            data: [
+              { id: "team-1", attributes: { name: "Platform" } },
+              { id: "team-3", attributes: { name: "QA" } },
+            ],
+          })
+        : json({ data: [{ id: "team-2", attributes: { name: "Ops" } }], meta: { pagination: { "next-page": 2 } } });
     }
-    if (url.includes("/api/v2/team-workspaces?")) return json({ data: teamAccess });
+    if (url.startsWith("/api/v2/team-workspaces?")) {
+      const params = new URL(url, "https://example.test").searchParams;
+      expect(params.get("filter[workspace][id]")).toBe("ws-1");
+      const last = params.get("page[number]") === "2";
+      const team = last ? "team-3" : "team-2";
+      return json({
+        data: [{ id: `tw-${team}`, attributes: { access: "read" }, relationships: { team: { data: { id: team } } } }],
+        meta: { pagination: { "next-page": last ? null : 2 } },
+      });
+    }
     if (url === "/api/v2/team-workspaces" && init?.method === "POST") {
       // SAFETY: the request body was JSON.stringify'd by the caller before fetch.
       const payload = JSON.parse(init.body as string) as {
@@ -751,7 +768,8 @@ test("manages workspace run triggers and custom team access", async () => {
     view.rerender(tree("team-access"));
   });
   await waitFor((): void => {
-    expect(view.getByText("No teams have explicit access to this workspace.")).toBeTruthy();
+    expect(view.getByRole("cell", { name: "Ops" })).toBeTruthy();
+    expect(view.getByRole("cell", { name: "QA" })).toBeTruthy();
   });
   fireEvent.click(view.getByRole("button", { name: "Add team" }));
   fireEvent.change(view.getByLabelText("Team"), { target: { value: "team-1" } });
@@ -788,7 +806,8 @@ test("manages workspace run triggers and custom team access", async () => {
   });
   fireEvent.click(view.getByRole("button", { name: "Remove access" }));
   await waitFor((): void => {
-    expect(view.getByText("No teams have explicit access to this workspace.")).toBeTruthy();
+    expect(view.queryByRole("cell", { name: "Platform" })).toBeNull();
+    expect(view.getByRole("cell", { name: "QA" })).toBeTruthy();
   });
 
   const customCreate = fetchMock.mock.calls.find(

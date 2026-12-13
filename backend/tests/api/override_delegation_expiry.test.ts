@@ -6,6 +6,8 @@ import {
   organizationMemberships,
   teams,
   teamWorkspaces,
+  projects,
+  teamProjects,
   teamMemberships,
   workspaces,
 } from "../../src/db/schema";
@@ -49,6 +51,7 @@ describe("delegated override expiration (kanban 18.7)", () => {
       access: "custom",
       permissions: { "policy-overrides": true, runs: "apply", "workspace-locking": true },
     });
+    await db.insert(teamMemberships).values({ id: `mem-ovr-${suffix}`, teamId, userId: delegateId });
   });
 
   afterAll(async () => {
@@ -61,11 +64,6 @@ describe("delegated override expiration (kanban 18.7)", () => {
   });
 
   it("grants delegation while unexpired and revokes it after expiry", async () => {
-    await db.insert(teamMemberships).values({
-      id: `mem-ovr-${suffix}`,
-      teamId,
-      userId: delegateId,
-    });
     const workspace = await db.query.workspaces.findFirst({ where: eq(workspaces.id, wsId) });
     expect(workspace).toBeDefined();
 
@@ -92,5 +90,50 @@ describe("delegated override expiration (kanban 18.7)", () => {
     // Clearing the expiry restores the permanent grant.
     await db.update(teams).set({ policyOverrideDelegationExpiresAt: null }).where(eq(teams.id, teamId));
     expect(await checkWorkspacePermission(workspace!, delegateId, null, null, "policy-override")).toBe(true);
+  });
+
+  it("requires active delegation on the granting project team for members and team tokens", async () => {
+    const projectId = `prj-${suffix}`;
+    await db.insert(projects).values({ id: projectId, name: projectId, orgId });
+    const [workspace] = await db
+      .insert(workspaces)
+      .values({ id: `${wsId}-project`, name: "project-workspace", projectId, orgId })
+      .returning();
+    if (!workspace) throw new Error("Missing project workspace");
+    await db.insert(teamProjects).values({
+      id: `tprj-${suffix}`,
+      projectId,
+      teamId,
+      organizationId: orgId,
+      access: "custom",
+      workspaceAccess: { "policy-overrides": true, runs: "apply" },
+    });
+    try {
+      for (const [enabled, expires, expected] of [
+        [false, null, false],
+        [true, Date.now() - 1000, false],
+        [true, Date.now() + 60000, true],
+      ] as const) {
+        await db
+          .update(teams)
+          .set({
+            organizationAccess: { "delegate-policy-overrides": enabled },
+            policyOverrideDelegationExpiresAt: expires,
+          })
+          .where(eq(teams.id, teamId));
+        for (const [user, team] of [
+          [delegateId, null],
+          [undefined, teamId],
+        ] as const) {
+          expect(await checkWorkspacePermission(workspace, user, null, team, "policy-override")).toBe(expected);
+          expect(await checkWorkspacePermission(workspace, user, null, team, "apply")).toBe(true);
+        }
+      }
+    } finally {
+      await db
+        .update(teams)
+        .set({ organizationAccess: { "delegate-policy-overrides": true }, policyOverrideDelegationExpiresAt: null })
+        .where(eq(teams.id, teamId));
+    }
   });
 });

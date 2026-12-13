@@ -487,12 +487,7 @@ function matchMembershipUser(
   const hay = `${u.username} ${u.email ?? ""}`.toLowerCase();
   const emailHay = (u.email ?? "").toLowerCase();
   if (q !== "" && !hay.includes(q)) return false;
-  if (
-    emailNeedles.length > 0 &&
-    !emailNeedles.some((needle): boolean => emailHay === needle || emailHay.includes(needle))
-  )
-    return false;
-  return true;
+  return emailNeedles.length === 0 || emailNeedles.includes(emailHay);
 }
 
 async function filterOrgMemberships(
@@ -501,7 +496,7 @@ async function filterOrgMemberships(
   filterStatus: string,
   filterEmail: string,
 ): Promise<Readonly<typeof organizationMemberships.$inferSelect>[]> {
-  // Apply filters. q and filter[email] both match user username/email; they compose with AND.
+  // q searches usernames and emails. Provider imports use filter[email] for an exact address.
   let filteredMems: Readonly<typeof organizationMemberships.$inferSelect>[] =
     await db.query.organizationMemberships.findMany({
       where: eq(organizationMemberships.orgId, orgId),

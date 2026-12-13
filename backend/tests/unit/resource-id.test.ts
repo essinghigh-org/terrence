@@ -5,26 +5,20 @@ test("compact resource IDs keep their public lengths without truncating UUID ver
   const uuid = spyOn(crypto, "randomUUID");
   try {
     expect(newResourceId("run")).toMatch(/^run-[a-f0-9]{14}$/);
-    for (const prefix of [
-      "ws",
-      "prj",
-      "var",
-      "varset",
-      "hyokcv",
-      "sa",
-      "stc",
-      "st",
-      "sst",
-      "sds",
-      "saj",
-      "sdg",
-      "sdr",
-    ]) {
+    for (const prefix of ["ws", "prj", "var", "hyokcv", "sa", "stc", "sst", "sds", "saj", "sdg", "sdr"]) {
       expect(newResourceId(prefix)).toMatch(new RegExp(`^${prefix}-[a-f0-9]{16}$`));
     }
     expect(uuid).not.toHaveBeenCalled();
   } finally {
     uuid.mockRestore();
+  }
+});
+
+test("new team and stack variable set IDs satisfy the provider's Base58 import check", () => {
+  for (const prefix of ["team", "st", "varset"]) {
+    const ids = Array.from({ length: 128 }, () => newResourceId(prefix));
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const id of ids) expect(id).toMatch(new RegExp(`^${prefix}-[1-9A-HJ-NP-Za-km-z]{16}$`));
   }
 });
 

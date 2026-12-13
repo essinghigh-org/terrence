@@ -20,6 +20,10 @@ retry contract](retry-contract).
 
 The provider surface is refreshed from the provider schema and verified by provider end-to-end tests. A schema entry is not considered compatible merely because the server accepts a request: supported resources and data sources must perform their provider operations successfully.
 
+## Importing teams and stack variable set assignments
+
+New team, stack and variable set IDs use the 16-character Base58 suffix required by the provider's importers. Existing IDs and state remain valid. For a team with a legacy UUID, import `tfe_team` using `organization-name/team-name`. Keep existing `tfe_stack_variable_set` state if either legacy ID contains a zero. The provider rejects those `stack-id/variable-set-id` pairs before contacting Terrence.
+
 ## Terraform policy (`tfpolicy`) support and limits
 
 The policy-set API accepts `kind = "tfpolicy"`, preserves policy-tool versions, and

@@ -145,6 +145,9 @@ describe("team workspace permission validation", () => {
     // Regression: 9620586
     for (const attributes of [
       { access: "superuser" },
+      { access: "custom", "workspace-locking": 1 },
+      { access: "custom", "state-versions": "admin" },
+      { access: "read", runs: "apply" },
       ...[
         { runs: "execute" },
         { variables: "plan" },
@@ -163,15 +166,14 @@ describe("team workspace permission validation", () => {
       ).toBeUndefined();
     }
 
-    const deniedCreate = await request(
-      "/api/v2/team-workspaces",
-      "POST",
-      relationshipBody({
-        access: "custom",
-        permissions: { runs: "read", "policy-overrides": true },
-      }),
-    );
-    expect(deniedCreate.status).toBe(403);
+    const override = { runs: "read", "policy-overrides": true };
+    for (const attributes of [
+      { access: "custom", permissions: override },
+      { access: "custom", ...override },
+    ]) {
+      const deniedCreate = await request("/api/v2/team-workspaces", "POST", relationshipBody(attributes));
+      expect(deniedCreate.status).toBe(403);
+    }
     expect(await db.query.teamWorkspaces.findFirst({ where: eq(teamWorkspaces.teamId, targetTeamId) })).toBeUndefined();
 
     const allowedCreate = await request(
@@ -186,13 +188,12 @@ describe("team workspace permission validation", () => {
     const allowedDocument = (await allowedCreate.json()) as { data: { id: string } };
     createdRelationshipId = allowedDocument.data.id;
 
-    const deniedPatch = await request(`/api/v2/team-workspaces/${createdRelationshipId}`, "PATCH", {
-      data: {
-        type: "team-workspaces",
-        attributes: { permissions: { runs: "read", "policy-overrides": true } },
-      },
-    });
-    expect(deniedPatch.status).toBe(403);
+    for (const attributes of [{ permissions: override }, override]) {
+      const deniedPatch = await request(`/api/v2/team-workspaces/${createdRelationshipId}`, "PATCH", {
+        data: { type: "team-workspaces", attributes },
+      });
+      expect(deniedPatch.status).toBe(403);
+    }
     expect(
       (await db.query.teamWorkspaces.findFirst({ where: eq(teamWorkspaces.id, createdRelationshipId) }))?.permissions,
     ).toEqual({

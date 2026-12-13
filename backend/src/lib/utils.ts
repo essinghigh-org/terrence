@@ -1189,10 +1189,15 @@ function projectWorkspaceIdsForRequired(
   grants: readonly DeepReadonly<typeof teamProjects.$inferSelect>[],
   projectWorkspaces: readonly DeepReadonly<typeof workspaces.$inferSelect>[],
   required: WorkspacePermission,
+  delegateTeamIds: Readonly<Pick<ReadonlySet<string>, "has">> | null,
 ): readonly string[] {
   const allowedProjectIds = new Set(
     grants
-      .filter((grant): boolean => teamProjectWorkspaceAllows(grant, required))
+      .filter(
+        (grant): boolean =>
+          (delegateTeamIds === null || delegateTeamIds.has(grant.teamId)) &&
+          teamProjectWorkspaceAllows(grant, required),
+      )
       .map((grant): string => grant.projectId),
   );
   return projectWorkspaces
@@ -1352,7 +1357,12 @@ function derivesFromTeamToken(
         (delegateTeamIds === null || delegateTeamIds.has(entry.teamId)),
     )
     .map((entry): string => entry.workspaceId);
-  const projectIds = projectWorkspaceIdsForRequired(base.tokenTeamProjects, base.tokenProjectWorkspaces, required);
+  const projectIds = projectWorkspaceIdsForRequired(
+    base.tokenTeamProjects,
+    base.tokenProjectWorkspaces,
+    required,
+    delegateTeamIds,
+  );
   return [...new Set([...directIds, ...projectIds])];
 }
 
@@ -1388,7 +1398,12 @@ function deriveForUserTeams(base: WorkspaceAccessBase, required: WorkspacePermis
         (delegateTeamIds === null || delegateTeamIds.has(entry.teamId)),
     )
     .map((entry): string => entry.workspaceId);
-  const projectIds = projectWorkspaceIdsForRequired(teamData.teamProjects, teamData.projectWorkspaces, required);
+  const projectIds = projectWorkspaceIdsForRequired(
+    teamData.teamProjects,
+    teamData.projectWorkspaces,
+    required,
+    delegateTeamIds,
+  );
   return [...new Set([...directIds, ...projectIds])];
 }
 
