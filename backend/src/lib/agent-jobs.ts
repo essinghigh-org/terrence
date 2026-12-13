@@ -556,7 +556,11 @@ function applyNeedsRecovery(job: AgentJob): boolean {
   if (hasStandardApplyRecovery(job)) return job.result?.["applyRecovery"] !== "resolved";
   // Losing contact after delivery is not evidence that an apply never ran.
   // Keep the old retry behavior for ordinary claims with no delivered payload.
-  return job.phase === "apply" && job.result?.["payloadDeliveryToken"] === job.fencingToken;
+  return (
+    job.phase === "apply" &&
+    (job.result?.["payloadDeliveryToken"] === job.fencingToken ||
+      (job.result?.["policyApplyAdmissionToken"] === job.fencingToken && !applyWasNotDelivered(job)))
+  );
 }
 
 function expiredApplyFailure(job: AgentJob): string | undefined {
@@ -875,18 +879,16 @@ export async function isLiveRunLock(
   if (run === undefined) return false;
   if (!isTerminalRunStatus(run.status)) return true;
   if (lockOwnerType !== "agent-run") return false;
-  const recovery = await db.query.agentJobs.findMany({
-    where: and(eq(agentJobs.runId, lockOwnerId), eq(agentJobs.status, "errored")),
-  });
-  if (recovery.some(applyNeedsRecovery)) return true;
+  // Cancellation marks the run terminal before updating its claimed jobs.
+  // Inspect all three states together so that transition cannot hide a hold.
   const outstanding = await db.query.agentJobs.findMany({
-    where: and(eq(agentJobs.runId, lockOwnerId), eq(agentJobs.status, "canceled")),
+    where: and(eq(agentJobs.runId, lockOwnerId), inArray(agentJobs.status, ["claimed", "errored", "canceled"])),
   });
   if (outstanding.some(applyNeedsRecovery)) return true;
   const agentIds = [
     ...new Set(
       outstanding
-        .filter((job) => !applyWasNotDelivered(job))
+        .filter((job) => job.status === "canceled" && !applyWasNotDelivered(job))
         .map((job): string | null => job.agentId)
         .filter((id): id is string => id !== null),
     ),
@@ -1757,7 +1759,7 @@ export async function insertAgentApplyJobTx(
 
 type AgentJobRow = DeepReadonly<typeof agentJobs.$inferSelect>;
 type AgentRunRow = DeepReadonly<typeof runs.$inferSelect>;
-type CompletionResult = Readonly<{ job: AgentJob; runStatus: string; notify?: false }>;
+type CompletionResult = Readonly<{ job: AgentJob; runStatus: string; notify?: false; quarantine?: true }>;
 type CompletionPreparation = Readonly<{
   structuredPlanCounts: ReturnType<typeof planJsonResourceCounts>;
   now: number;
@@ -2235,12 +2237,37 @@ async function acknowledgeNativeRecovery(
   return { job, runStatus: run.status };
 }
 
-function standardApplyInterrupted(job: AgentJob, completion: AgentJobCompletion): boolean {
+function standardApplyProtocol(job: AgentJob, completion: AgentJobCompletion): boolean {
   return (
     job.phase === "apply" &&
     !hasNativeEvaluation(job) &&
-    (job.status === "claimed" || job.status === "canceled") &&
-    completion.result["state_recovery_required"] === true
+    (hasStandardApplyRecovery(job) ||
+      applyNeedsRecovery(job) ||
+      completion.result["state_recovery_required"] !== undefined ||
+      completion.result["state_recovered"] !== undefined ||
+      completion.result["lifecycle"] === "agent_restarted")
+  );
+}
+
+/** Older agents reported both flags false even when restarting mid-apply.
+ * Never interpret this negative report as evidence that dispatch was safe. */
+function uncertainApply(completion: AgentJobCompletion): boolean {
+  return (
+    completion.result["state_recovery_required"] === true ||
+    completion.result["lifecycle"] === "agent_restarted" ||
+    (completion.status === "errored" && completion.statePayload === null && !unstartedApplyReport(completion))
+  );
+}
+
+function needsStandardRecovery(job: AgentJob, run: AgentRunRow | undefined, completion: AgentJobCompletion): boolean {
+  if (hasStandardApplyRecovery(job)) return true;
+  if (!standardApplyProtocol(job, completion)) return false;
+  // Cancellation commits the run before updating its jobs. A late report
+  // must follow the same recovery path on either side of that transition.
+  return (
+    job.status === "canceled" ||
+    (job.status === "claimed" &&
+      (run?.status === "canceled" || run?.status === "force_canceled" || uncertainApply(completion)))
   );
 }
 
@@ -2286,9 +2313,12 @@ async function standardRecoveryAction(
 function unstartedApplyReport(completion: AgentJobCompletion): boolean {
   return (
     completion.status === "errored" &&
+    completion.result["lifecycle"] === "apply_not_started" &&
     completion.result["state_recovery_required"] === false &&
     completion.result["state_recovered"] === false &&
-    completion.statePayload === null
+    completion.statePayload === null &&
+    completion.jsonState === null &&
+    completion.jsonStateOutputs === null
   );
 }
 
@@ -2328,32 +2358,48 @@ async function recoveryOutcome(
   return current.runStatus === run.status ? { ...current, notify: false } : current;
 }
 
+async function recordStandardInterruption(
+  // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- Drizzle clients are stateful.
+  database: Database,
+  job: AgentJob,
+  run: AgentRunRow,
+  completion: AgentJobCompletion,
+): Promise<CompletionResult | undefined> {
+  // Only an agent explicitly retaining its directory may clean up the
+  // journal. An ambiguous legacy completion must be quarantined (409).
+  const quarantine = completion.result["state_recovery_required"] !== true;
+  if (job.result?.["applyRecovery"] === "required")
+    return quarantine ? undefined : { job, runStatus: run.status, notify: false };
+  const reason = completion.errorMessage ?? "Agent apply interrupted; state recovery is required";
+  if ((await holdApplyForRecovery(database, job, run, reason, completion)) === null) return undefined;
+  await database.update(runTokens).set({ revokedAt: Date.now() }).where(eq(runTokens.runId, run.id));
+  const outcome = await recoveryOutcome(database, job, run);
+  return quarantine ? { ...outcome, quarantine: true } : outcome;
+}
+
 async function completeStandardApplyRecovery(
   // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- Drizzle clients are stateful.
   database: Database,
   job: AgentJob,
+  run: AgentRunRow | undefined,
   completion: AgentJobCompletion,
 ): Promise<CompletionResult | undefined> {
-  const run = await database.query.runs.findFirst({ where: eq(runs.id, job.runId) });
   if (run === undefined || run.agentId !== job.agentId || !isAgentResultValid(completion.result)) return undefined;
   const marker = job.result?.["applyRecovery"];
   if (marker === "resolved") return { job, runStatus: run.status, notify: false };
   if (!(await fenceStandardRecovery(database, run))) return undefined;
-  if (completion.result["state_recovery_required"] === true) {
-    if (marker === "required") return { job, runStatus: run.status, notify: false };
-    const reason = completion.errorMessage ?? "Agent apply interrupted; state recovery is required";
-    if ((await holdApplyForRecovery(database, job, run, reason, completion)) === null) return undefined;
-    await database.update(runTokens).set({ revokedAt: Date.now() }).where(eq(runTokens.runId, run.id));
-  } else {
-    const action = await standardRecoveryAction(database, run.workspaceId, completion, marker === "pending");
-    if (action === "reject") return undefined;
-    if (action === "publish") await persistApplyStateVersion(database, job, run, completion, Date.now());
-    await database
-      .update(agentJobs)
-      .set({ result: { ...job.result, ...agentOwnedCompletionResult(completion.result), applyRecovery: "resolved" } })
-      .where(eq(agentJobs.id, job.id));
-    await releaseApplyWorkspaceLock(database, job, run);
-  }
+  if (uncertainApply(completion)) return recordStandardInterruption(database, job, run, completion);
+  const action = await standardRecoveryAction(database, run.workspaceId, completion, marker !== "required");
+  if (action === "reject") return undefined;
+  if (action === "publish") await persistApplyStateVersion(database, job, run, completion, Date.now());
+  await database
+    .update(agentJobs)
+    .set({
+      ...(job.status === "claimed" ? { status: "canceled", completedAt: Date.now() } : {}),
+      result: { ...job.result, ...agentOwnedCompletionResult(completion.result), applyRecovery: "resolved" },
+    })
+    .where(eq(agentJobs.id, job.id));
+  await releaseApplyWorkspaceLock(database, job, run);
   return recoveryOutcome(database, job, run);
 }
 
@@ -2361,6 +2407,7 @@ async function canceledApplyRecoveryRunId(
   agentId: string,
   jobId: string,
   fencingToken: number,
+  completion: AgentJobCompletion,
 ): Promise<string | null> {
   const job = await db.query.agentJobs.findFirst({
     where: and(
@@ -2373,7 +2420,9 @@ async function canceledApplyRecoveryRunId(
   });
   if (
     job === undefined ||
-    hasStandardApplyRecovery(job) ||
+    // A standard recovery is either retained on the agent or committed
+    // transactionally. A second, promotable copy could override it later.
+    standardApplyProtocol(job, completion) ||
     (job.status === "claimed" && !nativeApplyWasAdmitted(job)) ||
     (job.status === "errored" && job.result?.["nativeRecoveryRequired"] !== true)
   )
@@ -2431,8 +2480,6 @@ async function acknowledgeTerminalAgentJob(
   job: AgentJob,
   completion: AgentJobCompletion,
 ): Promise<CompletionResult | undefined> {
-  if (standardApplyInterrupted(job, completion) || hasStandardApplyRecovery(job))
-    return completeStandardApplyRecovery(database, job, completion);
   // Issue #617: a terminal report for a canceled job acknowledges that
   // execution stopped. It must not change the run's terminal status.
   return (
@@ -2440,11 +2487,6 @@ async function acknowledgeTerminalAgentJob(
     (await acknowledgeNativeRecovery(database, agentId, job.id, job.fencingToken, completion)) ??
     acknowledgeCanceledAgentJob(database, agentId, job.id, job.fencingToken, completion)
   );
-}
-
-function canceledDuringApply(job: AgentJob, run: AgentRunRow | undefined, completion: AgentJobCompletion): boolean {
-  if (job.phase !== "apply" || (run?.status !== "canceled" && run?.status !== "force_canceled")) return false;
-  return nativeApplyWasAdmitted(job) || (!hasNativeEvaluation(job) && unstartedApplyReport(completion));
 }
 
 async function completeAgentJobInTransaction(
@@ -2467,20 +2509,11 @@ async function completeAgentJobInTransaction(
     .returning();
   const job = rows[0];
   if (job === undefined) return undefined;
-  if (job.status !== "claimed") return acknowledgeTerminalAgentJob(database, agentId, job, completion);
-  if (standardApplyInterrupted(job, completion)) return completeStandardApplyRecovery(database, job, completion);
   const run = await database.query.runs.findFirst({ where: eq(runs.id, job.runId) });
-  if (canceledDuringApply(job, run, completion)) {
-    if (isNativeApply(job)) {
-      await holdApplyForRecovery(database, job, run, "Canceled native apply requires returned state");
-    } else {
-      // The cancellation reached the agent before the job row was updated.
-      // Its preflight report proves that no apply command was dispatched.
-      await database
-        .update(agentJobs)
-        .set({ status: "canceled", completedAt: Date.now(), errorMessage: "Run canceled before apply" })
-        .where(eq(agentJobs.id, job.id));
-    }
+  if (needsStandardRecovery(job, run, completion)) return completeStandardApplyRecovery(database, job, run, completion);
+  if (job.status !== "claimed") return acknowledgeTerminalAgentJob(database, agentId, job, completion);
+  if (nativeApplyWasAdmitted(job) && (run?.status === "canceled" || run?.status === "force_canceled")) {
+    await holdApplyForRecovery(database, job, run, "Canceled native apply requires returned state");
     return acknowledgeCanceledAgentJob(database, agentId, jobId, fencingToken, completion);
   }
   const expectedRunStatus = job.phase === "plan" ? "planning" : "applying";
@@ -2533,12 +2566,13 @@ async function captureCanceledApplyStateBeforeAcknowledgment(
   agentId: string,
   jobId: string,
   fencingToken: number,
-  statePayload: string,
+  completion: AgentJobCompletion,
 ): Promise<void> {
-  const recoveryRunId = await canceledApplyRecoveryRunId(agentId, jobId, fencingToken);
+  if (completion.statePayload === null) return;
+  const recoveryRunId = await canceledApplyRecoveryRunId(agentId, jobId, fencingToken, completion);
   if (recoveryRunId === null) return;
   try {
-    await captureRecoveryStatePayload(storageDir, recoveryRunId, statePayload);
+    await captureRecoveryStatePayload(storageDir, recoveryRunId, completion.statePayload);
   } catch (error: unknown) {
     // Fail closed. The remote agent journals an unacknowledged completion and,
     // for apply recovery, retains its work directory until the server ACKs.
@@ -2612,14 +2646,14 @@ export async function completeAgentJob(
     // before releasing the workspace lock or acknowledging the agent.
     if (
       claimedJob !== undefined &&
-      (standardApplyInterrupted(claimedJob, completion) ||
-        (nativeApplyWasAdmitted(claimedJob) && parseTerraformStatePayload(completion.statePayload) === null))
+      nativeApplyWasAdmitted(claimedJob) &&
+      parseTerraformStatePayload(completion.statePayload) === null
     ) {
       // Preserve invalid or uncertain returned bytes for diagnosis, but
       // never publish them as authoritative workspace state.
       await captureRecoveryStatePayload(storageDir, claimedJob.runId, completion.statePayload);
     } else {
-      await captureCanceledApplyStateBeforeAcknowledgment(agentId, jobId, fencingToken, completion.statePayload);
+      await captureCanceledApplyStateBeforeAcknowledgment(agentId, jobId, fencingToken, completion);
     }
   }
 
@@ -2644,5 +2678,5 @@ export async function completeAgentJob(
   if (typeof claimedJob?.result?.["nativePolicyEvaluationId"] === "string")
     await revokeNativeAgentLease(claimedJob.runId, claimedJob.result["nativePolicyEvaluationId"], claimedJob);
   if (outcome !== undefined && outcome.notify !== false) notifyRunStatus(outcome.job.runId, outcome.runStatus);
-  return outcome;
+  return outcome?.quarantine === true ? undefined : outcome;
 }

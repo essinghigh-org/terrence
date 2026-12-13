@@ -73,7 +73,9 @@ The workspace page shows the state version history with serials and dates. Selec
 
 ## Interrupted-apply recovery
 
-For a standard agent apply, a lost lease after payload delivery or an agent report of `state_recovery_required: true` holds the workspace lock. The controller does not replay the apply. Keep the agent directory and reconcile the state with the infrastructure. An unstarted preflight failure can resolve a lost lease, but cannot clear an agent-confirmed interruption.
+For a standard agent apply, a lost lease after payload delivery or an agent report of `state_recovery_required: true` holds the workspace lock. The controller does not replay the apply. Keep the agent directory and reconcile the state with the infrastructure. Uncertain inline state stays on the agent rather than becoming a second promotable copy.
+
+Only an explicit `lifecycle: "apply_not_started"` error with both recovery flags false and no state proves a preflight failure. It can resolve a lost lease, but cannot clear a confirmed interruption. An older agent's ambiguous restart is rejected with `409 stale-agent-lease` and the lock stays held. Upgrade both controller and agent before resuming applies.
 
 After verification, use `PUT /api/agent/status` with the original agent identity, run ID, `operation: "apply"` and fencing token. Report `job.status: "errored"` and include the raw v4 state as a JSON string in `job.data.state`, with `state_recovered: true` and `state_recovery_required: false` in the same object. The state must match the current lineage and advance its serial if a prior version exists. The controller commits it once before releasing the lock, without turning a canceled or errored run into a success. Force-unlocking invalidates this recovery path.
 

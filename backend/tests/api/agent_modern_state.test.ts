@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { db } from "../../src/db";
+import { storageDir } from "../../src/db/driver";
 import {
   agentJobs,
   agentPoolTokens,
@@ -19,6 +20,7 @@ import {
   recoverStaleAgentJobs,
 } from "../../src/lib/agent-jobs";
 import { deleteOrganization } from "../../src/lib/lifecycle";
+import { recoveryMarkerPathFor } from "../../src/lib/recovery-files";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { decodeStatePayload } from "../../src/lib/validation";
 import { request } from "./compat_contract_helpers";
@@ -120,11 +122,20 @@ test("only the current agent lease can publish apply state, release its lock and
 for (const scenario of [
   "interrupted",
   "canceled",
+  "canceled verified",
+  "canceled immediate",
+  "canceled no-op",
+  "cancel race immediate",
+  "cancel race verified",
   "cancel race",
   "cancel preflight",
   "uncertain inline state",
   "expired",
   "expired no-op",
+  "legacy restart",
+  "expired legacy restart",
+  "canceled legacy restart",
+  "legacy error",
   "undelivered",
   "preflight",
   "late preflight",
@@ -178,7 +189,11 @@ for (const scenario of [
           headers: { authorization: `Bearer ${token}`, "tfc-agent-id": id, "content-type": "application/json" },
           body: JSON.stringify({
             status: "idle",
-            job: { status, data: { run_id: id, operation: "apply", fencing_token: fence, ...data } },
+            job: {
+              status,
+              error: data["lifecycle"] === "agent_restarted" ? "agent restarted before durable completion" : null,
+              data: { run_id: id, operation: "apply", fencing_token: fence, ...data },
+            },
           }),
         });
         return response.status;
@@ -190,19 +205,31 @@ for (const scenario of [
           ? { lifecycle: "applied_state_recovery_required", state: state(2) }
           : { lifecycle: "agent_restarted" }),
       };
-      const preflight = { state_recovered: false, state_recovery_required: false };
+      const preflight = { lifecycle: "apply_not_started", state_recovered: false, state_recovery_required: false };
       const recovered = { state_recovered: true, state_recovery_required: false, state: state(2) };
       const canceled = scenario.startsWith("cancel");
-      if (canceled) await db.update(runs).set({ status: "force_canceled" }).where(eq(runs.id, id));
-      if (scenario === "canceled") await cancelAgentJobsForRun(id);
-      if (scenario.startsWith("expired") || scenario === "late preflight" || scenario === "canceled") {
+      if (canceled) {
+        await db.update(runs).set({ status: "force_canceled" }).where(eq(runs.id, id));
+        expect(await isLiveRunLock((await workspace())!)).toBeTrue();
+      }
+      if (scenario.startsWith("canceled")) await cancelAgentJobsForRun(id);
+      if (scenario.startsWith("expired") || scenario === "late preflight" || scenario.startsWith("canceled")) {
         await expire();
         expect(await workspace()).toMatchObject({ locked: true, lockOwnerId: id });
         expect((await run())?.status).toBe(canceled ? "force_canceled" : "errored");
       }
-      if (scenario === "expired no-op") {
+      if (scenario.endsWith("immediate")) {
+        expect(await report(recovered)).toBe(200);
+        expect(await report(recovered)).toBe(200);
+        expect((await run())?.status).toBe("force_canceled");
+        expect(await workspace()).toMatchObject({ locked: false });
+        expect(await versions()).toHaveLength(1);
+        expect(await Bun.file(recoveryMarkerPathFor(storageDir, id)).exists()).toBeFalse();
+        return;
+      }
+      if (scenario.endsWith("no-op")) {
         expect(await report({ ...recovered, state: state(1) }, job.fencingToken, "finished")).toBe(200);
-        expect((await run())?.status).toBe("errored");
+        expect((await run())?.status).toBe(canceled ? "force_canceled" : "errored");
         expect(await workspace()).toMatchObject({ locked: false });
         expect(await versions()).toEqual([]);
         return;
@@ -214,16 +241,39 @@ for (const scenario of [
         expect(await versions()).toEqual([]);
         return;
       }
-      expect(await report(interrupted)).toBe(200);
-      if (scenario === "cancel race") await cancelAgentJobsForRun(id);
-      expect(await report(interrupted)).toBe(200);
-      await expire();
-      expect(await report(preflight)).toBe(409);
+      if (scenario.includes("legacy")) {
+        // Older agents and their pending journals sent both flags false
+        // even on restarts after dispatch. Never authorize their cleanup.
+        const legacy = {
+          has_changes: false,
+          generated_configuration: false,
+          resource_additions: null,
+          resource_changes: null,
+          resource_destructions: null,
+          resource_imports: null,
+          action_failures: 1,
+          action_invocations: 0,
+          state_recovered: false,
+          state_recovery_required: false,
+          ...(scenario.endsWith("restart") ? { lifecycle: "agent_restarted" } : {}),
+        };
+        expect(await report(legacy)).toBe(409);
+        expect(await report(legacy)).toBe(409);
+      } else if (!scenario.endsWith("verified")) {
+        expect(await report(interrupted)).toBe(200);
+        if (scenario === "cancel race") await cancelAgentJobsForRun(id);
+        expect(await report(interrupted)).toBe(200);
+      }
+      if (!scenario.endsWith("verified")) {
+        await expire();
+        expect(await report(preflight)).toBe(409);
+        expect(await report({ ...recovered, state: state(1) }, job.fencingToken, "finished")).toBe(409);
+      }
       expect(await report(recovered, job.fencingToken + 1)).toBe(409);
       expect(await report({ ...recovered, state: "{}" })).toBe(409);
       expect(await report({ ...recovered, state: state(2, "other") })).toBe(409);
       expect(await report({ ...recovered, state: state(0) })).toBe(409);
-      expect(await report({ ...recovered, state: state(1) }, job.fencingToken, "finished")).toBe(409);
+      expect(await report({ ...recovered, state: null })).toBe(409);
       expect(await workspace()).toMatchObject({ locked: true, lockOwnerType: "agent-run", lockOwnerId: id });
       expect(await isLiveRunLock((await workspace())!)).toBeTrue();
       expect(await versions()).toEqual([]);
@@ -240,6 +290,7 @@ for (const scenario of [
       const rows = await versions();
       expect(rows).toHaveLength(1);
       expect(decodeStatePayload(rows[0]!.statePayload!)).toBe(recovered.state);
+      expect(await Bun.file(recoveryMarkerPathFor(storageDir, id)).exists()).toBeFalse();
     } finally {
       await deleteOrganization(id);
     }
