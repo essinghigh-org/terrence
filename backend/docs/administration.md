@@ -2,7 +2,7 @@
 title: Site administration
 category: Administration
 order: 10
-description: The admin dashboard: users, organizations, workspaces, runs, and versions.
+description: Manage users, organizations, workspaces, runs and engine versions from the admin dashboard.
 ---
 
 # Site administration
@@ -60,7 +60,7 @@ The versions section shows the installed Terraform and OpenTofu binaries. The pr
 
 ## Audit
 
-The audit section queries the audit log. See [Audit trail](audit-trail).
+The audit section queries the audit log. See [Audit trail](audit-trail.md).
 
 ## Settings updates
 
@@ -118,7 +118,7 @@ A successful response returns the next revision and both effective flags.
 Re-enable enforcement through the same audited workflow when maintenance ends.
 The existing `site.opa-enabled` and `site.sentinel-enabled` feature settings do
 not authorize this enforcement bypass. No `tfpolicy` switch or runtime is
-introduced by these controls; see [tfpolicy runtime status](tfpolicy-runtime).
+introduced by these controls; see [tfpolicy runtime status](tfpolicy-runtime.md).
 
 ## Logging and remote syslog
 

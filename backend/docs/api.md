@@ -7,7 +7,7 @@ description: The JSON:API contract, authentication, errors, events, and the MCP 
 
 # API reference
 
-The API serves Terrence's WebUI and supported Terraform/OpenTofu remote workflows. It also implements the endpoints required by the official `hashicorp/tfe` provider. See [Compatibility contracts](compatibility) for the supported Terraform Enterprise workflows and limitations.
+The API serves Terrence's WebUI and supported Terraform/OpenTofu remote workflows. It also implements the endpoints required by the official `hashicorp/tfe` provider. See [Compatibility contracts](compatibility.md) for the supported Terraform Enterprise workflows and limitations.
 
 ## Base and format
 
@@ -32,7 +32,7 @@ Send the token in the Authorization header:
 Authorization: Bearer <token>
 ```
 
-Supported token types: user tokens, organization tokens, team tokens, run tokens, and browser session tokens. See [Tokens](tokens).
+Supported token types: user tokens, organization tokens, team tokens, run tokens, and browser session tokens. See [Tokens](tokens.md).
 
 Unauthenticated requests receive a 401 JSON error.
 
@@ -112,11 +112,11 @@ Topics:
 
 Heartbeats (`ping`) arrive every 15 seconds. Streams are capped at 50 connections and 5 per user. The stream ends after one hour; clients reconnect and re-resolve permissions.
 
-Revocation closes streams immediately. See [Security](security).
+Revocation closes streams immediately. See [Security](security.md).
 
 ## MCP server
 
-For a read-only connection that works with local clients using either MCP handshake style, see [Connect an AI assistant](ai-assistants).
+For a read-only connection that works with local clients using either MCP handshake style, see [Connect an AI assistant](ai-assistants.md).
 
 Terrence exposes a stateless Model Context Protocol `2026-07-28` server at `POST /mcp`. The older `initialize` handshake, protocol sessions, `Mcp-Session-Id`, and standalone `GET /mcp` SSE transport are not supported.
 

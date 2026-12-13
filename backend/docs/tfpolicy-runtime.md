@@ -1,3 +1,10 @@
+---
+title: Terraform policy runtime status
+category: Compatibility
+order: 30
+description: Runtime prerequisites, supported enforcement paths and recovery limits.
+---
+
 # Terraform policy runtime status
 
 Terrence supports opt-in native Terraform policy (`kind = "tfpolicy"`) execution for hosted runs and matching agents advertising `operation.native-policy.v2`. An operator-managed runtime profile, the strict Terraform 1.17.1 reference engine, a separately supplied licensed tfpolicy-plugin and the required Linux isolation are mandatory. Unconfigured hosts and legacy agents remain blocked when a native policy set applies.

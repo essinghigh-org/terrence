@@ -47,7 +47,7 @@ policies, and cannot be overridden as if evaluation succeeded. OPA requires
 its policy set to allow overrides explicitly; `overridable` defaults to false.
 
 Site administrators can disable OPA or Sentinel enforcement independently
-through [audited policy enforcement controls](administration#policy-enforcement).
+through [audited policy enforcement controls](administration.md#policy-enforcement).
 Both engines enforce by default. A disabled engine is an intentional site-wide
 bypass and is identified in the run log, not recorded as a policy passing.
 The controls do not enable the unfinished `tfpolicy` runtime.

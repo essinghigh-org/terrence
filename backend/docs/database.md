@@ -31,7 +31,7 @@ SQLite runs in WAL mode with foreign keys enforced. The single process shares on
 
 Set `DATABASE_URL` to a PostgreSQL connection string. Terrence applies its schema migrations at startup. Concurrent PostgreSQL replicas serialize migration work with a session advisory lock, so only one process migrates or verifies a fresh/upgraded schema at a time.
 
-PostgreSQL is recommended when the dataset outgrows SQLite or when you need the database tooling ecosystem, and it is required for [high-availability control-plane deployments](high-availability). SQLite remains single-process only.
+PostgreSQL is recommended when the dataset outgrows SQLite or when you need the database tooling ecosystem, and it is required for [high-availability control-plane deployments](high-availability.md). SQLite remains single-process only.
 
 ## Migrations
 
@@ -75,11 +75,11 @@ Precedence (highest wins):
 
 ## Export format
 
-The Postgres-to-SQLite export is a background job (see [Operations](operations) for the endpoint list). The export artifact is a SQLite database file built with the source schema and copied rows, verified against the source snapshot (row counts, invariants, content hashes) before the job completes. Content hashing is full-table up to the full-digest limit (5000 rows by default, raisable per export via the 'full-digest-limit' attribute) for tables with a primary key; tables without one always use sampled coverage. Beyond the limit (or without a key) a first-rows sample is hashed (size via 'sample-limit', 1000 by default); the verification report states per-table coverage 'full' or 'sample' with the rows hashed, so a pass on a sampled table is never mistaken for full coverage. There is no import endpoint: feed the file to the migration wizard, which restores from it. The export does not include storage artifacts; move those separately.
+The Postgres-to-SQLite export is a background job (see [Operations](operations.md) for the endpoint list). The export artifact is a SQLite database file built with the source schema and copied rows, verified against the source snapshot (row counts, invariants, content hashes) before the job completes. Content hashing is full-table up to the full-digest limit (5000 rows by default, raisable per export via the 'full-digest-limit' attribute) for tables with a primary key; tables without one always use sampled coverage. Beyond the limit (or without a key) a first-rows sample is hashed (size via 'sample-limit', 1000 by default); the verification report states per-table coverage 'full' or 'sample' with the rows hashed, so a pass on a sampled table is never mistaken for full coverage. There is no import endpoint: feed the file to the migration wizard, which restores from it. The export does not include storage artifacts; move those separately.
 
 ## Integrity
 
-The doctor script checks SQLite integrity with the built-in integrity check. See [Operations](operations).
+The doctor script checks SQLite integrity with the built-in integrity check. See [Operations](operations.md).
 
 ## GC and retention
 

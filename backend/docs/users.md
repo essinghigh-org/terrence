@@ -23,7 +23,7 @@ Registered users never become site administrators.
 
 The first administrator comes from the bootstrap flow. Set `ADMIN_PASSWORD` before first start. The bootstrap runs under an exclusive lock, so concurrent first starts cannot create two admins.
 
-See [Quick start](quickstart).
+See [Quick start](quickstart.md).
 
 ## Account page
 

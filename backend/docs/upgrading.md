@@ -11,10 +11,10 @@ This page covers the most common operation: moving a Terrence instance to a newe
 
 ## Standalone upgrade steps
 
-1. Back up first. Stop the instance and copy the database plus the whole storage directory (see the [Operations backup procedure](operations#backups)). There is no rollback path: schema migrations are forward-only, so a pre-upgrade backup is the only way back.
+1. Back up first. Stop the instance and copy the database plus the whole storage directory (see the [Operations backup procedure](operations.md#backups)). There is no rollback path: schema migrations are forward-only, so a pre-upgrade backup is the only way back.
 2. Select the exact `vX.Y.Z@sha256:...` image from the release's redacted build manifest, then pull it and restart (`docker compose pull` and `docker compose up -d`).
 3. Migrations run automatically at startup, forward-only. Watch the first boot log for migration errors before sending traffic.
-4. Check the deployed image before reopening traffic. `GET /healthz` proves liveness, `GET /readyz` proves the local database and storage are ready and includes the applied schema version, and an authenticated `GET /api/v1/metadata` returns the application version and build SHA. Use [Operations health endpoints](operations#health-endpoints) for the exact routes.
+4. Check the deployed image before reopening traffic. `GET /healthz` proves liveness, `GET /readyz` proves the local database and storage are ready and includes the applied schema version, and an authenticated `GET /api/v1/metadata` returns the application version and build SHA. Use [Operations health endpoints](operations.md#health-endpoints) for the exact routes.
 
 ## HA rolling upgrades
 
@@ -56,7 +56,7 @@ Nightly builds track the default branch and may include unfinished migrations. D
 
 Upgrade every API server and worker before creating selectively assigned project-owned variable sets with the provider. Older workers treat ownership as a project-wide assignment. Rolling back to those workers while selective sets exist can expose variables to other workspaces in the project.
 
-The SQLite and PostgreSQL migrations preserve existing project-wide assignments. New sets created with the provider's project parent relationship require explicit assignments. See [Variable sets](variable-sets) before changing who receives shared values.
+The SQLite and PostgreSQL migrations preserve existing project-wide assignments. New sets created with the provider's project parent relationship require explicit assignments. See [Variable sets](variable-sets.md) before changing who receives shared values.
 
 ## Remote agents and saved plans
 

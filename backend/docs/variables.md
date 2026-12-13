@@ -7,7 +7,7 @@ description: Workspace variables, categories, sensitive values, and precedence.
 
 # Variables
 
-Workspace variables supply values to runs. Each workspace has its own variable set. Organization-level values live in variable sets instead. See [Variable sets](variable-sets).
+Workspace variables supply values to runs. Each workspace has its own variable set. Organization-level values live in variable sets instead. See [Variable sets](variable-sets.md).
 
 ## Categories
 
@@ -35,7 +35,7 @@ When several sources define the same category and key, exactly one value wins, i
 3. Inputs supplied for this run.
 4. Priority variable sets.
 
-Later sources override earlier ones. [Variable sets](variable-sets) explains scope and tie-breaking. The effective-values endpoint names the winning set on every inherited row before run inputs are applied.
+Later sources override earlier ones. [Variable sets](variable-sets.md) explains scope and tie-breaking. The effective-values endpoint names the winning set on every inherited row before run inputs are applied.
 
 ## Editing and deletion
 

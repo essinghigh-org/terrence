@@ -7,7 +7,7 @@ description: Every environment variable, its default, and its purpose.
 
 # Configuration
 
-Terrence runs with no environment variables set. Development defaults apply. The variables below enable specific features. Names, parsed defaults, accepted values, and restart requirements are generated in the [configuration contract](configuration-contract); use that page as the factual reference when changing deployment settings. This page keeps the operator guidance and examples.
+Terrence runs with no environment variables set. Development defaults apply. The variables below enable specific features. Names, parsed defaults, accepted values, and restart requirements are generated in the [configuration contract](configuration-contract.md); use that page as the factual reference when changing deployment settings. This page keeps the operator guidance and examples.
 
 Set variables through the container environment or an `.env` file.
 
@@ -24,7 +24,7 @@ STORAGE_DIR=/app/backend/storage      # persisted volume
 DATABASE_URL=file:/app/backend/storage/terrence.db
 ```
 
-Read [Quick start](quickstart) for first boot, [Operations](operations) for backups, and [Upgrading](upgrading) before updating.
+Read [Quick start](quickstart.md) for first boot, [Operations](operations.md) for backups, and [Upgrading](upgrading.md) before updating.
 
 ## Core
 
@@ -100,7 +100,7 @@ Read [Quick start](quickstart) for first boot, [Operations](operations) for back
 | `TERRAFORM_TEST_BINARY_PATH` | none | Path for the module test binary. |
 | `SENTINEL_BINARY_PATH` | none | Path to the Sentinel policy engine binary (bring-your-own; Sentinel is proprietary with no public download, so there is no managed install). |
 | `OPA_BINARY_PATH` | none | Explicit path to the OPA policy engine binary, used as-is instead of the managed install. An override that resolves to nothing reports checks unreachable; it never triggers a download. |
-| `TERRENCE_TFPOLICY_RUNTIME_PROFILE` | unset | Canonical read-only JSON profile for the hosted native-policy owner, pinned strict Terraform 1.17.1 engine and operator-supplied plugin. Requires a non-root, zero-capability service, Landlock ABI 6 and finite delegated cgroup v2 limits. Unset keeps native execution blocked. Capable agents require the matching agent update and their own `TERRENCE_AGENT_NATIVE_POLICY_PROFILE`; legacy agents remain blocked. See [build, setup and qualification status](../../tools/tfpolicy-engine/HANDOFF.md). |
+| `TERRENCE_TFPOLICY_RUNTIME_PROFILE` | unset | Canonical read-only JSON profile for the hosted native-policy owner, pinned strict Terraform 1.17.1 engine and operator-supplied plugin. Requires a non-root, zero-capability service, Landlock ABI 6 and finite delegated cgroup v2 limits. Unset keeps native execution blocked. Capable agents require the matching agent update and their own `TERRENCE_AGENT_NATIVE_POLICY_PROFILE`; legacy agents remain blocked. See [build, setup and qualification status](https://github.com/essinghigh-org/terrence/blob/master/tools/tfpolicy-engine/HANDOFF.md). |
 | `OPA_VERSION` | `1.20.2` | OPA version to manage on demand into `<STORAGE_DIR>/binaries/opa/<version>/` (digest-verified) when a workspace with OPA policies runs and no override or PATH binary resolves. |
 | `GPG_BINARY_PATH` | system | Path to the GPG binary for provider signing keys. |
 | `TERRENCE_STACK_IAC_BINARY` | `terraform` | IaC binary for stack runs. |
@@ -184,7 +184,7 @@ configuration always wins over environment values.
 | `TERRENCE_NODE_STATUS` | active | Override the readiness status. `draining` or `maintenance` marks the node as draining. |
 | `TERRENCE_TOKEN_HASH_SECRET` | generated | Stable secret for token hashing. Single-node installs may persist a generated 256-bit secret in storage. HA mode requires an explicit shared value of at least 32 bytes. |
 
-See [High availability](high-availability) for topology, shared-storage requirements, coordinator failover, readiness behavior, and local-execution limitations.
+See [High availability](high-availability.md) for topology, shared-storage requirements, coordinator failover, readiness behavior, and local-execution limitations.
 
 ## Outbound access and proxies
 
@@ -286,7 +286,7 @@ Environment for the helper scripts under `backend/scripts` and `frontend/scripts
 | `TFE_ADDRESS` | `http://localhost:3000` | Application API address for `tfectl`. |
 | `TFE_SYSTEM_ADDRESS` | derived | System API address for `tfectl`. Defaults to the application host on port 8443. |
 | `TFE_SYSTEM_TOKEN` | none | Dedicated System API token for `tfectl`. |
-| `TERRENCE_MCP_URL` | none | Full HTTPS endpoint ending in `/mcp` for the local [AI assistant adapter](ai-assistants). |
+| `TERRENCE_MCP_URL` | none | Full HTTPS endpoint ending in `/mcp` for the local [AI assistant adapter](ai-assistants.md). |
 | `TERRENCE_MCP_TOKEN` | none | Fine-grained user token for the adapter process. Keep it in your client's secret store. |
 | `TFE_PROVIDER_VERSION` | latest stable | Pinned provider version for `refresh-provider-surface`. |
 | `TERRENCE_PROVIDER_SURFACE_FORCE` | off | When `1`, regenerate the provider surface catalog at startup even when schema hashes are unchanged. |

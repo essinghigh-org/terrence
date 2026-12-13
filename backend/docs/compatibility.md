@@ -7,7 +7,7 @@ description: The supported provider and Terraform/OpenTofu remote-workflow contr
 
 # Compatibility contracts
 
-Terrence runs Terraform and OpenTofu on infrastructure you control. If you are moving an existing setup, start with the provider and CLI versions in the [compatibility version policy](compatibility-version).
+Terrence runs Terraform and OpenTofu on infrastructure you control. If you are moving an existing setup, start with the provider and CLI versions in the [compatibility version policy](compatibility-version.md).
 
 ## Supported contracts
 
@@ -16,7 +16,7 @@ Terrence runs Terraform and OpenTofu on infrastructure you control. If you are m
 - **The official `hashicorp/tfe` Terraform provider**, tracked against the explicit version recorded in `backend/src/data/provider_surface.json`.
 
 Remote client retry and idempotency behavior is documented in [Remote client
-retry contract](retry-contract).
+retry contract](retry-contract.md).
 
 The provider surface is refreshed from the provider schema and verified by provider end-to-end tests. A schema entry is not considered compatible merely because the server accepts a request: supported resources and data sources must perform their provider operations successfully.
 
@@ -44,14 +44,14 @@ Unconfigured hosts, legacy agents, OpenTofu, stock or other Terraform versions,
 and Stack deployments remain blocked when a native policy set applies. Native
 policy-set parameters, targeted plans, action-only runs and deny-network
 execution are unsupported. API/schema coverage does not establish execution
-support for these cases. See [Terraform policy runtime status](tfpolicy-runtime)
+support for these cases. See [Terraform policy runtime status](tfpolicy-runtime.md)
 for configuration, qualification evidence and the remaining limits.
 
 ## Terraform Enterprise compatibility
 
-Terrence aims to support Terraform Enterprise workflows on a self-hosted installation, including small home labs. Compatibility varies by feature. Check the [provider lifecycle evidence](compatibility-version#provider-lifecycle-evidence) and the feature documentation before you migrate. A matching resource schema alone cannot establish how imports, updates, permissions, execution or deletion behave.
+Terrence aims to support Terraform Enterprise workflows on a self-hosted installation, including small home labs. Compatibility varies by feature. Check the [provider lifecycle evidence](compatibility-version.md#provider-lifecycle-evidence) and the feature documentation before you migrate. A matching resource schema alone cannot establish how imports, updates, permissions, execution or deletion behave.
 
-For example, `tfe_project` can create a project with tags, read them back, replace them, and clear them. `tfe_project_settings` can select an agent pool or reset execution settings to organization defaults. See [Projects](projects) for the API behavior. The HYOK flag described below has a narrower scope.
+For example, `tfe_project` can create a project with tags, read them back, replace them, and clear them. `tfe_project_settings` can select an agent pool or reset execution settings to organization defaults. See [Projects](projects.md) for the API behavior. The HYOK flag described below has a narrower scope.
 
 An Explorer bulk action is an API-only operation. Its durable records use the logical `explorerBulkActionRecords` model over the historical `change_requests` table, and may emit the provider-valid `team:change_request` notification shape. Terrence does not expose a Change Requests list, detail, lifecycle, or UI for these records.
 
@@ -82,4 +82,4 @@ Certain callbacks and surfaces exist solely because client protocols require an 
 
 ## State representation
 
-Managed state versions require plaintext Terraform/OpenTofu v4 state. Client-encrypted OpenTofu state is rejected, independently of Terrence storage encryption and provider-compatible HYOK resources. Existing encrypted bytes and completed recovery captures remain downloadable for manual recovery; structured inspection and promotion are unavailable. See [State: client encryption and recovery](state#client-encrypted-opentofu-state).
+Managed state versions require plaintext Terraform/OpenTofu v4 state. Client-encrypted OpenTofu state is rejected, independently of Terrence storage encryption and provider-compatible HYOK resources. Existing encrypted bytes and completed recovery captures remain downloadable for manual recovery; structured inspection and promotion are unavailable. See [State: client encryption and recovery](state.md#client-encrypted-opentofu-state).

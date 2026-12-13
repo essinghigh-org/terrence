@@ -9,7 +9,7 @@ description: The run lifecycle, every run status, and the operator actions avail
 
 A run is one execution of a workspace configuration. Runs are created by the CLI, by a VCS push, by the API, or by automation such as auto-destroy and health assessments.
 
-The [Product language](product-language) guide defines the reader-facing terms
+The [Product language](product-language.md) guide defines the reader-facing terms
 for run, plan, apply, and recovery. In particular, a queued run has not
 completed and state recovery promotes a recorded state version; it does not
 roll back infrastructure.
@@ -84,7 +84,7 @@ Runs can also be scheduled to apply at a later time. The worker persists the sch
 
 ## Run insights
 
-Each run page links to **Insights & compare**. The Insights view can compare the run's retained public plan projection with another retained run from the same workspace, display a correlated retained timeline, and surface contextual runbooks. Comparisons exclude sensitive values and are not live cloud-state checks. See [Workspace and run insights](insights).
+Each run page links to **Insights & compare**. The Insights view can compare the run's retained public plan projection with another retained run from the same workspace, display a correlated retained timeline, and surface contextual runbooks. Comparisons exclude sensitive values and are not live cloud-state checks. See [Workspace and run insights](insights.md).
 
 ## Operator actions
 
@@ -108,7 +108,7 @@ The queue scan is keyset-paged. A queue dominated by ineligible runs cannot hide
 
 Each run receives a short-lived credential at execution time. The credential is delivered through a private CLI configuration file inside the run directory. It is revoked when the run reaches a terminal state.
 
-See [Tokens](tokens) for the details.
+See [Tokens](tokens.md) for the details.
 
 ## Restart behavior
 
@@ -122,4 +122,4 @@ The run log explains what happened. Agent-mode workspaces recover through agent 
 
 ## Comments
 
-Team members can comment on runs. Comments appear on the run page and stream to connected clients in real time. See [Comments](comments).
+Team members can comment on runs. Comments appear on the run page and stream to connected clients in real time. See [Comments](comments.md).

@@ -131,7 +131,7 @@ A workspace pins its binary version. Unpinned workspaces use the latest availabl
 
 Each run receives a short-lived token, written to a private CLI configuration file in the run directory. The token is revoked at the end of the run.
 
-See [Tokens](tokens).
+See [Tokens](tokens.md).
 
 ## Concurrency
 
@@ -142,7 +142,7 @@ See [Tokens](tokens).
 
 ### HA execution ownership
 
-With [HA mode](high-availability) enabled, a server-side plan or apply must own both its run execution lease and the matching workspace execution lease before it executes. The run's fencing token increases on every new ownership generation. Leases last 30 seconds and renew every 5 seconds using PostgreSQL time.
+With [HA mode](high-availability.md) enabled, a server-side plan or apply must own both its run execution lease and the matching workspace execution lease before it executes. The run's fencing token increases on every new ownership generation. Leases last 30 seconds and renew every 5 seconds using PostgreSQL time.
 
 Lease ownership fences run status changes, workspace apply-lock changes, state publication and shared run artifacts. State commits validate and lock the execution ownership rows inside the same transaction as state serial allocation. Shared artifacts prepare temporary bytes first and hold those same ownership rows while performing the final atomic rename.
 
@@ -161,7 +161,7 @@ A process restart or HA executor loss during a run is handled conservatively:
 - Expired owner metadata on resting/final runs is cleared without resetting the fencing token.
 - Interrupted applies are never re-executed automatically.
 
-See [Runs](runs) and [High availability](high-availability).
+See [Runs](runs.md) and [High availability](high-availability.md).
 
 ## API surface
 

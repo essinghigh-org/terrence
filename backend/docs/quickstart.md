@@ -2,84 +2,71 @@
 title: Quick start
 category: Getting started
 order: 20
-description: Bootstrap an instance, log in with the Terraform CLI, and run a first plan.
+description: Preview a DNS change in a new workspace using Terraform or OpenTofu.
 ---
 
 # Quick start
 
-This guide takes you from an empty deployment to a completed plan. It assumes Terrence is already running and reachable over HTTPS. If it is not yet behind TLS, set that up first: [Reverse proxy (HTTPS)](reverse-proxy).
+This example sends a plan to Terrence and gives you a change to inspect. It uses the built-in `terraform_data` resource to describe a local DNS record. It needs no provider credentials and makes no DNS changes.
 
-## Step 1: Create the first administrator
+## Sign in
 
-Terrence starts without any user accounts. Set the `ADMIN_PASSWORD` environment variable before the first start. On first boot, Terrence creates an administrator account with that password.
+[Install Terrence](installation.md) and [set up HTTPS](reverse-proxy.md). Open your HTTPS address, sign in as `admin` and change the initial password. The example uses `terraform.example.com`. Substitute your own hostname throughout.
 
-The administrator username defaults to `admin`. You can change it with `ADMIN_USERNAME`. The account email is set with `ADMIN_EMAIL`.
+The first start with `ADMIN_PASSWORD` creates an administrator and the `default` organization. If you customized `ADMIN_USERNAME` or `ADMIN_ORGANIZATION`, use those names instead. See [configuration](configuration.md) for account recovery and local registration.
 
-The bootstrap runs exactly once. Later restarts do not create or reset accounts. If the solo administrator password is lost, see [Configuration](configuration) for the one-shot `TERRENCE_ADMIN_PASSWORD_RESET` recovery.
+## Create a workspace
 
-Local registration is disabled by default. To allow anyone to register, use **Site administration → Authentication → Local registration**, or set `TERRENCE_ENABLE_LOCAL_SIGNUP=true` as the environment default. Registrations never become site administrators.
+1. In **Workspaces**, choose **New workspace**. Name it `dns-preview` and keep **CLI or CI pipeline** selected.
+2. Choose the engine installed on your computer. Open **Run settings**, select **Remote (Terrence)** and leave **Apply changes without manual approval** unchecked. Create the workspace.
+3. Open **Connect with Terraform CLI** or **Connect with OpenTofu CLI**. The page shows the backend block for your hostname, organization and workspace.
 
-## Step 2: Log in with the CLI
+## Write a configuration
 
-Install Terraform on your machine. Then run:
-
-```bash
-terraform login terraform.example.com
-```
-
-Replace `terraform.example.com` with your instance hostname. The command opens a browser page on the instance. Sign in with the administrator account. The page shows an API token. Paste it into the terminal prompt.
-
-Terraform stores the token in `~/.terraform.d/credentials.tfrc.json`. The CLI uses this token for every request.
-
-## Step 3: Create an organization
-
-Bootstrap already created an organization named `default` and made the administrator its owner. Use it, or create more organizations in the web interface or with the API. `ADMIN_ORGANIZATION` overrides the bootstrap organization name.
-
-For a homelab, one organization is usually enough. It already has a default project; you do not need to create another project before adding workspaces.
-
-## Step 4: Create a workspace and run your first plan
-
-Open **Workspaces → New workspace**. Enter a name, choose Terraform or OpenTofu, and keep **CLI or CI pipeline** as the source. Execution, project, version, and automatic-apply controls are under **Advanced settings**. Agent execution requires an agent pool.
-
-The new workspace shows connection instructions using its actual organization, workspace name, and engine. Copy those instructions into your configuration. The example below uses Terraform.
-
-In a directory with a Terraform configuration, add a `cloud` block:
+Create an empty directory and save the following as `main.tf`. Use the backend block from your workspace if any of the names differ. Starting in a fresh directory keeps your existing configuration and state separate.
 
 ```hcl
 terraform {
-  cloud {
+  backend "remote" {
     hostname     = "terraform.example.com"
-    organization = "example-org"
+    organization = "default"
+
     workspaces {
-      name = "my-first-workspace"
+      name = "dns-preview"
     }
+  }
+}
+
+resource "terraform_data" "grafana" {
+  input = {
+    name    = "grafana.home.arpa"
+    address = "192.0.2.10"
   }
 }
 ```
 
-Run:
+## Run a plan
+
+From the directory containing `main.tf`, run the three commands for your engine. Follow the browser sign-in instructions when the CLI prompts you.
+
+**Terraform**
 
 ```bash
+terraform login terraform.example.com
 terraform init
 terraform plan
 ```
 
-The CLI uploads the configuration and the worker executes the plan on the server. Watch the run in the web interface under the workspace page.
-
-## Step 5: Apply
-
-Plans stop in the `planned` state and wait for confirmation. Confirm from the web interface, or with the API:
+**OpenTofu**
 
 ```bash
-curl -X POST https://terraform.example.com/api/v2/runs/<run-id>/actions/apply \
-  -H "Authorization: Bearer <token>"
+tofu login terraform.example.com
+tofu init
+tofu plan
 ```
 
-Workspaces can enable auto-apply. With auto-apply enabled, a successful plan applies immediately.
+## Check the result
 
-## Next steps
+Open **Runs** in `dns-preview` and select the latest run. The plan should propose adding one resource, `terraform_data.grafana`. Expand it to check the hostname and address. The preview ends here. A plan-only run has no apply step.
 
-- Read [Core concepts](concepts) to understand the run lifecycle.
-- Read [Workspaces](workspaces) to configure execution modes and VCS connections.
-- Read [Tokens](tokens) to mint tokens for automation.
-- Read [Configuration](configuration) before running in production.
+If the run cannot start, check [execution requirements](execution.md) and [troubleshooting](troubleshooting.md). To manage a real DNS record, create a separate workspace with your DNS provider configuration, set the necessary [variables](variables.md) and review the [run and approval workflow](runs.md).

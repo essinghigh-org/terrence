@@ -33,7 +33,7 @@ When creating a workspace, omit the project relationship to use the default proj
 
 ## Inheritance
 
-Workspaces inherit the project's execution mode, agent pool and inactivity period for automatic destruction unless they override those settings. Moving a workspace changes which project settings, tags, variable sets and policies apply. Check [team permissions](teams) and [auto-destroy settings](auto-destroy) before moving workspaces.
+Workspaces inherit the project's execution mode, agent pool and inactivity period for automatic destruction unless they override those settings. Moving a workspace changes which project settings, tags, variable sets and policies apply. Check [team permissions](teams.md) and [auto-destroy settings](auto-destroy.md) before moving workspaces.
 
 With `hashicorp/tfe`, manage the project and its tags in `tfe_project`. Use `tfe_project_settings` to select a default execution mode and, for agent execution, a pool allowed for that project. Clearing the provider overrides restores the organization's current execution mode and applicable pool.
 

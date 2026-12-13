@@ -35,7 +35,7 @@ If two sets still tie, Terrence picks the earliest name in Unicode code-point or
 
 ## Sensitive variables
 
-Variable sets support sensitive values exactly like workspace variables. The API masks them after creation. See [Variables](variables).
+Variable sets support sensitive values exactly like workspace variables. The API masks them after creation. See [Variables](variables.md).
 
 ## Editing
 

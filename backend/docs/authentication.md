@@ -13,7 +13,7 @@ Terrence authenticates users locally or through external identity providers. The
 
 Local accounts use a username and password. Passwords are hashed with bcrypt. Local signup is opt-in.
 
-See [Users and account](users) for account management and multi-factor authentication.
+See [Users and account](users.md) for account management and multi-factor authentication.
 
 ## OIDC
 
@@ -71,7 +71,7 @@ The browser UI verifies password and MFA logins with `X-Terrence-Session-Mode: s
 
 A user with MFA enabled receives no usable session until the TOTP code is verified.
 
-Failed attempts are rate limited. See [Security](security).
+Failed attempts are rate limited. See [Security](security.md).
 
 ## API surface
 

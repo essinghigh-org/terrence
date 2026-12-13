@@ -2,7 +2,7 @@
 title: Teams and permissions
 category: Organizations and access
 order: 30
-description: The permission model: organization roles, teams, workspace access, and project access.
+description: Control access through organization roles, teams, workspaces and projects.
 ---
 
 # Teams and permissions
@@ -38,7 +38,7 @@ Removing a user from a team removes that team's grants immediately.
 
 ### SCIM-managed teams
 
-Teams linked to SCIM groups are synchronized from the identity provider. SCIM-managed teams cannot be edited manually. See [Authentication](authentication).
+Teams linked to SCIM groups are synchronized from the identity provider. SCIM-managed teams cannot be edited manually. See [Authentication](authentication.md).
 
 ## Team permissions
 
@@ -71,15 +71,15 @@ Workspace access levels are read, plan, and write. Write allows applies and vari
 
 ## Project access
 
-Team project permissions grant access to every workspace in the project. See [Projects](projects).
+Team project permissions grant access to every workspace in the project. See [Projects](projects.md).
 
 ## API tokens for teams
 
-Teams can mint team tokens. A team token acts with the team's permissions. See [Tokens](tokens).
+Teams can mint team tokens. A team token acts with the team's permissions. See [Tokens](tokens.md).
 
 ## Audit
 
-Team and membership changes appear in the audit trail. See [Audit trail](audit-trail).
+Team and membership changes appear in the audit trail. See [Audit trail](audit-trail.md).
 
 ## API surface
 

@@ -2,64 +2,38 @@
 title: Overview
 category: Getting started
 order: 10
-description: What Terrence is, how it is deployed, and what this documentation covers.
+description: Run Terraform and OpenTofu on your own hardware, from the first plan to a state backup.
 ---
 
 # Overview
 
-Terrence is a self-hosted Terraform backend. It provides the server side of the Terraform workflow: workspaces, remote runs, state storage, variables, policies, and a registry for modules and providers.
+Terrence gives each part of your homelab its own [workspace](workspaces.md). Keep local DNS in one workspace, your hypervisor in another and backups in a third. Each has a separate state history, set of variables and record of who ran what.
 
-Terrence runs as a single container. The container holds the API server, the run executor, and the web interface. You deploy one instance and point Terraform at it.
+## Start here
 
-## What Terrence does
+1. [Install Terrence](installation.md) with Docker or Compose. One container serves the web interface and API and runs the worker. SQLite comes built in.
+2. [Set up HTTPS](reverse-proxy.md) so the CLI, webhooks and sign-in callbacks can reach your instance.
+3. [Run a first plan](quickstart.md) with Terraform or OpenTofu. The example previews a DNS record without connecting to a DNS server.
 
-- Stores Terraform state and serves it to CLI runs.
-- Executes plans and applies on the server, not on your machine.
-- Provides the `cloud` backend block and `terraform login` workflow.
-- Manages workspaces, variables, variable sets, and projects.
-- Runs policy checks, cost estimates, run tasks, and health assessments.
-- Hosts a private module and provider registry.
-- Connects to Git repositories so pushes trigger runs.
-- Publishes a web interface for operators and teams.
+## Follow a change
 
-## Compatibility
+Say you want to move Grafana behind a reverse proxy. Open the workspace that owns `grafana.home.arpa`. Start a run from your terminal or connect a [Git repository](vcs.md) to preview a pull request.
 
-Terrence supports the official `hashicorp/tfe` Terraform provider and the Terraform/OpenTofu remote workflows required by the platform. The provider surface is tracked against an explicit released provider version and exercised by end-to-end tests.
+Open the [run](runs.md) to check the old and new addresses. A preview stops after planning. A run that includes an apply can wait for your approval, subject to the workspace’s settings and [policies](policies.md). After the apply, check the [state version](state.md) and verify the record on your resolver.
 
-If you are migrating from Terraform Enterprise, check the [supported workflows and current limits](compatibility). Some provider resources store settings without enabling the corresponding runtime feature.
+## Choose where runs execute
 
-## Architecture
+- **Remote** runs Terraform or OpenTofu on the Terrence server. Server-side execution uses the [Linux Landlock sandbox](execution.md#the-run-sandbox) by default.
+- **Agent** sends runs to a registered [agent pool](execution.md). Use one when the controller cannot reach a private network.
+- **Local** runs the CLI on your computer with Terrence providing remote state storage.
 
-Terrence is one process. It runs:
+## Keep the installation recoverable
 
-- An HTTP API server.
-- A background worker that claims and executes runs.
-- The web interface, served as static files from the same process.
+[Back up the storage volume](operations.md#backups), including encryption keys, and rehearse a restore before [upgrading](upgrading.md). If you use [PostgreSQL](database.md), include a consistent database backup.
 
-The worker polls the run queue every 1.5 seconds by default. Auto-destroy scanning runs every 30 seconds. Health assessment discovery runs every 60 seconds. Each cadence is configurable.
+## Find a reference
 
-Executions use Terraform or OpenTofu binaries that Terrence downloads and verifies. Server-side runs execute inside a Landlock sandbox. The sandbox restricts the run process to its own working directory and the binary directory. The sandbox is enabled by default; runs fail with a clear error when Landlock is unavailable and `TERRENCE_RUN_SANDBOX=false` is not set.
-
-## Data storage
-
-The default database is SQLite with WAL mode. PostgreSQL is supported for larger deployments. State archives and downloaded binaries live in the storage directory. See [Database](database) for details.
-
-## Deployment
-
-The container image is the deployment unit. It includes the API server, the worker, the web interface, and the documentation you are reading now. See [Configuration](configuration) for the environment variables that control the instance.
-
-## The web interface
-
-The web interface covers first-class Terrence product surfaces. Provider-only API resources may remain available without a dedicated WebUI:
-
-- The dashboard lists organizations and recent runs.
-- Workspace pages show runs, state versions, variables, and settings.
-- Organization settings manage teams, users, variable sets, and integrations.
-- Site administration manages users, organizations, workspaces, and versions.
-- Documentation is bundled and served from the same application.
-
-The interface respects a light and dark theme. Press Ctrl+K to open the command palette. The palette searches organizations, workspaces, actions, and these documentation pages.
-
-## Concepts
-
-If you are new to the Terraform server model, read [Core concepts](concepts) next. If you already know the model, start with [Quick start](quickstart).
+- [Core concepts](concepts.md) explains organizations, projects, workspaces and runs.
+- [Configuration](configuration.md) covers settings and environment variables.
+- [Compatibility](compatibility.md) describes supported Terraform Enterprise workflows, the `hashicorp/tfe` provider and known limits.
+- [API access](api.md) and [AI assistants](ai-assistants.md) cover automation and read-only MCP access.

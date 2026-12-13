@@ -11,11 +11,10 @@ VCS integrations connect Terrence to Git hosting. A connected workspace checks o
 
 ## Providers
 
-Terrence supports these providers:
-
 - GitHub and GitHub Enterprise, through a GitHub App.
 - GitLab and GitLab Enterprise, through an OAuth client.
 - Bitbucket, through an OAuth client.
+- [Azure DevOps Services](azure-devops.md), through an organization-scoped personal access token and manually configured service hooks.
 
 ## GitHub App setup
 
@@ -93,11 +92,12 @@ The stored repository reference appears as `vcs-repo` in the workspace API respo
 
 ## Webhook behavior
 
-Repository events are verified with the provider's signature before processing:
+Terrence authenticates events before processing them. Each provider uses its own credentials.
 
-- GitHub: `x-hub-signature-256`.
-- GitLab: `x-gitlab-token`.
-- Bitbucket: `x-hub-signature`.
+- GitHub sends `x-hub-signature-256`.
+- GitLab sends `x-gitlab-token`.
+- Bitbucket sends `x-hub-signature`.
+- Azure DevOps Services uses Basic authentication over HTTPS with a separate webhook secret.
 
 Push events create runs for connected workspaces when the changed files match the trigger rules. Pull request events create speculative plan-only runs. The run carries the VCS context: branch, commit, and PR number.
 
@@ -108,7 +108,7 @@ Runs report their status back to the commit:
 - The commit shows the run state (planned, applied, errored).
 - Pull requests show the plan result.
 
-The reporting uses the GitHub App or the OAuth connection.
+Terrence uses the GitHub App, OAuth connection or Azure DevOps PAT to publish statuses.
 
 ## Webhook endpoints
 
@@ -117,8 +117,7 @@ The reporting uses the GitHub App or the OAuth connection.
 | GitHub | `/api/webhooks/github` |
 | GitLab | `/api/webhooks/gitlab` |
 | Bitbucket | `/api/webhooks/bitbucket` |
-
-All webhook endpoints verify signatures against the raw request body.
+| [Azure DevOps Services](azure-devops.md) | `/api/webhooks/azure-devops/<oauth-client-id>` |
 
 ### Delivery and trigger-preview limits
 

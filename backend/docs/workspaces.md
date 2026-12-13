@@ -2,7 +2,7 @@
 title: Workspaces
 category: Workspaces and runs
 order: 10
-description: Create and configure workspaces: sources, execution modes, locking, and destruction.
+description: Choose a configuration source and execution mode, manage locks and schedule destruction.
 ---
 
 # Workspaces
@@ -17,12 +17,13 @@ Workspaces belong to a project. A workspace without a project lives at the organ
 
 ## Configuration source
 
-A workspace gets its configuration from one of two places:
+Choose a source when you create the workspace.
 
-- Uploaded archive. The CLI uploads the configuration during `terraform plan` or `terraform apply`. The API can upload archives directly.
-- Git repository. Connect the workspace to a repository in a VCS integration. Pushes to the repository create runs.
+- **CLI or CI pipeline.** The CLI uploads the configuration during `terraform plan` or `terraform apply`. The API can upload archives directly.
+- **Directory on the server.** Mount the configuration at the path shown by the workspace form. This source is separate from [local execution](execution.md#local-execution).
+- **Git repository.** Connect the workspace to a repository in a VCS integration. Pushes to the repository create runs.
 
-A VCS-connected workspace refuses applies from the CLI. The server executes the repository checkout instead. See [VCS integrations](vcs).
+A VCS-connected workspace refuses applies from the CLI. The server executes the repository checkout instead. See [VCS integrations](vcs.md).
 
 ## Working directory
 
@@ -36,19 +37,19 @@ Workspaces run in one of three modes:
 - Agent. An agent from a registered pool executes the run. Use this when runs must reach networks the server cannot.
 - Local. The CLI executes the apply. The CLI must run with a user token that has apply permission for the workspace.
 
-The mode is stored per workspace. See [Execution](execution) for the agent model and sandbox.
+The mode is stored per workspace. See [Execution](execution.md) for the agent model and sandbox.
 
 ## Variables
 
 Each workspace carries variables. Terraform variables feed the configuration. Environment variables are exported to the run process. Sensitive values are masked in API responses after creation.
 
-See [Variables](variables) for the details.
+See [Variables](variables.md) for the details.
 
 ## Runs and results
 
 Runs appear on the workspace page. Each run produces a plan, and optionally an apply, policy results, cost estimates, and assessment results.
 
-The workspace shows the current state version and the run history. Run logs stream in real time. The State History and Configuration Versions sections expose the timestamps and status of state and configuration changes, while run details expose the event timeline. **Workspace → Insights** adds retained state comparison, resource history, drift review, effective-access/input-impact views, and review-only import/upgrade/dependency tools; see [Workspace and run insights](insights). Authorized organization and site administrators can review audit events through the audit log.
+The workspace shows the current state version and the run history. Run logs stream in real time. The State History and Configuration Versions sections expose the timestamps and status of state and configuration changes, while run details expose the event timeline. **Workspace → Insights** adds retained state comparison, resource history, drift review, effective-access/input-impact views, and review-only import/upgrade/dependency tools; see [Workspace and run insights](insights.md). Authorized organization and site administrators can review audit events through the audit log.
 
 ## Locking
 
@@ -69,11 +70,11 @@ Workspaces can destroy themselves automatically:
 - Scheduled: set an explicit destruction time.
 - Inactivity: destroy after a period without activity.
 
-Auto-destroy creates a destroy run with auto-apply enabled. The scan runs every 30 seconds by default. See [Auto-destroy](auto-destroy).
+Auto-destroy creates a destroy run with auto-apply enabled. The scan runs every 30 seconds by default. See [Auto-destroy](auto-destroy.md).
 
 ## Terraform version
 
-Each workspace runs a specific Terraform or OpenTofu binary. The version is selectable at creation and can be changed later. Terrence downloads the binary on demand and verifies its checksum. See [Execution](execution).
+Each workspace runs a specific Terraform or OpenTofu binary. The version is selectable at creation and can be changed later. Terrence downloads the binary on demand and verifies its checksum. See [Execution](execution.md).
 
 ## Tags
 

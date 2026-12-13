@@ -39,10 +39,8 @@ services:
       # backend service identity.
       - NODE_ENV=production
       - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET:-}
-      # Pass through bootstrap secrets when set in the shell (issue #282):
-      # the README quick start runs ADMIN_PASSWORD="..." docker compose up,
-      # and Compose only forwards listed keys. Empty values are treated as
-      # unset by the app's readEnv helper.
+      # Forward the bootstrap settings from the installation guide (issue #282).
+      # The app treats empty values as unset.
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       - ENCRYPTION_PASSWORD=${ENCRYPTION_PASSWORD:-}
     # Sane resource limits for a self-hosted instance. Terraform plans and

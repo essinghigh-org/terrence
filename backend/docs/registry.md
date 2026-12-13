@@ -30,7 +30,7 @@ A repository can publish through the registry-tag webhook:
 2. Tag the repository with a version.
 3. The webhook tells Terrence to fetch and publish the version.
 
-See [Webhooks](webhooks) for the webhook configuration.
+See [Webhooks](webhooks.md) for the webhook configuration.
 
 ### Module structure
 
