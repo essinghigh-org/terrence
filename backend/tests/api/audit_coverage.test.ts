@@ -6,6 +6,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import {
+  agentPools,
   apiTokens,
   auditLogs,
   configurationVersions,
@@ -73,11 +74,17 @@ beforeAll(async () => {
   expect(orgResponse.status).toBe(201);
   orgId = (await db.query.organizations.findFirst({ where: eq(organizations.name, orgName) }))?.id ?? "";
 
+  // Keep approval at the queue. A local worker can otherwise hold the
+  // workspace lock while the creation test tries to submit its own run.
+  const poolId = `apool-${suffix}`;
+  await db.insert(agentPools).values({ id: poolId, orgId, name: "audit", organizationScoped: true });
   const workspaceResponse = await request(`/api/v2/organizations/${orgName}/workspaces`, "POST", {
     data: {
       type: "workspaces",
       attributes: {
         name: workspaceName,
+        "execution-mode": "agent",
+        "agent-pool-id": poolId,
         description: secretMarker,
         "source-url": `https://example.invalid/${secretMarker}`,
       },
@@ -195,7 +202,7 @@ describe("audit coverage", () => {
         attributes: { message: "Audit creation activity" },
       },
     });
-    expect(response.status).toBe(201);
+    expect(response.status, response.ok ? undefined : await response.text()).toBe(201);
     const runId = ((await response.json()) as { data: { id: string } }).data.id;
 
     const eventsResponse = await request(`/api/v2/runs/${runId}/run-events`);
@@ -252,7 +259,7 @@ describe("audit coverage", () => {
 
   it("audits successful run transitions and exposes safe actor-aware run events", async () => {
     const transitions = [
-      { action: "apply", runId: runIds.apply, fromStatus: "planned", toStatus: "confirmed" },
+      { action: "apply", runId: runIds.apply, fromStatus: "planned", toStatus: "apply_queued" },
       { action: "discard", runId: runIds.discard, fromStatus: "pending", toStatus: "discarded" },
       { action: "cancel", runId: runIds.cancel, fromStatus: "planning", toStatus: "canceled" },
       { action: "force-cancel", runId: runIds.forceCancel, fromStatus: "applying", toStatus: "force_canceled" },

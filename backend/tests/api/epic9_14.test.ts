@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { eq } from "drizzle-orm";
 import { db } from "../../src/db";
 import {
+  agentPools,
   auditLogs,
   logs,
   runComments,
@@ -56,6 +57,9 @@ describe("Run comments, tasks and organization API", () => {
   });
 
   it("links approval comments to run events and returns the saved plan JSON", async () => {
+    const agentPoolId = `apool-${suffix}`;
+    await db.insert(agentPools).values({ id: agentPoolId, orgId, name: "comments", organizationScoped: true });
+    await db.update(workspaces).set({ executionMode: "agent", agentPoolId }).where(eq(workspaces.id, workspaceId));
     const plan = {
       format_version: "1.2",
       terraform_version: "1.9.8",
