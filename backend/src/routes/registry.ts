@@ -908,7 +908,9 @@ function variableOptionValues(
 ): VariableOptionInput | Readonly<{ error: string }> {
   const variableName = values["variable-name"];
   const variableType = values["variable-type"];
-  const options = values["options"];
+  // go-tfe represents free-text fields with a null list and sends number
+  // and boolean choices as strings. Validate without changing their wire type.
+  const options = values["options"] === null ? [] : values["options"];
   if (typeof variableName !== "string" || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(variableName)) {
     return { error: "variable-name must be a valid Terraform variable name" };
   }
@@ -916,7 +918,16 @@ function variableOptionValues(
   const terraformType = parseTerraformType(variableType.trim());
   if (terraformType === undefined) return { error: `variable-type is invalid for ${variableName}` };
   if (!Array.isArray(options)) return { error: `options must be an array for ${variableName}` };
-  if (!options.every((option: unknown): boolean => matchesTerraformType(option, terraformType))) {
+  const valid = options.every((option: unknown): boolean => {
+    if (matchesTerraformType(option, terraformType)) return true;
+    if (typeof option !== "string" || option.length === 0) return false;
+    try {
+      return matchesTerraformType(JSON.parse(option), terraformType);
+    } catch {
+      return false;
+    }
+  });
+  if (!valid) {
     return { error: `options must match variable-type for ${variableName}` };
   }
   return { id, variableName, variableType: variableType.trim(), options };
@@ -1439,10 +1450,10 @@ function variableOptionResource(option: NoCodeVariableOptionItem): Record<string
 
 function noCodeResource(
   noCode: NoCodeItem,
-  org: OrgItem,
+  org: Pick<OrgItem, "name">,
   mod: ModItem,
   version: ModVerItem,
-  options: readonly NoCodeVariableOptionItem[],
+  options: readonly Pick<NoCodeVariableOptionItem, "id">[],
 ): Record<string, unknown> {
   return {
     id: noCode.id,
@@ -1468,74 +1479,62 @@ function noCodeResource(
   };
 }
 
-async function replaceVariableOptions(noCodeModuleId: string, options: readonly VariableOptionInput[]): Promise<void> {
-  await db.delete(noCodeVariableOptions).where(eq(noCodeVariableOptions.noCodeModuleId, noCodeModuleId));
-  if (options.length === 0) return;
-  const now = Date.now();
-  await db.insert(noCodeVariableOptions).values(
-    options.map((option): typeof noCodeVariableOptions.$inferInsert => ({
-      id: newResourceId("ncvaropt"),
-      noCodeModuleId,
-      variableName: option.variableName,
-      variableType: option.variableType,
-      options: [...option.options],
-      createdAt: now,
-      updatedAt: now,
-    })),
-  );
-}
+class NoCodeOptionError extends Error {}
 
-async function validateVariableOptionPatch(
+async function writeNoCodeOptions(
+  tx: Readonly<Pick<typeof db, "query" | "insert" | "delete" | "update">>,
   noCodeModuleId: string,
-  options: readonly VariableOptionInput[],
-): Promise<Readonly<{ error: string }> | undefined> {
-  const existing = await db.query.noCodeVariableOptions.findMany({
-    where: eq(noCodeVariableOptions.noCodeModuleId, noCodeModuleId),
+  input: NoCodeInput,
+  create: boolean,
+): Promise<readonly NoCodeVariableOptionItem[]> {
+  const where = eq(noCodeVariableOptions.noCodeModuleId, noCodeModuleId);
+  const next = input.variableOptions;
+  // The provider submits a complete ordered list with its registry-module
+  // relationship. A standalone PATCH can still address individual option IDs.
+  const replace =
+    create || (input.moduleId !== undefined && next !== undefined && next.every((option) => option.id === undefined));
+  if (next !== undefined && (replace || next.length === 0)) {
+    await tx.delete(noCodeVariableOptions).where(where);
+  }
+  if (next?.length) {
+    const now = Date.now();
+    const additions = next.filter((option) => replace || option.id === undefined);
+    if (additions.length > 0) {
+      // UUIDv7 preserves the provider's list order when creation timestamps tie.
+      await tx.insert(noCodeVariableOptions).values(
+        additions.map((option) => ({
+          id: `ncvaropt-${Bun.randomUUIDv7()}`,
+          noCodeModuleId,
+          variableName: option.variableName,
+          variableType: option.variableType,
+          options: [...option.options],
+          createdAt: now,
+          updatedAt: now,
+        })),
+      );
+    }
+    if (!replace) {
+      for (const option of next) {
+        if (option.id === undefined) continue;
+        const [updated] = await tx
+          .update(noCodeVariableOptions)
+          .set({
+            variableName: option.variableName,
+            variableType: option.variableType,
+            options: [...option.options],
+            updatedAt: now,
+          })
+          .where(and(where, eq(noCodeVariableOptions.id, option.id)))
+          .returning({ id: noCodeVariableOptions.id });
+        if (!updated)
+          throw new NoCodeOptionError(`variable-options ${option.id} does not belong to this no-code module`);
+      }
+    }
+  }
+  return tx.query.noCodeVariableOptions.findMany({
+    where,
+    orderBy: [asc(noCodeVariableOptions.createdAt), asc(noCodeVariableOptions.id)],
   });
-  const namesById = new Map(existing.map((option): [string, string] => [option.id, option.variableName]));
-  for (const option of options) {
-    if (option.id !== undefined && !namesById.has(option.id)) {
-      return { error: `variable-options ${option.id} does not belong to this no-code module` };
-    }
-    namesById.set(option.id ?? `new-${crypto.randomUUID()}`, option.variableName);
-  }
-  const names = [...namesById.values()];
-  return new Set(names).size === names.length
-    ? undefined
-    : { error: "variable-options variable-name values must be unique for this no-code module" };
-}
-
-async function patchVariableOptions(
-  noCodeModuleId: string,
-  options: readonly VariableOptionInput[],
-): Promise<Readonly<{ error: string }> | undefined> {
-  for (const option of options) {
-    if (option.id === undefined) {
-      await db.insert(noCodeVariableOptions).values({
-        id: newResourceId("ncvaropt"),
-        noCodeModuleId,
-        variableName: option.variableName,
-        variableType: option.variableType,
-        options: [...option.options],
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      });
-      continue;
-    }
-    const existing = await db.query.noCodeVariableOptions.findFirst({ where: eq(noCodeVariableOptions.id, option.id) });
-    if (existing?.noCodeModuleId !== noCodeModuleId)
-      return { error: `variable-options ${option.id} does not belong to this no-code module` };
-    await db
-      .update(noCodeVariableOptions)
-      .set({
-        variableName: option.variableName,
-        variableType: option.variableType,
-        options: [...option.options],
-        updatedAt: Date.now(),
-      })
-      .where(eq(noCodeVariableOptions.id, option.id));
-  }
-  return undefined;
 }
 
 function testVariableResource(variable: DeepReadonly<typeof testVariables.$inferSelect>): Record<string, unknown> {
@@ -1824,8 +1823,6 @@ type TestConfigRow = DeepReadonly<typeof moduleTestConfigurations.$inferSelect>;
 
 type OrgRowForWrite = NonNullable<Awaited<ReturnType<typeof cachedOrgByName>>>;
 
-type NoCodeRow = typeof noCodeModules.$inferSelect;
-
 function registrySearchPattern(query: URLSearchParams): string | undefined {
   const search = query.get("q")?.trim().toLowerCase();
   return search ? `%${search.replace(/[!%_]/g, "!$&")}%` : undefined;
@@ -1974,71 +1971,65 @@ async function resolveOrgForNoCodeWrite(
   return { org };
 }
 
-async function resolveNoCodeCreationTarget(
-  org: OrgRowForWrite,
-  input: NoCodeInput,
-  set: SetObj,
-): Promise<Readonly<{ mod: ModItem; version: ModVerItem } | { failure: unknown }>> {
-  if (input.moduleId === undefined) {
-    (set as { status: number }).status = 422;
-    return {
-      failure: {
-        errors: [{ status: "422", title: "Unprocessable Entity", detail: "registry-module relationship is required" }],
-      },
-    };
-  }
-  const mod = await db.query.registryModules.findFirst({ where: eq(registryModules.id, input.moduleId) });
-  if (mod?.orgId !== org.id) {
-    (set as { status: number }).status = 404;
-    return { failure: { errors: [{ status: "404", title: "Not Found" }] } };
-  }
-  const version =
-    input.versionPin === undefined
-      ? (await availableModuleVersions(mod.id))[0]
-      : await db.query.registryModuleVersions.findFirst({
-          where: and(eq(registryModuleVersions.moduleId, mod.id), eq(registryModuleVersions.version, input.versionPin)),
-        });
-  if (version?.status !== "ok") {
-    (set as { status: number }).status = 422;
-    return {
-      failure: {
-        errors: [
-          {
-            status: "422",
-            title: "Unprocessable Entity",
-            detail: "version-pin must identify a published version of the registry module",
-          },
-        ],
-      },
-    };
-  }
-  return { mod, version };
+async function noCodeVersion(
+  moduleId: string,
+  pin: string | undefined,
+  previous?: NoCodeDetails,
+): Promise<ModVerItem | undefined> {
+  // A partial edit keeps the selected version, even after a newer release.
+  if (pin === undefined && previous?.mod.id === moduleId) return previous.version;
+  if (pin === undefined) return (await availableModuleVersions(moduleId))[0];
+  return db.query.registryModuleVersions.findFirst({
+    where: and(eq(registryModuleVersions.moduleId, moduleId), eq(registryModuleVersions.version, pin)),
+  });
 }
 
-async function upsertNoCodeRow(
-  existing: NoCodeRow | undefined,
-  mod: ModItem,
-  version: ModVerItem,
-  enabled: boolean | undefined,
-): Promise<NoCodeRow> {
-  const now = Date.now();
-  if (existing === undefined) {
-    const row: NoCodeRow = {
-      id: newResourceId("nocode"),
-      moduleId: mod.id,
-      versionId: version.id,
-      enabled: enabled ?? false,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await db.insert(noCodeModules).values(row);
-    return row;
+async function saveNoCodeModule(
+  org: Pick<OrgItem, "id" | "name">,
+  input: NoCodeInput,
+  set: SetObj,
+  previous?: NoCodeDetails,
+): Promise<unknown> {
+  const mod =
+    input.moduleId === undefined || input.moduleId === previous?.mod.id
+      ? previous?.mod
+      : await db.query.registryModules.findFirst({ where: eq(registryModules.id, input.moduleId) });
+  if (mod?.orgId !== org.id) return registryNotFound(set);
+  const version = await noCodeVersion(mod.id, input.versionPin, previous);
+  if (version?.status !== "ok" || version.isRevoked) {
+    return registryInvalid(set, "version-pin must identify a published version of the registry module");
   }
-  await db
-    .update(noCodeModules)
-    .set({ versionId: version.id, enabled: enabled ?? false, updatedAt: now })
-    .where(eq(noCodeModules.id, existing.id));
-  return { ...existing, versionId: version.id, enabled: enabled ?? false, updatedAt: now };
+  try {
+    return await db.transaction(async (tx): Promise<unknown> => {
+      const now = Date.now();
+      const values = { moduleId: mod.id, versionId: version.id, updatedAt: now, enabled: input.enabled };
+      const [row] =
+        previous === undefined
+          ? await tx
+              .insert(noCodeModules)
+              .values({ ...values, id: newResourceId("nocode"), enabled: input.enabled ?? true, createdAt: now })
+              .onConflictDoUpdate({ target: noCodeModules.moduleId, set: values })
+              .returning()
+          : await tx
+              .update(noCodeModules)
+              .set(values)
+              .where(
+                and(
+                  eq(noCodeModules.id, previous.noCode.id),
+                  eq(noCodeModules.moduleId, previous.mod.id),
+                  eq(noCodeModules.versionId, previous.version.id),
+                ),
+              )
+              .returning();
+      if (!row) return registryNotFound(set);
+      const options = await writeNoCodeOptions(tx, row.id, input, previous === undefined);
+      return { data: noCodeResource(row, org, mod, version, options) };
+    });
+  } catch (error) {
+    if (error instanceof NoCodeOptionError) return registryInvalid(set, error.message);
+    if (isUniqueConstraintError(error)) return registryInvalid(set, "A no-code module or variable name already exists");
+    throw error;
+  }
 }
 
 type ProviderPlatformChain = Readonly<{
@@ -2240,45 +2231,6 @@ async function resolveNoCodeDetailsForWrite(
     return { failure: { errors: [{ status: "404", title: "Not Found" }] } };
   }
   return { details };
-}
-
-async function resolveNoCodeTarget(
-  details: NoCodeDetails,
-  input: NoCodeInput,
-  set: SetObj,
-): Promise<Readonly<{ targetModule: ModItem; targetVersion: ModVerItem } | { failure: unknown }>> {
-  const targetModule =
-    input.moduleId === undefined
-      ? details.mod
-      : await db.query.registryModules.findFirst({ where: eq(registryModules.id, input.moduleId) });
-  if (targetModule?.orgId !== details.org.id) {
-    (set as { status: number }).status = 404;
-    return { failure: { errors: [{ status: "404", title: "Not Found" }] } };
-  }
-  const targetVersion =
-    input.versionPin === undefined
-      ? (await availableModuleVersions(targetModule.id))[0]
-      : await db.query.registryModuleVersions.findFirst({
-          where: and(
-            eq(registryModuleVersions.moduleId, targetModule.id),
-            eq(registryModuleVersions.version, input.versionPin),
-          ),
-        });
-  if (targetVersion?.status !== "ok") {
-    (set as { status: number }).status = 422;
-    return {
-      failure: {
-        errors: [
-          {
-            status: "422",
-            title: "Unprocessable Entity",
-            detail: "version-pin must identify a published version of the registry module",
-          },
-        ],
-      },
-    };
-  }
-  return { targetModule, targetVersion };
 }
 
 type TestRunArchiveSelection = Readonly<{
@@ -2762,22 +2714,26 @@ function testVariableInput(
 }
 
 type NoCodeDetails = Readonly<{
-  noCode: typeof noCodeModules.$inferSelect;
-  mod: typeof registryModules.$inferSelect;
-  version: typeof registryModuleVersions.$inferSelect;
-  org: typeof organizations.$inferSelect;
+  noCode: NoCodeItem;
+  mod: ModItem;
+  version: ModVerItem;
+  org: Pick<OrgItem, "id" | "name">;
 }>;
 
 async function noCodeDetails(id: string): Promise<NoCodeDetails | undefined> {
-  const noCode = await db.query.noCodeModules.findFirst({ where: eq(noCodeModules.id, id) });
-  if (noCode === undefined) return undefined;
-  const mod = await db.query.registryModules.findFirst({ where: eq(registryModules.id, noCode.moduleId) });
-  if (mod === undefined) return undefined;
-  const [version, org] = await Promise.all([
-    db.query.registryModuleVersions.findFirst({ where: eq(registryModuleVersions.id, noCode.versionId) }),
-    db.query.organizations.findFirst({ where: eq(organizations.id, mod.orgId) }),
-  ]);
-  return version === undefined || org === undefined ? undefined : { noCode, mod, version, org };
+  const [details] = await db
+    .select({
+      noCode: noCodeModules,
+      mod: registryModules,
+      version: registryModuleVersions,
+      org: { id: organizations.id, name: organizations.name },
+    })
+    .from(noCodeModules)
+    .innerJoin(registryModules, eq(registryModules.id, noCodeModules.moduleId))
+    .innerJoin(registryModuleVersions, eq(registryModuleVersions.id, noCodeModules.versionId))
+    .innerJoin(organizations, eq(organizations.id, registryModules.orgId))
+    .where(eq(noCodeModules.id, id));
+  return details;
 }
 
 export const registryRoutes = new Elysia({ name: "registry" })
@@ -3607,24 +3563,9 @@ export const registryRoutes = new Elysia({ name: "registry" })
     async ({ params, body, user, orgId: tokenOrgId, teamId, set }: ParamCtx): Promise<unknown> => {
       const access = await resolveOrgForNoCodeWrite(params["org_name"] ?? "", user, tokenOrgId, teamId, set);
       if ("failure" in access) return access.failure;
-      const { org } = access;
-
       const input = noCodeInput(body, true);
-      if ("error" in input) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: input.error }] };
-      }
-      const target = await resolveNoCodeCreationTarget(org, input, set);
-      if ("failure" in target) return target.failure;
-      const { mod, version } = target;
-
-      const existing = await db.query.noCodeModules.findFirst({ where: eq(noCodeModules.moduleId, mod.id) });
-      const noCode = await upsertNoCodeRow(existing, mod, version, input.enabled);
-      if (input.variableOptions !== undefined) await replaceVariableOptions(noCode.id, input.variableOptions);
-      const options = await db.query.noCodeVariableOptions.findMany({
-        where: eq(noCodeVariableOptions.noCodeModuleId, noCode.id),
-      });
-      return { data: noCodeResource(noCode, org, mod, version, options) };
+      if ("error" in input) return registryInvalid(set, input.error);
+      return saveNoCodeModule(access.org, input, set);
     },
   )
   .get(
@@ -3653,15 +3594,25 @@ export const registryRoutes = new Elysia({ name: "registry" })
         .innerJoin(registryModuleVersions, eq(noCodeModules.versionId, registryModuleVersions.id))
         .where(eq(registryModules.orgId, org.id))
         .orderBy(desc(noCodeModules.createdAt));
-      const resources = await Promise.all(
-        rows.map(async (row): Promise<Record<string, unknown>> => {
-          const options = await db.query.noCodeVariableOptions.findMany({
-            where: eq(noCodeVariableOptions.noCodeModuleId, row.noCode.id),
-          });
-          return noCodeResource(row.noCode, org, row.mod, row.version, options);
-        }),
-      );
-      return { data: resources };
+      const options =
+        rows.length === 0
+          ? []
+          : await db
+              .select({
+                id: noCodeVariableOptions.id,
+                noCodeModuleId: noCodeVariableOptions.noCodeModuleId,
+              })
+              .from(noCodeVariableOptions)
+              .innerJoin(noCodeModules, eq(noCodeModules.id, noCodeVariableOptions.noCodeModuleId))
+              .innerJoin(registryModules, eq(registryModules.id, noCodeModules.moduleId))
+              .where(eq(registryModules.orgId, org.id))
+              .orderBy(asc(noCodeVariableOptions.createdAt), asc(noCodeVariableOptions.id));
+      const byModule = Map.groupBy(options, (option) => option.noCodeModuleId);
+      return {
+        data: rows.map(({ noCode, mod, version }) =>
+          noCodeResource(noCode, org, mod, version, byModule.get(noCode.id) ?? []),
+        ),
+      };
     },
   )
   .get(
@@ -3686,12 +3637,15 @@ export const registryRoutes = new Elysia({ name: "registry" })
       }
       const options = await db.query.noCodeVariableOptions.findMany({
         where: eq(noCodeVariableOptions.noCodeModuleId, details.noCode.id),
+        orderBy: [asc(noCodeVariableOptions.createdAt), asc(noCodeVariableOptions.id)],
       });
       return {
         data: noCodeResource(details.noCode, details.org, details.mod, details.version, options),
-        ...(include === "variable_options" || include === "variable-options"
-          ? { included: options.map(variableOptionResource) }
-          : {}),
+        // The provider reads the namespace through the included registry module.
+        included: [
+          { id: details.mod.id, type: "registry-modules", attributes: { namespace: details.mod.namespace } },
+          ...(include === undefined ? [] : options.map(variableOptionResource)),
+        ],
       };
     },
   )
@@ -3700,60 +3654,9 @@ export const registryRoutes = new Elysia({ name: "registry" })
     async ({ params, body, user, orgId: tokenOrgId, teamId, set }: ParamCtx): Promise<unknown> => {
       const access = await resolveNoCodeDetailsForWrite(params["id"] ?? "", user, tokenOrgId, teamId, set);
       if ("failure" in access) return access.failure;
-      const { details } = access;
       const input = noCodeInput(body, false);
-      if ("error" in input) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: input.error }] };
-      }
-      const target = await resolveNoCodeTarget(details, input, set);
-      if ("failure" in target) return target.failure;
-      const { targetModule, targetVersion } = target;
-      const duplicate = await db.query.noCodeModules.findFirst({ where: eq(noCodeModules.moduleId, targetModule.id) });
-      if (duplicate !== undefined && duplicate.id !== details.noCode.id) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "The registry module is already enabled as a no-code module",
-            },
-          ],
-        };
-      }
-      if (input.variableOptions !== undefined) {
-        const optionError = await validateVariableOptionPatch(details.noCode.id, input.variableOptions);
-        if (optionError !== undefined) {
-          (set as { status: number }).status = 422;
-          return { errors: [{ status: "422", title: "Unprocessable Entity", detail: optionError.error }] };
-        }
-      }
-      await db
-        .update(noCodeModules)
-        .set({
-          moduleId: targetModule.id,
-          versionId: targetVersion.id,
-          enabled: input.enabled ?? details.noCode.enabled,
-          updatedAt: Date.now(),
-        })
-        .where(eq(noCodeModules.id, details.noCode.id));
-      if (input.variableOptions !== undefined) {
-        const optionError = await patchVariableOptions(details.noCode.id, input.variableOptions);
-        if (optionError !== undefined) {
-          (set as { status: number }).status = 422;
-          return { errors: [{ status: "422", title: "Unprocessable Entity", detail: optionError.error }] };
-        }
-      }
-      const [updated, options] = await Promise.all([
-        db.query.noCodeModules.findFirst({ where: eq(noCodeModules.id, details.noCode.id) }),
-        db.query.noCodeVariableOptions.findMany({ where: eq(noCodeVariableOptions.noCodeModuleId, details.noCode.id) }),
-      ]);
-      if (updated === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      return { data: noCodeResource(updated, details.org, targetModule, targetVersion, options) };
+      if ("error" in input) return registryInvalid(set, input.error);
+      return saveNoCodeModule(access.details.org, input, set, access.details);
     },
   )
   .delete(

@@ -56,7 +56,9 @@ Prefer publishing a new version over deleting a bad one; delete only to remove s
 
 ### Provider-managed no-code resource
 
-The backend retains the `tfe_no_code_module` provider resource and its schema/API behavior. It is managed through provider configuration rather than a Terrence provisioning UI.
+Manage `tfe_no_code_module` through the provider. Publish a private registry module version first. New entries default to enabled. A partial edit keeps the selected version until you change the pin.
+
+The provider sends a complete list of variable choices with its registry module reference. Numeric and Boolean choices can arrive as strings. An empty choice list allows free text. API clients can also patch individual choices by ID. Changes to the module and its choices commit together.
 
 ## Providers
 

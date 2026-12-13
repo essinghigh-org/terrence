@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
+import { makeRegistryModuleArchive } from "../registry-module-helpers";
 import {
   apiTokens,
   noCodeModules,
@@ -40,7 +41,6 @@ describe("No-code module API contract", () => {
   const teamToken = `team-token-${suffix}`;
   const orgToken = `org-token-${suffix}`;
   const testDir = mkdtempSync(join(tmpdir(), "terrence-no-code-"));
-  const moduleDir = join(testDir, "module");
   const moduleArchivePath = join(testDir, "module.tar.gz");
 
   const hash = (token: string): string => createHash("sha256").update(token).digest("hex");
@@ -57,7 +57,7 @@ describe("No-code module API contract", () => {
     );
 
   const collection = `/api/v2/organizations/${orgName}/no-code-modules`;
-  const option = (name: string, type: string, options: readonly (number | string)[], id?: string) => ({
+  const option = (name: string, type: string, options: readonly (number | string)[] | null, id?: string) => ({
     id,
     type: "variable-options",
     attributes: { "variable-name": name, "variable-type": type, options },
@@ -88,28 +88,7 @@ describe("No-code module API contract", () => {
   });
 
   beforeAll(async () => {
-    await mkdir(moduleDir, { recursive: true });
-    await writeFile(
-      join(moduleDir, "variables.tf"),
-      `
-variable "region" {
-  type        = string
-  description = "AWS deployment region"
-}
-
-variable "replicas" {
-  type    = number
-  default = 2
-}
-
-variable "enable_monitoring" {
-  type    = bool
-  default = true
-}
-`,
-    );
-    const archive = Bun.spawn(["tar", "-czf", moduleArchivePath, "-C", moduleDir, "."]);
-    expect(await archive.exited).toBe(0);
+    await makeRegistryModuleArchive(moduleArchivePath);
     await db.insert(users).values([
       { id: userId, username: userId, passwordHash: "unused" },
       { id: otherUserId, username: otherUserId, passwordHash: "unused" },
@@ -181,6 +160,54 @@ variable "enable_monitoring" {
       expect((await request(collection, "POST", data, auth)).status).toBe(status);
     }
     expect((await (await request(collection)).json()).data).toEqual([]);
+  });
+
+  it("round-trips the provider's string choices, edits by name and keeps a pin across partial changes", async () => {
+    // go-tfe sends typed choices as strings. On update it sends the registry
+    // module and all options by name, without the server's option IDs.
+    const reply = async (path: string, method = "GET", body?: unknown, status = 200) => {
+      const response = await request(path, method, body, otherUserToken);
+      expect(response.status).toBe(status);
+      return response.json();
+    };
+    const providerInput = (choices: string[] | null) => ({
+      data: {
+        type: "no-code-modules",
+        attributes: { "version-pin": "9.9.9" },
+        relationships: {
+          "registry-module": { data: { id: otherModuleId, type: "registry-modules" } },
+          "variable-options": { data: [option("replicas", "number", choices)] },
+        },
+      },
+    });
+    const created = await reply(
+      `/api/v2/organizations/${otherOrgName}/no-code-modules`,
+      "POST",
+      providerInput(["1", "2"]),
+    );
+    expect(created.data.attributes.enabled).toBe(true);
+    const path = `/api/v2/no-code-modules/${created.data.id}`;
+    const read = async (choices: string[]) => {
+      const { data, included } = await reply(path + "?include=variable-options");
+      expect(data.attributes).toEqual({ "version-pin": "9.9.9", enabled: true });
+      expect(included).toContainEqual({
+        id: otherModuleId,
+        type: "registry-modules",
+        attributes: { namespace: otherOrgName },
+      });
+      expect(included).toContainEqual(
+        expect.objectContaining({ ...option("replicas", "number", choices), id: expect.any(String) }),
+      );
+    };
+    await read(["1", "2"]);
+    await reply(path, "PATCH", providerInput(["3", "4"]));
+    await read(["3", "4"]);
+    await reply(path, "PATCH", providerInput(null));
+    await read([]);
+    await reply(path, "PATCH", providerInput(["invalid"]), 422);
+    await reply(path, "PATCH", { data: { type: "no-code-modules", attributes: { enabled: true } } });
+    await read([]);
+    expect((await request(path, "DELETE", undefined, otherUserToken)).status).toBe(204);
   });
 
   it("enables a registry module once, selects the latest release, edits options and restricts deletion", async () => {
@@ -269,9 +296,20 @@ variable "enable_monitoring" {
     const read = await request(`${path}?include=variable_options`);
     expect(read.status).toBe(200);
     const { included } = await read.json();
-    expect(included).toHaveLength(3);
+    expect(included).toContainEqual({ id: moduleId, type: "registry-modules", attributes: { namespace: orgName } });
+    expect(included.filter((item: { type: string }) => item.type === "variable-options")).toHaveLength(3);
     expect(included).toContainEqual(expect.objectContaining({ ...region, id: regionOption.id }));
     expect(included).toContainEqual(expect.objectContaining({ ...replicas, id: expect.any(String) }));
+
+    // A stale choice ID must roll back both the enable switch and any new choices.
+    const stale = await patchOptions(
+      [option("new", "string", ["new"]), option("missing", "string", ["x"], "deleted")],
+      { enabled: false },
+    );
+    expect(stale.status).toBe(422);
+    const unchanged = await (await request(path + "?include=variable_options")).json();
+    expect(unchanged.data.attributes.enabled).toBe(true);
+    expect(unchanged.included).toEqual(included);
 
     const replace = await patchOptions([option("region", "string", ["eu-west-1"], regionOption.id)]);
     expect(replace.status).toBe(200);
