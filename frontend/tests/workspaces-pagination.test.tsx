@@ -185,6 +185,7 @@ test("delayed tag reads cannot populate a different workspace's editor", async (
   expect(view.getByText("second-workspace")).toBeTruthy();
 });
 
+// Regression: 97c3d78
 test("status changes show immediately and publish only the last filter with the latest query", async () => {
   jest.useFakeTimers();
   const { view, router } = await act(async () =>
