@@ -581,7 +581,19 @@ function importCases(suffix: string, id: (address: string) => string): ImportCas
   return [
     ["tfe_team.team", `${organization}/pe2e-team-${suffix}`, { organization, name: `pe2e-team-${suffix}` }],
     ["tfe_project.proj", project, { organization, name: `pe2e-proj-${suffix}`, tags: { environment: "lab" } }],
-    ["tfe_workspace.ws", `${organization}/${name}`, { organization, name, project_id: project, auto_apply: true }],
+    [
+      "tfe_workspace.ws",
+      `${organization}/${name}`,
+      {
+        organization,
+        name,
+        project_id: project,
+        auto_apply: true,
+        // The provider's deletion preference has no API field. Its own workspace
+        // import tests exclude this local default. Keep every server field in scope.
+        lifecycle: { ignore_changes: ["force_delete"] },
+      },
+    ],
     ["tfe_workspace_hyok_enabled.ws_hyok", ws, { workspace_id: ws }],
     [
       "tfe_policy_set.native_managed",
