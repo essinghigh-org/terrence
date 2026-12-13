@@ -1,17 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { terraformVariableLine, toTfvarsContent } from "../../src/lib/tfvars";
+import { terraformVariableLine } from "../../src/lib/tfvars";
 
-/**
- * Typed variable-transport corpus (COMP-08, issue #718).
- *
- * After precedence is resolved, the serialization boundary must preserve
- * every value's meaning into Terraform. These fixtures pin the exact tfvars
- * lines for the value shapes operators actually store. Both execution modes
- * build their tfvars from the same contract — { key, value, hcl } in,
- * one `key = <expr>` line out — so the agent payload shape is covered by
- * the same cases: any divergence between local and agent execution is a
- * defect in the transport, not an untested interpretation.
- */
+// COMP-08 covers the local tfvars serializer. The worker suite checks the files it writes.
 describe("variable-transport corpus", () => {
   it("encodes ordinary strings as JSON strings", () => {
     expect(terraformVariableLine("region", "us-east-1", false)).toBe(`region = "us-east-1"`);
@@ -32,6 +22,17 @@ describe("variable-transport corpus", () => {
     expect(terraformVariableLine("multiline", "line one\nline two", false)).toBe(`multiline = "line one\\nline two"`);
   });
 
+  it("preserves shell templates, log formatting directives and existing escapes literally", () => {
+    const template = "s3://${BUCKET}/${prefix} %{id} $${env} %%{message}";
+    expect(terraformVariableLine("destination", template, false)).toBe(
+      'destination = "s3://$${BUCKET}/$${prefix} %%{id} $$${env} %%%{message}"',
+    );
+    expect(terraformVariableLine("prompt", "separator\b\f\\b\\f", false)).toBe(
+      'prompt = "separator\\u0008\\u000c\\\\b\\\\f"',
+    );
+    expect(terraformVariableLine("expr", '"${1 + 2}"', true)).toBe('expr = "${1 + 2}"');
+  });
+
   it("round-trips PEM-like multiline secrets byte-for-byte", () => {
     const pem = "-----BEGIN FAKE KEY-----\nAB:CD:EF:12:34\n-----END FAKE KEY-----\n";
     const line = terraformVariableLine("deploy_key", pem, false);
@@ -50,30 +51,8 @@ describe("variable-transport corpus", () => {
     expect(terraformVariableLine("enabled", `true`, true)).toBe(`enabled = true`);
   });
 
-  it("does not alter a malformed HCL expression (the engine rejects it, with the variable identified)", () => {
+  it("preserves malformed HCL expressions verbatim", () => {
     const broken = `{ unclosed = `;
     expect(terraformVariableLine("broken", broken, true)).toBe(`broken = ${broken}`);
-  });
-
-  it("serializes sensitive values exactly like non-sensitive ones", () => {
-    // Sensitivity controls disclosure, never encoding: masking happens at
-    // read/display time, so the transport line must be identical.
-    expect(terraformVariableLine("password", "s3cret!", false)).toBe(`password = "s3cret!"`);
-  });
-
-  it("builds identical lines from agent-payload-shaped inputs", () => {
-    // The agent receives { key, value, hcl, sensitive } and must produce the
-    // same tfvars this function produces locally.
-    const agentParameter = { key: "region", value: "us-east-1", hcl: false, sensitive: false };
-    expect(terraformVariableLine(agentParameter.key, agentParameter.value, agentParameter.hcl)).toBe(
-      `region = "us-east-1"`,
-    );
-    const agentHcl = { key: "cidrs", value: `["10.0.0.0/8"]`, hcl: true, sensitive: false };
-    expect(terraformVariableLine(agentHcl.key, agentHcl.value, agentHcl.hcl)).toBe(`cidrs = ["10.0.0.0/8"]`);
-  });
-
-  it("joins lines into file content without a trailing newline", () => {
-    expect(toTfvarsContent(['a = "1"', 'b = "2"'])).toBe('a = "1"\nb = "2"');
-    expect(toTfvarsContent([])).toBe("");
   });
 });

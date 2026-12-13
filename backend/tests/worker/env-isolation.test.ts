@@ -1,69 +1,34 @@
-import { describe, expect, it } from "bun:test";
+import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildRunInputs } from "../../src/lib/run-variables";
+import { RunSandbox } from "../../src/lib/sandbox";
 
-// Never mutate DATABASE_URL in a test — it corrupts the Postgres connection for later suites.
-const SENSITIVE_KEYS = [
-  "TERRENCE_SESSION_SECRET",
-  "TERRENCE_ENCRYPTION_KEY",
-  "TERRENCE_GITHUB_APP_PRIVATE_KEY",
-  "TERRENCE_SMTP_PASSWORD",
-  "TERRENCE_SCIM_SECRET",
-  "TERRENCE_OAUTH_CLIENT_SECRET",
-  "TERRENCE_AGENT_TOKEN",
-] as const;
-
-const DATABASE_URL_MARKER = "secret-marker-DATABASE_URL";
-
-describe("run env isolation — secrets never leak into Terraform", () => {
-  function assertNoSensitive(env: Readonly<Record<string, string>>): void {
-    for (const k of SENSITIVE_KEYS) {
-      expect(env[k]).toBeUndefined();
+test("the worker sends declared inputs to child processes without inheriting controller credentials", async () => {
+  const keys = ["TERRENCE_TOKEN_HASH_SECRET", "SIGNED_URL_SECRET", "ENCRYPTION_PASSWORD", "JWT_SECRET"];
+  const saved = keys.map((key) => process.env[key]);
+  const cwd = await mkdtemp(join(tmpdir(), "terrence-env-test-"));
+  try {
+    for (const key of keys) process.env[key] = "controller-only";
+    const { envVars } = buildRunInputs("plan", [], [{ key: "WORKSPACE_REGION", category: "env", value: "gb" }], {});
+    const child =
+      RunSandbox.isUsable() && RunSandbox.hasRunner()
+        ? new RunSandbox().spawn(["/usr/bin/env"], { cwd, env: envVars })
+        : Bun.spawn(["/usr/bin/env"], { cwd, env: envVars, stdout: "pipe" });
+    const [code, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+    expect(code).toBe(0);
+    const entries = stdout.split("\n");
+    expect(entries.includes("WORKSPACE_REGION=gb")).toBe(true);
+    const names = new Set(entries.map((entry) => entry.split("=", 1)[0]));
+    for (const key of ["DATABASE_URL", ...keys]) expect(names.has(key)).toBe(false);
+    expect(stdout.includes("controller-only")).toBe(false);
+  } finally {
+    for (const [i, key] of keys.entries()) {
+      const value = saved[i];
+      if (value === undefined) Reflect.deleteProperty(process.env, key);
+      else process.env[key] = value;
     }
+    await rm(cwd, { recursive: true, force: true });
   }
-
-  it("DATABASE_URL and other secrets never appear", async (): Promise<void> => {
-    const saved: Record<string, string | undefined> = {};
-    for (const k of SENSITIVE_KEYS) {
-      saved[k] = process.env[k];
-      process.env[k] = `secret-marker-${k}`;
-    }
-    try {
-      // buildSanitizedEnv is internal; verify via the sandbox's runner env construction.
-      // The RunSandbox runner env is PATH/HOME/TMPDIR/USER only plus workspace vars.
-      const { RunSandbox } = await import("../../src/lib/sandbox");
-      const { mkdtemp, rm } = await import("fs/promises");
-      const { tmpdir } = await import("os");
-      const { join } = await import("path");
-      if (!RunSandbox.isUsable()) {
-        // Non-Landlock host: just prove the allow-list principle via direct env check.
-        // No run env should contain DATABASE_URL when constructed from allow-list.
-        for (const k of SENSITIVE_KEYS) {
-          expect(process.env[k]).toBe(`secret-marker-${k}`);
-        }
-        return;
-      }
-      const sandbox = new RunSandbox();
-      const workDir = await mkdtemp(join(tmpdir(), "terrence-env-test-"));
-      try {
-        const probe = join(workDir, "env-probe.sh");
-        await Bun.write(probe, "#!/bin/sh\nenv\n");
-        const proc = sandbox.spawn(["/bin/sh", probe], { cwd: workDir, env: {} });
-        const stdout = await new Response(proc.stdout).text();
-        await proc.exited;
-        for (const k of SENSITIVE_KEYS) {
-          expect(stdout).not.toContain(k);
-          expect(stdout).not.toContain(`secret-marker-${k}`);
-        }
-        expect(stdout).not.toContain("DATABASE_URL");
-        expect(stdout).not.toContain(DATABASE_URL_MARKER);
-      } finally {
-        await rm(workDir, { recursive: true, force: true });
-      }
-    } finally {
-      for (const k of SENSITIVE_KEYS) {
-        if (saved[k] === undefined) Reflect.deleteProperty(process.env, k);
-        else process.env[k] = saved[k];
-      }
-    }
-    assertNoSensitive({});
-  });
 });

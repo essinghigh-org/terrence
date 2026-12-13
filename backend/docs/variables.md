@@ -16,7 +16,7 @@ Workspace variables supply values to runs. Each workspace has its own variable s
 | Terraform | Input variables for the configuration. Local workers use private variable files. Agents receive `TF_VAR_` environment variables. |
 | Environment | Variables exported to the run process. Available to providers and provisioners. |
 
-A variable in the Terraform category has a key, a value, and optionally a description and an HCL flag. The HCL flag parses the value as HCL instead of a plain string. Use it for lists, maps, and objects.
+A variable in the Terraform category has a key, a value, and optionally a description and an HCL flag. Leave HCL off for plain strings. For example, a local plan passes `s3://${BUCKET}/backups` through literally, including the dollar sign and braces. Enable HCL for an expression such as `["nas", "router"]` (a list) or `{ network = "lab" }` (a map).
 
 Environment variables require an uppercase key.
 

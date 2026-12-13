@@ -1,18 +1,15 @@
-/**
- * Single serialization boundary for Terraform variable values (COMP-08).
- *
- * Every execution path (local run, assessment, legacy agent argv aside) must
- * turn a stored string value into exactly one tfvars line. Raw HCL values
- * pass through verbatim; everything else is JSON-encoded, which Terraform
- * accepts as HCL string syntax with fully specified escaping. Source
- * expressions stay distinct from evaluated values: this function never
- * guesses whether a string "looks like HCL" — the stored `hcl` flag decides.
- */
-export function terraformVariableLine(key: string, value: string, hcl: boolean): string {
-  return `${key} = ${hcl ? value : JSON.stringify(value)}`;
+// Local plans and assessments write quoted HCL. JSON escaping covers most
+// characters, but HCL also interprets template markers and rejects \b and \f.
+// Match escaped backslashes in pairs so a literal path like C:\\bin survives.
+function quoteVariable(value: string): string {
+  return JSON.stringify(value).replace(/\\\\|\\[bf]|[$%](?=\{)/g, (token): string => {
+    if (token === "\\\\") return token;
+    if (token === "\\b") return "\\u0008";
+    if (token === "\\f") return "\\u000c";
+    return token + token;
+  });
 }
 
-/** Join serialized lines into tfvars file content (no trailing newline). */
-export function toTfvarsContent(lines: readonly string[]): string {
-  return lines.join("\n");
+export function terraformVariableLine(key: string, value: string, hcl: boolean): string {
+  return `${key} = ${hcl ? value : quoteVariable(value)}`;
 }

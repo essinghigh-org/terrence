@@ -18,6 +18,9 @@ async function runWorkerScript(script: string, env: Record<string, string> = {})
       env: {
         ...Bun.env,
         TEST_DIR: testDir,
+        // Independent workers can use the same synthetic run IDs.
+        TMPDIR: testDir,
+        TERRENCE_RUN_CGROUPS_DISABLED: "1",
         DATABASE_URL: `file:${join(testDir, "terrence.db")}`,
         STORAGE_DIR: join(testDir, "storage"),
         // These scripts fabricate a fake tofu under their own storage dir,
@@ -114,7 +117,7 @@ test("plans uploaded cloud configuration against the latest local state and reco
       "#!/bin/sh",
       "record_dir=" + JSON.stringify(recordDir),
       "case \\"$1\\" in",
-      '  init) echo "$@" > "$record_dir/init-args"; cp terrence_backend_override.tf "$record_dir/backend-override" ;;',
+      '  init) echo "$@" > "$record_dir/init-args"; cp terrence_backend_override.tf "$record_dir/backend-override"; stat -c %a terrence.workspace.tfvars terrence.run.tfvars terraform.tfstate > "$record_dir/input-modes" ;;',
       '  plan) printf "plan-first\\n"; touch "$record_dir/wait-sentinel"; while [ -f "$record_dir/wait-sentinel" ]; do sleep 0.01; done; printf "plan-second\\n"; printf "Plan: 9 to import, 9 to add, 9 to change, 9 to destroy.\\n"; echo "$@" > "$record_dir/plan-args"; echo "$PROVIDER_TOKEN" > "$record_dir/provider-token"; echo "$TF_LOG" > "$record_dir/plan-tf-log"; cp terraform.tfstate "$record_dir/planned-state"; cp terrence.workspace.tfvars "$record_dir/terrence.workspace.tfvars"; cp terrence.run.tfvars "$record_dir/terrence.run.tfvars"; cp z.auto.tfvars "$record_dir/uploaded.auto.tfvars"; : > tfplan ;;',
       '  show) cat "$record_dir/plan.json" ;;',
       '  apply) printf "Apply complete! Resources: 2 imported, 3 added, 4 changed, 5 destroyed.\\n"; echo "$PROVIDER_TOKEN" > "$record_dir/apply-provider-token"; echo "$TF_LOG" > "$record_dir/apply-tf-log"; cp "$record_dir/applied-state" terraform.tfstate ;;',
@@ -128,6 +131,11 @@ test("plans uploaded cloud configuration against the latest local state and reco
     await mkdir(configDir);
     await writeFile(join(configDir, "main.tf"), 'terraform { cloud { organization = "example" workspaces { name = "example" } } }');
     await writeFile(join(configDir, "z.auto.tfvars"), 'plain = "archive"');
+    // Reused upload names must never dictate permissions on worker inputs.
+    for (const name of ["terrence.workspace.tfvars", "terrence.run.tfvars", "terraform.tfstate"]) {
+      await writeFile(join(configDir, name), "stale");
+      await chmod(join(configDir, name), 0o644);
+    }
     const tar = Bun.spawn(["tar", "-czf", archivePath, "-C", configDir, "."]);
     if (await tar.exited !== 0) throw new Error("tar failed");
 
@@ -261,6 +269,7 @@ test("plans uploaded cloud configuration against the latest local state and reco
       planArgs,
       backendOverride,
       seededSerial: seededState.serial,
+      modes: (await readFile(join(recordDir, "input-modes"), "utf8")).trim().split(/\\s+/),
       tfvars,
       runTfvars,
       uploadedTfvars,
@@ -292,6 +301,7 @@ test("plans uploaded cloud configuration against the latest local state and reco
 
   expect(result).toMatchObject({
     seededSerial: 7,
+    modes: ["600", "600", "600"],
     applied: "applied",
     streamedBeforeExit: true,
     planCounts: { additions: 2, changes: 1, destructions: 2, imports: 2 },
@@ -641,14 +651,14 @@ test("ignores a stale client plan bookmark in the uploaded archive during saved-
   expect(result.applyInvoked).toBe(true);
 }, 30_000);
 
-test("restores configuration into the working directory without double-nesting", async () => {
+test("uses the same configured subdirectory and variables for planning, saved-plan apply and drift checks", async () => {
   const result = await runWorkerScript(
     `
     const { chmod, exists, mkdir, writeFile } = await import("fs/promises");
     const { join } = await import("path");
     const { db } = await import("./src/db/index.ts");
-    const { configurationVersions, organizations, runs, workspaces } = await import("./src/db/schema.ts");
-    const { executeApply, executeRun } = await import("./src/worker.ts");
+    const { assessmentResults, configurationVersions, organizations, runs, stateVersions, workspaces } = await import("./src/db/schema.ts");
+    const { executeApply, executeRun, pollAssessmentQueue } = await import("./src/worker.ts");
 
     const testDir = process.env.TEST_DIR;
     const recordDir = join(testDir, "record");
@@ -660,7 +670,12 @@ test("restores configuration into the working directory without double-nesting",
       '#!/bin/sh',
       'record_dir=' + JSON.stringify(recordDir),
       'if [ "$1" = init ]; then exit 0; fi',
-      'if [ "$1" = plan ]; then echo "Plan: 1 to add, 0 to change, 0 to destroy."; echo subdir-marker > tfplan; exit 2; fi',
+      'if [ "$1" = plan ]; then',
+      '  test -f main.tf && grep -q storage terrence.run.tfvars && test -f terraform.tfstate || exit 7',
+      '  echo "$@" >> "$record_dir/plans"',
+      '  echo "Plan: 1 to add, 0 to change, 0 to destroy."; echo subdir-marker > tfplan; exit 2',
+      'fi',
+      'if [ "$1" = providers ]; then echo "{}"; exit 0; fi',
       'if [ "$1" = show ]; then printf "{}"; exit 0; fi',
       'if [ "$1" = apply ]; then grep -q subdir-marker tfplan || exit 9; test -f main.tf || exit 8; echo applied > "$record_dir/apply"; exit 0; fi',
       'exit 2',
@@ -683,6 +698,7 @@ test("restores configuration into the working directory without double-nesting",
       orgId: "org",
       autoApply: false,
       workingDirectory: "sub",
+      assessmentsEnabled: true,
       iacBinary: "tofu",
       terraformVersion: "1.2.3",
     });
@@ -692,6 +708,10 @@ test("restores configuration into the working directory without double-nesting",
       status: "uploaded",
       archivePath,
     });
+    await db.insert(stateVersions).values({
+      id: "prior", workspaceId: "workspace", serial: 1,
+      statePayload: JSON.stringify({version:4, serial:1, lineage:"initial", resources:[]}),
+    });
     await db.insert(runs).values({
       id: "run",
       workspaceId: "workspace",
@@ -699,14 +719,27 @@ test("restores configuration into the working directory without double-nesting",
       status: "pending",
       autoApply: false,
       savePlan: true,
+      variables: [{ key: "pool", value: "storage" }],
       createdAt: Date.now(),
     });
 
     await executeRun("run");
     await executeApply("run");
     const applied = await db.query.runs.findFirst({ where: (run, { eq }) => eq(run.id, "run") });
+    await db.insert(assessmentResults).values({ id: "drift", workspaceId: "workspace", status: "pending" });
+    await pollAssessmentQueue();
+    let assessment;
+    const deadline = Date.now() + 5_000;
+    do {
+      assessment = await db.query.assessmentResults.findFirst();
+      if (assessment?.completedAt != null) break;
+      await Bun.sleep(10);
+    } while (Date.now() < deadline);
+    const plans = (await Bun.file(join(recordDir, "plans")).text()).trim().split("\\n");
     console.log(JSON.stringify({
       status: applied?.status,
+      assessment: assessment?.errorMessage ?? assessment?.status,
+      plans,
       applyInvoked: await exists(join(recordDir, "apply")),
     }));
   `,
@@ -715,6 +748,9 @@ test("restores configuration into the working directory without double-nesting",
 
   expect(result.status).toBe("applied");
   expect(result.applyInvoked).toBe(true);
+  expect(result.assessment).toBe("completed");
+  expect(result.plans).toHaveLength(2);
+  for (const args of result.plans) expect(args).toContain("-var-file=terrence.run.tfvars");
 }, 30_000);
 
 test("fails an apply explicitly when saved-plan metadata is corrupt", async () => {

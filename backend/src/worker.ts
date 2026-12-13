@@ -24,11 +24,9 @@ import {
 import { runConfigurationTrusted } from "./lib/run-trust";
 import { readConfinedSavedPlan, writeConfinedSavedPlan } from "./lib/saved-plan-files";
 import { integerSetting } from "./lib/runtime-config";
-import { normalizeRunVariables } from "./lib/run-variables";
-export { normalizeRunVariables } from "./lib/run-variables";
+import { buildRunInputs } from "./lib/run-variables";
 import { terraformVariableLine } from "./lib/tfvars";
 import { executionVariables } from "./lib/effective-variables";
-export { executionVariables } from "./lib/effective-variables";
 import { newResourceId } from "./lib/resource-id";
 import { envFlag } from "./lib/env";
 import { databaseCurrentTimeMs, db } from "./db";
@@ -346,7 +344,7 @@ async function runNativePlan(
   await runNativeStage(db, native, "init", workRoot, executionDir, files.envVars, [], group, timeoutMs, launch, output);
   if (await returnIfRunCanceled(runId))
     return { proceed: false, planHasChanges: true, resolvedBinaryPath: native.profile.runtime.engine.path };
-  const args = buildPlanArgs(native.profile.runtime.engine.path, run, files.tfVarsLines, files.runTfVarsLines)
+  const args = buildPlanArgs(native.profile.runtime.engine.path, run, files.variableFileArgs)
     .slice(2)
     .filter((arg) => !["-no-color", "-input=false", "-detailed-exitcode"].includes(arg) && !arg.startsWith("-out="));
   await writeLog(runId, "plan", "[terrence] Planning with native policy enforcement.");
@@ -370,8 +368,21 @@ async function runNativePlan(
   };
 }
 
+// A checked-in file can already exist with different permissions. Replacing
+// the directory entry ensures that worker inputs always have their own inode.
+async function writePrivateInput(directory: string, name: string, value: string): Promise<void> {
+  const staging = join(directory, `.terrence-input-${crypto.randomUUID()}`);
+  try {
+    await writeFile(staging, value, { mode: 0o600, flag: "wx" });
+    await rename(staging, join(directory, name));
+  } catch (error) {
+    if (errorCode(error) !== "EEXIST") await rm(staging, { force: true });
+    throw error;
+  }
+}
+
 async function writeLocalBackendOverride(executionDir: string): Promise<void> {
-  await writeFile(join(executionDir, "terrence_backend_override.tf"), LOCAL_BACKEND_OVERRIDE, { mode: 0o600 });
+  await writePrivateInput(executionDir, "terrence_backend_override.tf", LOCAL_BACKEND_OVERRIDE);
 }
 
 type SavedPlanMetadata = Readonly<{
@@ -1728,91 +1739,6 @@ async function streamLog(
   await flush();
 }
 
-export function buildSanitizedEnv(
-  workspaceVars: readonly {
-    readonly key: string;
-    readonly value: string;
-    readonly category: string;
-    readonly sensitive?: boolean;
-  }[],
-  extraEnv?: Readonly<Record<string, string>>,
-): Record<string, string> {
-  const allowedKeys = ["PATH", "HOME", "TMPDIR", "USER", "LANG", "LC_ALL", "SHELL"];
-  const protectedKeys = [
-    "PATH",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "BASH_ENV",
-    "TF_CLI_CONFIG_FILE",
-    "DYLD_INSERT_LIBRARIES",
-  ];
-
-  const env: Record<string, string> = {};
-  for (const key of allowedKeys) {
-    const val = process.env[key];
-    if (typeof val === "string" && val !== "") env[key] = val;
-  }
-
-  for (const v of workspaceVars) {
-    if (protectedKeys.includes(v.key.toUpperCase())) {
-      log.warn("Blocked workspace variable targeting protected key", { key: v.key });
-      continue;
-    }
-    if (v.category === "env") {
-      env[v.key] = v.value;
-    } else if (v.category === "terraform" && v.sensitive === true) {
-      env[`TF_VAR_${v.key}`] = v.value;
-    }
-  }
-
-  if (extraEnv !== undefined) {
-    for (const [k, v] of Object.entries(extraEnv)) {
-      if (typeof v === "string") env[k] = v;
-    }
-  }
-
-  return env;
-}
-
-/** One environment recipe for plan and apply: workspace inputs, run environment
- * inputs, priority inputs, then phase-specific identity. Run Terraform inputs
- * travel only through private tfvars files, regardless of sensitivity. */
-export function buildRunPhaseEnv(
-  workspaceVars: readonly {
-    readonly key: string;
-    readonly value: string;
-    readonly category: string;
-    readonly sensitive?: boolean;
-    readonly priority?: boolean;
-  }[],
-  runVariables: unknown,
-  phaseEnv: Readonly<Record<string, string>>,
-): Record<string, string> {
-  return buildSanitizedEnv(
-    [
-      ...workspaceVars,
-      ...normalizeRunVariables(runVariables).filter((variable) => variable.category === "env"),
-      ...workspaceVars.filter((variable) => variable.priority === true),
-    ],
-    phaseEnv,
-  );
-}
-
-/** Sensitivity controls disclosure, never precedence; all run values use a private file. */
-export function runTerraformVariableLines(
-  runVariables: unknown,
-  workspaceVars: readonly { readonly key: string; readonly category: string; readonly priority?: boolean }[],
-): string[] {
-  const priorityKeys = new Set(
-    workspaceVars
-      .filter((variable) => variable.category === "terraform" && variable.priority === true)
-      .map((variable) => variable.key),
-  );
-  return normalizeRunVariables(runVariables)
-    .filter((variable) => variable.category === "terraform" && !priorityKeys.has(variable.key))
-    .map((variable) => terraformVariableLine(variable.key, variable.value, false));
-}
-
 type ArchiveExtractionContext = Readonly<{
   runId?: string;
   phase?: string;
@@ -2557,19 +2483,14 @@ async function runPlanBinaryOrSimulated(
   runId: string,
   run: PlanRunFlags,
   executionDir: string,
-  envVars: Record<string, string>,
-  tfVarsLines: readonly string[],
-  runTfVarsLines: readonly string[],
-  requestedTool: string,
-  requestedVersion: string,
-  hasTfFiles: boolean,
-  isSimulatedAllowed: boolean,
+  files: PlanExecutionContext,
   planTimeoutMs: number,
 ): Promise<{ planHasChanges: boolean; proceed: boolean; resolvedBinaryPath: string | undefined }> {
+  const { envVars, variableFileArgs, requestedTool, requestedVersion, hasTfFiles, isSimulatedAllowed } = files;
   const planHasChanges = true;
   const resolved = isSimulatedAllowed ? null : await ensureBinary(requestedTool, requestedVersion);
   if (resolved !== null && hasTfFiles) {
-    const planArgs = buildPlanArgs(resolved.binaryPath, run, tfVarsLines, runTfVarsLines);
+    const planArgs = buildPlanArgs(resolved.binaryPath, run, variableFileArgs);
     const planOutcome = await runPlanInitAndPlan(runId, resolved, executionDir, envVars, planArgs, planTimeoutMs);
     if (!planOutcome.proceed) return { planHasChanges, proceed: false, resolvedBinaryPath: resolved.binaryPath };
     return { planHasChanges: planOutcome.planHasChanges, proceed: true, resolvedBinaryPath: resolved.binaryPath };
@@ -2774,19 +2695,7 @@ async function executeRunImpl(runId: string): Promise<void> {
     const plan =
       native !== null
         ? await runNativePlan(runId, native, run, prepared.executionDir, workDir, planFiles, planTimeoutMs)
-        : await runPlanBinaryOrSimulated(
-            runId,
-            run,
-            prepared.executionDir,
-            planFiles.envVars,
-            planFiles.tfVarsLines,
-            planFiles.runTfVarsLines,
-            planFiles.requestedTool,
-            planFiles.requestedVersion,
-            planFiles.hasTfFiles,
-            planFiles.isSimulatedAllowed,
-            planTimeoutMs,
-          );
+        : await runPlanBinaryOrSimulated(runId, run, prepared.executionDir, planFiles, planTimeoutMs);
     if (!plan.proceed) return;
     await runPlanFinalizeStages(
       runId,
@@ -3259,7 +3168,7 @@ async function seedApplyExecutionDir(
     throw new Error("Saved plan file 'tfplan' is missing; cannot apply run.");
   }
   if (savedPlanRequired && applyStatePayload !== null && applyStatePayload !== "") {
-    await writeFile(join(executionDir, "terraform.tfstate"), decodeStatePayload(applyStatePayload), { mode: 0o600 });
+    await writePrivateInput(executionDir, "terraform.tfstate", decodeStatePayload(applyStatePayload));
     await writeLog(runId, "apply", `[terrence] Seeded workspace state for saved plan apply.`);
   }
   if (savedPlanRequired) await writeLocalBackendOverride(executionDir);
@@ -3466,12 +3375,36 @@ async function seedPlanExecutionState(
   });
   const plannedState = { id: latestState?.id ?? null, serial: latestState?.serial ?? 0 };
   if (latestState !== undefined && typeof latestState.statePayload === "string" && latestState.statePayload !== "") {
-    await writeFile(join(executionDir, "terraform.tfstate"), decodeStatePayload(latestState.statePayload), {
-      mode: 0o600,
-    });
+    await writePrivateInput(executionDir, "terraform.tfstate", decodeStatePayload(latestState.statePayload));
     await writeLog(runId, "plan", `[terrence] Seeded workspace state serial #${latestState.serial}.`);
   }
   return { executionDir, plannedState };
+}
+
+// The order of these flags is part of Terraform variable precedence. Keep
+// only the filenames once the inputs are on disk, including during long runs.
+async function writeVariableFiles(
+  executionDir: string,
+  variables: Awaited<ReturnType<typeof executionVariables>>,
+  runLines: readonly string[],
+  runId?: string,
+): Promise<string[]> {
+  const workspaceLines = variables
+    .filter((variable) => variable.category === "terraform")
+    .map((variable) => terraformVariableLine(variable.key, variable.value, variable.hcl));
+  const args: string[] = [];
+  for (const [scope, lines] of [
+    ["workspace", workspaceLines],
+    ["run", runLines],
+  ] as const) {
+    if (lines.length === 0) continue;
+    const filename = `terrence.${scope}.tfvars`;
+    await writePrivateInput(executionDir, filename, lines.join("\n"));
+    args.push(`-var-file=${filename}`);
+    if (runId !== undefined)
+      await writeLog(runId, "plan", `[terrence] Injected ${lines.length} ${scope} Terraform variables.`);
+  }
+  return args;
 }
 
 async function buildPlanExecutionFiles(
@@ -3480,27 +3413,13 @@ async function buildPlanExecutionFiles(
   executionDir: string,
   runVariables: unknown,
   debuggingMode: boolean,
-): Promise<{ envVars: Record<string, string>; tfVarsLines: string[]; runTfVarsLines: string[] }> {
+): Promise<{ envVars: Record<string, string>; variableFileArgs: string[] }> {
   const vars = await executionVariables(workspace.id, workspace.orgId, workspace.projectId);
-
-  const envVars = buildRunPhaseEnv(vars, runVariables, await runTerraformEnv(runId, workspace, "plan", vars));
+  const identity = await runTerraformEnv(runId, workspace, "plan", vars);
+  const { envVars, runTfVarsLines } = buildRunInputs("plan", vars, runVariables, identity);
   if (debuggingMode) envVars["TF_LOG"] = "TRACE";
-  const tfVarsLines = vars
-    .filter((variable: { readonly category: string }): boolean => variable.category === "terraform")
-    .map((variable: { readonly key: string; readonly hcl: boolean; readonly value: string }): string =>
-      terraformVariableLine(variable.key, variable.value, variable.hcl),
-    );
-
-  if (tfVarsLines.length > 0) {
-    await writeFile(join(executionDir, "terrence.workspace.tfvars"), tfVarsLines.join("\n"), { mode: 0o600 });
-    await writeLog(runId, "plan", `[terrence] Injected ${tfVarsLines.length} workspace Terraform variables.`);
-  }
-  const runTfVarsLines = runTerraformVariableLines(runVariables, vars);
-  if (runTfVarsLines.length > 0) {
-    await writeFile(join(executionDir, "terrence.run.tfvars"), runTfVarsLines.join("\n"), { mode: 0o600 });
-    await writeLog(runId, "plan", `[terrence] Injected ${runTfVarsLines.length} run Terraform variables.`);
-  }
-  return { envVars, tfVarsLines, runTfVarsLines };
+  const variableFileArgs = await writeVariableFiles(executionDir, vars, runTfVarsLines, runId);
+  return { envVars, variableFileArgs };
 }
 
 type PlanRunFlags = Readonly<{
@@ -3521,19 +3440,13 @@ function planTargetArgs(run: PlanRunFlags): string[] {
   ];
 }
 
-function buildPlanArgs(
-  binary: string,
-  run: PlanRunFlags,
-  tfVarsLines: readonly string[],
-  runTfVarsLines: readonly string[],
-): string[] {
+function buildPlanArgs(binary: string, run: PlanRunFlags, variableFileArgs: readonly string[]): string[] {
   const planArgs = [binary, "plan", "-no-color", "-input=false", "-detailed-exitcode"];
   if (!run.refresh) planArgs.push("-refresh=false");
   if (run.refreshOnly || run.operation === "action_only") planArgs.push("-refresh-only");
   if (run.isDestroy === true) planArgs.push("-destroy");
   planArgs.push(...planTargetArgs(run));
-  if (tfVarsLines.length > 0) planArgs.push("-var-file=terrence.workspace.tfvars");
-  if (runTfVarsLines.length > 0) planArgs.push("-var-file=terrence.run.tfvars");
+  planArgs.push(...variableFileArgs);
   planArgs.push("-out=tfplan");
   return planArgs;
 }
@@ -3924,7 +3837,12 @@ async function buildApplyEnvVars(
   // Run-scoped variables ride the apply environment exactly like the
   // plan environment (issue #577): provider credentials injected at
   // plan time must still be present at apply time.
-  const envVars = buildRunPhaseEnv(vars, runVariables, await runTerraformEnv(runId, workspace, "apply", vars));
+  const { envVars } = buildRunInputs(
+    "apply",
+    vars,
+    runVariables,
+    await runTerraformEnv(runId, workspace, "apply", vars),
+  );
   if (debuggingMode) envVars["TF_LOG"] = "TRACE";
   return envVars;
 }
@@ -6124,7 +6042,7 @@ async function prepareAssessmentExecutionDir(
 
   await mkdir(workDir, { recursive: true, mode: 0o700 });
   if (
-    !(await extractTarArchive(configuration.archivePath, workDir, undefined, {
+    !(await extractTarArchive(configuration.archivePath, workDir, workspace.workingDirectory, {
       phase: "assessment",
       preserveRepositoryRoot: configuration.ingressAttributes?.vcsProvider === "azure_devops",
     }))
@@ -6136,9 +6054,7 @@ async function prepareAssessmentExecutionDir(
   if (!dirFiles.some((file: string): boolean => file.endsWith(".tf") || file.endsWith(".tf.json"))) {
     throw new Error("No Terraform configuration files were found for assessment.");
   }
-  await writeFile(join(executionDir, "terrence_backend_override.tf"), 'terraform {\n  backend "local" {}\n}\n', {
-    mode: 0o600,
-  });
+  await writeLocalBackendOverride(executionDir);
   return executionDir;
 }
 
@@ -6154,9 +6070,7 @@ async function seedAssessmentState(workspace: typeof workspaces.$inferSelect, ex
   if (typeof latestState?.statePayload !== "string" || latestState.statePayload === "") {
     throw new Error("No finalized workspace state is available for assessment.");
   }
-  await writeFile(join(executionDir, "terraform.tfstate"), decodeStatePayload(latestState.statePayload), {
-    mode: 0o600,
-  });
+  await writePrivateInput(executionDir, "terraform.tfstate", decodeStatePayload(latestState.statePayload));
 }
 
 async function assessmentIdentityEnvironment(
@@ -6196,7 +6110,7 @@ async function prepareAssessmentTerraformEnv(
   organization: typeof organizations.$inferSelect | undefined,
   executionDir: string,
 ): Promise<{
-  variables: Awaited<ReturnType<typeof executionVariables>>;
+  variableFileArgs: string[];
   environment: Record<string, string>;
   assessmentTimeoutMs: number;
   requestedTool: string;
@@ -6213,31 +6127,17 @@ async function prepareAssessmentTerraformEnv(
     variables,
     executionDir,
   );
-  const environment = buildRunPhaseEnv(variables, appliedRun.variables, identity.environment);
+  const { envVars: environment, runTfVarsLines } = buildRunInputs(
+    "plan",
+    variables,
+    appliedRun.variables,
+    identity.environment,
+  );
+  const variableFileArgs = await writeVariableFiles(executionDir, variables, runTfVarsLines);
   const requestedTool = workspace.iacBinary ?? organization?.defaultIacBinary ?? "terraform";
   const requestedVersion =
     appliedRun.terraformVersion ?? workspace.terraformVersion ?? organization?.defaultTerraformVersion ?? "latest";
-  return { variables, environment, assessmentTimeoutMs, requestedTool, requestedVersion };
-}
-
-async function writeAssessmentTfVarsFiles(
-  executionDir: string,
-  variables: Awaited<ReturnType<typeof executionVariables>>,
-  appliedRunVariables: unknown,
-): Promise<{ terraformVariables: string[]; appliedRunTfVarsLines: string[] }> {
-  const terraformVariables = variables
-    .filter((variable: Readonly<{ category: string }>): boolean => variable.category === "terraform")
-    .map((variable: Readonly<{ key: string; hcl: boolean; value: string }>): string =>
-      terraformVariableLine(variable.key, variable.value, variable.hcl),
-    );
-  if (terraformVariables.length > 0) {
-    await writeFile(join(executionDir, "terrence.workspace.tfvars"), terraformVariables.join("\n"), { mode: 0o600 });
-  }
-  const appliedRunTfVarsLines = runTerraformVariableLines(appliedRunVariables, variables);
-  if (appliedRunTfVarsLines.length > 0) {
-    await writeFile(join(executionDir, "terrence.run.tfvars"), appliedRunTfVarsLines.join("\n"), { mode: 0o600 });
-  }
-  return { terraformVariables, appliedRunTfVarsLines };
+  return { variableFileArgs, environment, assessmentTimeoutMs, requestedTool, requestedVersion };
 }
 
 async function runAssessmentPlanCapture(
@@ -6247,8 +6147,7 @@ async function runAssessmentPlanCapture(
   environment: Record<string, string>,
   assessmentTimeoutMs: number,
   workDir: string,
-  terraformVariables: readonly string[],
-  appliedRunTfVarsLines: readonly string[],
+  variableFileArgs: readonly string[],
   appendOutput: (text: string) => void,
 ): Promise<JsonObject> {
   const init = await captureProcess(
@@ -6263,8 +6162,7 @@ async function runAssessmentPlanCapture(
   if (init.exitCode !== 0) throw new Error(`${resolved.tool} init failed with exit code ${String(init.exitCode)}`);
 
   const planArgs = [resolved.binaryPath, "plan", "-no-color", "-input=false", "-detailed-exitcode", "-out=tfplan"];
-  if (terraformVariables.length > 0) planArgs.push("-var-file=terrence.workspace.tfvars");
-  if (appliedRunTfVarsLines.length > 0) planArgs.push("-var-file=terrence.run.tfvars");
+  planArgs.push(...variableFileArgs);
   const plan = await captureProcess(
     assessmentResultId,
     planArgs,
@@ -6509,7 +6407,6 @@ async function executeAssessmentImpl(assessmentResultId: string): Promise<void> 
         organization,
         executionDir,
       );
-      const tfVarsFiles = await writeAssessmentTfVarsFiles(executionDir, terraformEnv.variables, appliedRun.variables);
       const resolved = await ensureBinary(terraformEnv.requestedTool, terraformEnv.requestedVersion);
       if (resolved === null)
         throw new Error(`Unable to resolve CLI binary '${terraformEnv.requestedTool}' for assessment.`);
@@ -6533,8 +6430,7 @@ async function executeAssessmentImpl(assessmentResultId: string): Promise<void> 
         environment,
         terraformEnv.assessmentTimeoutMs,
         workDir,
-        tfVarsFiles.terraformVariables,
-        tfVarsFiles.appliedRunTfVarsLines,
+        terraformEnv.variableFileArgs,
         appendOutput,
       );
       providerSchema = await readAssessmentProviderSchema(

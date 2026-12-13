@@ -2,7 +2,8 @@ import { resolve } from "node:path";
 import type { configurationVersions, runs, workspaces } from "../db/schema";
 import { availableVersions, resolveLatestVersion, validateVersion } from "../binaryManager";
 import { mintRunToken } from "./run-token";
-import { executionVariables, normalizeRunVariables } from "../worker";
+import { executionVariables } from "./effective-variables";
+import { normalizeRunVariables } from "./run-variables";
 import { signedApiURL, type DeepReadonly } from "../lib/utils";
 import type { AgentJob } from "./agent-jobs";
 
