@@ -5,7 +5,7 @@ import { databaseConstraint } from "./lib/database-errors";
 import { executionSetting, integerSetting } from "./lib/runtime-config";
 import { Elysia } from "elysia";
 import { parseQuery } from "elysia/parse-query";
-import { staticPlugin } from "@elysiajs/static";
+import { frontendAssets } from "./lib/frontend-assets";
 import { rateLimit, type Context as RateLimitContext } from "elysia-rate-limit";
 import { join } from "path";
 import { readFileSync } from "node:fs";
@@ -21,13 +21,7 @@ import { parseTokenScopes, type TokenScopes } from "./lib/token-scopes";
 import { strongDocumentEtag } from "./lib/utils";
 import { setRequestTokenScopes, setRequestSiteAdmin, currentTokenScopes } from "./lib/request-scope";
 import { beginAuditRequest, resetAuditRequest, setAuditPrincipal } from "./lib/audit-trail";
-import {
-  applySecurityHeaders,
-  HSTS_VALUE,
-  shouldSendHsts,
-  staticCacheControl,
-  staticMimeFor,
-} from "./lib/security-headers";
+import { applySecurityHeaders, HSTS_VALUE, shouldSendHsts } from "./lib/security-headers";
 import openapiJson from "../openapi.json" with { type: "json" };
 import { recordRequestLatency, requestFinished, requestStarted } from "./lib/process-metrics";
 import { API_BODY_LIMIT_BYTES, BodyTooLargeError, readBytesWithLimit, readTextWithLimit } from "./lib/body-limit";
@@ -50,11 +44,10 @@ import {
   workspaceRunHistoryPath,
 } from "./lib/endpoint-policy";
 
-const FRONTEND_INDEX = join(import.meta.dir, "../../frontend/dist/index.html");
 const FRONTEND_DIR = join(import.meta.dir, "../../frontend/dist");
 const FRONTEND_404 = join(FRONTEND_DIR, "404.html");
 const FRONTEND_PUBLIC_404 = join(import.meta.dir, "../../frontend/public/404.html");
-const serveFrontend = (): ReturnType<typeof Bun.file> => Bun.file(FRONTEND_INDEX);
+const serveFrontend = frontendAssets(FRONTEND_DIR);
 
 // Branded server-level error page (built from frontend/public/404.html).
 // Loaded once at startup; unknown paths get a real 404 with this page instead
@@ -789,7 +782,6 @@ function recordAfterHandleMetrics(
 
 function applyTransportSecurityHeaders(
   headers: Record<string, string | number>,
-  pathname: string,
   request: AfterHandleContext["request"],
 ): void {
   try {
@@ -799,10 +791,6 @@ function applyTransportSecurityHeaders(
   } catch {
     /* HSTS is best-effort */
   }
-  if (headers["Content-Type"] === undefined) {
-    const mime = staticMimeFor(pathname);
-    if (mime !== undefined) headers["Content-Type"] = mime;
-  }
 }
 
 function applyCacheVaryHeaders(
@@ -810,10 +798,7 @@ function applyCacheVaryHeaders(
   pathname: string,
   request: AfterHandleContext["request"],
 ): void {
-  const cacheControl = staticCacheControl(pathname);
-  if (cacheControl !== undefined) {
-    headers["Cache-Control"] = cacheControl;
-  } else if ((pathname === "/api" || pathname.startsWith("/api/")) && headers["Cache-Control"] === undefined) {
+  if ((pathname === "/api" || pathname.startsWith("/api/")) && headers["Cache-Control"] === undefined) {
     // Control-plane API responses can carry secrets/state; never let a
     // browser or shared cache persist them (avatar images set their own
     // Cache-Control intentionally, so we don't override those).
@@ -1293,12 +1278,12 @@ export const app = new Elysia()
     const headers = set.headers as Record<string, string | number>;
 
     // Browser/document shell hardening (CSP, clickjacking, referrer, robots,
-    // permissions) + static caching. Applies to every response, so static
+    // permissions). Applies to every response, so static
     // assets and SPA HTML get the same treatment as API responses.
     applySecurityHeaders(headers);
     // HSTS (137): only when Terrence knows it is behind HTTPS, so plain HTTP
     // dev/test deployments are not forced into HTTPS by a cached header.
-    applyTransportSecurityHeaders(headers, pathname, request);
+    applyTransportSecurityHeaders(headers, request);
     applyCacheVaryHeaders(headers, pathname, request);
     // 458: emit deprecation headers for compat-legacy support-bundle path.
     applyDeprecationHeaders(headers, pathname);
@@ -1354,19 +1339,6 @@ export const app = new Elysia()
       }
     },
   )
-  .use(
-    staticPlugin({
-      assets: join(import.meta.dir, "../../frontend/dist"),
-      prefix: "/",
-    }),
-  )
-  // Avatar proxy handled from the SPA catch-all (see `.get("*")` below) so it
-  // is not shadowed by the wildcard route.
-  .get("/", serveFrontend)
-  .get("/login", serveFrontend)
-  .get("/register", serveFrontend)
-  .get("/app", serveFrontend)
-  .get("/app/*", serveFrontend)
   .get(
     "*",
     async ({
@@ -1393,13 +1365,8 @@ export const app = new Elysia()
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found", detail: COMPATIBILITY_PROMISE }] };
       }
-      if (pathname === "/login" || pathname === "/app" || pathname.startsWith("/app/")) {
-        return new Response(Bun.file(FRONTEND_INDEX));
-      }
-      const filePath = join(FRONTEND_DIR, pathname);
-      if (filePath.startsWith(FRONTEND_DIR) && (await Bun.file(filePath).exists())) {
-        return new Response(Bun.file(filePath));
-      }
+      const asset = serveFrontend(pathname, request.headers);
+      if (asset !== undefined) return asset;
       // Nothing matched: return a real 404 instead of a silent 200 empty body.
       // Missing assets get a bare text 404; navigations get the branded page.
       const mutableSet = set as { status: number; headers: Record<string, string | number> };

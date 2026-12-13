@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { app } from "../../src/app";
 
 describe("server-level error pages", () => {
@@ -26,6 +28,7 @@ describe("server-level error pages", () => {
   it("returns a bare 404 for missing assets", async () => {
     const res = await request("GET", "/assets/not-a-real-hash.js");
     expect(res.status).toBe(404);
+    expect(res.headers.get("cache-control") ?? "").not.toContain("immutable");
     expect(res.headers.get("content-type")).toContain("text/plain");
     expect(await res.text()).toBe("Not Found");
   });
@@ -36,14 +39,21 @@ describe("server-level error pages", () => {
     expect(res.headers.get("content-type")).toContain("application/vnd.api+json");
     const body = (await res.json()) as { errors: { title: string; detail?: string }[] };
     expect(body.errors[0]?.title).toBe("Not Found");
-    // Issue #643: unknown API paths repeat the narrow compatibility promise.
-    expect(body.errors[0]?.detail).toContain("general TFE or HCP parity is not a goal");
+    expect(body.errors[0]?.detail).toContain("hashicorp/tfe");
+    expect(body.errors[0]?.detail).toContain("/app/docs/compatibility");
   });
 
-  it("still serves the SPA shell for app routes", async () => {
-    const res = await request("GET", "/app/workspaces/nope");
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("text/html");
+  it("keeps optional trailing slashes and serves HTML for deep links containing file extensions", async () => {
+    const present = existsSync(join(import.meta.dir, "../../../frontend/dist/index.html"));
+    for (const url of ["/", "/app/workspaces/nope", "/app/demo.name/style.css", "/login/", "/register/", "/app/"]) {
+      const res = await request("GET", url);
+      expect(res.status).toBe(present ? 200 : 404);
+      if (present) {
+        expect(res.headers.get("content-type")).toContain("text/html");
+        expect(res.headers.get("cache-control")).toBe("no-cache");
+        expect(await res.text()).toContain('id="root"');
+      }
+    }
   });
 
   it("does not treat lookalike paths as app routes", async () => {
@@ -52,4 +62,60 @@ describe("server-level error pages", () => {
     expect(res.headers.get("content-type")).toContain("text/html");
     expect(await res.text()).toContain("Page not found");
   });
+});
+
+describe("production frontend delivery", () => {
+  const dist = join(import.meta.dir, "../../../frontend/dist");
+  const built = existsSync(join(dist, "index.html.gz"));
+  const get = (path: string, encoding: string, validator?: string): Promise<Response> =>
+    app.handle(
+      new Request(`http://localhost${path}`, {
+        headers: {
+          Origin: "https://example.test",
+          "Accept-Encoding": encoding,
+          ...(validator === undefined ? {} : { "If-None-Match": validator }),
+        },
+      }),
+    );
+
+  // CI builds the production site before running these tests. Local backend-only
+  // or dev builds may have no production bundle.
+  it.skipIf(!built && process.env["CI"] === undefined)(
+    "serves safe, revalidatable variants of the real shell and entry assets",
+    async () => {
+      const shell = await get("/login", "identity");
+      const urls = [...(await shell.text()).matchAll(/(?:src|href)="(\/[^"]+\.(?:js|css))"/g)].map(
+        (match) => match[1]!,
+      );
+      expect(urls.length).toBeGreaterThanOrEqual(2);
+      for (const url of ["/login", ...urls]) {
+        const plain = await get(url, "gzip;q=0,*");
+        const encoded = await get(url, "br, gzip");
+        expect(plain.status).toBe(200);
+        expect(plain.headers.has("content-encoding")).toBeFalse();
+        expect(encoded.headers.get("content-encoding")).toBe("gzip");
+        expect(encoded.headers.get("content-type")).toBe(plain.headers.get("content-type"));
+        expect(encoded.headers.get("x-content-type-options")).toBe("nosniff");
+        expect(encoded.headers.get("vary")).toContain("Accept-Encoding");
+        expect(encoded.headers.get("vary")).toContain("Origin");
+        expect(encoded.headers.get("cache-control")).toContain(url === "/login" ? "no-cache" : "immutable");
+
+        const compressed = await encoded.bytes();
+        const raw = await plain.bytes();
+        expect(compressed.byteLength).toBeLessThan(raw.byteLength);
+        expect(Bun.gunzipSync(compressed)).toEqual(raw);
+
+        const tag = encoded.headers.get("etag");
+        expect(tag).toBeTruthy();
+        expect(tag).not.toBe(plain.headers.get("etag"));
+        const hit = await get(url, "gzip", `"other", ${tag}`);
+        expect(hit.status).toBe(304);
+        expect(hit.headers.get("etag")).toBe(tag);
+        expect((await hit.bytes()).byteLength).toBe(0);
+        expect((await get(url, "identity", tag!)).status).toBe(200);
+      }
+      expect((await get("/index.html.gz", "gzip")).status).toBe(404);
+      expect((await get("/login", "*;q=0")).status).toBe(406);
+    },
+  );
 });

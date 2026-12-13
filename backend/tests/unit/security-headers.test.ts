@@ -46,6 +46,14 @@ describe("staticCacheControl", (): void => {
     expect(staticCacheControl("/assets/index-Cpds-VMV.js")).toBe("public, max-age=31536000, immutable");
   });
 
+  it("recognizes Bun root bundles and never infers public caching on API paths", () => {
+    for (const name of ["chunk-192aa4w2.js", "chunk-1fvg1mb4.css", "dm-sans-ab12cd34.woff2", "favicon-8n0f9662.svg"]) {
+      expect(staticCacheControl(`/${name}`)).toBe("public, max-age=31536000, immutable");
+      expect(staticCacheControl(`/api/v2/${name}`)).toBeUndefined();
+    }
+    expect(staticCacheControl("/assets/site.css")).toBeUndefined();
+  });
+
   it("serves favicon and icons with a short-lived public cache", (): void => {
     expect(staticCacheControl("/favicon.svg")).toContain("public, max-age=86400");
     expect(staticCacheControl("/icons/icon-512.png")).toContain("public, max-age=86400");
@@ -73,6 +81,7 @@ describe("staticMimeFor", (): void => {
     ["/index.html", "text/html; charset=utf-8", "text/html"],
     ["/assets/index-abc.js", "text/javascript; charset=utf-8", "text/javascript"],
     ["/assets/index.css", "text/css; charset=utf-8", "text/css"],
+    ["/dm-sans-ab12cd34.woff2", "font/woff2", "font/woff2"],
     ["/manifest.webmanifest", "application/manifest+json; charset=utf-8", "application/manifest+json"],
     ["/favicon.svg", "image/svg+xml", "image/svg+xml"],
     ["/icons/icon-192.png", "image/png", "image/png"],

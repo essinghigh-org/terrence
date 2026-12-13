@@ -69,16 +69,27 @@ const SHORT_ASSET_AGE = 86_400; // 1 day for favicon/icons
 
 /**
  * Cache-Control policy for static responses keyed by path.
- * - Bundler emits hashed files under /assets/<name>-<hash>.<ext>: immutable.
+ * - Bun emits content-hashed files at the root; also handle /assets/ builds.
  * - index.html is revalidated so a new deploy (with new hashes) is picked up.
  * - favicon/manifest/icons: short-lived public cache (revalidate occasionally).
  * `undefined` means "leave the framework default" (API/uncategorised paths).
  */
 export function staticCacheControl(pathname: string): string | undefined {
-  if (pathname.startsWith("/assets/")) return `public, max-age=${IMMUTABLE_ASSET_AGE}, immutable`;
-  if (pathname === "/favicon.svg" || pathname.startsWith("/icons/")) return `public, max-age=${SHORT_ASSET_AGE}`;
+  if (/^\/(?:assets\/)?[\w-]+-[\w-]{8}\.(?:m?js|css|woff2?|png|svg|webmanifest)$/.test(pathname)) {
+    return `public, max-age=${IMMUTABLE_ASSET_AGE}, immutable`;
+  }
+  if (pathname === "/favicon.svg" || pathname.startsWith("/icons/") || pathname.startsWith("/brand/")) {
+    return `public, max-age=${SHORT_ASSET_AGE}`;
+  }
   if (pathname === "/manifest.webmanifest") return "no-cache";
-  if (pathname === "/" || pathname === "/login" || pathname === "/register" || pathname.startsWith("/app")) {
+  if (
+    pathname === "/index.html" ||
+    pathname === "/" ||
+    pathname === "/login" ||
+    pathname === "/register" ||
+    pathname === "/app" ||
+    pathname.startsWith("/app/")
+  ) {
     return "no-cache";
   }
   return undefined;
@@ -134,10 +145,10 @@ export function shouldSendHsts(
   }
 }
 
-// Static assets served by the Elysia static plugin arrive without a
-// Content-Type; with X-Content-Type-Options: nosniff (and module-script MIME
-// rules) that breaks stylesheets and JS modules. Assign explicit MIME types.
+// Resolve MIME before selecting a precompressed representation. With nosniff,
+// a .gz extension on the underlying file would break JS modules and styles.
 const STATIC_MIME_TYPES: Readonly<Record<string, string>> = {
+  ".txt": "text/plain; charset=utf-8",
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".mjs": "text/javascript; charset=utf-8",
