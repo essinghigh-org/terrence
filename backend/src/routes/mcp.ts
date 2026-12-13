@@ -225,12 +225,14 @@ async function callTool(
         }),
       };
     }
-    const serialized = JSON.stringify(result) ?? "null";
+    // MCP clients consume either representation. Keep both compact and let the
+    // HTTP serializer encode the structured value without cloning the graph.
+    const structuredContent = result ?? null;
     return {
       status: 200,
       body: mcpSuccess(id, {
-        content: [{ type: "text", text: JSON.stringify(result, null, 2) ?? "null" }],
-        structuredContent: JSON.parse(serialized) as unknown,
+        content: [{ type: "text", text: JSON.stringify(structuredContent) }],
+        structuredContent,
         isError: false,
       }),
     };

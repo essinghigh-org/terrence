@@ -170,6 +170,7 @@ export const runTools: readonly McpTool[] = [
       properties: {
         workspace_id: { type: "string", description: "Workspace ID" },
         run_id: { type: "string", description: "Specific run ID (if absent, returns list)" },
+        summary: { type: "boolean", description: "Omit free-form run messages", default: false },
         limit: { type: "number", description: "Max results (default 20)", default: 20 },
         offset: { type: "number", description: "Pagination offset", default: 0 },
         include: { type: "string", description: "Comma-separated related resources for a single run: plan,workspace" },
@@ -188,28 +189,31 @@ export const runTools: readonly McpTool[] = [
       );
       if (ws === undefined) return toolError("Workspace not found or not authorized");
       const runId = typeof args["run_id"] === "string" ? args["run_id"] : undefined;
+      const columns = {
+        id: true,
+        workspaceId: true,
+        status: true,
+        message: args["summary"] !== true,
+        createdAt: true,
+      } as const;
       if (runId !== undefined) {
         const run = await db.query.runs.findFirst({
           where: eq(runs.id, runId),
-          columns: {
-            id: true,
-            workspaceId: true,
-            status: true,
-            message: true,
-            createdAt: true,
-            statusTimestamps: true,
-          },
+          columns: { ...columns, statusTimestamps: true },
         });
         if (run === undefined) return toolBadRequest(`Run "${runId}" not found`);
         if (run.workspaceId !== wsId) return toolError("Run does not belong to the specified workspace");
-        const { id, workspaceId, status, message, createdAt } = run;
-        const result: Record<string, unknown> = { id, workspaceId, status, message, createdAt };
+        const { statusTimestamps, ...result } = run;
         const includes = requestedRunIncludes(args);
         if (includes.plan || includes.workspace) {
           const included: Record<string, unknown> = {};
-          if (includes.plan) included["plan"] = { id: `plan-${run.id}`, status: planStatusForRun(run) };
+          if (includes.plan)
+            included["plan"] = {
+              id: `plan-${run.id}`,
+              status: planStatusForRun({ status: run.status, statusTimestamps }),
+            };
           if (includes.workspace) included["workspace"] = { id: ws.id, name: ws.name, locked: ws.locked };
-          result["included"] = included;
+          return { ...result, included };
         }
         return result;
       }
@@ -220,7 +224,7 @@ export const runTools: readonly McpTool[] = [
         orderBy: [desc(runs.createdAt)],
         limit,
         offset,
-        columns: { id: true, workspaceId: true, status: true, message: true, createdAt: true },
+        columns,
       });
       return rows;
     },

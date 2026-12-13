@@ -323,12 +323,14 @@ export const workspaceTools: readonly McpTool[] = [
         session.teamId,
         "read",
       );
-      if (authorizedIds === null || authorizedIds.length === 0) return [];
+      // null permits every workspace in this organization. An empty list permits none.
+      if (authorizedIds?.length === 0) return [];
       const pattern = search === undefined ? undefined : `%${search.replace(/[\\%_]/g, "\\$&")}%`;
-      const where =
-        search !== undefined
-          ? and(inArray(workspaces.id, authorizedIds as string[]), sql`${workspaces.name} LIKE ${pattern} ESCAPE '\\'`)
-          : inArray(workspaces.id, authorizedIds as string[]);
+      const where = and(
+        eq(workspaces.orgId, org.id),
+        authorizedIds === null ? undefined : inArray(workspaces.id, authorizedIds as string[]),
+        pattern === undefined ? undefined : sql`${workspaces.name} LIKE ${pattern} ESCAPE '\\'`,
+      );
       const rows = await db.query.workspaces.findMany({
         where,
         orderBy: [asc(workspaces.name)],

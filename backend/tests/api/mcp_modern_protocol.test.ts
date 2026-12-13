@@ -1,8 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { eq } from "drizzle-orm";
+import fc from "fast-check";
 import { app } from "../../src/app";
+import { db } from "../../src/db";
+import { stateVersions, workspaces } from "../../src/db/schema";
 import { allMcpTools } from "../../src/lib/mcp";
 import { log } from "../../src/lib/log";
 import { MCP_SERVER_INFO_META_KEY } from "../../src/lib/mcp/protocol";
+import { CLIENT_ENCRYPTED_STATE_ERROR, encryptStatePayload } from "../../src/lib/validation";
 import { MCP_PROTOCOL_VERSION } from "../../src/routes/mcp";
 import { cleanupSeed, persistSeed, seedOrg } from "./compat_contract_helpers";
 
@@ -71,6 +76,61 @@ afterAll(async () => {
 });
 
 describe("MCP 2026-07-28 modern protocol", () => {
+  it("keeps text and structured state equivalent across representations without exposing encrypted envelopes", async () => {
+    const workspaceId = `ws-${seed.suffix}`;
+    const id = `sv-${seed.suffix}`;
+    await db.insert(workspaces).values({ id: workspaceId, name: "network", orgId: seed.orgId });
+    try {
+      await db.insert(stateVersions).values({ id, workspaceId, serial: 1 });
+      await fc.assert(
+        fc.asyncProperty(
+          fc.jsonValue(),
+          fc.boolean(),
+          fc.boolean(),
+          fc.boolean(),
+          async (value, raw, encrypted, separateOutputs) => {
+            const resources = [{ name: "gateway", attributes: { value } }];
+            const outputs = { endpoint: { value } };
+            const document = encrypted
+              ? { encryption_version: "v0", encrypted_data: seed.suffix }
+              : { resources, outputs };
+            const payload = await encryptStatePayload(JSON.stringify(document));
+            await db
+              .update(stateVersions)
+              .set({
+                statePayload: raw ? payload : null,
+                jsonState: raw ? JSON.stringify({ resources: ["unused"] }) : payload,
+                jsonStateOutputs: separateOutputs ? JSON.stringify({ replacement: seed.suffix }) : null,
+              })
+              .where(eq(stateVersions.id, id));
+            const response = await send("tools/call", {
+              name: "get_workspace_state",
+              arguments: { workspace_id: workspaceId },
+            });
+            const { result } = (await response.json()) as {
+              result: { isError: boolean; content: { text: string }[]; structuredContent: unknown };
+            };
+            expect(result.isError).toBe(encrypted);
+            if (encrypted) {
+              expect(result.content[0]?.text).toBe(CLIENT_ENCRYPTED_STATE_ERROR);
+              expect(JSON.stringify(result)).not.toContain(seed.suffix);
+            } else {
+              expect(result.structuredContent).toMatchObject({
+                resources,
+                outputs: separateOutputs ? { replacement: seed.suffix } : outputs,
+              });
+              expect(JSON.parse(result.content[0]?.text ?? "null")).toEqual(result.structuredContent);
+            }
+          },
+        ),
+        { numRuns: 24, seed: 884 },
+      );
+    } finally {
+      await db.delete(stateVersions).where(eq(stateVersions.id, id));
+      await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
+    }
+  });
+
   it("is POST-only and no longer exposes the legacy standalone SSE GET endpoint", async () => {
     const response = await app.handle(
       new Request("http://terrence.test/mcp", {

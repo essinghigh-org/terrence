@@ -1,29 +1,11 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { db } from "../db";
-import {
-  runs,
-  stateVersions,
-  variableSetWorkspaces,
-  variableSetVariables,
-  variableSets,
-  workspaces,
-  workspaceVariables,
-} from "../db/schema";
-import { parseStatePayload, decodeStatePayload } from "./validation";
-import { variableValueForRead } from "./variable-crypto";
+import { runProvenanceCapsules, runs, stateVersions, workspaces } from "../db/schema";
+import { sensitiveVariableValues } from "./effective-variables";
+import { normalizeRunVariables } from "./run-variables";
+import { decryptSecret } from "./secrets";
+import { readStateDocument } from "./validation";
 
-/**
- * Secret egress minimization for the AI run explainer (issue #687).
- *
- * The sanitized plan projection (SEC-01) redacts by structure, but apply
- * logs have no structure and repository strings can echo values anywhere,
- * so outbound prompts are additionally scrubbed by value. Secrets are
- * gathered from exactly the material the run could observe: sensitive
- * workspace variables, attached and global variable-set values, and
- * sensitive outputs of the workspace's latest finalized state. Values
- * never leave this module except inside the redacted output; only counts
- * are reported to logs and audit records.
- */
 /**
  * Minimum secret length for value matching. Shorter values are skipped
  * deliberately, not overlooked: redacting every short match would shred
@@ -37,48 +19,55 @@ export const EXPLAIN_SECRET_MIN_LENGTH = 8;
 
 export const EXPLAIN_REDACTED_MARKER = "[redacted]";
 
+/** Scrub both current inputs and the encrypted run snapshot. Variables can
+ * change after a failure and logs may still contain their previous values.
+ * Propagate decryption failures so no unverified prompt goes upstream. */
 export async function collectExplainSecrets(runId: string): Promise<readonly string[]> {
-  const run = await db.query.runs.findFirst({ where: eq(runs.id, runId), columns: { workspaceId: true } });
+  const [run] = await db
+    .select({
+      workspaceId: runs.workspaceId,
+      variables: runs.variables,
+      orgId: workspaces.orgId,
+      projectId: workspaces.projectId,
+      snapshot: runProvenanceCapsules.executionMaterial,
+    })
+    .from(runs)
+    .innerJoin(workspaces, eq(workspaces.id, runs.workspaceId))
+    .leftJoin(runProvenanceCapsules, eq(runProvenanceCapsules.runId, runs.id))
+    .where(eq(runs.id, runId));
   if (run === undefined) return [];
-  const workspace = await db.query.workspaces.findFirst({
-    where: eq(workspaces.id, run.workspaceId),
-    columns: { id: true, orgId: true },
-  });
-  if (workspace === undefined) return [];
-  const [wsVars, links, globalSets] = await Promise.all([
-    db.query.workspaceVariables.findMany({
-      where: and(eq(workspaceVariables.workspaceId, workspace.id), eq(workspaceVariables.sensitive, true)),
-    }),
-    db.query.variableSetWorkspaces.findMany({ where: eq(variableSetWorkspaces.workspaceId, workspace.id) }),
-    db.query.variableSets.findMany({
-      where: and(eq(variableSets.orgId, workspace.orgId), eq(variableSets.global, true)),
-      columns: { id: true },
+  const [values, latest] = await Promise.all([
+    sensitiveVariableValues(run.workspaceId, run.orgId, run.projectId),
+    db.query.stateVersions.findFirst({
+      columns: { statePayload: true },
+      where: and(eq(stateVersions.workspaceId, run.workspaceId), eq(stateVersions.status, "finalized")),
+      orderBy: [desc(stateVersions.serial)],
     }),
   ]);
-  const setIds = [...new Set([...links.map((link) => link.variableSetId), ...globalSets.map((set) => set.id)])];
-  const setVars =
-    setIds.length === 0
-      ? []
-      : await db.query.variableSetVariables.findMany({
-          where: and(inArray(variableSetVariables.variableSetId, setIds), eq(variableSetVariables.sensitive, true)),
-        });
-  const latest = await db.query.stateVersions.findFirst({
-    where: and(eq(stateVersions.workspaceId, workspace.id), eq(stateVersions.status, "finalized")),
-    orderBy: [desc(stateVersions.serial)],
-  });
-  const values: string[] = [];
-  for (const row of [...wsVars, ...setVars]) {
-    try {
-      values.push(await variableValueForRead(row));
-    } catch {
-      continue;
+  const append = (input: unknown): void => {
+    for (const variable of normalizeRunVariables(input)) {
+      if (variable.sensitive) values.push(variable.value);
     }
+  };
+  append(run.variables);
+  if (run.snapshot !== null) {
+    const snapshot = JSON.parse(await decryptSecret(run.snapshot)) as {
+      variables?: unknown;
+      effectiveVariables?: unknown;
+    };
+    append(snapshot.variables);
+    append(snapshot.effectiveVariables);
   }
-  for (const secret of sensitiveOutputSecrets(
-    latest?.statePayload == null ? null : decodeStatePayload(latest.statePayload),
-  ))
-    values.push(secret);
-  return [...new Set(values.filter((value) => value.length >= EXPLAIN_SECRET_MIN_LENGTH))];
+  for (const secret of sensitiveOutputSecrets(latest?.statePayload ?? null)) values.push(secret);
+  const candidates = new Set<string>();
+  for (const value of values) {
+    if (value.length < EXPLAIN_SECRET_MIN_LENGTH) continue;
+    candidates.add(value);
+    // Plain log text and JSON-encoded plan strings represent quotes, newlines
+    // and backslashes differently.
+    candidates.add(JSON.stringify(value).slice(1, -1));
+  }
+  return [...candidates];
 }
 
 /** Candidate secret strings from one sensitive output value: every nested
@@ -101,10 +90,9 @@ function secretStrings(value: unknown): string[] {
   return [];
 }
 
-/** Scalar (and stringified composite) values of outputs flagged sensitive. Takes the decoded state document. */
-export function sensitiveOutputSecrets(decodedPayload: string | null): string[] {
-  if (decodedPayload === null) return [];
-  const parsed = parseStatePayload(decodedPayload);
+/** Scalar (and stringified composite) values of outputs flagged sensitive. Accepts the stored state payload. */
+export function sensitiveOutputSecrets(payload: string | null): string[] {
+  const { parsed } = readStateDocument(payload);
   const outputs = parsed?.["outputs"];
   if (outputs === null || outputs === undefined || typeof outputs !== "object" || Array.isArray(outputs)) return [];
   const secrets: string[] = [];
@@ -121,21 +109,41 @@ export function sensitiveOutputSecrets(decodedPayload: string | null): string[] 
 
 export type RedactionResult = Readonly<{ text: string; hits: number }>;
 
-/**
- * Replace every known secret occurrence with the marker, longest first so
- * a short value nested inside a longer one cannot fragment the match.
- * Literal matching (no patterns): values are data, never expressions.
- */
-export function redactKnownSecrets(text: string, secrets: readonly string[]): RedactionResult {
-  let redacted = text;
-  let hits = 0;
-  const ordered = [...new Set(secrets.filter((secret) => secret.length >= EXPLAIN_SECRET_MIN_LENGTH))].sort(
-    (left, right) => right.length - left.length,
-  );
-  for (const secret of ordered) {
-    if (!redacted.includes(secret)) continue;
-    hits += redacted.split(secret).length - 1;
-    redacted = redacted.split(secret).join(EXPLAIN_REDACTED_MARKER);
+function partialMatch(text: string, secret: string): string {
+  // Only an unfinished suffix can become a new match in the next chunk.
+  const start = Math.max(0, text.length - secret.length + 1);
+  const first = secret.charAt(0);
+  for (let i = text.indexOf(first, start); i !== -1; i = text.indexOf(first, i + 1)) {
+    if (secret.startsWith(text.slice(i))) return text.slice(i);
   }
-  return { text: redacted, hits };
+  return "";
+}
+
+/** One literal replacement stage per secret, longest first. Each stage
+ * holds back at most secret.length - 1 characters. A downstream stage
+ * receives only text that the upstream stage can never change again.
+ * Flush once with final=true at the end of each independent SSE channel. */
+export function createSecretRedactor(secrets: readonly string[]): (chunk: string, final?: boolean) => RedactionResult {
+  const stages = [...new Set(secrets.filter((secret) => secret.length >= EXPLAIN_SECRET_MIN_LENGTH))]
+    .sort((left, right) => right.length - left.length)
+    .map((secret) => ({ secret, pending: "" }));
+  return (chunk, final = false) => {
+    let text = chunk;
+    let hits = 0;
+    for (const stage of stages) {
+      if (!final && text === "") break;
+      const input = stage.pending + text;
+      const parts = input.includes(stage.secret) ? input.split(stage.secret) : undefined;
+      const tail = parts?.at(-1) ?? input;
+      stage.pending = final ? "" : partialMatch(tail, stage.secret);
+      hits += (parts?.length ?? 1) - 1;
+      text = parts?.join(EXPLAIN_REDACTED_MARKER) ?? input;
+      if (stage.pending !== "") text = text.slice(0, -stage.pending.length);
+    }
+    return { text, hits };
+  };
+}
+
+export function redactKnownSecrets(text: string, secrets: readonly string[]): RedactionResult {
+  return createSecretRedactor(secrets)(text, true);
 }

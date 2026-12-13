@@ -143,6 +143,26 @@ describe("mcp run plan surface", () => {
     expect(body.included).toBeUndefined();
   });
 
+  it("omits free-form text only on request, from both representations of run lists and individual runs", async () => {
+    for (const args of [{}, { run_id: runId, include: "plan" }]) {
+      type Item = { id: string; message?: string };
+      const read = async (options: Record<string, unknown>): Promise<Item> => {
+        const response = await mcpCall(scopedSecret, "get_run", { workspace_id: workspaceId, ...args, ...options });
+        const { result } = (await response.json()) as {
+          result: { structuredContent: Item | Item[]; content: { text: string }[] };
+        };
+        expect(JSON.parse(result.content[0]?.text ?? "null")).toEqual(result.structuredContent);
+        const first = Array.isArray(result.structuredContent) ? result.structuredContent[0] : result.structuredContent;
+        if (!first) throw new Error("Missing run summary");
+        return first;
+      };
+      const { message, ...metadata } = await read({});
+      expect(message).toBe("mcp run surface");
+      expect(metadata.id).toBe(runId);
+      expect(await read({ summary: true })).toEqual(metadata);
+    }
+  });
+
   it("returns the sanitized plan JSON with secrets redacted", async () => {
     const body = (await mcpResult(await mcpCall(scopedSecret, "get_plan_json", { run_id: runId }))) as {
       run_id?: string;

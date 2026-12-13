@@ -286,6 +286,8 @@ Environment for the helper scripts under `backend/scripts` and `frontend/scripts
 | `TFE_ADDRESS` | `http://localhost:3000` | Application API address for `tfectl`. |
 | `TFE_SYSTEM_ADDRESS` | derived | System API address for `tfectl`. Defaults to the application host on port 8443. |
 | `TFE_SYSTEM_TOKEN` | none | Dedicated System API token for `tfectl`. |
+| `TERRENCE_MCP_URL` | none | Full HTTPS endpoint ending in `/mcp` for the local [AI assistant adapter](ai-assistants). |
+| `TERRENCE_MCP_TOKEN` | none | Fine-grained user token for the adapter process. Keep it in your client's secret store. |
 | `TFE_PROVIDER_VERSION` | latest stable | Pinned provider version for `refresh-provider-surface`. |
 | `TERRENCE_PROVIDER_SURFACE_FORCE` | off | When `1`, regenerate the provider surface catalog at startup even when schema hashes are unchanged. |
 | `TERRAFORM_BIN` | `terraform` | Alternate IaC CLI for `refresh-provider-surface`. |
