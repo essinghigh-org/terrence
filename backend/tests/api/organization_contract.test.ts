@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq, like } from "drizzle-orm";
 import { app } from "../../src/app";
@@ -49,8 +49,11 @@ describe("organization API contract", () => {
     });
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
     await db.delete(organizations).where(like(organizations.name, `${prefix}%`));
+  });
+
+  afterAll(async () => {
     await db.delete(users).where(eq(users.id, userId));
     await db.delete(users).where(eq(users.id, otherUserId));
   });
@@ -114,7 +117,6 @@ describe("organization API contract", () => {
   });
 
   it("scopes, searches, and paginates organization lists for users and organization tokens", async () => {
-    await db.delete(organizations).where(like(organizations.name, `${prefix}%`));
     const createdId = crypto.randomUUID();
     const betaId = crypto.randomUUID();
     const gammaId = crypto.randomUUID();

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
@@ -45,7 +45,7 @@ describe("reserved tag keys", () => {
     },
   });
 
-  beforeAll(async () => {
+  beforeEach(async () => {
     await db.insert(users).values([
       { id: ownerId, username: `reserved-owner-${prefix}`, passwordHash: "unused" },
       { id: memberId, username: `reserved-member-${prefix}`, passwordHash: "unused" },
@@ -63,7 +63,7 @@ describe("reserved tag keys", () => {
     await db.insert(workspaces).values({ id: workspaceId, orgId, projectId, name: `workspace-${prefix}` });
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
     await db.delete(organizations).where(eq(organizations.id, orgId));
     await db.delete(users).where(eq(users.id, ownerId));
     await db.delete(users).where(eq(users.id, memberId));

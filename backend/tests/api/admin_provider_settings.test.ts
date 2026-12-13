@@ -1,7 +1,7 @@
 import { AvatarService } from "../../src/lib/avatars";
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import { users, apiTokens, adminSettings } from "../../src/db/schema";
@@ -13,7 +13,8 @@ describe("TFE admin provider lifecycle", () => {
   const ordinaryId = `ordinary-${id}`;
   const ordinaryToken = `token-${ordinaryId}`;
   const groups = ["general", "customization", "admin-banners"];
-  const saved = new Map<string, Record<string, unknown>>();
+  const settings = inArray(adminSettings.id, groups);
+  let saved: (typeof adminSettings.$inferSelect)[];
   const request = (path: string, method = "GET", body?: unknown, auth = token) =>
     app.handle(
       new Request(`http://terrence.test/api/v2/admin/${path}`, {
@@ -24,7 +25,7 @@ describe("TFE admin provider lifecycle", () => {
     );
   const payload = (type: string, attributes: Record<string, unknown>) => ({ data: { type, attributes } });
   beforeAll(async () => {
-    for (const group of groups) saved.set(group, await getSettingsFresh(group));
+    saved = await db.select().from(adminSettings).where(settings);
     await db.insert(users).values([
       { id, username: id, passwordHash: "unused", isSiteAdmin: true },
       { id: ordinaryId, username: ordinaryId, passwordHash: "unused" },
@@ -34,9 +35,13 @@ describe("TFE admin provider lifecycle", () => {
       { id: crypto.randomUUID(), userId: ordinaryId, token: createHash("sha256").update(ordinaryToken).digest("hex") },
     ]);
   });
+  beforeEach(async () => {
+    await db.delete(adminSettings).where(settings);
+    invalidateSettingsCache();
+  });
   afterAll(async () => {
-    for (const [group, values] of saved)
-      await db.update(adminSettings).set({ values }).where(eq(adminSettings.id, group));
+    await db.delete(adminSettings).where(settings);
+    if (saved.length) await db.insert(adminSettings).values(saved);
     invalidateSettingsCache();
     await db.delete(apiTokens).where(eq(apiTokens.userId, id));
     await db.delete(apiTokens).where(eq(apiTokens.userId, ordinaryId));
@@ -44,7 +49,7 @@ describe("TFE admin provider lifecycle", () => {
     await db.delete(users).where(eq(users.id, ordinaryId));
   });
   it("maps provider registration updates to real registration policy and preserves unrelated settings", async () => {
-    const prior = await getSettingsFresh("general");
+    await db.insert(adminSettings).values({ id: "general", values: { "api-rate-limit": 67 } });
     const result = await request(
       "general-settings",
       "PATCH",
@@ -53,7 +58,7 @@ describe("TFE admin provider lifecycle", () => {
     expect(result.status).toBe(200);
     expect((await result.json()).data.attributes["enable-public-registration"]).toBe(false);
     expect(await localSignupEnabled()).toBe(false);
-    expect((await getSettingsFresh("general"))["api-rate-limit"]).toBe(prior["api-rate-limit"]);
+    expect((await getSettingsFresh("general"))["api-rate-limit"]).toBe(67);
     expect(
       (await request("general-settings", "PATCH", payload("general-settings", { "enable-public-registration": "yes" })))
         .status,
@@ -67,7 +72,12 @@ describe("TFE admin provider lifecycle", () => {
         )
       ).status,
     ).toBe(422);
-    await request("general-settings", "PATCH", payload("general-settings", { "enable-public-registration": true }));
+    const enabled = await request(
+      "general-settings",
+      "PATCH",
+      payload("general-settings", { "enable-public-registration": true }),
+    );
+    expect(enabled.status).toBe(200);
     expect(await localSignupEnabled()).toBe(true);
   });
   it("serializes timeout fields as Go duration strings for the strict go-tfe v2 decoder", async () => {
@@ -209,12 +219,7 @@ describe("TFE admin provider lifecycle", () => {
         "login-help": "Public help",
       }),
     );
-    await db
-      .update(adminSettings)
-      .set({ values: { active: null } })
-      .where(eq(adminSettings.id, "admin-banners"));
-    invalidateSettingsCache();
-    await request(
+    const created = await request(
       "banners",
       "POST",
       payload("admin-banners", {
@@ -223,6 +228,7 @@ describe("TFE admin provider lifecycle", () => {
         audience: "authenticated_only",
       }),
     );
+    expect(created.status).toBe(201);
     const presentation = (auth?: string) =>
       app.handle(
         new Request("http://terrence.test/api/v2/site-presentation", {
@@ -241,7 +247,12 @@ describe("TFE admin provider lifecycle", () => {
     expect(authenticatedAttrs["internal-support-url"]).toBe("https://internal.example.test");
   });
   it("blocks proxied Gravatar requests when the source is disabled", async () => {
-    await request("customization-settings", "PATCH", payload("customization-settings", { "avatar-sources": [] }));
+    const disabled = await request(
+      "customization-settings",
+      "PATCH",
+      payload("customization-settings", { "avatar-sources": [] }),
+    );
+    expect(disabled.status).toBe(200);
     const path = AvatarService.resolveUrl(
       "user-gravatar",
       "https://www.gravatar.com/avatar/00000000000000000000000000000000",

@@ -1,112 +1,61 @@
-import { describe, expect, test, beforeAll } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
+import { expect, test } from "bun:test";
+import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import { users, apiTokens, organizations, teams, scimSettings, scimGroups } from "../../src/db/schema";
+import { hashAuthenticationToken } from "../../src/lib/token-service";
 
-describe("Team SCIM Group Mapping API", () => {
-  let adminToken: string;
-  let teamId: string;
-  let groupId: string;
+test("an administrator can map a SCIM group to a team, read it back and remove it", async () => {
+  const suffix = crypto.randomUUID();
+  const userId = `usr-${suffix}`;
+  const token = `test-token-${suffix}`;
+  const orgId = `org-${suffix}`;
+  const teamId = `team-${suffix}`;
+  const groupId = `scimgroup-${suffix}`;
+  const groupName = `Identity-Devs-${suffix}`;
+  const request = (method: string, data?: unknown) =>
+    app.handle(
+      new Request(`http://localhost/api/v2/admin/teams/${teamId}/scim-group-mapping`, {
+        method,
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/vnd.api+json" },
+        body: data === undefined ? null : JSON.stringify({ data }),
+      }),
+    );
 
-  beforeAll(async () => {
-    const userId = `usr-${crypto.randomUUID()}`;
-    const tokenVal = `test-token-${crypto.randomUUID()}`;
-    const orgId = `org-${crypto.randomUUID()}`;
-    teamId = `team-${crypto.randomUUID()}`;
-    groupId = `scimgroup-${crypto.randomUUID()}`;
-
-    await db.insert(users).values({
-      id: userId,
-      username: `admin_${Date.now()}`,
-      passwordHash: "hash",
-      isSiteAdmin: true,
-    });
-
-    await db.insert(apiTokens).values({
-      id: `tok-${crypto.randomUUID()}`,
-      token: hashAuthenticationToken(tokenVal),
-      userId,
-      createdAt: Date.now(),
-    });
-
-    await db.insert(organizations).values({
-      id: orgId,
-      name: `org-${crypto.randomUUID()}`,
-    });
-
-    await db.insert(teams).values({
-      id: teamId,
-      orgId,
-      name: "devs",
-    });
-
+  const where = eq(scimSettings.id, "scim");
+  const prior = await db.query.scimSettings.findFirst({ where });
+  try {
+    await db
+      .insert(users)
+      .values({ id: userId, username: `admin_${suffix}`, passwordHash: "unused", isSiteAdmin: true });
+    await db.insert(apiTokens).values({ id: `tok-${suffix}`, token: hashAuthenticationToken(token), userId });
+    await db.insert(organizations).values({ id: orgId, name: orgId });
+    await db.insert(teams).values({ id: teamId, orgId, name: "devs" });
     await db
       .insert(scimSettings)
-      .values({
-        id: "scim",
-        enabled: true,
-        paused: false,
-        updatedAt: Date.now(),
-      })
-      .onConflictDoUpdate({
-        target: scimSettings.id,
-        set: { enabled: true, paused: false, updatedAt: Date.now() },
-      });
+      .values({ id: "scim", enabled: true, paused: false })
+      .onConflictDoUpdate({ target: scimSettings.id, set: { enabled: true, paused: false } });
+    await db.insert(scimGroups).values({ id: groupId, name: groupName });
 
-    await db.insert(scimGroups).values({
-      id: groupId,
-      name: "Identity-Devs",
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
+    const created = await request("POST", {
+      type: "scim-group-mapping",
+      attributes: { "scim-group-id": groupId },
     });
-
-    adminToken = tokenVal;
-  });
-
-  test("POST /admin/teams/:id/scim-group-mapping maps group to team", async () => {
-    const res = await app.handle(
-      new Request(`http://localhost/api/v2/admin/teams/${teamId}/scim-group-mapping`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${adminToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: {
-            type: "scim-group-mapping",
-            attributes: {
-              "scim-group-id": groupId,
-            },
-          },
-        }),
-      }),
-    );
-
-    expect(res.status).toBe(204);
-  });
-
-  test("GET /admin/teams/:id/scim-group-mapping gets team mapping", async () => {
-    const res = await app.handle(
-      new Request(`http://localhost/api/v2/admin/teams/${teamId}/scim-group-mapping`, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${adminToken}` },
-      }),
-    );
-
-    expect(res.status).toBe(200);
-    const json = await res.json();
-    expect(json.data.attributes["scim-group-id"]).toBe(groupId);
-  });
-
-  test("DELETE /admin/teams/:id/scim-group-mapping removes mapping", async () => {
-    const res = await app.handle(
-      new Request(`http://localhost/api/v2/admin/teams/${teamId}/scim-group-mapping`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${adminToken}` },
-      }),
-    );
-
-    expect(res.status).toBe(204);
-  });
+    expect(created.status).toBe(204);
+    const read = await request("GET");
+    expect(read.status).toBe(200);
+    expect((await read.json()).data).toMatchObject({
+      id: teamId,
+      type: "scim-group-mapping",
+      attributes: { "scim-group-id": groupId, "scim-group-name": groupName },
+    });
+    expect((await request("DELETE")).status).toBe(204);
+    expect((await request("GET")).status).toBe(404);
+  } finally {
+    await db.delete(organizations).where(eq(organizations.id, orgId));
+    await db.delete(scimGroups).where(eq(scimGroups.id, groupId));
+    await db.delete(users).where(eq(users.id, userId));
+    if (prior) await db.update(scimSettings).set({ enabled: prior.enabled, paused: prior.paused }).where(where);
+    else await db.delete(scimSettings).where(where);
+  }
 });
