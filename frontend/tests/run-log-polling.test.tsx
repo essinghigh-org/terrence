@@ -43,6 +43,7 @@ function logSlice(whole: string, offsetParam: string | null): Response {
 
 type FetchMockOptions = Readonly<{
   beforeRun?: Promise<void>;
+  onRead?: (path: string) => void;
   applyLog?: () => string;
 }>;
 
@@ -56,6 +57,7 @@ function installFetchMock(
   const fetchMock = mock((input: string | URL | Request): Promise<Response> => {
     const raw = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const url = new URL(raw, "http://terrence.local");
+    options.onRead?.(url.pathname);
     if (url.pathname.endsWith("/runs/run-polling")) {
       const timestamps: Record<string, string> = { "planning-at": "2026-07-29T10:00:01.000Z" };
       if (status === "applied") timestamps["applied-at"] = "2026-07-29T10:00:02.000Z";
@@ -102,7 +104,9 @@ function renderDetail(): ReturnType<typeof render> {
   );
 }
 
-test("an active run tails its plan log forward from the last byte it holds", async () => {
+// Regression: 1641912
+test("an active run tails its plan log from committed byte offsets every two seconds", async () => {
+  jest.useFakeTimers();
   const offsets: (string | null)[] = [];
   let log = "first line\n";
   installFetchMock(
@@ -110,32 +114,49 @@ test("an active run tails its plan log forward from the last byte it holds", asy
     (offset): void => {
       offsets.push(offset);
     },
-    (): string => log,
+    () => log,
   );
-  renderDetail();
+  const { result } = renderHook(() => useRunView("run-polling"));
+  await act(async (): Promise<void> => {
+    await Promise.resolve();
+  });
+  expect(offsets).toEqual(["0"]);
+  for (const suffix of ["next line\n", "café⚡\n", "last line\n"]) {
+    const offset = String(new TextEncoder().encode(log).length);
+    log += suffix;
+    await act(async (): Promise<void> => {
+      jest.advanceTimersByTime(2_000);
+      await Promise.resolve();
+    });
+    expect(offsets.at(-1)).toBe(offset);
+    expect(result.current.state.planLog.text).toBe(log);
+  }
+});
 
-  await waitFor(
-    (): void => {
-      expect(offsets.length).toBeGreaterThanOrEqual(1);
+// Regression: 92bc749
+test("overlapping refreshes coalesce without dropping queued sections", async () => {
+  let release = noteNothing;
+  const beforeRun = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const paths: string[] = [];
+  installFetchMock("planning", noteNothing, () => "", noteNothing, {
+    beforeRun,
+    onRead: (path) => {
+      paths.push(path);
     },
-    { timeout: 10000 },
-  );
-  // The opening read starts at the beginning of the stream.
-  expect(offsets[0] === null || offsets[0] === "0").toBe(true);
-
-  // The run writes more output. The next poll must ask for the bytes after
-  // what the page already has, not re-read page one.
-  log = "first line\nsecond line\n";
-  await waitFor(
-    (): void => {
-      const advanced = offsets.some(
-        (offset: string | null): boolean => offset !== null && Number.parseInt(offset, 10) > 0,
-      );
-      expect(advanced).toBe(true);
-    },
-    { timeout: 15000 },
-  );
-}, 25000);
+  });
+  const { result } = renderHook(() => useRunView("run-polling"));
+  await act(async () => {
+    for (const kind of ["comments", "apply", "comments", "events", "apply"] as const) result.current.refresh([kind]);
+    release();
+    await beforeRun;
+  });
+  for (const suffix of ["/comments", "/applies/apply-run-polling", "/run-events"]) {
+    expect(paths.filter((path) => path.endsWith(suffix))).toHaveLength(2);
+  }
+  expect(paths.filter((path) => path.endsWith("/plan"))).toHaveLength(1);
+});
 
 test("appended log output is added to what is already on screen", async () => {
   let log = "alpha\n";

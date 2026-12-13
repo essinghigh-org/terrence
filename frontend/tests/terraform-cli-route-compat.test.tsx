@@ -40,50 +40,20 @@ afterEach((): void => {
   if (localStorage !== undefined) localStorage.clear();
 });
 
-test("redirects Terraform CLI legacy run URL to canonical workspace run URL", async () => {
-  const view = renderRoutes("/app/acme/production/runs/run-123");
-  await waitFor((): void => {
-    expect(view.getByLabelText("Current location").textContent).toBe("/app/acme/workspaces/production/runs/run-123");
-  });
-});
-
-test("redirects legacy workspace runs list URL to canonical runs list", async () => {
-  const view = renderRoutes("/app/acme/production/runs");
-  await waitFor((): void => {
-    expect(view.getByLabelText("Current location").textContent).toBe("/app/acme/workspaces/production/runs");
-  });
-});
-
-test("redirects legacy workspace variables URL to canonical variables page", async () => {
-  const view = renderRoutes("/app/acme/production/variables");
-  await waitFor((): void => {
-    expect(view.getByLabelText("Current location").textContent).toBe("/app/acme/workspaces/production/variables");
-  });
-});
-
-test("preserves query string and fragment on legacy run URL redirect", async () => {
-  const view = renderRoutes("/app/acme/production/runs/run-123?foo=bar#plan");
-  await waitFor((): void => {
-    expect(view.getByLabelText("Current location").textContent).toBe(
-      "/app/acme/workspaces/production/runs/run-123?foo=bar#plan",
-    );
-  });
-});
-
-test("encodes workspace and run id route parameters in the redirect", async () => {
-  const view = renderRoutes("/app/acme/my%20workspace/runs/run-%40123");
-  await waitFor((): void => {
-    expect(view.getByLabelText("Current location").textContent).toBe(
-      "/app/acme/workspaces/my%20workspace/runs/run-%40123",
-    );
-  });
-});
-
-test("canonical URLs are unaffected by the legacy aliases", async () => {
-  const view = renderRoutes("/app/acme/workspaces/production/runs/run-123");
-  await waitFor((): void => {
-    expect(view.getByLabelText("Current location").textContent).toBe("/app/acme/workspaces/production/runs/run-123");
-  });
+// Regression: 0c563c9
+test("legacy workspace links resolve to the same canonical destination with search and fragment intact", async () => {
+  for (const workspace of ["production", "my%20workspace"]) {
+    for (const suffix of ["runs", "variables", "runs/run-123", "runs/run-%40123?foo=bar&foo=baz#plan"]) {
+      const canonical = `/app/acme/workspaces/${workspace}/${suffix}`;
+      for (const entry of [`/app/acme/${workspace}/${suffix}`, canonical]) {
+        const view = renderRoutes(entry);
+        await waitFor((): void => {
+          expect(view.getByLabelText("Current location").textContent).toBe(canonical);
+        });
+        view.unmount();
+      }
+    }
+  }
 });
 
 test("static-segment ranking protects canonical route from legacy alias collision", async () => {

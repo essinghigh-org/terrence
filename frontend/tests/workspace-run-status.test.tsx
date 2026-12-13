@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { Workspaces } from "../src/views/Workspaces";
@@ -31,6 +31,49 @@ const currentRunRelationship = (runId: string | null) => ({
 afterEach((): void => {
   cleanup();
   globalThis.fetch = originalFetch;
+});
+
+test("all orders of sparse included runs link each workspace to its own current run", async () => {
+  const runs = ["dns", "media", "unrelated"].map((name) => ({
+    type: "runs",
+    id: `run-${name}`,
+    attributes: { status: "applied", message: `Update ${name}` },
+  }));
+  for (const first of runs) {
+    for (const second of runs.filter((run) => run !== first)) {
+      const included = [first, second, ...runs.filter((run) => run !== first && run !== second)];
+      globalThis.fetch = mock(async (input: string | URL | Request) => {
+        if (!urlOf(input).includes("/workspaces?")) return Response.json({ data: [] });
+        return Response.json({
+          data: ["dns", "media", "fresh"].map((name) => ({
+            id: `ws-${name}`,
+            attributes: { name },
+            relationships: currentRunRelationship(name === "fresh" ? null : `run-${name}`),
+          })),
+          included,
+        });
+      }) as unknown as typeof fetch;
+      const view = render(
+        <MemoryRouter initialEntries={["/app/acme"]}>
+          <Routes>
+            <Route path="/app/:orgName" element={<Workspaces />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+      await view.findByText("No runs");
+      for (const name of ["dns", "media"]) {
+        const row = view.getByRole("link", { name }).closest("tr");
+        if (row === null) throw new Error("Expected a workspace row");
+        expect(
+          within(row)
+            .getByRole("link", { name: `Update ${name}` })
+            .getAttribute("href"),
+        ).toBe(`/app/acme/workspaces/${name}/runs/run-${name}`);
+      }
+      expect(view.queryByText("Update unrelated")).toBeNull();
+      view.unmount();
+    }
+  }
 });
 
 test("shows the latest run status instead of treating an unlocked workspace as a status", async () => {

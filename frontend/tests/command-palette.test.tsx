@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 
 import { CommandPalette } from "../src/components/CommandPalette";
+import { DocsIndexProvider } from "../src/lib/docs-index";
+import { recordWorkspaceVisit } from "../src/lib/workspace-shortcuts";
 import { isString } from "../src/lib/type-guards";
 import type { JsonValue } from "../src/lib/json";
 
 const originalFetch = globalThis.fetch;
+const originalClipboard = navigator.clipboard;
 
 function json(data: JsonValue): Response {
   return new Response(JSON.stringify(data), {
@@ -33,12 +36,13 @@ afterEach((): void => {
   cleanup();
   if (localStorage !== undefined) localStorage.clear();
   globalThis.fetch = originalFetch;
+  Object.defineProperty(navigator, "clipboard", { value: originalClipboard, configurable: true });
 });
 
 let capturedPathname = "";
 function LocationProbe(): React.JSX.Element {
   const location = useLocation();
-  capturedPathname = location.pathname;
+  capturedPathname = location.pathname + location.search;
   return <></>;
 }
 
@@ -147,4 +151,229 @@ test("typing filters results and resets the highlight to the top row", async () 
   });
   expect(input.getAttribute("aria-activedescendant")).toBe(`${listboxId}-option-0`);
   expect(view.getByRole("option", { name: /acme/ })).toBeTruthy();
+});
+
+const workspaceProps = {
+  currentOrgName: "acme",
+  organizationNames: ["acme"],
+  currentWorkspaceName: "edge lab",
+  canManageWorkspaces: true,
+  canReadProjects: true,
+  workspace: {
+    id: "ws-edge",
+    attributes: { locked: false, permissions: { "can-queue-run": true, "can-lock": true } },
+  },
+};
+const previewUrl = "/api/v2/organizations/acme/workspaces?page[size]=20&fields[workspaces]=name";
+const workspacePath = "/app/acme/workspaces/edge%20lab";
+
+// Traverse every visible row, including two distinct options for the same
+// URL. An accidental regrouping after filtering must not change activation.
+const destinations = [
+  ["dns", "/app/acme/workspaces/dns"],
+  ["New workspace", "/app/acme/workspaces?new-workspace=true"],
+  ["New run", `${workspacePath}/runs?new-run=true`],
+  ["Copy workspace ID", "clipboard"],
+  ["Open latest run", `${workspacePath}/runs/run-7`],
+  ["Workspace locking", `${workspacePath}/settings/lock`],
+  ["All organizations", "/app"],
+  ["Account settings", "/app/account"],
+  ["Workspaces", "/app/acme/workspaces"],
+  ["Projects", "/app/acme/projects"],
+  ["Registry", "/app/acme/registry"],
+  ["Variable sets", "/app/acme/variable-sets"],
+  ["Organization settings", "/app/acme/settings"],
+  ["acme", "/app/acme/workspaces"],
+] as const;
+
+// Regression: 5e6c8d7 72327c1
+for (const [index, [title, destination]] of destinations.entries()) {
+  test(`Enter activates the displayed option at index ${index} (${title})`, async () => {
+    recordWorkspaceVisit("acme", "dns");
+    recordWorkspaceVisit("revoked", "old workspace");
+    const writeText = mock(async (): Promise<void> => undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const onOpenChange = mock((): void => undefined);
+    const requests: string[] = [];
+    // SAFETY: the mock supplies only the two palette API responses.
+    globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+      const url = urlOf(input);
+      requests.push(url);
+      if (url === previewUrl) return json({ data: [{ attributes: { name: "dns" } }] });
+      if (url === "/api/v2/workspaces/ws-edge/runs?page[size]=1&sort=-created-at")
+        return json({ data: [{ id: "run-7" }] });
+      throw new Error(`Unexpected request: ${url}`);
+    }) as unknown as typeof fetch;
+    const view = renderPalette({ ...workspaceProps, onOpenChange });
+    const input = await view.findByRole("combobox");
+    await waitFor((): void => {
+      expect(view.getByRole("listbox").getAttribute("aria-busy")).toBe("false");
+    });
+    expect(view.queryByText("old workspace")).toBeNull();
+    const options = view.getAllByRole("option");
+    expect(options).toHaveLength(destinations.length);
+    for (let i = 0; i < index; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+    const selected = options[index];
+    expect(selected?.textContent?.startsWith(title)).toBe(true);
+    expect(selected?.getAttribute("aria-selected")).toBe("true");
+    expect(input.getAttribute("aria-activedescendant")).toBe(selected?.id ?? null);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor((): void => {
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+    });
+    if (destination === "clipboard") expect(writeText).toHaveBeenCalledWith("ws-edge");
+    else expect(capturedPathname).toBe(destination);
+    expect(requests).toHaveLength(title === "Open latest run" ? 2 : 1);
+  });
+}
+
+test("unavailable grants, read-only access and locks hide inapplicable actions", async () => {
+  const view = renderPalette({
+    ...workspaceProps,
+    canManageWorkspaces: false,
+    canReadProjects: false,
+    workspace: undefined,
+  });
+  await view.findByRole("combobox");
+  for (const label of [
+    "Projects",
+    "Variable sets",
+    "New workspace",
+    "New run",
+    "Copy workspace ID",
+    "Workspace locking",
+  ]) {
+    expect(view.queryByText(label)).toBeNull();
+  }
+  view.unmount();
+  const locked = renderPalette({
+    ...workspaceProps,
+    workspace: {
+      id: "ws-edge",
+      attributes: { locked: true, permissions: { "can-queue-run": true, "can-unlock": true } },
+    },
+  });
+  expect(await locked.findByText("Workspace locking")).toBeTruthy();
+  expect(locked.queryByText("New run")).toBeNull();
+});
+
+test("keeps the selected organization stable when a workspace response arrives above it", async () => {
+  let finish!: (response: Response) => void;
+  // SAFETY: controlled HTTP response simulates a late workspace preview.
+  globalThis.fetch = mock(
+    async (): Promise<Response> =>
+      new Promise((resolve): void => {
+        finish = resolve;
+      }),
+  ) as unknown as typeof fetch;
+  const view = renderPalette({ currentOrgName: "acme", organizationNames: ["acme", "second"] });
+  const input = await view.findByRole("combobox");
+  fireEvent.keyDown(input, { key: "End" });
+  await act(async (): Promise<void> => {
+    finish(json({ data: [{ attributes: { name: "late" } }] }));
+  });
+  await view.findByText("late");
+  expect(view.getByRole("option", { selected: true }).textContent).toBe("second");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(capturedPathname).toBe("/app/second/workspaces");
+});
+
+test("a slow preview never replaces typed results, clearing the query restores the preview", async () => {
+  const requests: string[] = [];
+  let finish!: (response: Response) => void;
+  // SAFETY: controlled response order mimics an out-of-order HTTP preview.
+  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+    const url = urlOf(input);
+    requests.push(url);
+    if (url === previewUrl)
+      return new Promise((resolve): void => {
+        finish = resolve;
+      });
+    if (url === previewUrl + "&search%5Bname%5D=gateway")
+      return json({ data: [{ attributes: { name: "gateway-test" } }] });
+    throw new Error(url);
+  }) as unknown as typeof fetch;
+  const view = renderPalette({ currentOrgName: "acme", organizationNames: ["acme"] });
+  const input = await view.findByRole("combobox");
+  for (const value of ["ga", "gate", "gateway"]) changeInput(input, value);
+  await view.findByText("gateway-test");
+  await act(async (): Promise<void> => {
+    finish(json({ data: [{ attributes: { name: "proxy" } }] }));
+  });
+  expect(view.getByText("gateway-test")).toBeTruthy();
+  changeInput(input, "");
+  expect(await view.findByText("proxy")).toBeTruthy();
+  expect(view.queryByText("gateway-test")).toBeNull();
+  expect(requests).toHaveLength(2);
+});
+
+test("closed search stays idle and the first open shares the docs index with later visits", async () => {
+  const requests: string[] = [];
+  // SAFETY: only the docs index can be requested with this directory.
+  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+    requests.push(urlOf(input));
+    return json({
+      data: [
+        {
+          attributes: {
+            slug: "quick-start",
+            title: "Quick start",
+            category: "Basics",
+            order: 1,
+            description: "Start here.",
+          },
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+  const renderState = (open: boolean, enabled: boolean): React.JSX.Element => (
+    <MemoryRouter initialEntries={["/app"]}>
+      <LocationProbe />
+      <DocsIndexProvider enabled={enabled}>
+        <CommandPalette
+          open={open}
+          organizationNames={[]}
+          canManageWorkspaces={false}
+          onOpenChange={(): void => undefined}
+        />
+      </DocsIndexProvider>
+    </MemoryRouter>
+  );
+  const view = render(renderState(false, false));
+  expect(requests).toHaveLength(0);
+  view.rerender(renderState(true, false));
+  fireEvent.click(await view.findByText("Quick start"));
+  expect(capturedPathname).toBe("/app/docs/quick-start");
+  view.rerender(renderState(false, true));
+  expect(requests).toEqual(["/api/v2/docs"]);
+});
+
+test("a large local directory returns a bounded list and promotes an exact match beyond its first page", async () => {
+  const organizationNames = [...Array.from({ length: 10_000 }, (_, index): string => `lab-${index}`), "lab"];
+  const view = renderPalette({ organizationNames });
+  const input = await view.findByRole("combobox");
+  changeInput(input, "LAB");
+  expect(view.getAllByRole("option")).toHaveLength(20);
+  expect(view.getByRole("option", { selected: true }).textContent).toBe("lab");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(capturedPathname).toBe("/app/lab/workspaces");
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+});
+
+test("a complete one-page workspace preview searches locally without another request", async () => {
+  const requests: string[] = [];
+  // SAFETY: the mock returns a complete single-page workspace list.
+  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+    requests.push(urlOf(input));
+    return json({ data: [{ attributes: { name: "proxy" } }], meta: { pagination: { "total-count": 1 } } });
+  }) as unknown as typeof fetch;
+  const view = renderPalette({ currentOrgName: "acme", organizationNames: ["acme"] });
+  await view.findByText("proxy");
+  const input = view.getByRole("combobox");
+  changeInput(input, "PrOx");
+  expect(view.getByRole("listbox").getAttribute("aria-busy")).toBe("false");
+  expect(view.getByRole("option").textContent).toContain("proxy");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(capturedPathname).toBe("/app/acme/workspaces/proxy");
+  expect(requests).toEqual([previewUrl]);
 });

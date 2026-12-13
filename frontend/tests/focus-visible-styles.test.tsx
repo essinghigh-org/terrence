@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { RunList } from "../src/views/RunList";
 import { WorkspaceDetail } from "../src/views/WorkspaceDetail";
@@ -178,7 +178,7 @@ function renderRunDetail(): ReturnType<typeof render> {
 }
 
 test("run detail wrap toggle and plan error retry carry visible focus styles", async () => {
-  const view = renderRunDetail();
+  const view = await act(async () => renderRunDetail());
 
   await waitFor((): void => {
     expect(view.getByText("Could not load plan output")).toBeTruthy();

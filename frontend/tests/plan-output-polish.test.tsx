@@ -1,7 +1,14 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { operationFor, operationForResource } from "../src/lib/plan-operations";
-import { PlanOutput } from "../src/components/PlanOutput";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import {
+  countOperations,
+  operationFor,
+  operationForResource,
+  resourceMatches,
+  type OperationCounts,
+  type ResourceChange,
+} from "../src/lib/plan-operations";
+import { AttributeDiff, PlanOutput } from "../src/components/PlanOutput";
 import { EventProvider, type EventStreamFactory } from "../src/lib/event-provider";
 import { isString } from "../src/lib/type-guards";
 import type { JsonObject } from "../src/lib/json";
@@ -45,6 +52,25 @@ function changeInput(element: HTMLElement, value: string): void {
   Reflect.set(element, "value", value);
   fireEvent.input(element, { target: { value } });
   fireEvent.change(element, { target: { value } });
+}
+
+async function selectOperation(view: ReturnType<typeof render>, name: string): Promise<void> {
+  const click = async (element: HTMLElement): Promise<void> => {
+    fireEvent.click(element);
+    await act(async (): Promise<void> => {
+      // The popup and check indicators commit their transitions on a frame.
+      await new Promise<void>((resolve): void => {
+        requestAnimationFrame((): void => {
+          resolve();
+        });
+      });
+    });
+  };
+  await click(view.getByRole("button", { name: "Filter operations" }));
+  const menu = within(view.getByRole("menu"));
+  await click(menu.getByRole("menuitem", { name: "Clear" }));
+  await click(menu.getByRole("menuitemcheckbox", { name }));
+  expect(menu.getByRole("menuitemcheckbox", { name }).getAttribute("aria-checked")).toBe("true");
 }
 
 afterEach((): void => {
@@ -199,9 +225,7 @@ test("renders replacement and nested safe diffs and filters resources", async ()
   });
 
   changeInput(view.getByLabelText("Filter resources by address or type"), "");
-  fireEvent.change(view.getByLabelText("Filter by operation"), {
-    target: { value: "replace" },
-  });
+  await selectOperation(view, "Replace");
   await waitFor((): void => {
     expect(view.getByText("module.app.secret_resource.replaced")).toBeTruthy();
     expect(view.queryByText("aws_instance.changed")).toBeNull();
@@ -209,6 +233,7 @@ test("renders replacement and nested safe diffs and filters resources", async ()
   });
 });
 
+// Regression: cf85672 0870536 61648ba fdf88f8
 test("summary filters retain replacements and flat resource rows expand independently", async () => {
   globalThis.fetch = mock(
     async (): Promise<Response> =>
@@ -242,16 +267,21 @@ test("summary filters retain replacements and flat resource rows expand independ
     expect(view.getByText("aws_instance.replaced")).toBeTruthy();
   });
 
-  fireEvent.click(view.getByText("aws_instance.replaced"));
-  fireEvent.click(view.getByText("aws_instance.updated"));
-  await waitFor((): void => {
-    expect(view.getByLabelText("Attribute changes for aws_instance.replaced")).toBeTruthy();
-    expect(view.getByLabelText("Attribute changes for aws_instance.updated")).toBeTruthy();
-  });
-  fireEvent.click(view.getByText("aws_instance.replaced"));
-  await waitFor((): void => {
-    expect(view.queryByLabelText("Attribute changes for aws_instance.replaced")).toBeNull();
-  });
+  const addresses = ["aws_instance.replaced", "aws_instance.updated"];
+  const open = new Set<string>();
+  for (const index of [0, 1, 0, 1]) {
+    const address = addresses[index]!;
+    if (open.has(address)) open.delete(address);
+    else open.add(address);
+    const button = view.getByText(address).closest("button")!;
+    fireEvent.click(button.querySelector("svg")!);
+    for (const row of addresses) {
+      const toggle = view.getByText(row).closest("button")!;
+      expect(toggle.getAttribute("aria-expanded")).toBe(String(open.has(row)));
+      expect(view.queryByLabelText(`Attribute changes for ${row}`) !== null).toBe(open.has(row));
+      expect(toggle.textContent).not.toMatch(/Type|Module|module\.app|Reason:/);
+    }
+  }
 
   fireEvent.click(view.getByRole("button", { name: "1 to create" }));
   await waitFor((): void => {
@@ -392,9 +422,7 @@ test("counts an imported resource's planned update as both import and change", a
     expect(onSummaryChange).toHaveBeenLastCalledWith({ actionCount: 0, importCount: 1 });
   });
 
-  fireEvent.change(view.getByLabelText("Filter by operation"), {
-    target: { value: "import" },
-  });
+  await selectOperation(view, "Import");
   expect(view.getByText("aws_instance.imported_and_changed")).toBeTruthy();
 });
 
@@ -428,9 +456,7 @@ test("counts a moved resource's planned update as both move and change", async (
   expect(view.getByText("to change")).toBeTruthy();
   expect(view.getByText("move")).toBeTruthy();
 
-  fireEvent.change(view.getByLabelText("Filter by operation"), {
-    target: { value: "move" },
-  });
+  await selectOperation(view, "Move");
   expect(view.getAllByText("aws_instance.new_name").length).toBeGreaterThan(0);
 });
 
@@ -663,4 +689,152 @@ test("keeps state removal and unsupported operations visible, and counts real de
     expect(view.queryByLabelText("No resource changes")).toBeNull();
     expect(view.getByRole("alert").textContent).toContain("review the CLI plan before approval");
   });
+});
+
+test("array replacement diffs never reveal protected or unknown values at any depth", () => {
+  for (const flag of ["before_sensitive", "after_sensitive", "after_unknown"]) {
+    for (let depth = 1; depth <= 6; depth++) {
+      const wrap = (value: unknown): unknown => {
+        for (let level = 0; level < depth; level++) value = [value];
+        return value;
+      };
+      const view = render(
+        <AttributeDiff
+          address="example.app"
+          change={{
+            actions: ["update"],
+            before: wrap("private-before"),
+            after: wrap("private-after"),
+            [flag]: wrap(true),
+          }}
+        />,
+      );
+      expect(view.container.textContent).not.toContain("private-");
+      expect(view.container.textContent).toContain(flag === "after_unknown" ? "Known after apply" : "Sensitive value");
+      view.unmount();
+    }
+  }
+});
+
+test("null placeholders with nested unknown masks are visible", () => {
+  const view = render(
+    <AttributeDiff
+      address="example.app"
+      change={{
+        actions: ["update"],
+        before: { settings: [{ id: null }] },
+        after: { settings: [{ id: null }] },
+        after_unknown: { settings: [{ id: true }] },
+      }}
+    />,
+  );
+  expect(view.container.textContent).toContain("Known after apply");
+});
+
+test("resource pages bound the mounted rows and search all resources from page one", async () => {
+  const resources = Array.from({ length: 151 }, (_, index) => ({
+    address: `example.app[${index}]`,
+    type: "example",
+    change: { actions: ["create"], before: null, after: { id: index } },
+  }));
+  // SAFETY: fixture serves one JSON plan.
+  globalThis.fetch = mock(
+    async (): Promise<Response> => json({ resource_changes: resources }),
+  ) as unknown as typeof fetch;
+  const view = render(<PlanOutput runId="run-paged" status="planned" />);
+  const pager = await view.findByRole("navigation", { name: "Planned resources" });
+  expect(view.getByLabelText("151 to create")).toBeTruthy();
+  expect(view.getAllByText(/^example\.app/)).toHaveLength(50);
+  fireEvent.click(within(pager).getByRole("button", { name: "Next" }));
+  expect(view.getByText("example.app[50]")).toBeTruthy();
+  expect(view.queryByText("example.app[0]")).toBeNull();
+  const input = view.getByLabelText("Filter resources by address or type");
+  changeInput(input, "[150]");
+  expect(view.getByText("example.app[150]")).toBeTruthy();
+  expect(view.queryByRole("navigation", { name: "Planned resources" })).toBeNull();
+  changeInput(input, "");
+  expect(view.getByText("example.app[0]")).toBeTruthy();
+  expect(view.queryByText("example.app[50]")).toBeNull();
+});
+
+test("a late pending response cannot replace the artifact announced by a ready event", async () => {
+  const pending = Promise.withResolvers<Response>();
+  let calls = 0;
+  // SAFETY: the initial request is pending while a fresh ready request completes.
+  globalThis.fetch = mock(async (): Promise<Response> => {
+    if (calls++ === 0) return pending.promise;
+    return json({ resource_changes: [{ address: "example.ready", type: "example", change: { actions: ["create"] } }] });
+  }) as unknown as typeof fetch;
+  const stream = createFakeStream();
+  const view = render(
+    <EventProvider streamFactory={stream.factory}>
+      <PlanOutput runId="run-race" status="planning" />
+    </EventProvider>,
+  );
+  await act(async (): Promise<void> => {
+    await Promise.resolve();
+  });
+  act((): void => {
+    stream.emit("plan.output.ready", { "run-id": "run-race" });
+  });
+  expect(await view.findByText("example.ready")).toBeTruthy();
+  await act(async (): Promise<void> => {
+    pending.resolve(new Response(null, { status: 204 }));
+    await pending.promise;
+  });
+  expect(view.getByText("example.ready")).toBeTruthy();
+});
+
+test("a generic response cannot imply a healthy plan", async () => {
+  // SAFETY: malformed response for a negative contract test.
+  globalThis.fetch = mock(async (): Promise<Response> => json({ data: [] })) as unknown as typeof fetch;
+  const view = render(<PlanOutput runId="run-missing-artifact" status="planned" planStatus="finished" />);
+  expect(await view.findByText("The structured plan response was invalid.")).toBeTruthy();
+  expect(view.container.querySelector('[data-pose="healthy"]')).toBeNull();
+});
+
+test("an output-only artifact presents values without a resource filter or health claim", async () => {
+  // SAFETY: output-only plan fixture.
+  globalThis.fetch = mock(
+    async (): Promise<Response> =>
+      json({ output_changes: { endpoint: { actions: ["create"], after: "output-value" } } }),
+  ) as unknown as typeof fetch;
+  const view = render(<PlanOutput runId="run-outputs" status="planned" planStatus="finished" />);
+  expect(await view.findByText("Output changes")).toBeTruthy();
+  expect(view.container.querySelector('[data-pose="healthy"]')).toBeNull();
+  expect(view.queryByRole("searchbox")).toBeNull();
+  expect(view.queryByText('"output-value"')).toBeNull();
+  fireEvent.click(view.getByText("Output changes"));
+  fireEvent.click(view.getByText("endpoint"));
+  expect(view.getByText('"output-value"')).toBeTruthy();
+});
+
+test("each operation count equals the size of its filter for all action pairs, moves and imports", () => {
+  const names = ["no-op", "read", "create", "update", "delete", "forget", "future"];
+  const resources: ResourceChange[] = [];
+  for (const first of names) {
+    for (const actions of [[first], ...names.map((second) => [first, second])]) {
+      for (const move of [true, false]) {
+        for (const importing of [true, false]) {
+          resources.push({
+            address: `example.app[${resources.length}]`,
+            type: "example",
+            ...(move ? { previous_address: "example.old" } : {}),
+            change: { actions, before: null, after: {}, ...(importing ? { importing: { unknown: true } } : {}) },
+          });
+        }
+      }
+    }
+  }
+  const counts = countOperations(resources);
+  for (const key of Object.keys(counts)) {
+    // SAFETY: countOperations returns only the declared operation keys.
+    const operation = key as keyof OperationCounts;
+    const selected = new Set([operation]);
+    const matching = resources.filter((resource) => resourceMatches(resource, selected, ""));
+    expect(matching.length).toBe(counts[operation]);
+  }
+  expect(counts.replace).toBe(8);
+  expect(counts.delete).toBe(4);
+  expect(counts.remove).toBe(4);
 });

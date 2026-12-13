@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { WorkspaceGettingStarted } from "../src/components/WorkspaceGettingStarted";
 
@@ -68,45 +68,51 @@ test("local execution keeps CLI instructions even when a repository is attached"
   expect(view.queryByRole("link", { name: "Start first plan" })).toBeNull();
 });
 
-test("readiness checklist distinguishes setup work from a workspace ready to plan", () => {
+test("guidance reflects the configuration source and does not declare readiness before checks", () => {
   const view = render(
     <MemoryRouter>
-      <WorkspaceGettingStarted {...defaults} />
+      <WorkspaceGettingStarted {...defaults} workspaceId="ws-1" />
     </MemoryRouter>,
   );
   expect(view.getByRole("heading", { name: "Workspace readiness" })).toBeTruthy();
-  expect(view.getByText("Setup required")).toBeTruthy();
-  expect(view.getByText("Configuration connection is still needed")).toBeTruthy();
+  expect(view.getByText(/Connect a repository or upload/)).toBeTruthy();
+  const cli = view.getByText("Connect with OpenTofu CLI");
+  expect(cli.closest("details")?.open).toBe(false);
+  fireEvent.click(cli);
+  expect(cli.closest("details")?.open).toBe(true);
 
   view.rerender(
     <MemoryRouter>
-      <WorkspaceGettingStarted {...defaults} hasRepository />
+      <WorkspaceGettingStarted {...defaults} workspaceId="ws-1" hasRepository />
     </MemoryRouter>,
   );
-  expect(view.getByText("Ready for a plan")).toBeTruthy();
-  expect(view.getByText("Repository is connected")).toBeTruthy();
+  expect(view.getByText(/Your repository is connected/)).toBeTruthy();
+  expect(view.queryByText("Checks passed")).toBeNull();
+  expect(view.queryByText("Ready for a plan")).toBeNull();
 });
 
-test("readiness checks verify inputs and remote run capability without reading secret values", async () => {
+test("only requests the server assessment on demand, never variable values, and clears old checks on failure", async () => {
   const originalFetch = globalThis.fetch;
-  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
+  let attempts = 0;
+  const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    if (url.startsWith("/api/v2/workspaces/ws-1/vars")) {
-      return new Response(JSON.stringify({ data: [{ id: "var-1", attributes: { key: "TOKEN" } }] }), {
-        status: 200,
-        headers: { "Content-Type": "application/vnd.api+json" },
-      });
+    if (url !== "/api/v2/workspaces/ws-1/actions/preflight" || init?.method !== "POST") {
+      throw new Error(`Unexpected request: ${url}`);
     }
-    if (url === "/api/v2/meta") {
-      return new Response(
-        JSON.stringify({ data: { attributes: { "run-sandbox": { enabled: true, available: true } } } }),
-        {
-          status: 200,
-          headers: { "Content-Type": "application/vnd.api+json" },
+    attempts++;
+    if (attempts > 1) return Response.json({ data: null });
+    return Response.json({
+      data: {
+        attributes: {
+          status: "blocked",
+          "can-run-anyway": false,
+          checks: [
+            { id: "inputs", status: "failed", detail: "A required input is missing.", fix: "Set the region variable." },
+            { id: "sandbox", status: "usable", detail: "The remote run sandbox is available." },
+          ],
         },
-      );
-    }
-    throw new Error(`Unexpected request: ${url}`);
+      },
+    });
   });
   globalThis.fetch = fetchMock as unknown as typeof fetch;
   try {
@@ -115,15 +121,45 @@ test("readiness checks verify inputs and remote run capability without reading s
         <WorkspaceGettingStarted {...defaults} workspaceId="ws-1" hasRepository />
       </MemoryRouter>,
     );
-    expect(view.getByText(/Secret values are never fetched/)).toBeTruthy();
-    await waitFor((): void => {
-      expect(
-        view.getByText("Variable access is configured; code-specific requirements are verified by a plan."),
-      ).toBeTruthy();
-      expect(view.getByText("The remote run sandbox is available.")).toBeTruthy();
-    });
-    expect(view.getByText("The Terrence worker is the execution target.")).toBeTruthy();
+    expect(fetchMock).not.toHaveBeenCalled();
+    fireEvent.click(view.getByRole("button", { name: "Run preflight" }));
+    expect(await view.findByText("A required input is missing.")).toBeTruthy();
+    expect(view.getByText("Set the region variable.")).toBeTruthy();
+    expect(view.getByText("The remote run sandbox is available.")).toBeTruthy();
+    expect(view.queryByText("Run anyway")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    fireEvent.click(view.getByRole("button", { name: "Run preflight" }));
+    expect(await view.findByRole("alert")).toBeTruthy();
+    expect(view.queryByText("A required input is missing.")).toBeNull();
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("the first-plan action requires a source, permission and an unlocked server execution target", () => {
+  const cases = [false, true];
+  for (const localExecution of cases) {
+    for (const hasRepository of cases) {
+      for (const canQueueRun of cases) {
+        for (const locked of cases) {
+          for (const agentPoolConfigured of cases) {
+            const view = render(
+              <MemoryRouter>
+                <WorkspaceGettingStarted
+                  {...defaults}
+                  {...{ localExecution, hasRepository, canQueueRun, locked, agentPoolConfigured }}
+                  executionMode={localExecution ? "local" : "agent"}
+                />
+              </MemoryRouter>,
+            );
+            const action = view.queryByRole("link", { name: "Start first plan" });
+            expect(action !== null).toBe(
+              !localExecution && hasRepository && canQueueRun && !locked && agentPoolConfigured,
+            );
+            view.unmount();
+          }
+        }
+      }
+    }
   }
 });

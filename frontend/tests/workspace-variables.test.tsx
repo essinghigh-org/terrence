@@ -90,6 +90,25 @@ test("attach dialog shows the empty state when the organization has no variable 
   expect(view.queryByText("Loading organization variable sets…")).toBeNull();
 });
 
+test("offers only organization sets and sets owned by the current project", async () => {
+  const owned = (id: string) => {
+    const set = variableSet(id, id);
+    return { ...set, attributes: { ...set.attributes, "parent-project-id": id } };
+  };
+  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/organizations/essighigh/varsets")) {
+      return json({ data: [owned("project-a"), owned("project-b"), variableSet("org", "shared")] });
+    }
+    return json({ data: [] });
+  }) as unknown as typeof fetch;
+  const view = render(<WorkspaceVariables workspaceId="ws-1" projectId="project-a" orgName="essighigh" canUpdate />);
+  fireEvent.click(view.getByRole("button", { name: "Attach variable set" }));
+  expect(await view.findByText("project-a")).toBeTruthy();
+  expect(view.getByText("shared")).toBeTruthy();
+  expect(view.queryByText("project-b")).toBeNull();
+});
+
 test("renders workspace variables and attached variable sets as separate sections", async () => {
   const fetchMock = mock(async (input: string | URL | Request, _init?: RequestInit): Promise<Response> => {
     const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
@@ -277,4 +296,31 @@ test("names the winning source on duplicated keys", async () => {
   expect(view.getByText(/Candidates are ordered from lower to higher precedence/)).toBeTruthy();
   expect(view.getAllByText("alpha").length).toBeGreaterThan(0);
   expect(view.getAllByText("beta").length).toBeGreaterThan(0);
+});
+
+test("shows inherited sets without detach controls or a separate request per set", async () => {
+  const requests: URL[] = [];
+  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+    const url = new URL(isString(input) || input instanceof URL ? input : input.url, "http://terrence.local");
+    requests.push(url);
+    if (!url.pathname.endsWith("/varsets")) return json({ data: [] });
+    return json({
+      data: ["Direct", "Project", "Organization"].map((name, index) => ({
+        ...variableSet(`vs-${index}`, name, { global: index === 2 }),
+        relationships: {
+          workspaces: { data: index === 0 ? [{ type: "workspaces", id: "ws-1" }] : [] },
+          vars: { data: [setVar(`v-${index}`, `KEY_${index}`, "env")] },
+        },
+      })),
+    });
+  }) as unknown as typeof fetch;
+  const view = render(<WorkspaceVariables workspaceId="ws-1" orgName="essighigh" canUpdate />);
+  await waitFor((): void => {
+    expect(view.getByText("KEY_2")).toBeTruthy();
+  });
+  expect(view.getByText("Via project")).toBeTruthy();
+  expect(view.getByText("Global")).toBeTruthy();
+  expect(view.getAllByRole("button", { name: "Detach" })).toHaveLength(1);
+  expect(requests.find((url) => url.pathname.endsWith("/varsets"))?.searchParams.get("include")).toBe("vars");
+  expect(requests.some((url) => url.pathname.endsWith("/relationships/vars"))).toBe(false);
 });

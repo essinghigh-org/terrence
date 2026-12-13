@@ -1,6 +1,7 @@
 import { afterEach, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
-import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
+import { createMemoryRouter, Link, MemoryRouter, Route, RouterProvider, Routes } from "react-router-dom";
+import { UnsavedChangesProvider } from "../src/lib/use-unsaved-changes";
 
 import { OrganizationSettings } from "../src/views/OrganizationSettings";
 import { Projects } from "../src/views/Projects";
@@ -24,18 +25,21 @@ afterEach((): void => {
 
 test("edits and deletes projects through supported routes and reassigns a workspace", async () => {
   const projects = [
-    { id: "project-default", attributes: { name: "Default Project", description: null } },
-    { id: "project-app", attributes: { name: "Applications", description: "App workloads" } },
+    {
+      id: "project-default",
+      attributes: { name: "Default Project", description: null, "is-default": true, "workspace-count": 0 },
+    },
+    { id: "project-app", attributes: { name: "Applications", description: "App workloads", "workspace-count": 1 } },
   ];
   const workspace = {
     id: "workspace-1",
     attributes: { name: "production" },
-    relationships: { project: { data: { id: "project-default", type: "projects" } } },
+    relationships: { project: { data: { id: "project-app", type: "projects" } } },
   };
   const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = urlOf(input);
-    if (url === "/api/v2/organizations/acme/projects") return json({ data: projects });
-    if (url.startsWith("/api/v2/organizations/acme/workspaces?page%5Bsize%5D=100")) return json({ data: [workspace] });
+    if (url === "/api/v2/organizations/acme/projects?page%5Bsize%5D=100") return json({ data: projects });
+    if (url.startsWith("/api/v2/organizations/acme/workspaces?page%5Bsize%5D=10")) return json({ data: [workspace] });
     if (url === "/api/v2/organizations/acme") {
       return json({ data: { attributes: { permissions: { "can-manage-projects": true } } } });
     }
@@ -57,6 +61,8 @@ test("edits and deletes projects through supported routes and reassigns a worksp
   await waitFor((): void => {
     expect(view.getByText("Applications")).toBeTruthy();
   });
+  expect(view.queryByRole("button", { name: "Delete Default Project" })).toBeNull();
+  expect(view.getByRole("button", { name: "Delete Applications" }).hasAttribute("disabled")).toBeTrue();
   fireEvent.click(view.getByRole("button", { name: "Edit Applications" }));
   await act(async (): Promise<void> => {
     fireEvent.input(view.getByLabelText("Name"), { target: { value: "Platform" } });
@@ -74,18 +80,26 @@ test("edits and deletes projects through supported routes and reassigns a worksp
   });
 
   fireEvent.click(view.getByRole("button", { name: "Assign workspaces" }));
-  fireEvent.change(view.getByLabelText("Project for production"), { target: { value: "project-app" } });
+  fireEvent.change(await view.findByLabelText("Project for production"), { target: { value: "project-default" } });
   await waitFor((): void => {
     const assignment = fetchMock.mock.calls.find(
       ([input, init]): boolean => urlOf(input) === "/api/v2/workspaces/workspace-1" && init?.method === "PATCH",
     );
     expect(assignment).toBeDefined();
     // SAFETY: the request body was JSON.stringify'd by the caller before fetch.
-    expect(JSON.parse(assignment?.[1]?.body as string).data.relationships.project.data.id).toBe("project-app");
+    expect(JSON.parse(assignment?.[1]?.body as string).data.relationships.project.data.id).toBe("project-default");
   });
 
   fireEvent.click(view.getByRole("button", { name: "Close" }));
+  await waitFor((): void => {
+    expect(view.getByRole("button", { name: "Delete Applications" }).hasAttribute("disabled")).toBeFalse();
+  });
   fireEvent.click(view.getByRole("button", { name: "Delete Applications" }));
+  const confirm = await view.findByRole("button", { name: "Delete project" });
+  expect(confirm.hasAttribute("disabled")).toBeTrue();
+  expect(fetchMock.mock.calls.some(([, init]): boolean => init?.method === "DELETE")).toBeFalse();
+  fireEvent.input(view.getByLabelText(/Type Applications to confirm deletion/), { target: { value: "Applications" } });
+  fireEvent.click(confirm);
   await waitFor((): void => {
     expect(
       fetchMock.mock.calls.some(
@@ -98,10 +112,10 @@ test("edits and deletes projects through supported routes and reassigns a worksp
 test("keeps projects read-only without project management permission", async () => {
   const fetchMock = mock(async (input: string | URL | Request, _init?: RequestInit): Promise<Response> => {
     const url = urlOf(input);
-    if (url === "/api/v2/organizations/acme/projects") {
+    if (url === "/api/v2/organizations/acme/projects?page%5Bsize%5D=100") {
       return json({ data: [{ id: "project-app", attributes: { name: "Applications" } }] });
     }
-    if (url.startsWith("/api/v2/organizations/acme/workspaces?page%5Bsize%5D=100")) return json({ data: [] });
+    if (url.startsWith("/api/v2/organizations/acme/workspaces?page%5Bsize%5D=10")) return json({ data: [] });
     if (url === "/api/v2/organizations/acme") {
       return json({ data: { attributes: { permissions: { "can-manage-projects": false } } } });
     }
@@ -124,7 +138,7 @@ test("keeps projects read-only without project management permission", async () 
   expect(view.queryByRole("button", { name: "Assign workspaces" })).toBeNull();
   expect(view.queryByRole("button", { name: "Edit Applications" })).toBeNull();
   expect(view.queryByRole("button", { name: "Delete Applications" })).toBeNull();
-  expect(fetchMock.mock.calls.every(([, init]): boolean => init?.method === undefined)).toBeTrue();
+  expect(fetchMock.mock.calls.every(([, init]): boolean => (init?.method ?? "GET") === "GET")).toBeTrue();
 });
 
 test("ignores stale projects and permissions after changing organizations", async () => {
@@ -134,11 +148,11 @@ test("ignores stale projects and permissions after changing organizations", asyn
   });
   const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
     const url = urlOf(input);
-    if (url === "/api/v2/organizations/acme/projects") return acmeProjects;
-    if (url === "/api/v2/organizations/platform/projects") {
+    if (url === "/api/v2/organizations/acme/projects?page%5Bsize%5D=100") return acmeProjects;
+    if (url === "/api/v2/organizations/platform/projects?page%5Bsize%5D=100") {
       return json({ data: [{ id: "project-platform", attributes: { name: "Platform" } }] });
     }
-    if (url.includes("/workspaces?page%5Bsize%5D=100")) return json({ data: [] });
+    if (url.includes("/workspaces?page%5Bsize%5D=10")) return json({ data: [] });
     if (url === "/api/v2/organizations/acme") {
       return json({ data: { attributes: { permissions: { "can-manage-projects": true } } } });
     }
@@ -160,7 +174,9 @@ test("ignores stale projects and permissions after changing organizations", asyn
 
   await waitFor((): void => {
     expect(
-      fetchMock.mock.calls.some(([input]): boolean => urlOf(input) === "/api/v2/organizations/acme/projects"),
+      fetchMock.mock.calls.some(
+        ([input]): boolean => urlOf(input) === "/api/v2/organizations/acme/projects?page%5Bsize%5D=100",
+      ),
     ).toBeTrue();
   });
   fireEvent.click(view.getByRole("link", { name: "Switch organization" }));
@@ -338,6 +354,8 @@ test("manages team organization access, invites a member, and removes them", asy
       });
     }
     if (url === "/api/v2/organizations/acme/teams" && init?.method === undefined) return json({ data: [team] });
+    if (url === "/api/v2/teams/team-1?include=users")
+      return json({ data: { ...team, relationships: { users: { data: [] } } } });
     if (url === "/api/v2/teams/team-1" && init?.method === "PATCH") {
       // SAFETY: the request body was JSON.stringify'd by the caller before fetch.
       const payload = JSON.parse(init.body as string) as {
@@ -381,7 +399,26 @@ test("manages team organization access, invites a member, and removes them", asy
   await waitFor((): void => {
     expect(view.getByText("Organization Settings")).toBeTruthy();
   });
-  fireEvent.click(view.getByRole("button", { name: "Manage permissions for Developers" }));
+  fireEvent.click(await view.findByRole("button", { name: "Manage permissions for Developers" }));
+  // Regression: 41aad43
+  // Visibility is now a checkbox, still grouped with the team's own settings.
+  const teamSettings = within(view.getByRole("group", { name: "Team settings for Developers" }));
+  for (const name of [/^Secret team/, /^Team API tokens/]) {
+    const field = teamSettings.getByRole("checkbox", { name });
+    expect(field.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(field);
+    expect(field.getAttribute("aria-checked")).toBe("true");
+  }
+  expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBeFalse();
+  // A project grant always implies its workspace counterpart in either direction.
+  for (const verb of ["Read", "Manage"]) {
+    const project = view.getByLabelText(verb + " Projects");
+    const workspace = view.getByLabelText(verb + " Workspaces");
+    fireEvent.click(project);
+    expect(workspace.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(workspace);
+    expect(project.getAttribute("aria-checked")).toBe("false");
+  }
   fireEvent.click(view.getByLabelText("Manage Projects"));
   fireEvent.click(view.getByLabelText("Manage Modules"));
   expect(view.getByLabelText("Manage Workspaces").getAttribute("aria-checked")).toBe("true");
@@ -399,8 +436,10 @@ test("manages team organization access, invites a member, and removes them", asy
     ([input, init]): boolean => urlOf(input) === "/api/v2/teams/team-1" && init?.method === "PATCH",
   );
   // SAFETY: the request body was JSON.stringify'd by the caller before fetch.
-  const savedPermissions = JSON.parse(permissionCall?.[1]?.body as string).data.attributes["organization-access"];
-  expect(savedPermissions).toMatchObject({
+  const attributes = JSON.parse(permissionCall?.[1]?.body as string).data.attributes;
+  expect(attributes).toMatchObject({ visibility: "secret", "allow-member-token-management": true });
+  const savedPermissions = attributes["organization-access"];
+  expect(savedPermissions).toEqual({
     "manage-projects": true,
     "manage-workspaces": true,
     "manage-modules": true,
@@ -440,6 +479,9 @@ test("manages team organization access, invites a member, and removes them", asy
   ]);
 
   fireEvent.click(view.getByRole("button", { name: "Remove new@example.com" }));
+  const confirmation = await view.findByRole("dialog", { name: "Remove organization member?" });
+  expect(fetchMock.mock.calls.some(([, init]) => init?.method === "DELETE")).toBeFalse();
+  fireEvent.click(within(confirmation).getByRole("button", { name: "Remove member" }));
   await waitFor((): void => {
     expect(
       fetchMock.mock.calls.some(
@@ -537,12 +579,13 @@ test("fails closed for organization and team mutations without explicit permissi
   await teamsView.findByText("Manage access across the organization.");
   expect((teamsView.getByPlaceholderText("New team name") as HTMLInputElement).disabled).toBeTrue();
   expect(
-    (teamsView.getByRole("button", { name: "Manage permissions for Developers" }) as HTMLButtonElement).disabled,
+    ((await teamsView.findByRole("button", { name: "Manage permissions for Developers" })) as HTMLButtonElement)
+      .disabled,
   ).toBeTrue();
   expect((teamsView.getByLabelText("Email") as HTMLInputElement).disabled).toBeTrue();
   expect((teamsView.getByRole("button", { name: "Invite" }) as HTMLButtonElement).disabled).toBeTrue();
   expect(
-    (teamsView.getByRole("button", { name: "Remove member@example.com" }) as HTMLButtonElement).disabled,
+    ((await teamsView.findByRole("button", { name: "Remove member@example.com" })) as HTMLButtonElement).disabled,
   ).toBeTrue();
   teamsView.unmount();
 
@@ -623,7 +666,7 @@ test("surfaces and retries team and member load errors", async () => {
   );
 
   await view.findByRole("button", { name: "Retry teams" });
-  expect(view.getByRole("button", { name: "Retry members" })).toBeTruthy();
+  expect(await view.findByRole("button", { name: "Retry members" })).toBeTruthy();
   expect(view.queryByText("No teams created yet.")).toBeNull();
   expect(view.queryByText("No organization members found.")).toBeNull();
 
@@ -669,16 +712,24 @@ test("reloads organization settings at the renamed path", async () => {
   });
   globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/settings"]}>
-      <Routes>
-        <Route path="/app/:orgName/settings" element={<OrganizationSettings />} />
-      </Routes>
-    </MemoryRouter>,
+  const router = createMemoryRouter(
+    [
+      {
+        path: "/app/:orgName/settings",
+        element: (
+          <UnsavedChangesProvider>
+            <OrganizationSettings />
+          </UnsavedChangesProvider>
+        ),
+      },
+    ],
+    { initialEntries: ["/app/acme/settings"] },
   );
+  const view = render(<RouterProvider router={router} />);
 
   const input = await view.findByLabelText("Organization name");
-  fireEvent.change(input, { target: { value: "renamed-org" } });
+  fireEvent.input(input, { target: { value: "renamed-org" } });
+  expect(view.getByRole("button", { name: "Discard changes" })).toBeTruthy();
   fireEvent.click(view.getByRole("button", { name: "Save settings" }));
   await waitFor((): void => {
     expect(
@@ -688,6 +739,8 @@ test("reloads organization settings at the renamed path", async () => {
       ),
     ).toBeTrue();
   });
+  expect(router.state.location.pathname).toBe("/app/renamed-org/settings");
+  router.dispose();
 });
 
 test("ignores an organization response after navigating to another organization", async () => {
@@ -737,6 +790,120 @@ test("ignores an organization response after navigating to another organization"
 
   expect(view.getByDisplayValue("platform")).toBeTruthy();
   expect(view.queryByDisplayValue("acme")).toBeNull();
+});
+
+test("settings only load the active section and follow roster pagination on demand", async () => {
+  const requested: string[] = [];
+  const orgPath = "/api/v2/organizations/acme";
+  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+    const url = urlOf(input);
+    requested.push(url);
+    if (url === orgPath)
+      return json({
+        data: { id: "o1", attributes: { name: "acme" }, relationships: { "data-retention-policy": { data: null } } },
+      });
+    if (url === orgPath + "/teams") return json({ data: [] });
+    if (url === orgPath + "/organization-memberships")
+      return json({ data: [{ id: "m1", attributes: { username: "Juno" } }], meta: { pagination: { "next-page": 2 } } });
+    if (url === orgPath + "/organization-memberships?page[number]=2")
+      return json({ data: [{ id: "m2", attributes: { username: "Ron" } }] });
+    if (url === orgPath + "/roles") return json({ data: [] });
+    throw new Error("Unexpected request " + url);
+  }) as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter initialEntries={["/app/acme/settings"]}>
+      <Link to="?tab=teams">Team settings</Link>
+      <Link to="?tab=users">User settings</Link>
+      <Link to="?tab=roles">Role settings</Link>
+      <Routes>
+        <Route path="/app/:orgName/settings" element={<OrganizationSettings />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  expect(((await view.findByLabelText("Keep state versions")) as HTMLInputElement).value).toBe("0");
+  expect(requested).toEqual([orgPath]);
+  fireEvent.click(view.getByRole("link", { name: "Team settings" }));
+  await view.findByText("Juno");
+  expect(requested).toHaveLength(3);
+  fireEvent.click(view.getByRole("button", { name: "Load more members" }));
+  await view.findByText("Ron");
+  expect(view.getByText("Juno")).toBeTruthy();
+  expect(view.queryByRole("button", { name: "Load more members" })).toBeNull();
+  fireEvent.click(view.getByRole("link", { name: "User settings" }));
+  await view.findByText("Users", { selector: "[data-slot=card-title]" });
+  expect(requested).toHaveLength(4);
+  fireEvent.click(view.getByRole("link", { name: "Role settings" }));
+  await view.findByText("No reusable roles yet.");
+  expect(requested).toHaveLength(5);
+});
+
+test("a missing policy response cannot silently replace limits and clearing a limit requires confirmation", async () => {
+  let reads = 0;
+  const posts: string[] = [];
+  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (urlOf(input).endsWith("/acme"))
+      return json({
+        data: {
+          id: "o1",
+          attributes: { name: "acme", permissions: { "can-update": true } },
+          relationships: { "data-retention-policy": { data: { id: "p1" } } },
+        },
+      });
+    if (init?.method === "POST") {
+      if (!isString(init.body)) throw new Error("Expected a JSON policy request");
+      posts.push(init.body);
+      return json({ data: { id: "p1", attributes: { "state-versions-count": 0, "delete-older-than-n-days": 90 } } });
+    }
+    if (++reads === 1) return json({ errors: [{ title: "Policy unavailable" }] }, 503);
+    return json({ data: { id: "p1", attributes: { "state-versions-count": 20, "delete-older-than-n-days": 90 } } });
+  }) as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter initialEntries={["/app/acme/settings"]}>
+      <Routes>
+        <Route path="/app/:orgName/settings" element={<OrganizationSettings />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  await view.findByText("Could not load the retention policy");
+  expect(view.queryByLabelText("Keep state versions")).toBeNull();
+  fireEvent.click(view.getByRole("button", { name: "Retry" }));
+  const count = await view.findByLabelText("Keep state versions");
+  expect((count as HTMLInputElement).value).toBe("20");
+  fireEvent.input(count, { target: { value: "0" } });
+  fireEvent.click(view.getByRole("button", { name: "Save retention policy" }));
+  const dialog = await view.findByRole("dialog", { name: "Apply retention policy?" });
+  expect(posts).toHaveLength(0);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Apply policy" }));
+  await waitFor(() => {
+    expect(posts).toHaveLength(1);
+  });
+  expect(JSON.parse(posts[0]!).data.attributes).toEqual({ "state-versions-count": 0, "delete-older-than-n-days": 90 });
+});
+
+test("switching organizations discards a pending membership confirmation and its invitation draft", async () => {
+  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+    const url = urlOf(input);
+    const name = url.includes("/acme") ? "acme" : "platform";
+    if (url.endsWith("/teams")) return json({ data: [] });
+    if (url.endsWith("/organization-memberships"))
+      return json({ data: [{ id: "m-" + name, attributes: { email: name + "@example.com" } }] });
+    return json({ data: { id: name, attributes: { name, permissions: { "can-manage-users": true } } } });
+  }) as unknown as typeof fetch;
+  const router = createMemoryRouter([{ path: "/app/:orgName/settings", element: <OrganizationSettings /> }], {
+    initialEntries: ["/app/acme/settings?tab=users"],
+  });
+  const view = render(<RouterProvider router={router} />);
+  await view.findByText("acme@example.com");
+  fireEvent.input(view.getByLabelText("Email"), { target: { value: "draft@example.com" } });
+  fireEvent.click(view.getByRole("button", { name: "Remove acme@example.com" }));
+  await view.findByRole("dialog");
+  await act(async () => {
+    await router.navigate("/app/platform/settings?tab=users");
+  });
+  await view.findByText("platform@example.com");
+  expect(view.queryByRole("dialog")).toBeNull();
+  expect((view.getByLabelText("Email") as HTMLInputElement).value).toBe("");
+  router.dispose();
 });
 
 test("toggles dense table density and persists the preference", async () => {

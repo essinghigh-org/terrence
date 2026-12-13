@@ -1,8 +1,14 @@
 import { afterEach, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { Link, MemoryRouter, Outlet, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Outlet, Route, Routes, useParams } from "react-router-dom";
 
 import { Layout } from "../src/components/Layout";
+import { ProtectedRoute } from "../src/App";
+import { Dashboard } from "../src/views/Dashboard";
+import { useOrganizationPermissions } from "../src/hooks/useOrganizationPermissions";
+import { logoutAuthSession, setAuthToken } from "../src/lib/api";
+import { useCapability } from "../src/lib/capabilities";
+import { setActiveUserId } from "../src/lib/storage-identity";
 import { AdminDashboard } from "../src/views/AdminDashboard";
 import { AccountSettings } from "../src/views/AccountSettings";
 import { OrganizationSettings } from "../src/views/OrganizationSettings";
@@ -291,12 +297,14 @@ test("fails closed while organization permissions change or fail to load", async
   expect(view.queryByRole("link", { name: "No-code modules" })).toBeNull();
 });
 
-test("uses contextual account navigation", async () => {
+// Regression: 965b761
+test("account links remain available while identity is loading", async () => {
+  const account = deferred<Response>();
   // SAFETY: the mock's handling mirrors the backend contract for this test.
   globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
     const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
     if (url === "/api/v2/account/details") {
-      return json({ data: { attributes: { username: "alice", "is-site-admin": false } } });
+      return account.promise;
     }
     if (url === "/api/v2/organizations?page[size]=100") return json({ data: [] });
     throw new Error(`Unexpected request: ${url}`);
@@ -312,9 +320,14 @@ test("uses contextual account navigation", async () => {
     </MemoryRouter>,
   );
 
-  await waitFor((): void => {
-    expect(view.getByText("Account content")).toBeTruthy();
+  for (const name of ["Profile", "Password", "Sessions", "API tokens"]) {
+    expect(view.getByRole("link", { name })).toBeTruthy();
+  }
+  await act(async (): Promise<void> => {
+    account.resolve(json({ data: { attributes: { username: "alice", "is-site-admin": false } } }));
+    await account.promise;
   });
+  expect(await view.findByText("Account content")).toBeTruthy();
   expect(view.getByRole("link", { name: "Profile" }).getAttribute("aria-current")).toBe("page");
   expect(view.getByRole("link", { name: "Sessions" }).getAttribute("href")).toBe("/app/account#sessions");
   expect(view.getByRole("link", { name: "Password" }).getAttribute("href")).toBe("/app/account#password");
@@ -466,4 +479,151 @@ test("a required password change bounces non-account routes to the password sect
     expect(view.getByText("Password content")).toBeTruthy();
   });
   expect(view.queryByText("Organization content")).toBeNull();
+});
+
+// Regression: 3fb2aad 16611c0
+test("a shell and route share one grant lookup per organization and login, including warm returns", async () => {
+  const reads: string[] = [];
+  const metadataReads: number[] = [];
+  const grants = ["acme", "platform"];
+  let active = 0;
+  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
+    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === "/api/v2/account/details") return json({ data: { id: `user-${active}`, attributes: {} } });
+    if (url === "/api/v2/meta") {
+      metadataReads.push(active);
+      return json({ data: { attributes: {} } });
+    }
+    if (url === "/api/v2/organizations?page[size]=100")
+      return json({ data: grants.map((name) => ({ id: name, attributes: { name } })) });
+    const name = url.split("/").pop() ?? "";
+    reads.push(name);
+    const permitted = name === grants[active];
+    return json({
+      data: {
+        attributes: {
+          permissions: { "can-read-projects": permitted },
+          capabilities: { "plan-explainer": permitted },
+        },
+      },
+    });
+  });
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+  function Access(): React.JSX.Element {
+    const { orgName } = useParams();
+    const permissions = useOrganizationPermissions(orgName);
+    const canExplain = useCapability("plan-explainer");
+    return (
+      <>
+        <Link to="/app/acme">Go to acme</Link>
+        <Link to="/app/platform">Go to platform</Link>
+        {permissions.loaded && (
+          <p>{`${orgName} projects=${permissions.has("can-read-projects")} explainer=${canExplain}`}</p>
+        )}
+      </>
+    );
+  }
+
+  setAuthToken("first-login");
+  const view = render(
+    <MemoryRouter initialEntries={["/app/acme"]}>
+      <Routes>
+        <Route path="/app/:orgName" element={<Layout />}>
+          <Route index element={<Access />} />
+        </Route>
+      </Routes>
+    </MemoryRouter>,
+  );
+  try {
+    for (const user of [0, 1]) {
+      if (user === 1) {
+        active = user;
+        await act(async (): Promise<void> => {
+          setAuthToken("second-login");
+        });
+      }
+      for (const name of ["acme", "platform", "acme"]) {
+        fireEvent.click(view.getByRole("link", { name: `Go to ${name}` }));
+        const expected = name === grants[user];
+        await view.findByText(`${name} projects=${expected} explainer=${expected}`);
+        expect(view.queryByRole("link", { name: "Projects" }) !== null).toBe(expected);
+      }
+      expect(reads).toHaveLength((user + 1) * grants.length);
+    }
+    expect(reads).toEqual(["acme", "platform", "acme", "platform"]);
+    expect(metadataReads).toEqual([0, 1]);
+  } finally {
+    view.unmount();
+    await logoutAuthSession();
+  }
+});
+
+test("the picker and the resumed organization reuse the same directory and wait for the account identity", async () => {
+  const account = deferred<Response>();
+  const urls: string[] = [];
+  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
+    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
+    urls.push(url);
+    if (url === "/api/v2/account/details") return account.promise;
+    if (url === "/api/v2/organizations?page[size]=100")
+      return json({
+        data: ["shared", "private"].map((name) => ({ id: name, attributes: { name } })),
+      });
+    if (url === "/api/v2/organizations/private") return json({ data: { attributes: {} } });
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  localStorage.setItem("terrence-last-org:second", "private");
+  localStorage.setItem("terrence-last-org:first", "shared");
+  setActiveUserId("first");
+
+  const view = render(
+    <MemoryRouter initialEntries={["/app"]}>
+      <Routes>
+        <Route path="/app" element={<Layout />}>
+          <Route index element={<Dashboard />} />
+          <Route path="private" element={<p>Second account's organization</p>} />
+          <Route path="shared" element={<p>Wrong account</p>} />
+        </Route>
+      </Routes>
+    </MemoryRouter>,
+  );
+  await view.findByRole("link", { name: "private" });
+  account.resolve(json({ data: { id: "second", attributes: {} } }));
+  await view.findByText("Second account's organization");
+  expect(urls.filter((url): boolean => url === "/api/v2/organizations?page[size]=100")).toHaveLength(1);
+  expect(urls.filter((url): boolean => url === "/api/v2/account/details")).toHaveLength(1);
+});
+
+test("signing out unmounts the old route without issuing anonymous navigation reads", async () => {
+  setAuthToken("signed-in");
+  const anonymous: string[] = [];
+  const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
+    if (!new Headers(init?.headers).has("Authorization")) anonymous.push(url);
+    if (url === "/api/v2/account/details") return json({ data: { id: "user-1", attributes: {} } });
+    if (url === "/api/v2/organizations?page[size]=100") return json({ data: [] });
+    return json({ data: { attributes: { permissions: { "can-read-projects": true } } } });
+  });
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter initialEntries={["/app/acme"]}>
+      <Routes>
+        <Route path="/login" element={<p>Signed out</p>} />
+        <Route
+          path="/app/:orgName"
+          element={
+            <ProtectedRoute>
+              <Layout />
+            </ProtectedRoute>
+          }
+        />
+      </Routes>
+    </MemoryRouter>,
+  );
+  await view.findByRole("link", { name: "Projects" });
+  await act(logoutAuthSession);
+  expect(anonymous).toEqual([]);
+  expect(view.getByText("Signed out")).toBeTruthy();
 });

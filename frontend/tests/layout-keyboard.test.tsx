@@ -62,10 +62,11 @@ function renderLayout(initialEntry = "/app/acme"): ReturnType<typeof render> {
   );
 }
 
-test("[ collapses and expands the sidebar", async () => {
-  const view = renderLayout();
+// Regression: ff68d17
+test.each(["/app/acme", "/app/acme/workspaces"])("[ collapses and expands the sidebar on %s", async (entry) => {
+  const view = renderLayout(entry);
   await waitFor((): void => {
-    expect(view.getByText("Organization content")).toBeTruthy();
+    expect(view.getByRole("button", { name: "Collapse sidebar" })).toBeTruthy();
   });
 
   const toggle = view.getByRole("button", { name: "Collapse sidebar" });

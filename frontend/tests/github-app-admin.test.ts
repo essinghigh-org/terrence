@@ -43,9 +43,25 @@ test("environment-only operation clearly requires keeping deployment credentials
   assert.match(result.description, /Keep/);
 });
 
-test("creation accepts only the same-origin handoff with state", () => {
-  const url = "https://terrence.test/api/v2/admin/github-app/manifest/redirect?state=abc";
-  assert.equal(githubAppAuthorizationUrl(payload(url), "https://terrence.test", "manifest"), url);
+// Regression: be74d1c
+test("creation preserves opaque state and the instance origin across relative and absolute handoffs", () => {
+  for (const origin of ["http://localhost:3010", "https://terrence.test", "https://lab.test:8443"]) {
+    for (const state of ["abc", "t+e/r=", "part&next=1"]) {
+      const path = "/api/v2/admin/github-app/manifest/redirect?" + new URLSearchParams({ state }).toString();
+      for (const value of [path, origin + path]) {
+        const target = new URL(githubAppAuthorizationUrl(payload(value), origin, "manifest"));
+        assert.equal(target.origin, origin);
+        assert.equal(target.searchParams.get("state"), state);
+        assert.equal(target.pathname, "/api/v2/admin/github-app/manifest/redirect");
+      }
+      for (const invalid of [path + "&manifest=body", path + "#fragment", "https://other.test" + path]) {
+        assert.throws(() => githubAppAuthorizationUrl(payload(invalid), origin, "manifest"));
+      }
+    }
+  }
+});
+
+test("creation rejects a missing state or unexpected destination", () => {
   for (const value of [
     "https://github.com/settings/apps/new?state=abc&manifest=bad",
     "https://terrence.test.evil.test/api/v2/admin/github-app/manifest/redirect?state=abc",

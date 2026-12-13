@@ -102,3 +102,51 @@ test("operational log controls expose phase navigation, search counts, safe down
   fireEvent.click(view.getByRole("button", { name: /Wrap/ }));
   expect(toggleWrap).toHaveBeenCalledTimes(1);
 });
+
+test.each(["plan", "apply"] as const)(
+  "the %s viewport keeps the tail and reports new lines beyond the display limit",
+  (phase) => {
+    const log = `discarded head\n${"x".repeat(210_000)}\nError at the end\n`;
+    const renderLog = (output: string): React.JSX.Element => (
+      <RunLogOutput active phase={phase} className="">
+        {output}
+      </RunLogOutput>
+    );
+    const view = render(renderLog(log));
+    const pane = view.getByRole("region");
+    expect(pane.textContent).not.toContain("discarded head");
+    expect(pane.textContent).toContain("Error at the end");
+    expect(pane.textContent).toContain("truncated");
+    fireEvent.click(view.getByRole("button", { name: "Pause following log" }));
+    view.rerender(renderLog(`${log}one\nt`));
+    view.rerender(renderLog(`${log}one\ntwo\n`));
+    expect(view.getByText(/2 new lines/)).toBeTruthy();
+  },
+);
+
+test("search moves through literal matches without changing the log or following the stream", () => {
+  const text = "İnfo: [a.1]*\nERROR: [A.1]*\n[aX1]";
+  const view = render(
+    <RunLogOutput active phase="apply" className="">
+      {text}
+    </RunLogOutput>,
+  );
+  const input = view.getByRole("searchbox");
+  const pane = view.getByRole("region");
+  input.focus();
+  fireEvent.input(input, { target: { value: "[a.1]*" } });
+  expect(view.getByText("2 matches")).toBeTruthy();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(pane.querySelector("mark")?.textContent).toBe("[a.1]*");
+  expect(view.getByText("1 of 2")).toBeTruthy();
+  expect(view.getByRole("button", { name: "Follow log output" })).toBeTruthy();
+  fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+  expect(pane.querySelector("mark")?.textContent).toBe("[A.1]*");
+  expect(view.getByText("2 of 2")).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Next match" }));
+  expect(view.getByText("1 of 2")).toBeTruthy();
+  expect(pane.textContent).toBe(text);
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(pane.querySelector("mark")).toBeNull();
+  expect(pane.textContent).toBe(text);
+});

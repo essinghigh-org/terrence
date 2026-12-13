@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { Login } from "../src/views/Login";
@@ -180,4 +180,26 @@ test("renders the password form when no SSO provider is enabled", async (): Prom
   });
   expect(view.queryByRole("button", { name: "Sign in with SAML SSO" })).toBeNull();
   expect(view.queryByRole("button", { name: /single sign-on/ })).toBeNull();
+});
+
+test("password visibility preserves the form and never submits credentials", async (): Promise<void> => {
+  const requests = mock(async (): Promise<Response> => json({ "local-auth-enabled": true }));
+  globalThis.fetch = requests as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter>
+      <Login />
+    </MemoryRouter>,
+  );
+  const field = await view.findByLabelText("Password");
+  if (!(field instanceof HTMLInputElement)) throw new Error("Expected a password input");
+  fireEvent.input(field, { target: { value: "example-secret" } });
+  const reveal = view.getByRole("button", { name: "Show password" });
+  expect(field.type).toBe("password");
+  expect(reveal.getAttribute("aria-controls")).toBe(field.id);
+  fireEvent.click(reveal);
+  expect(field.type).toBe("text");
+  fireEvent.click(view.getByRole("button", { name: "Hide password" }));
+  expect(field.type).toBe("password");
+  expect(field.value).toBe("example-secret");
+  expect(requests).toHaveBeenCalledTimes(1);
 });

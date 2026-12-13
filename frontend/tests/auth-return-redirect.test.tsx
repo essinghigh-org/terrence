@@ -356,6 +356,27 @@ test.each([
   }
 });
 
+// Regression: 0bf6e70
+test.each([
+  { status: 403, detail: "Accept your invitation before signing in." },
+  { status: 429, detail: "Wait one minute before trying again." },
+  { status: 503, detail: "The directory is unavailable." },
+])("login preserves the server's actionable message on $status", async ({ status, detail }) => {
+  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+    if (getUrlString(input) === "/api/v2/ping") return json({ "local-auth-enabled": true });
+    return Response.json({ errors: [{ status: String(status), title: "Sign in failed", detail }] }, { status });
+  }) as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter>
+      <Login />
+    </MemoryRouter>,
+  );
+  changeInput(await view.findByLabelText("Username or email address"), "alice");
+  changeInput(view.getByLabelText("Password"), "correct horse 123");
+  fireEvent.submit(view.getByRole("button", { name: "Sign in" }).closest("form")!);
+  expect((await view.findByRole("alert")).textContent).toContain(detail);
+});
+
 test.each([
   { registration: false, failure: Object.assign(new Error("Credentials rejected"), { name: "AbortError" }) },
   { registration: true, failure: new DOMException("Registration unavailable", "NetworkError") },
@@ -372,6 +393,24 @@ test.each([
     fireEvent.submit(view.getByRole("button", { name: registration ? "Create account" : "Sign in" }).closest("form")!);
   });
   expect((await view.findByRole("alert")).textContent).toBe(failure.message);
+});
+
+// Regression: 17cce6b c41062b 589a65b d739c9e
+test("login and SSO round-trip app paths, including dashboard filters and fragments", () => {
+  for (const path of ["/app", "/app/", "/app/account", "/app/workspaces/ws-1/runs/run-1"]) {
+    for (const search of ["", "?email-verified=1", "?q=lab%20%26%20prod&q=a%2Bb", "?filter=/../"]) {
+      for (const hash of ["", "#plans", "#log-1?line=42&row=2"]) {
+        const expected = path + search + hash;
+        const login = new URL(loginPathWithReturnTo(path, search, hash), "https://terrence.test");
+        const target = login.searchParams.get("returnTo");
+        expect(resolveReturnTarget(target)).toBe(expected);
+        expect(new URLSearchParams(ssoContinuationQuery(null, target)).get("returnTo")).toBe(expected);
+        const state = "a+b/c=";
+        const oauth = new URLSearchParams(ssoContinuationQuery(state, target));
+        expect([...oauth]).toEqual([["oauth_state", state]]);
+      }
+    }
+  }
 });
 
 test("the login-path helper preserves /app destinations and drops the rest (issue #738)", () => {

@@ -1,12 +1,17 @@
-import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, expect, jest, mock, test } from "bun:test";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 
 import { RegistrySettingsRedirect } from "../src/App";
 import { clearProviderIconCacheForTests, ProviderIcon } from "../src/components/ProviderIcon";
 import { Registry } from "../src/views/Registry";
 import { RegistryModuleDetail } from "../src/views/RegistryModuleDetail";
-import { compareRegistryVersions, highestUsableRegistryVersion } from "../src/lib/registry";
+import { RegistryProviderDetail } from "../src/views/RegistryProviderDetail";
+import {
+  compareRegistryVersions,
+  highestUsableRegistryVersion,
+  registryModuleVersionFromResource,
+} from "../src/lib/registry";
 import { isString } from "../src/lib/type-guards";
 import type { JsonValue } from "../src/lib/json";
 
@@ -128,7 +133,42 @@ test("orders registry releases by SemVer and skips revoked releases", () => {
   ).toBe("2.0.0");
 });
 
-test("browses and filters registry cards with distinct module permissions", async () => {
+// Regression: f5e9683
+test("the latest usable release is independent of input order and ignores unpublished releases", () => {
+  const candidates = ["2.0.0-rc.10", "2.0.0-rc.2", "2.0.0-alpha", "2.0.0-BETA", "1.9.0"];
+  const excluded = [
+    { version: "4.0.0", status: "ok", revoked: true },
+    { version: "3.0.0", status: "pending", revoked: false },
+  ];
+  for (const a of candidates)
+    for (const b of candidates)
+      for (const c of candidates) {
+        const input = [a, b, c];
+        const releases = input.map((version) => ({ version, status: "ok", revoked: false }));
+        const highest = candidates.find((version): boolean => input.includes(version));
+        expect(highestUsableRegistryVersion([...excluded, ...releases])?.version).toBe(highest);
+      }
+  expect(highestUsableRegistryVersion(excluded)).toBeUndefined();
+});
+
+test("reads both registry metadata spellings and preserves explicit null and falsy defaults", () => {
+  for (const value of [false, 0, "", null, ["one", "two"]]) {
+    for (const camelCase of [true, false]) {
+      const version = registryModuleVersionFromResource({
+        attributes: {
+          metadata: {
+            inputs: [{ name: "settings", type: "any", [camelCase ? "defaultValue" : "default-value"]: value }],
+            modules: [{ name: "network", [camelCase ? "versionConstraint" : "version-constraint"]: "~> 1.0" }],
+          },
+        },
+      });
+      expect(version.metadata?.inputs[0]?.defaultValue).toEqual(value);
+      expect(version.metadata?.modules[0]?.versionConstraint).toBe("~> 1.0");
+    }
+  }
+});
+
+test("browses and filters registry rows with distinct module permissions", async () => {
   const requests: string[] = [];
   // SAFETY: the mock's handling mirrors the backend contract for this test.
   globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
@@ -190,11 +230,8 @@ test("browses and filters registry cards with distinct module permissions", asyn
       </Routes>
     </MemoryRouter>,
   );
-  const eyebrow = view.getByText("Private infrastructure / catalog");
-  expect(eyebrow.className).toContain("text-xs");
-  expect(eyebrow.className).not.toContain("font-mono");
-  expect(eyebrow.className).not.toContain("uppercase");
-  expect(eyebrow.className).not.toContain("tracking-[0.18em]");
+  expect(view.getByRole("heading", { name: "Private registry" })).toBeTruthy();
+  expect(view.getByRole("link", { name: "Modules" }).getAttribute("aria-current")).toBe("page");
   const title = await view.findByText("network");
   expect(title.closest("a")?.getAttribute("href")).toBe("/app/acme/registry/modules/acme/network/aws");
   expect(view.getByText("acme/terraform-network")).toBeTruthy();
@@ -240,6 +277,12 @@ test("browses and filters registry cards with distinct module permissions", asyn
   const provider = await view.findByText("sendgrid");
   expect(provider.closest("a")?.getAttribute("href")).toBe("/app/acme/registry/providers/acme/sendgrid");
   expect(view.queryByAltText("sendgrid provider logo")).toBeNull();
+  changeInput(view.getByRole("searchbox", { name: "Search registry" }), "missing");
+  await view.findByText("No providers match your filters");
+  fireEvent.click(view.getByRole("button", { name: "Clear filters" }));
+  await view.findByText("sendgrid");
+  fireEvent.change(view.getByRole("combobox", { name: "Sort providers" }), { target: { value: "name" } });
+  expect(requests.filter((url): boolean => url.endsWith("/registry-providers"))).toHaveLength(1);
   expect(requests.filter((url): boolean => url.startsWith("/api/v2/provider-icons?")).length).toBe(1);
 });
 
@@ -390,6 +433,7 @@ test("suppresses provider browse controls for a confirmed empty collection", asy
     </MemoryRouter>,
   );
   await view.findByText("No private providers");
+  expect(view.getByRole("link", { name: "Read the registry guide" }).getAttribute("href")).toBe("/app/docs/registry");
   expect(view.queryByRole("searchbox", { name: "Search registry" })).toBeNull();
   expect(view.queryByRole("region", { name: "Registry browse controls" })).toBeNull();
 });
@@ -436,10 +480,13 @@ test("renders version-specific module documentation, usage, lifecycle, and keybo
   fireEvent.click(view.getByRole("tab", { name: /Inputs/ }));
   expect(view.getByText("Required")).toBeTruthy();
   expect(view.getByText("Optional")).toBeTruthy();
+  expect(view.getByText('["a","b"]')).toBeTruthy();
+  expect(view.getByRole("tabpanel", { name: /Inputs/ })).toBeTruthy();
   fireEvent.click(view.getByRole("tab", { name: /Outputs/ }));
   expect(view.getByText("vpc_id")).toBeTruthy();
   fireEvent.click(view.getByRole("tab", { name: /Dependencies/ }));
   expect(view.getByText("hashicorp/aws")).toBeTruthy();
+  expect(view.getByText(">= 5.0")).toBeTruthy();
   expect(view.getByText("labels")).toBeTruthy();
   fireEvent.click(view.getByRole("tab", { name: /Resources/ }));
   expect(view.getByText("aws_vpc.main")).toBeTruthy();
@@ -448,12 +495,18 @@ test("renders version-specific module documentation, usage, lifecycle, and keybo
   resourcesTab.focus();
   fireEvent.keyDown(resourcesTab, { key: "ArrowLeft" });
   expect(view.getByRole("tab", { name: /Dependencies/ }).getAttribute("aria-selected")).toBe("true");
+  fireEvent.keyDown(view.getByRole("tab", { name: /Dependencies/ }), { key: "Home" });
+  expect(document.activeElement).toBe(view.getByRole("tab", { name: "README" }));
+  fireEvent.keyDown(view.getByRole("tab", { name: "README" }), { key: "End" });
+  expect(document.activeElement).toBe(resourcesTab);
 
   fireEvent.change(view.getByLabelText("Documentation section"), { target: { value: "modules/child" } });
   fireEvent.click(view.getByRole("tab", { name: "README" }));
   expect(view.getByRole("heading", { name: "Child docs" })).toBeTruthy();
+  expect(view.getByText(/localhost\/acme\/network\/aws\/\/modules\/child/)).toBeTruthy();
   fireEvent.change(view.getByRole("combobox", { name: "Select module version" }), { target: { value: "2.0.0" } });
   expect(view.getByRole("heading", { name: "Version two" })).toBeTruthy();
+  expect(view.queryByText(/aws\/\/modules\/child/)).toBeNull();
 
   fireEvent.change(view.getByRole("combobox", { name: "Select module version" }), { target: { value: "1.0.0" } });
   fireEvent.click(view.getByRole("button", { name: "Deprecate" }));
@@ -561,4 +614,179 @@ test("Azure module settings restore and save submodule ingress without republish
   await waitFor((): void => {
     expect(patch).toMatchObject({ data: { attributes: { "vcs-repo": { "ingress-submodules": false } } } });
   });
+});
+
+test("loads only the selected provider build list and retries it independently of the release history", async () => {
+  const builds: string[] = [];
+  let histories = 0;
+  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+    const url = urlOf(input);
+    if (url.endsWith("/organizations/acme")) return json({ data: { attributes: { permissions: {} } } });
+    if (url.endsWith("/registry-providers/private/acme/dns")) return json({ data: { id: "dns" } });
+    if (url.endsWith("/tag-bindings")) return json({ data: [] });
+    if (url.endsWith("/registry-providers/dns/versions")) {
+      histories += 1;
+      return json({
+        data: Array.from({ length: 200 }, (_, i) => ({
+          id: `release-${200 - i}`,
+          attributes: { version: `1.${200 - i}.0`, protocols: ["5.0"] },
+        })),
+      });
+    }
+    if (url.endsWith("/platforms")) {
+      builds.push(url);
+      if (builds.length === 2) return json({ errors: [{ detail: "Builds temporarily unavailable" }] }, 500);
+      return json({
+        data: [
+          { id: "linux", attributes: { os: "linux", arch: "arm64", filename: "dns.zip", shasum: "a".repeat(64) } },
+        ],
+      });
+    }
+    throw new Error(`Unexpected request ${url}`);
+  }) as unknown as typeof fetch;
+
+  const view = render(
+    <MemoryRouter initialEntries={["/app/acme/registry/providers/acme/dns?version=1.17.0"]}>
+      <Routes>
+        <Route
+          path="/app/:orgName/registry/providers/:namespace/:name"
+          element={
+            <>
+              <RegistryProviderDetail />
+              <LocationProbe />
+            </>
+          }
+        />
+      </Routes>
+    </MemoryRouter>,
+  );
+  await view.findByRole("button", { name: "Copy checksum for linux/arm64" });
+  expect(builds).toEqual(["/api/v2/registry-provider-versions/release-17/platforms"]);
+  fireEvent.change(view.getByRole("combobox", { name: "Select provider version" }), { target: { value: "1.200.0" } });
+  await view.findByText("Builds temporarily unavailable");
+  expect(view.getByTestId("location").textContent).toEndWith("?version=1.200.0");
+  expect(view.queryByText("dns.zip")).toBeNull();
+  fireEvent.click(view.getByRole("button", { name: "Retry loading builds" }));
+  await view.findByText("dns.zip");
+  expect(builds.slice(1)).toEqual(Array(2).fill("/api/v2/registry-provider-versions/release-200/platforms"));
+  expect(histories).toBe(1);
+});
+
+test("defaults to the latest usable version but permits inspection of revoked releases", async () => {
+  const revoked = versionResource("v2", "2.0.0", "# Revoked docs");
+  revoked.attributes.revoked = true;
+  const published = versionResource("v1", "1.0.0", "# Published docs");
+  const optional = published.attributes.metadata.inputs.find((input): boolean => !input.required);
+  if (optional === undefined) throw new Error("Missing optional input fixture");
+  optional.sensitive = true;
+  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+    const url = urlOf(input);
+    if (url.endsWith("/organizations/acme/registry-modules/private/acme/network/aws"))
+      return json({ data: moduleResource(false) });
+    if (url.endsWith("/tag-bindings")) return json({ data: [] });
+    if (url.endsWith("/versions")) return json({ data: [revoked, published] });
+    throw new Error(`Unexpected request ${url}`);
+  }) as unknown as typeof fetch;
+
+  const view = render(
+    <MemoryRouter initialEntries={["/app/acme/registry/modules/acme/network/aws"]}>
+      <Routes>
+        <Route path="/app/:orgName/registry/modules/:namespace/:name/:provider" element={<RegistryModuleDetail />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  await view.findByRole("heading", { name: "Published docs" });
+  expect(view.getByRole("link", { name: "Registry modules" }).getAttribute("href")).toBe("/app/acme/registry");
+  expect(view.getByRole("button", { name: "Copy configuration" })).toBeTruthy();
+  fireEvent.click(view.getByRole("tab", { name: /Inputs/ }));
+  expect(view.queryByText('["a","b"]')).toBeNull();
+  fireEvent.click(view.getByRole("tab", { name: "README" }));
+  fireEvent.change(view.getByRole("combobox", { name: "Select module version" }), { target: { value: "2.0.0" } });
+  await view.findByRole("heading", { name: "Revoked docs" });
+  expect(view.queryByRole("button", { name: "Copy configuration" })).toBeNull();
+});
+
+// Regression: 2371dff
+test("debounced searches keep the latest query and filter without restarting on unrelated rerenders", async () => {
+  const lookups: URLSearchParams[] = [];
+  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+    const url = urlOf(input);
+    if (url.endsWith("/organizations/acme")) return json({ data: { attributes: { permissions: {} } } });
+    if (url.includes("/registry-modules?")) {
+      lookups.push(new URL(url, "http://localhost").searchParams);
+      return json({ data: [moduleResource()], meta: { providers: ["aws"] } });
+    }
+    if (url.includes("/provider-icons?")) return json({ data: [] });
+    throw new Error(`Unexpected request ${url}`);
+  }) as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter initialEntries={["/app/acme/registry"]}>
+      <Routes>
+        <Route path="/app/:orgName/registry" element={<Registry />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  await view.findByText("network");
+  const search = view.getByRole("searchbox", { name: "Search registry" });
+  const sort = view.getByRole("combobox", { name: "Sort registry" });
+  const advance = async (ms: number): Promise<void> => {
+    await act(async (): Promise<void> => {
+      jest.advanceTimersByTime(ms);
+      await Promise.resolve();
+    });
+  };
+  jest.useFakeTimers();
+  try {
+    for (const [text, order] of [
+      ["net", "name"],
+      ["abc", "provider"],
+      ["network", "updated"],
+    ] as const) {
+      changeInput(search, text.slice(0, 2));
+      await advance(125);
+      changeInput(search, text);
+      await advance(200);
+      fireEvent.change(sort, { target: { value: order } });
+      await advance(49);
+      expect(lookups.at(-1)?.get("q")).not.toBe(text);
+      const before = lookups.length;
+      await advance(1);
+      expect(lookups).toHaveLength(before + 1);
+      expect(lookups.at(-1)?.get("q")).toBe(text);
+      expect(lookups.at(-1)?.get("sort")).toBe(order);
+    }
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test("module owners can recover from rejected deletion even with no published versions", async () => {
+  let deletions = 0;
+  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = urlOf(input);
+    if (url.endsWith("/organizations/acme/registry-modules/private/acme/network/aws"))
+      return json({ data: moduleResource(true) });
+    if (url.endsWith("/tag-bindings") || url.endsWith("/versions")) return json({ data: [] });
+    if (url.endsWith("/registry-modules/mod-network") && init?.method === "DELETE") {
+      deletions += 1;
+      return json({ errors: [{ detail: "Could not delete network" }] }, 409);
+    }
+    throw new Error(`Unexpected request ${url}`);
+  }) as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter initialEntries={["/app/acme/registry/modules/acme/network/aws"]}>
+      <Routes>
+        <Route path="/app/:orgName/registry/modules/:namespace/:name/:provider" element={<RegistryModuleDetail />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  fireEvent.click(await view.findByRole("button", { name: "Delete module" }));
+  const confirm = await view.findByRole("button", { name: "Delete" });
+  expect(confirm.hasAttribute("disabled")).toBeTrue();
+  changeInput(view.getByPlaceholderText("network"), "network");
+  fireEvent.click(confirm);
+  await view.findByText("Could not delete network");
+  expect(deletions).toBe(1);
+  expect(view.getByRole("button", { name: "Delete module" }).hasAttribute("disabled")).toBeFalse();
+  expect(view.queryByRole("button", { name: "Delete version" })).toBeNull();
 });

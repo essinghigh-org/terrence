@@ -48,7 +48,7 @@ test("organization token settings use the modern plural collection and keep comp
     }
     if (
       url === "/api/v2/organizations/acme/projects?page[size]=100" ||
-      url === "/api/v2/organizations/acme/workspaces?page[size]=100"
+      url === "/api/v2/organizations/acme/workspaces?page[size]=100&fields[workspaces]=name"
     ) {
       return json({ data: [] });
     }
@@ -65,6 +65,9 @@ test("organization token settings use the modern plural collection and keep comp
   fireEvent.click(view.getByRole("button", { name: "New token" }));
   const dialog = await view.findByRole("dialog");
   expect(within(dialog).getByText("Create organization API token")).toBeTruthy();
+  expect(requested).not.toContain("/api/v2/organizations/acme/projects?page[size]=100");
+  fireEvent.click(within(dialog).getByText("Fine-grained"));
+  expect(within(dialog).queryByRole("button", { name: "Select AI assistant permissions" })).toBeNull();
 
   await waitFor((): void => {
     expect(requested).toContain("/api/v2/organizations/acme/projects?page[size]=100");

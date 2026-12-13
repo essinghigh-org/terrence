@@ -214,3 +214,26 @@ describe("extractDiagnostics", () => {
     expect(extractDiagnostics(log)).toEqual([]);
   });
 });
+
+test("diagnostic headings survive log prefixes, colors and adjacent paragraphs in their original order", () => {
+  for (const prefix of [
+    "",
+    "device: ok\r\n",
+    "  Warning: provider log\n",
+    "│ box chars in a diff ╷\n",
+    "resource: ok\n".repeat(20000),
+  ]) {
+    for (const severity of ["Error", "Warning"]) {
+      for (const newline of ["\n", "\r\n"]) {
+        const label = severity.slice(0, 2) + "\x1b[31m" + severity.slice(2) + ":\x1b[0m";
+        const plain = [label + " First", "", "A paragraph", "Error: Second", "[terrence] Done."];
+        const boxed = ["╷", "│ " + label + " First", "│ A paragraph", "╵", "Error: Second"];
+        for (const lines of [plain, boxed]) {
+          const actual = extractDiagnostics(prefix + lines.join(newline));
+          expect(actual.map(({ title }) => title)).toEqual(["First", "Second"]);
+          expect(actual[0]?.body.trim()).toBe("A paragraph");
+        }
+      }
+    }
+  }
+});

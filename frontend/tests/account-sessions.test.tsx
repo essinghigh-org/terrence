@@ -124,7 +124,14 @@ test("shows honest browser-session metadata and revokes a non-current session", 
   expect(within(nullMetaRow).getByText("Unknown device")).toBeTruthy();
   expect(within(nullMetaRow).getByText("Not rotated yet")).toBeTruthy();
 
-  fireEvent.click(within(otherRow).getByRole("button", { name: "Revoke session session-other" }));
+  const revokeButton = within(otherRow).getByRole("button", { name: "Revoke session session-other" });
+  fireEvent.click(revokeButton);
+  const confirmation = within(await view.findByRole("dialog"));
+  expect(confirmation.getByText(/198\.51\.100\.7/)).toBeTruthy();
+  fireEvent.click(confirmation.getByRole("button", { name: "Cancel" }));
+  expect(fetchMock.mock.calls.some(([, init]): boolean => init?.method === "DELETE")).toBeFalse();
+  fireEvent.click(revokeButton);
+  fireEvent.click(within(await view.findByRole("dialog")).getByRole("button", { name: "Revoke session" }));
   await waitFor((): void => {
     expect(view.queryByText("198.51.100.7")).toBeNull();
   });
@@ -163,4 +170,39 @@ test("keeps session load errors local and retries to an honest empty state", asy
   fireEvent.click(view.getByRole("button", { name: "Retry sessions" }));
   expect(await view.findByText("No active browser sessions. API tokens are listed separately.")).toBeTruthy();
   expect(sessionRequests).toBe(2);
+});
+
+test("email verification reflects the saved address after an edit, even on a verification return URL", async () => {
+  // SAFETY: Exercise the same profile and account endpoints as the browser.
+  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = requestUrl(input);
+    if (url === "/api/v2/account/details") {
+      return json({
+        data: { id: "user-1", attributes: { username: "alice", email: "alice@example.com", "email-verified": true } },
+      });
+    }
+    if (url === "/api/v2/account/mfa") return json({ data: { attributes: { enabled: true } } });
+    if (url === "/api/v2/account/sessions" || url === "/api/v2/users/user-1/authentication-tokens")
+      return json({ data: [] });
+    if (url === "/api/v2/account/update" && init?.method === "PATCH") {
+      expect(init.body).toBe(JSON.stringify({ data: { attributes: { username: "alice", email: "new@example.com" } } }));
+      return json({
+        data: { id: "user-1", attributes: { username: "alice", email: "new@example.com", "email-verified": false } },
+      });
+    }
+    throw new Error(url);
+  }) as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter initialEntries={["/app/account?email-verified=1"]}>
+      <AccountSettings />
+    </MemoryRouter>,
+  );
+
+  expect(await view.findByText("Your email address is now verified.")).toBeTruthy();
+  fireEvent.input(view.getByLabelText("Email"), { target: { value: "new@example.com" } });
+  expect(view.getByText("Save your profile to update your email address.")).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Save Profile" }));
+  expect(await view.findByText("new@example.com is not verified.")).toBeTruthy();
+  expect(view.queryByText("Your email address is now verified.")).toBeNull();
+  expect(view.getByRole("button", { name: "Send verification email" })).toBeTruthy();
 });

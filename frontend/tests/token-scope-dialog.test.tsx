@@ -52,7 +52,10 @@ function mockApi(options: { orgs?: MockOrg[]; projects?: MockChild[]; workspaces
         data: projects.map((p) => ({ id: p.id, type: "projects", attributes: { name: p.name } })),
       });
     }
-    if (org !== undefined && url === `/api/v2/organizations/${orgName}/workspaces?page[size]=100`) {
+    if (
+      org !== undefined &&
+      url === `/api/v2/organizations/${orgName}/workspaces?page[size]=100&fields[workspaces]=name`
+    ) {
       return json({
         data: workspaces.map((w) => ({ id: w.id, type: "workspaces", attributes: { name: w.name } })),
       });
@@ -223,6 +226,26 @@ test("fixed organization creates an organization-owned token without an organiza
   expect(postedBody()!.data.relationships).toEqual({
     organization: { data: { id: "org-111", type: "organizations" } },
   });
+});
+
+// Regression: 2d13a31
+test("removing any preceding condition preserves the remaining tag editors and their values", async () => {
+  globalThis.fetch = mockApi().fetchMock as unknown as typeof fetch;
+  const dialog = await openFineGrainedDialog();
+  const q = tagGroupQueries(dialog);
+  for (let i = 0; i < 3; i++) fireEvent.click(q.rootAddCondition());
+  const keys = q.rootKeys();
+  keys.forEach((key, index) => {
+    fireEvent.input(key, { target: { value: "scope-" + index } });
+  });
+  for (const index of [1, 0, 0]) {
+    fireEvent.click(within(dialog).getAllByRole("button", { name: "Remove condition" })[index]!);
+    keys.splice(index, 1);
+    const current = q.rootKeys();
+    expect(current).toHaveLength(keys.length);
+    for (const [position, field] of keys.entries()) expect(current[position]).toBe(field);
+    expect(current.at(-1)?.getAttribute("value")).toBe("scope-3");
+  }
 });
 
 test("builds a (foo=bar AND baz=bing) OR xyz=abc tag rule", async () => {
@@ -437,4 +460,37 @@ test("plan preset keeps its explicit grants in the visible and stored summaries"
   const scopes = postedBody()!.data.attributes["scopes"];
   expect(summary.textContent).toContain(summarizeTokenScopes(scopes));
   expect(summarizeTokenScopes(scopes, null)).toContain("expires: never");
+});
+
+test("AI assistant replaces broad grants and preserves the selected workspace", async () => {
+  const { postedBody, fetchMock } = mockApi({ workspaces: [{ id: "ws-dns", name: "dns" }] });
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const dialog = within(await openFineGrainedDialog());
+  const workspace = await dialog.findByText("dns");
+  const summary = dialog.getByTestId("token-scope-summary");
+  expect(summary.textContent).toContain("all workspaces");
+  fireEvent.click(workspace);
+  fireEvent.click(dialog.getByRole("button", { name: "Select apply automation permissions" }));
+  const assistant = dialog.getByRole("button", { name: "Select AI assistant permissions" });
+  expect(assistant.getAttribute("aria-pressed")).toBe("false");
+  fireEvent.click(assistant);
+  expect(assistant.getAttribute("aria-pressed")).toBe("true");
+  expect(summary.textContent).toContain("1 selected workspace");
+  expect(summary.textContent).not.toContain("all projects");
+  fireEvent.click(dialog.getByRole("button", { name: "Create token" }));
+  await waitFor((): void => {
+    expect(postedBody()?.data.attributes["scopes"]).toEqual({
+      version: 1,
+      orgs: ["org-111"],
+      projects: null,
+      workspaces: ["ws-dns"],
+      tags: null,
+      permissions: { "workspaces:read": true, "runs:read": true },
+    });
+  });
+});
+
+test("an explicitly empty selector never describes a token as having access to all workspaces", () => {
+  expect(summarizeTokenScopes({ orgs: ["org-111"], workspaces: [] })).toContain("no workspaces");
+  expect(summarizeTokenScopes({ orgs: ["org-111"], projects: [], workspaces: null })).toContain("no workspaces");
 });

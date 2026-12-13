@@ -18,7 +18,7 @@ describe("index.html document metadata", (): void => {
 
   it("defaults static theme-colour to the original-light background", (): void => {
     expect(indexHtml).toContain('media="(prefers-color-scheme: light)"');
-    expect(indexHtml).toContain('content="hsl(0 0% 100%)"');
+    expect(indexHtml).toContain('content="hsl(218 45% 98%)"');
   });
 
   it("declares application metadata (name, color-scheme, theme-color)", (): void => {

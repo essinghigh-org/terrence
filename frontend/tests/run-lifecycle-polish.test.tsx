@@ -1,6 +1,7 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import * as diagnostics from "../src/lib/diagnostics";
 import { RunDetail } from "../src/views/RunDetail";
 import { RunList } from "../src/views/RunList";
 import { WorkspaceDetail } from "../src/views/WorkspaceDetail";
@@ -56,6 +57,7 @@ function phaseLogOrThrow(url: string): Response {
 
 afterEach((): void => {
   cleanup();
+  mock.restore();
   globalThis.fetch = originalFetch;
   Object.defineProperty(navigator, "clipboard", { value: originalClipboard, configurable: true });
 });
@@ -599,7 +601,13 @@ test("omits stages that cannot run for a finished plan-only run", async () => {
   expect(view.getByText("Plan duration").nextElementSibling?.textContent).toBe("Unavailable");
 });
 
-test("opens failed applies and presents their diagnostics", async () => {
+// Regression: 23bf6e9 558e0bb
+test.each(["plain", "boxed"])("opens failed applies and presents %s diagnostics once", async (format) => {
+  const parse = spyOn(diagnostics, "extractDiagnostics");
+  const output =
+    format === "plain"
+      ? "Error: resource name already exists\n  on main.tf line 5\n"
+      : "╷\n│ Error: resource name already exists\n│   on main.tf line 5\n╵\n";
   // SAFETY: the mock's handling mirrors the backend contract for this test.
   globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
     const url = requestUrl(input);
@@ -619,18 +627,6 @@ test("opens failed applies and presents their diagnostics", async () => {
             },
           },
         },
-      });
-    }
-    if (url === "/api/v2/runs/run-apply-error/logs") {
-      return json({
-        data: [
-          {
-            attributes: {
-              phase: "apply",
-              "output-text": "Error: resource name already exists\n  on main.tf line 5",
-            },
-          },
-        ],
       });
     }
     if (url === "/api/v2/runs/run-apply-error/plan") {
@@ -653,11 +649,8 @@ test("opens failed applies and presents their diagnostics", async () => {
       return json({ resource_changes: [] });
     }
     if (url.endsWith("/cost-estimate")) return json({ data: null });
-    // The page reads the raw log protocol now, not the legacy paged
-    // collection below: serve the failing log over apply/log so the
-    // diagnostics banner has structured errors to present.
     if (url.startsWith("/api/v2/runs/run-apply-error/apply/log")) {
-      return phaseLogResponse("Error: resource name already exists\n  on main.tf line 5\n", url);
+      return phaseLogResponse(output, url);
     }
     if (url.endsWith("/policy-checks") || url.endsWith("/run-events") || url.endsWith("/comments")) {
       return json({ data: [] });
@@ -693,6 +686,7 @@ test("opens failed applies and presents their diagnostics", async () => {
   fireEvent.click(diagnosticsSummary);
   const diagnosticList = within(applySection).getByRole("list");
   expect(within(diagnosticList).getByText(/resource name already exists/)).toBeTruthy();
+  expect(parse.mock.calls.filter(([text]) => text === output)).toHaveLength(1);
 });
 
 test("clears stale activity immediately when navigating to another run", async () => {

@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { WorkspaceDetail } from "../src/views/WorkspaceDetail";
 import { isString } from "../src/lib/type-guards";
@@ -141,7 +141,7 @@ function renderRunDetail(fetchMock: ReturnType<typeof mock>): ReturnType<typeof 
 
 test("run detail does not wait for workspace data", async () => {
   const fetchMock = buildFetchMock({ rejectWorkspace: true });
-  const view = renderRunDetail(fetchMock);
+  const view = await act(async () => renderRunDetail(fetchMock));
 
   await waitFor((): void => {
     expect(view.getByText("PLAN_FULLSCREEN_LINE")).toBeTruthy();
@@ -154,7 +154,7 @@ test("run detail does not wait for workspace data", async () => {
 });
 
 test("fullscreen log dialog returns focus to its trigger button on close", async () => {
-  const view = renderRunDetail(buildFetchMock());
+  const view = await act(async () => renderRunDetail(buildFetchMock()));
 
   await waitFor((): void => {
     expect(view.getByText("PLAN_FULLSCREEN_LINE")).toBeTruthy();
@@ -187,7 +187,7 @@ test("fullscreen log dialog returns focus to its trigger button on close", async
 });
 
 test("fullscreen log dialog restores focus when closed with Escape", async () => {
-  const view = renderRunDetail(buildFetchMock());
+  const view = await act(async () => renderRunDetail(buildFetchMock()));
 
   await waitFor((): void => {
     expect(view.getByText("PLAN_FULLSCREEN_LINE")).toBeTruthy();
@@ -208,4 +208,21 @@ test("fullscreen log dialog restores focus when closed with Escape", async () =>
     expect(view.queryByRole("dialog", { name: "Raw plan log" })).toBeNull();
   });
   expect(document.activeElement).toBe(trigger);
+});
+
+test("changing log phase opens both disclosures and moves focus into the target output", async () => {
+  const view = await act(async () => renderRunDetail(buildFetchMock()));
+  await view.findByText("PLAN_FULLSCREEN_LINE");
+  const target = view.getByText("Raw apply log").closest("details");
+  const phase = view.container.querySelector<HTMLDetailsElement>('details[aria-labelledby="apply-heading"]');
+  expect(target?.open).toBe(false);
+  expect(phase?.open).toBe(false);
+  const source = view.container.querySelector<HTMLSelectElement>('#plan-log-viewer select[aria-label="Log phase"]');
+  if (source === null) throw new Error("Missing log navigation");
+  fireEvent.change(source, { target: { value: "apply" } });
+  await waitFor((): void => {
+    expect(target?.open).toBe(true);
+    expect(phase?.open).toBe(true);
+    expect(document.activeElement).toBe(target?.querySelector("pre") ?? null);
+  });
 });

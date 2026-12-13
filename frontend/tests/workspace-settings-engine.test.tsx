@@ -33,70 +33,34 @@ function mockOrgDefault(value: string | null): void {
   globalThis.fetch = fetchMock as unknown as typeof fetch;
 }
 
-function agentWorkspace(explicit: string | null): Record<string, unknown> {
-  return {
+// Issue #600. An agent with no workspace engine ignores the organization
+// default, but an explicit workspace choice must always win.
+test.each([
+  ["agent", null, "tofu", "Terraform (agent execution default)", true],
+  ["agent", null, "terraform", "Terraform (agent execution default)", false],
+  ["agent", "terraform", "tofu", "Terraform (this workspace)", false],
+  ["agent", "tofu", "terraform", "OpenTofu (this workspace)", false],
+  ["remote", null, "tofu", "OpenTofu (organization default)", false],
+  ["remote", "terraform", "tofu", "Terraform (this workspace)", false],
+  ["local", "tofu", "terraform", "OpenTofu (this workspace)", false],
+  ["local", null, null, "Terraform (built-in default)", false],
+] as const)("shows %s engine with workspace %s and organization %s", async (mode, explicit, org, expected, warning) => {
+  mockOrgDefault(org);
+  const workspace = {
     id: "ws-engine",
     attributes: {
       name: "engine",
       ...(explicit === null ? {} : { "iac-binary": explicit }),
-      "execution-mode": "agent",
+      "execution-mode": mode,
       "setting-overwrites": { "execution-mode": true },
       permissions: { "can-update": false },
     },
   };
-}
-
-// Issue #600: settings must show the workspace value next to the effective
-// engine, and warn when agent runs will ignore the organization default.
-const exactText = (wanted: string): ((_: string | null, el: Element | null) => boolean) => {
-  return (_: string | null, el: Element | null): boolean => el?.textContent === wanted;
-};
-
-test("shows the effective engine and warns when agents ignore a tofu org default", async () => {
-  mockOrgDefault("tofu");
-  const view = render(
-    <WorkspaceSettings
-      orgName="acme"
-      workspace={agentWorkspace(null) as never}
-      onSaved={(): void => {
-        /* assertions read the DOM, not the callback */
-      }}
-    />,
-  );
-  await view.findByText(
-    exactText("Binary used for plans and applies. Effective engine: Terraform (agent execution default)."),
-  );
-  await view.findByText(exactText("Agent runs will use Terraform."));
-});
-
-test("shows the workspace value when an engine is set explicitly", async () => {
-  mockOrgDefault("tofu");
-  const view = render(
-    <WorkspaceSettings
-      orgName="acme"
-      workspace={agentWorkspace("terraform") as never}
-      onSaved={(): void => {
-        /* assertions read the DOM, not the callback */
-      }}
-    />,
-  );
-  await view.findByText(exactText("Binary used for plans and applies. Effective engine: Terraform (this workspace)."));
-  expect(view.queryByText(exactText("Agent runs will use Terraform."))).toBeNull();
-});
-
-test("stays quiet for agent runs when the org default is already terraform", async () => {
-  mockOrgDefault("terraform");
-  const view = render(
-    <WorkspaceSettings
-      orgName="acme"
-      workspace={agentWorkspace(null) as never}
-      onSaved={(): void => {
-        /* assertions read the DOM, not the callback */
-      }}
-    />,
-  );
-  await view.findByText(
-    exactText("Binary used for plans and applies. Effective engine: Terraform (agent execution default)."),
-  );
-  expect(view.queryByText(exactText("Agent runs will use Terraform."))).toBeNull();
+  const view = render(<WorkspaceSettings orgName="acme" workspace={workspace} onSaved={mock()} />);
+  await view.findByText(`Effective engine: ${expected}.`);
+  const message = "Agent runs will use Terraform.";
+  if (warning) await view.findByText(message);
+  else expect(view.queryByText(message)).toBeNull();
+  expect((view.getByLabelText("Execution engine") as HTMLSelectElement).value).toBe(explicit ?? "");
+  expect(view.queryByRole("button", { name: "Save settings" })).toBeNull();
 });

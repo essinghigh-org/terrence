@@ -132,6 +132,7 @@ test("loads every workspace page and replaces specific remote-state consumers", 
 
   fireEvent.click(view.getByRole("checkbox", { name: "staging" }));
   fireEvent.click(view.getByRole("checkbox", { name: "application" }));
+  fireEvent.input(view.getByLabelText("Description"), { target: { value: "Shared outputs" } });
   await act(async (): Promise<void> => {
     const form = view.getByRole("button", { name: "Save settings" }).closest("form");
     if (form !== null) fireEvent.submit(form);
@@ -194,7 +195,7 @@ test("reconciles general settings before reporting a remote-state replacement fa
       url.startsWith("/api/v2/organizations/acme/workspaces?") &&
       (init?.method === undefined || init?.method === "GET")
     ) {
-      return json({ data: [workspace] });
+      return json({ data: [workspace, { id: "ws-app", attributes: { name: "app" } }] });
     }
     if (
       url === "/api/v2/workspaces/ws-production/relationships/remote-state-consumers" &&
@@ -222,7 +223,7 @@ test("reconciles general settings before reporting a remote-state replacement fa
   globalThis.fetch = fetchMock as unknown as typeof fetch;
 
   const view = render(<WorkspaceSettings orgName="acme" workspace={workspace} onSaved={onSaved} />);
-  await view.findByText("There are no other workspaces in this organization.");
+  fireEvent.click(await view.findByRole("checkbox", { name: "app" }));
   fireEvent.input(view.getByLabelText("Description"), {
     target: { value: "Saved before consumers" },
   });
@@ -231,8 +232,9 @@ test("reconciles general settings before reporting a remote-state replacement fa
 
   await waitFor((): void => {
     expect(onSaved).toHaveBeenCalledTimes(1);
-    expect(view.getByText("Settings saved.")).toBeTruthy();
+    expect(view.getByRole("button", { name: "Saving…" })).toBeTruthy();
   });
+  expect(view.queryByText("Settings saved.")).toBeNull();
   expect((view.getByLabelText("Description") as HTMLInputElement).value).toBe("Saved before consumers");
 
   await act(async (): Promise<void> => {
@@ -251,6 +253,10 @@ test("reconciles general settings before reporting a remote-state replacement fa
   expect(view.queryByText("Settings saved.")).toBeNull();
   expect(view.getByRole("button", { name: "Save settings" })).toBeTruthy();
   expect(onSaved).toHaveBeenCalledTimes(1);
+  fireEvent.click(view.getByRole("button", { name: "Discard" }));
+  expect(view.getByRole("checkbox", { name: "app" }).getAttribute("aria-checked")).toBe("false");
+  expect((view.getByLabelText("Description") as HTMLTextAreaElement).value).toBe("Saved before consumers");
+  expect(view.getByRole("button", { name: "Save settings" }).hasAttribute("disabled")).toBe(true);
 });
 
 test("keeps general settings usable when remote-state consumers fail to load", async () => {
@@ -439,4 +445,109 @@ test("configures a workspace-specific agent pool override", async () => {
     "execution-mode": true,
     "agent-pool": true,
   });
+});
+
+test("loads approvals on demand and preserves selections across filtering, mode switches and discard", async () => {
+  const workspace = {
+    id: "ws-home",
+    attributes: {
+      name: "home",
+      "global-remote-state": true,
+      "iac-binary": "terraform",
+      permissions: { "can-update": true },
+    },
+  };
+  let approvalLoads = 0;
+  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
+    const url = getUrl(input);
+    if (url.startsWith("/api/v2/organizations/acme/workspaces?")) {
+      expect(new URL(url, "http://terrence.local").searchParams.get("fields[workspaces]")).toBe("name");
+      approvalLoads++;
+      return json({
+        data: Array.from({ length: 1000 }, (_, i) => ({ id: "ws-" + i, attributes: { name: "app-" + i } })),
+      });
+    }
+    if (url.endsWith("/relationships/remote-state-consumers")) {
+      return json({ data: [{ id: "ws-999", type: "workspaces" }] });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const view = render(<WorkspaceSettings orgName="acme" workspace={workspace} onSaved={mock()} />);
+  expect(fetchMock.mock.calls.length).toBe(0);
+  const sharing = view.getByLabelText("Remote state sharing");
+  fireEvent.change(sharing, { target: { value: "specific" } });
+  const filter = await view.findByRole("searchbox", { name: "Filter approved workspaces" });
+  expect(view.getAllByRole("checkbox").length).toBeLessThan(100);
+  expect(view.queryByRole("checkbox", { name: "app-999" })).toBeNull();
+  const showSelected = view.getByRole("button", { name: "Selected only" });
+  fireEvent.click(showSelected);
+  expect(view.getByRole("checkbox", { name: "app-999" }).getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(showSelected);
+  fireEvent.input(filter, { target: { value: "WS-999" } });
+  const selected = view.getByRole("checkbox", { name: "app-999" });
+  expect(selected.getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(selected);
+  fireEvent.input(filter, { target: { value: "unknown" } });
+  expect(view.getByText("No matching workspaces.")).toBeTruthy();
+  fireEvent.change(sharing, { target: { value: "project" } });
+  fireEvent.change(sharing, { target: { value: "specific" } });
+  expect(view.getByText("0 selected")).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Discard" }));
+  expect((sharing as HTMLSelectElement).value).toBe("global");
+  fireEvent.change(sharing, { target: { value: "specific" } });
+  expect(view.getByText("1 selected")).toBeTruthy();
+  expect(approvalLoads).toBe(1);
+});
+
+test("unrelated edits do not replace remote state approvals or pin an engine", async () => {
+  const workspace = {
+    id: "ws-home",
+    attributes: { name: "home", permissions: { "can-update": true } },
+  };
+  const patches: string[] = [];
+  const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = getUrl(input);
+    if (init?.method === "PATCH") {
+      patches.push(url);
+      if (!isString(init.body)) throw new Error("Expected settings JSON");
+      if (url.endsWith("/relationships/remote-state-consumers")) {
+        expect(JSON.parse(init.body)).toEqual({ data: [] });
+        return new Response(null, { status: 204 });
+      }
+      const payload = JSON.parse(init.body) as { data: { attributes: JsonObject } };
+      expect(payload.data.attributes).not.toHaveProperty("iac-binary");
+      return json({ data: { ...workspace, attributes: { ...workspace.attributes, ...payload.data.attributes } } });
+    }
+    if (url === "/api/v2/organizations/acme")
+      return json({ data: { attributes: { "default-iac-binary": "terraform" } } });
+    if (url.startsWith("/api/v2/organizations/acme/workspaces?")) {
+      return json({ data: [{ id: "ws-app", attributes: { name: "app" } }] });
+    }
+    if (url.endsWith("/relationships/remote-state-consumers")) return json({ data: [{ id: "ws-app" }] });
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const view = render(<WorkspaceSettings orgName="acme" workspace={workspace} onSaved={mock()} />);
+  const consumer = await view.findByRole("checkbox", { name: "app" });
+  fireEvent.click(consumer);
+  fireEvent.click(consumer);
+  const save = view.getByRole("button", { name: "Save settings" });
+  expect(save.hasAttribute("disabled")).toBe(true);
+  const name = view.getByLabelText("Name");
+  fireEvent.input(name, { target: { value: "not valid" } });
+  expect(name.getAttribute("aria-invalid")).toBe("true");
+  expect(save.hasAttribute("disabled")).toBe(true);
+  fireEvent.click(view.getByRole("button", { name: "Discard" }));
+  fireEvent.input(view.getByLabelText("Description"), { target: { value: "New description" } });
+  fireEvent.click(save);
+  await view.findByText("Settings saved.");
+  expect(patches).toEqual(["/api/v2/workspaces/ws-home"]);
+  fireEvent.click(consumer);
+  fireEvent.click(view.getByRole("button", { name: "Save settings" }));
+  await view.findByText("Settings saved.");
+  expect(patches).toEqual([
+    "/api/v2/workspaces/ws-home",
+    "/api/v2/workspaces/ws-home/relationships/remote-state-consumers",
+  ]);
 });

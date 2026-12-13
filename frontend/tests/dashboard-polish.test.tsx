@@ -24,6 +24,7 @@ test("creates an organization and opens the working destination", async () => {
     if (url === "/api/v2/organizations?page[size]=100") {
       return json({ data: [{ id: "org-existing", attributes: { name: "existing", "default-iac-binary": "tofu" } }] });
     }
+    if (url === "/api/v2/capabilities") return json({ data: { meta: { version: "1.6.0" } } });
     if (url === "/api/v2/organizations" && init?.method === "POST") {
       return json({ data: { id: "org-acme", attributes: { name: "acme", "default-iac-binary": "terraform" } } }, 201);
     }
@@ -42,6 +43,7 @@ test("creates an organization and opens the working destination", async () => {
 
   await waitFor((): void => {
     expect(view.getByText("existing")).toBeTruthy();
+    expect(view.getByText("Terrence v1.6.0")).toBeTruthy();
   });
   expect(view.getByRole("link", { name: "existing" }).getAttribute("href")).toBe("/app/existing");
   expect(view.getByRole("link", { name: "Open" }).getAttribute("href")).toBe("/app/existing");
@@ -148,4 +150,27 @@ test("reserved organization names explain the route collision (issue #639)", asy
       ([input, init]): boolean => urlOf(input) === "/api/v2/organizations" && init?.method === "POST",
     ),
   ).toBe(false);
+});
+
+test("a search miss keeps the directory usable and never starts onboarding", async (): Promise<void> => {
+  globalThis.fetch = mock(
+    async (): Promise<Response> =>
+      json({
+        data: [
+          { id: "org-1", attributes: { name: "homelab" } },
+          { id: "org-2", attributes: { name: "edge" } },
+        ],
+      }),
+  ) as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter initialEntries={["/app"]}>
+      <Dashboard />
+    </MemoryRouter>,
+  );
+  const search = await view.findByRole("searchbox", { name: "Search organizations" });
+  fireEvent.input(search, { target: { value: "no-match" } });
+  expect(view.getByText("No organizations found")).toBeTruthy();
+  expect(view.queryByRole("heading", { name: "Welcome to Terrence" })).toBeNull();
+  fireEvent.click(view.getByRole("button", { name: "Clear search" }));
+  expect(view.getByRole("link", { name: "homelab" }).getAttribute("href")).toBe("/app/homelab");
 });

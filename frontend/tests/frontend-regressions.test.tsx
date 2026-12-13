@@ -671,5 +671,6 @@ test("keeps derived plan and apply output visible across rerenders", async () =>
       <ApplyOutput runId="run-memo" status="applied" applyStatus="applied" applyLogs="" />
     </>,
   );
+  expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   expect(view.getAllByText("aws_instance.web").length).toBeGreaterThanOrEqual(2);
 });

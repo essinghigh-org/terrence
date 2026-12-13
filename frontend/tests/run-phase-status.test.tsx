@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { resolvePolicyModel } from "../src/lib/run-detail-model";
 import { act, cleanup, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { useRunView } from "../src/lib/use-run-view";
@@ -236,4 +237,53 @@ test("navigating to a new run resets an explicit collapse", () => {
   hook.rerender({ id: "run-b" });
   // The new run has no explicit choice: execution-start auto-open applies.
   expect(hook.result.current.applyIsOpen).toBe(true);
+});
+
+test("queue, apply and policy waits keep one current stage despite earlier timestamps", () => {
+  const options = { planOnly: false, hasPolicyChecks: true };
+  const initial = { "pending-at": "2026-09-01T10:00:00Z", "input-state-serial": "9" };
+  for (const status of ["pending", "queuing", "plan_queued"]) {
+    const stages = resolveStages(status, initial, options);
+    expect(
+      stages.filter((stage) => stage.state === "waiting").map((stage) => stage.id),
+      status,
+    ).toEqual(["queue"]);
+  }
+  for (const status of ["policy_override", "policy_soft_failed"]) {
+    const stages = resolveStages(status, { ...initial, "policy-checked-at": "2026-09-01T10:01:00Z" }, options);
+    expect(
+      stages.filter((stage) => stage.state === "waiting").map((stage) => stage.id),
+      status,
+    ).toEqual(["policy"]);
+  }
+  for (const status of ["planned", "planned_and_saved", "needs_confirmation"]) {
+    for (const artifact of ["pending", "queued", "running", "finished", "errored"]) {
+      expect(resolvePhaseStatus(status, "apply", initial, artifact), status).toBe("pending");
+    }
+  }
+});
+
+test("a hard policy failure cannot display a successful checks stage", () => {
+  for (const key of ["policy-checked-at", "post-plan-completed-at", "planned-at"]) {
+    const stages = resolveStages(
+      "policy_hard_failed",
+      { [key]: "2026-09-01T10:01:00Z" },
+      {
+        planOnly: false,
+        hasPolicyChecks: true,
+      },
+    );
+    expect(stages.find((stage) => stage.id === "policy")?.state).toBe("failed");
+  }
+});
+
+test("a policy failure cannot read as passed or not required while stale checks refresh", () => {
+  for (const status of ["policy_soft_failed", "policy_override", "policy_hard_failed"]) {
+    for (const checks of [[], [{ id: "pc-1", attributes: { status: "passed" } }]]) {
+      const policy = resolvePolicyModel(checks, status);
+      expect(policy.hasFailedPolicy).toBe(true);
+      expect(policy.showPolicyChecks).toBe(true);
+      expect(policy.policySummary).toBe(status === "policy_hard_failed" ? "failed" : "soft failed");
+    }
+  }
 });

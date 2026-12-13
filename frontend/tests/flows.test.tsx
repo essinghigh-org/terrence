@@ -300,7 +300,7 @@ test("does not report a successful latest run for a workspace with no runs", asy
   );
 
   await waitFor((): void => {
-    expect(view.getByText("Ready for your first plan")).toBeTruthy();
+    expect(view.getByText("Plan your first change")).toBeTruthy();
   });
   expect(view.queryByText("Latest run finished")).toBeNull();
 });
@@ -592,7 +592,9 @@ test("assigns an SSH key and enables workspace health assessments", async () => 
     ).toHaveLength(2);
   });
 
-  view.rerender(tree("health"));
+  await act(async () => {
+    view.rerender(tree("health"));
+  });
   await waitFor((): void => {
     expect(view.getByLabelText("Enable health assessments")).toBeTruthy();
   });
@@ -650,11 +652,14 @@ test("manages workspace run triggers and custom team access", async () => {
       });
     }
     if (url.includes("/organizations/acme/workspaces?")) {
+      const params = new URL(url, "https://example.test").searchParams;
+      expect(params.get("fields[workspaces]")).toBe("name");
+      if (params.get("page[number]") === "2") {
+        return json({ data: [{ id: "ws-source", attributes: { name: "networking" } }] });
+      }
       return json({
-        data: [
-          { id: "ws-1", attributes: { name: "production" } },
-          { id: "ws-source", attributes: { name: "networking" } },
-        ],
+        data: [{ id: "ws-1", attributes: { name: "production" } }],
+        meta: { pagination: { "next-page": 2 } },
       });
     }
     if (url === "/api/v2/workspaces/ws-1/run-triggers") return json({ data: triggers });
@@ -742,7 +747,9 @@ test("manages workspace run triggers and custom team access", async () => {
     expect(view.getByText("No upstream workspaces are configured.")).toBeTruthy();
   });
 
-  view.rerender(tree("team-access"));
+  await act(async () => {
+    view.rerender(tree("team-access"));
+  });
   await waitFor((): void => {
     expect(view.getByText("No teams have explicit access to this workspace.")).toBeTruthy();
   });
@@ -987,7 +994,9 @@ test("shows effective policy sets and manages workspace VCS settings", async () 
   expect(within(policyRow).getByText("OPA")).toBeTruthy();
   expect(within(policyRow).getByText("2")).toBeTruthy();
 
-  view.rerender(tree("vcs"));
+  await act(async () => {
+    view.rerender(tree("vcs"));
+  });
   await waitFor((): void => {
     expect(view.getByText("Connected")).toBeTruthy();
   });
@@ -1313,6 +1322,7 @@ type VarSetItem = {
     name: string;
     description: string | null;
     global: boolean;
+    "parent-project-id"?: string;
     "var-count": number;
     "workspace-count": number;
   };
@@ -1611,6 +1621,39 @@ test("creates variable sets and toggles global scope", async () => {
   }
 });
 
+test("limits workspace choices for a project-owned variable set", async () => {
+  const { fetchMock } = createVarsetsFetchMock([
+    {
+      id: "varset-shared",
+      type: "varsets",
+      attributes: {
+        name: "Owned",
+        description: null,
+        global: false,
+        "parent-project-id": "prj-a",
+        "workspace-count": 0,
+        "var-count": 0,
+      },
+      relationships: { workspaces: { data: [] } },
+    },
+  ]);
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter initialEntries={["/app/acme/variable-sets"]}>
+      <Routes>
+        <Route path="/app/:orgName/variable-sets" element={<VariableSets />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  expect(await view.findByText("Project-owned")).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Workspaces" }));
+  await view.findByLabelText("development");
+  const requests = fetchMock.mock.calls.map(([input]) => new URL(getUrlString(input), "http://localhost"));
+  const filter = requests.find((url) => url.pathname.endsWith("/workspaces"))?.searchParams;
+  expect(filter?.get("filter[project][id]")).toBe("prj-a");
+  expect(filter?.get("fields[workspaces]")).toBe("name");
+});
+
 test("manages workspace attachments for variable sets", async () => {
   const { fetchMock } = createVarsetsFetchMock();
   globalThis.fetch = fetchMock as unknown as typeof fetch;
@@ -1627,17 +1670,20 @@ test("manages workspace attachments for variable sets", async () => {
     expect(view.getByText("Shared credentials")).toBeTruthy();
   });
 
+  expect(fetchMock.mock.calls.some(([input]) => getUrlString(input).includes("/organizations/acme/workspaces?"))).toBe(
+    false,
+  );
   const sharedRow = view.getByText("Shared credentials").closest("tr");
   if (sharedRow !== null) {
     fireEvent.click(within(asElement(sharedRow)).getByRole("button", { name: "Workspaces" }));
   }
-  fireEvent.click(view.getByLabelText("development"));
+  fireEvent.click(await view.findByLabelText("development"));
   fireEvent.click(view.getByLabelText("production"));
   const form = view.getByRole("button", { name: "Save workspaces" }).closest("form");
   if (form !== null) fireEvent.submit(form);
 
   await waitFor((): void => {
-    expect(view.queryByRole("heading", { name: "Manage workspaces" })).toBeNull();
+    expect(view.queryByRole("heading", { name: "Apply to workspaces" })).toBeNull();
   });
   const attachmentCalls = fetchMock.mock.calls.filter(([url]): boolean =>
     getUrlString(url).endsWith("/varsets/varset-shared/relationships/workspaces"),
@@ -1726,6 +1772,7 @@ test("manages variables inside a variable set", async () => {
       }),
     );
   }
+  fireEvent.click(getBody().getByRole("button", { name: "Delete Variable" }));
   await waitFor((): void => {
     expect(getBody().queryByText("DATABASE_URL")).toBeNull();
   });
@@ -1758,6 +1805,10 @@ test("deletes variable sets", async () => {
   if (sharedRow !== null) {
     fireEvent.click(within(asElement(sharedRow)).getByRole("button", { name: "Delete" }));
   }
+  const confirm = view.getByRole("button", { name: "Delete Variable Set" });
+  expect(confirm.hasAttribute("disabled")).toBe(true);
+  fireEvent.input(view.getByRole("textbox"), { target: { value: "Shared credentials" } });
+  fireEvent.click(confirm);
   await waitFor((): void => {
     expect(view.queryByText("Shared credentials")).toBeNull();
   });

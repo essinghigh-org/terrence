@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
 import { render } from "@testing-library/react";
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { verifyBrandIcons } from "../scripts/brand-icons";
 import { Terrence } from "../src/components/brand/Terrence";
 
 const poses = [
@@ -111,4 +114,43 @@ test("the generated gallery is a deterministic real-size regression sheet", (): 
   expect(gallery).toContain("prefers-reduced-motion:reduce");
   expect(gallery).toContain("long adjacent explanation text");
   expect(gallery).toContain('aria-labelledby="logo-fixtures-title"');
+  const doc = new window.DOMParser().parseFromString(gallery, "text/html");
+  for (const pose of poses) {
+    const card = doc.querySelector(`section[data-pose="${pose}"]`);
+    const src = `terrence-${pose}.svg`;
+    expect(card?.querySelector("img")?.getAttribute("src")).toBe(src);
+    expect(card?.querySelector("a[download]")?.getAttribute("href")).toBe(src);
+    const shared = card?.querySelector('svg[data-detail="small"]');
+    expect(shared?.getAttribute("data-pose")).toBe(pose);
+    const references = card?.querySelectorAll("use") ?? [];
+    expect(references.length).toBe(2);
+    for (const reference of references) {
+      expect(reference.getAttribute("href")).toBe(`#${shared?.id}`);
+    }
+  }
+});
+
+test("a matching hash cannot hide a non-square install icon", (): void => {
+  const root = mkdtempSync(join(tmpdir(), "terrence-icon-test-"));
+  try {
+    const assets = join(import.meta.dir, "../public");
+    cpSync(join(assets, "favicon.svg"), join(root, "favicon.svg"));
+    cpSync(join(assets, "icons"), join(root, "icons"), { recursive: true });
+    verifyBrandIcons(root);
+    const icon = join(root, "icons/icon-192.png");
+    const manifest = join(root, "icons/brand-manifest.json");
+    const bytes = readFileSync(icon);
+    const original = createHash("sha256").update(bytes).digest("hex");
+    bytes.writeUInt32BE(128, 20);
+    writeFileSync(icon, bytes);
+    writeFileSync(
+      manifest,
+      readFileSync(manifest, "utf8").replace(original, createHash("sha256").update(bytes).digest("hex")),
+    );
+    expect((): void => {
+      verifyBrandIcons(root);
+    }).toThrow("Invalid generated icon dimensions");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

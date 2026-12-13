@@ -661,7 +661,13 @@ test("bootstrapAuth recovers a browser session through the refresh cookie", asyn
   }
 });
 
-test("bootstrapAuth purges legacy localStorage token and does not adopt it", async () => {
+// Regression: 2eb50d4
+test.each([
+  { refreshable: true, offset: 60_000 },
+  { refreshable: false, offset: 60_000 },
+  { refreshable: true, offset: -60_000 },
+  { refreshable: false, offset: -60_000 },
+])("bootstrapAuth purges legacy tokens (refreshable=$refreshable, expiry=$offset)", async ({ refreshable, offset }) => {
   const originalFetch = globalThis.fetch;
   let refreshed = 0;
   // SAFETY: the mock's handling mirrors the backend contract for this test.
@@ -677,8 +683,8 @@ test("bootstrapAuth purges legacy localStorage token and does not adopt it", asy
   try {
     expireAuthSession();
     localStorage.setItem("tfe_token", "legacy-token");
-    localStorage.setItem("tfe_refreshable_session", "true");
-    localStorage.setItem("tfe_token_expires_at", String(Date.now() + 60_000));
+    localStorage.setItem("tfe_refreshable_session", String(refreshable));
+    localStorage.setItem("tfe_token_expires_at", String(Date.now() + offset));
     // Legacy tokens are no longer adopted; bootstrap goes to the refresh
     // cookie and the stale tfe_token keys are purged without being used.
     expect(await bootstrapAuth()).toBeNull();
@@ -820,6 +826,42 @@ test("normalizes stable error codes and request references for UI diagnostics", 
     expect((failure as ApiError).status).toBe(409);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+// Regression: fe33401
+test("workspace retry eligibility follows the path independently of query parameters", async () => {
+  const originalFetch = globalThis.fetch;
+  const refresh = "/api/v2/users/refresh";
+  try {
+    for (const [path, firstStatus, shouldRefresh] of [
+      ["readme", 404, false],
+      ["readme", 401, true],
+      ["runs?page[size]=1", 404, true],
+      ["resources", 404, true],
+      ["resources?filter%5Bname%5D=app%20west&include=workspace", 404, true],
+      ["vars?source=/readme", 404, true],
+      ["readme?source=/vars", 404, false],
+    ] as const) {
+      const endpoint = `/workspaces/ws-test/${path}`;
+      const url = `/api/v2${endpoint}`;
+      const requests: string[] = [];
+      setAuthToken("current-access", Date.now() + 60_000, true);
+      globalThis.fetch = (async (input): Promise<Response> => {
+        requests.push(requestUrl(input));
+        if (requestUrl(input) === refresh) return Response.json({ data: { attributes: { token: "new-access" } } });
+        if (requests.length === 1) return Response.json({ errors: [] }, { status: firstStatus });
+        return Response.json({ data: [] });
+      }) as typeof fetch;
+      const result = await fetchApi(endpoint).catch((error: unknown): unknown => error);
+      expect(requests).toEqual(shouldRefresh ? [url, refresh, url] : [url]);
+      expect(getAuthToken()).toBe(shouldRefresh ? "new-access" : "current-access");
+      if (shouldRefresh) expect(result).toEqual({ data: [] });
+      else expect(result).toMatchObject({ status: 404 });
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    setAuthToken("");
   }
 });
 

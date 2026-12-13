@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { RunDetail } from "../src/views/RunDetail";
 import { runExecutionDurationMilliseconds } from "../src/lib/run-detail-format";
@@ -248,7 +248,7 @@ test("when apply is running, apply disabled reasons are NOT shown", async () => 
   expect(view.queryByText(/review the planned changes/i)).toBeNull();
 });
 
-test("OperationFilterDropdown toggles operations, select all, clear, and reset", () => {
+test("OperationFilterDropdown toggles operations, select all, clear, and reset", async () => {
   const options: readonly Operation[] = ["create", "update", "delete", "replace", "move", "import", "remove", "read"];
   const defaultOps: ReadonlySet<Operation> = new Set(options.filter((op) => op !== "read"));
   let selected = new Set(defaultOps);
@@ -285,7 +285,10 @@ test("OperationFilterDropdown toggles operations, select all, clear, and reset",
   expect(view.getByText("7")).toBeTruthy();
 
   // Open the dropdown
-  fireEvent.click(view.getByRole("button", { name: "Filter operations" }));
+  await act(async (): Promise<void> => {
+    fireEvent.click(view.getByRole("button", { name: "Filter operations" }));
+    await Promise.resolve();
+  });
   const menu = view.getByRole("menu");
   expect(within(menu).getByText("Filter by operation")).toBeTruthy();
 
@@ -295,15 +298,15 @@ test("OperationFilterDropdown toggles operations, select all, clear, and reset",
   expect(selected.has("read")).toBe(true);
 
   // Clear all
-  fireEvent.click(within(menu).getByRole("button", { name: "Clear" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Clear" }));
   expect(selected.size).toBe(0);
 
   // Select all
-  fireEvent.click(within(menu).getByRole("button", { name: "All" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "All" }));
   expect(selected.size).toBe(options.length);
 
   // Reset to default
-  fireEvent.click(within(menu).getByRole("button", { name: "Reset" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Reset" }));
   expect(selected.has("read")).toBe(false);
   expect(selected.size).toBe(7);
 });

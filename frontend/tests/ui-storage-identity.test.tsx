@@ -245,6 +245,37 @@ test("single-key navigation can be disabled without affecting identity-scoped re
   expect(getSingleKeyShortcutsEnabled()).toBe(true);
 });
 
+// Regression: 16611c0 f23734e
+test("pruning a recent workspace leaves the other accounts, organizations and saved views intact", () => {
+  const users = ["user-1", "user-10", "user-100"];
+  const orgs = ["lab", "lab-prod", "lab-2"];
+  for (const user of users) {
+    setActiveUserId(user);
+    for (const org of orgs) {
+      recordWorkspaceVisit(org, "shared");
+      saveView(org, { name: "Default", search: user + "/" + org, statusFilter: "", projectFilter: "" });
+    }
+    clearActiveUserIdentity();
+  }
+
+  for (const [index, user] of users.entries()) {
+    setActiveUserId(user);
+    const removed = orgs[index]!;
+    removeWorkspaceVisit(removed, "shared");
+    removeWorkspaceVisit(removed, "shared");
+    clearActiveUserIdentity();
+  }
+
+  for (const [index, user] of users.entries()) {
+    setActiveUserId(user);
+    expect(getRecentWorkspaces().map((visit) => visit.orgName)).toEqual(
+      orgs.filter((org) => org !== orgs[index]).reverse(),
+    );
+    for (const org of orgs) expect(getSavedViews(org).map((view) => view.search)).toEqual([user + "/" + org]);
+    clearActiveUserIdentity();
+  }
+});
+
 test("removeWorkspaceVisit drops only the matching recent", () => {
   recordWorkspaceVisit("org-a", "gone");
   recordWorkspaceVisit("org-a", "stays");

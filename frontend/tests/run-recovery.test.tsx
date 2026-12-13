@@ -115,6 +115,7 @@ function installFetch(
     if (url === `/api/v2/runs/${runId}/plan`) return json({ data: { attributes: { status: "finished" } } });
     if (url === `/api/v2/applies/apply-${runId}`) return json({ data: { attributes: { status: "errored" } } });
     if (url === `/api/v2/runs/${runId}/logs`) return json({ data: [] });
+    if (url.endsWith("/json-output")) return json({ resource_changes: [] });
     if (url.endsWith("/cost-estimate")) return json({ data: null });
     return json({ data: [] });
   };
