@@ -1356,7 +1356,7 @@ function BrandNavigation({
             "lg:sr-only lg:focus:not-sr-only lg:focus:absolute lg:focus:left-1 lg:focus:z-10 lg:focus:bg-card",
         )}
       >
-        <TerrenceLogo wordmark className={directory ? "" : "max-sm:[&>span]:hidden"} />
+        <TerrenceLogo className={directory ? "" : "max-sm:[&>span]:hidden"} />
       </Link>
       {!directory && (
         <Button
@@ -2043,7 +2043,7 @@ function SessionLayout({ children }: LayoutProps): JSX.Element {
                 className="inset-y-0 h-dvh gap-0 bg-card p-0 lg:hidden"
               >
                 <DialogTitle className="flex h-14 shrink-0 items-center border-b px-5">
-                  <TerrenceLogo wordmark />
+                  <TerrenceLogo />
                   <span className="sr-only">Application navigation</span>
                 </DialogTitle>
                 <nav aria-label="Application navigation" className="flex flex-1 flex-col gap-0.5 overflow-y-auto p-3">

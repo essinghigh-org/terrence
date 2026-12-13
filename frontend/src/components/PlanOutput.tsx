@@ -1,6 +1,5 @@
-import { Terrence } from "./brand/Terrence";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronRight, Copy, FileCode } from "lucide-react";
+import { Check, CheckCircle2, ChevronRight, Copy, FileCode } from "lucide-react";
 import { ApiError } from "../lib/api";
 import { loadPlanArtifact, type ActionInvocation, type PlanJson } from "../lib/plan-artifact";
 import { Button } from "./ui/button";
@@ -198,7 +197,7 @@ type DiffMarker = "add" | "del" | "mod";
 const diffMarkerClasses = {
   add: "text-success-text",
   del: "text-destructive",
-  mod: "text-primary",
+  mod: "text-info-foreground",
 };
 const diffMarkerText = {
   add: "+",
@@ -308,7 +307,7 @@ function leafValueParts(
   if (node.sensitive) {
     parts.push({ text: "Sensitive value", cls: "font-medium italic text-muted-foreground" });
   } else if (node.unknown) {
-    parts.push({ text: "Known after apply", cls: "font-medium italic text-primary" });
+    parts.push({ text: "Known after apply", cls: "font-medium italic text-info-foreground" });
   } else if (marker === "mod") {
     parts.push({ text: formatValue(node.before), cls: "text-foreground/85" });
     parts.push({ text: " -> ", cls: "text-muted-foreground" });
@@ -544,7 +543,7 @@ export function AttributeDiff({
     lines.push({
       depth: 1,
       path: "",
-      parts: [{ text: `# (${unchangedSummary})`, cls: "text-primary" }],
+      parts: [{ text: `# (${unchangedSummary})`, cls: "text-info-foreground" }],
       replacement: false,
     });
   }
@@ -760,7 +759,7 @@ function ActionInvocations({ actions }: Readonly<{ actions: readonly ActionInvoc
             const trigger = action.lifecycle_action_trigger;
             return (
               <div key={actionKeys[index]} className="flex items-start gap-3 px-5 py-3 text-xs">
-                <span className="inline-flex items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-xs font-semibold leading-5 text-primary">
+                <span className="inline-flex items-center gap-1 rounded-md border border-info/30 bg-info/10 px-1.5 py-0.5 text-xs font-semibold leading-5 text-info-foreground">
                   invoke
                 </span>
                 <div className="min-w-0">
@@ -930,9 +929,9 @@ function PlanWaitingState({ planStatus }: Readonly<{ planStatus?: string | undef
   return (
     <div
       role="status"
-      className="flex items-start gap-3 border-t border-border bg-primary/10 px-5 py-4 text-sm text-muted-foreground"
+      className="flex items-start gap-3 border-t border-border bg-info/10 px-5 py-4 text-sm text-info-foreground"
     >
-      <Spinner className="mt-0.5 size-4 text-primary" />
+      <Spinner className="mt-0.5 size-4" />
       <div>
         <p className="font-medium text-foreground/85">Preparing structured plan output…</p>
         <p className="mt-0.5 text-xs">This view will update automatically when the plan is ready.</p>
@@ -1091,16 +1090,27 @@ function PlanResourceList({
       </div>
     );
   }
-  const showMascot =
+  const completedWithoutChanges =
     hasResourceList &&
     changedResources.length === 0 &&
     driftResources.length === 0 &&
     actionInvocations.length === 0 &&
     outputs.length === 0 &&
     planStatus === "finished";
+  if (completedWithoutChanges) {
+    return (
+      <p
+        id="plan-resource-list"
+        role="status"
+        className="flex items-center justify-center gap-2 px-5 py-6 text-sm font-medium text-success-text"
+      >
+        <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />
+        Plan complete. No changes proposed.
+      </p>
+    );
+  }
   return (
     <div id="plan-resource-list" className="px-5 py-6 text-center text-sm text-muted-foreground">
-      {showMascot && <Terrence pose="healthy" detail="small" className="mx-auto mb-3 w-32" />}
       <p>
         {!hasResourceList
           ? "This artifact does not include a resource list."

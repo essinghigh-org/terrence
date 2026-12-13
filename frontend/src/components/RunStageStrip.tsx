@@ -181,8 +181,8 @@ export function resolveStages(
 }
 
 const STAGE_VISUALS = {
-  done: { icon: Check, label: "Complete", color: "bg-success/10 text-success-text" },
-  active: { icon: CircleDot, label: "In progress", color: "bg-primary/10 text-primary" },
+  done: { icon: Check, label: "Complete", color: "bg-success-surface text-success-text" },
+  active: { icon: CircleDot, label: "In progress", color: "bg-info/10 text-info-foreground" },
   waiting: { icon: Pause, label: "Waiting", color: "bg-warning/15 text-warning-text" },
   failed: { icon: X, label: "Failed", color: "bg-destructive/10 text-destructive" },
   stopped: { icon: Minus, label: "Stopped", color: "bg-muted text-muted-foreground" },
@@ -231,7 +231,7 @@ export function RunStageStrip({
             aria-current={stage.state === "active" || stage.state === "waiting" ? "step" : undefined}
             className={cn(
               "flex min-w-0 flex-col items-center gap-1.5 px-1 py-3 sm:flex-row sm:gap-3 sm:px-4",
-              stage.state === "active" && "bg-primary/5",
+              stage.state === "active" && "bg-info/5",
               stage.state === "waiting" && "bg-warning/5",
               stage.state === "failed" && "bg-destructive/5",
               (stage.state === "pending" || stage.state === "skipped") && "text-muted-foreground",

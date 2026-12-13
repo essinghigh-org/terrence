@@ -49,7 +49,7 @@ export function PolicySection({
           {hasFailedPolicy ? (
             <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
           ) : policySummary === "checking" ? (
-            <Clock className="size-5 shrink-0 text-primary" aria-hidden="true" />
+            <Clock className="size-5 shrink-0 text-info-foreground" aria-hidden="true" />
           ) : (
             <CheckCircle2 className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
           )}

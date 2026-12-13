@@ -72,10 +72,10 @@ export const DEFAULT_APPLY_OPS: ReadonlySet<Operation> = new Set(APPLY_OPERATION
 
 export const operationConfig = {
   create: { symbol: "+", className: "text-success-text" },
-  update: { symbol: "~", className: "text-primary" },
+  update: { symbol: "~", className: "text-info-foreground" },
   delete: { icon: Trash2, className: "text-destructive" },
   replace: { symbol: "±", className: "text-warning-text" },
-  read: { symbol: "◎", className: "text-primary" },
+  read: { symbol: "◎", className: "text-info-foreground" },
   import: { symbol: "&", className: "text-foreground" },
   move: { symbol: "→", className: "text-foreground/85" },
   remove: { icon: Trash2, className: "text-muted-foreground" },

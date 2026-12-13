@@ -68,9 +68,9 @@ the fonts and form, then open it again in the same profile. Count static
 HTTP responses including headers and 304s, excluding API requests.
 
 In a loopback replay with Chromium 159, the initial visit transferred
-about 253 KB, down from 853 KB. The warm visit transferred 1,339 bytes,
-down from 2,808. The new font accounts for 37 KB on first load. Keeping
-gzip copies beside the assets adds about 695 KB on disk. Bundle hashes
+about 268 KB, down from 853 KB. The warm visit transferred 1,339 bytes,
+down from 2,808. The two fonts total 48 KB on first load. Keeping
+gzip copies beside the assets adds about 692 KB on disk. Bundle hashes
 and exact totals vary by build.
 
 ## Workspace variable sets (2026-12-13)

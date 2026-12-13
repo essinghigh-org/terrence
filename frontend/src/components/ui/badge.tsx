@@ -22,9 +22,9 @@ export function Badge({ className = "", variant = "default", ...props }: BadgePr
     secondary: "bg-secondary text-secondary-foreground border-border/40",
     destructive: "border-destructive/20 bg-destructive/10 text-destructive",
     outline: "border-border bg-background text-foreground",
-    success: "border-success/30 bg-success/10 text-success-text",
+    success: "border-success/30 bg-success-surface text-success-text",
     warning: "border-warning/30 bg-warning/10 text-warning-text",
-    info: "border-primary/25 bg-primary/10 text-primary",
+    info: "border-info/30 bg-info/10 text-info-foreground",
   };
 
   const styleClass = variantStyles[variant];

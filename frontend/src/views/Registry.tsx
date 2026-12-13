@@ -1,4 +1,3 @@
-import { Terrence } from "../components/brand/Terrence";
 import {
   AlertTriangle,
   Clock3,
@@ -457,7 +456,9 @@ function RegistryLoadError({
   return (
     <Empty role="alert" className="min-h-64 border">
       <EmptyHeader>
-        <Terrence pose="failed" className="w-36" />
+        <EmptyMedia variant="icon">
+          <AlertTriangle className="text-destructive" aria-hidden="true" />
+        </EmptyMedia>
         <EmptyTitle>{activeTab === "modules" ? "Modules" : "Providers"} unavailable</EmptyTitle>
         <EmptyDescription>{error}</EmptyDescription>
       </EmptyHeader>
@@ -489,13 +490,9 @@ function RegistryEmptyState({
   return (
     <Empty className="min-h-64 border">
       <EmptyHeader>
-        {!activeFilters && !pageHasNoResults ? (
-          <Terrence pose="empty" className="w-40" />
-        ) : (
-          <EmptyMedia variant="icon">
-            <SearchX aria-hidden="true" />
-          </EmptyMedia>
-        )}
+        <EmptyMedia variant="icon">
+          {activeFilters || pageHasNoResults ? <SearchX aria-hidden="true" /> : <Package aria-hidden="true" />}
+        </EmptyMedia>
         <EmptyTitle>
           {pageHasNoResults
             ? "No modules on this page"

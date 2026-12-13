@@ -1,5 +1,4 @@
 import { SiteHelp } from "./SitePresentation";
-import { Terrence } from "./brand/Terrence";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -26,7 +25,6 @@ export class ErrorBoundary extends Component<Readonly<{ children: ReactNode }>, 
           role="alert"
           className="flex max-w-md flex-col gap-4 rounded-lg border bg-card p-6 text-card-foreground shadow-sm"
         >
-          <Terrence pose="failed" className="mx-auto w-44" />
           <div className="flex flex-col gap-2 text-center">
             <h1 className="font-heading text-2xl font-semibold">Something went wrong</h1>
             <p className="text-sm text-muted-foreground">

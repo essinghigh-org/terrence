@@ -36,6 +36,9 @@
 
   --color-card: hsl(var(--card));
   --color-card-foreground: hsl(var(--card-foreground));
+  --color-info: hsl(var(--info));
+  --color-info-foreground: hsl(var(--info-foreground));
+  --color-success-surface: var(--success-surface);
   --color-success: hsl(var(--success));
   --color-success-foreground: hsl(var(--success-foreground));
   /* Readable success text on a --success/10 tint. `--success` itself is an
@@ -64,35 +67,38 @@
 
 @layer base {
   :root {
-    --background: 218 45% 98%;
-    --foreground: 218 45% 17%;
+    --background: 40 20% 97%;
+    --foreground: 21 15% 15%;
     --topbar: 0 0% 100%;
-    --topbar-foreground: 218 45% 17%;
+    --topbar-foreground: var(--foreground);
     --card: 0 0% 100%;
-    --card-foreground: 218 45% 17%;
+    --card-foreground: var(--foreground);
     --popover: 0 0% 100%;
-    --popover-foreground: 218 45% 17%;
-    --primary: 221 79% 49%;
+    --popover-foreground: var(--foreground);
+    --primary: 8.35 71.82% 43.14%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 218 35% 94%;
-    --secondary-foreground: 218 38% 26%;
-    --muted: 218 35% 96%;
-    --muted-foreground: 218 18% 40%;
-    --accent: 219 100% 95%;
-    --accent-foreground: 222 78% 41%;
-    --destructive: 351 75% 43%;
+    --secondary: 30 14% 92%;
+    --secondary-foreground: 20 14% 25%;
+    --muted: 30 16% 95%;
+    --muted-foreground: 24 8% 38%;
+    --accent: 14 70% 95%;
+    --accent-foreground: var(--primary);
+    --destructive: 340 79% 40%;
     --destructive-foreground: 0 0% 100%;
-    --border: 218 29% 88%;
-    --input: 218 22% 73%;
-    --ring: 221 79% 49%;
-    --success: 160 84% 25%;
-    --success-foreground: 220 20% 98%;
-    --success-text: 142 72% 24%;
-    --warning: 36 92% 43%;
-    --warning-foreground: 220 7% 13%;
-    --warning-text: 33 88% 26%;
-    --code-background: 219 40% 14%;
-    --code-foreground: 216 42% 92%;
+    --border: 28 14% 86%;
+    --input: 28 8% 53%;
+    --ring: 25 36% 30%;
+    --info: 204 74% 35%;
+    --info-foreground: var(--info);
+    --success-surface: color-mix(in srgb, hsl(var(--success)) 10%, hsl(var(--card)));
+    --success: 158 72% 24%;
+    --success-foreground: var(--background);
+    --success-text: color-mix(in srgb, hsl(var(--success)) 62%, hsl(var(--code-background)));
+    --warning: 37 92% 43%;
+    --warning-foreground: var(--code-background);
+    --warning-text: color-mix(in srgb, hsl(var(--warning)) 40%, hsl(var(--code-background)));
+    --code-background: 22 13% 12%;
+    --code-foreground: 32 19% 93%;
   }
 }
 
@@ -215,9 +221,11 @@
   --radius-xl: 0.75rem;
 }
 :root {
-  --brand-ink: #203553;
-  --brand-paper: #edf3ff;
-  --brand-caption: #465e82;
+  /* The mark and illustrations never carry state. Controls and status feedback
+     use their own per-theme tokens, including when an alternate theme is active. */
+  --brand-mark: #ea472e;
+  --brand-ink: #53291f;
+  --brand-paper: #fff4e6;
   --radius: 0.625rem;
 }
 @layer base {
@@ -246,52 +254,56 @@
     stroke-width: 1.8;
   }
 }
-.terrence-mascot {
-  display: block;
-  overflow: visible;
+.dark {
+  --brand-mark: #ff9b87;
+  --brand-paper: #291f20;
+  --brand-ink: #fff4e6;
+}
+.strata-logo,
+.strata-heading {
+  font-family: "Fraunces", Georgia, serif;
+  font-weight: 620;
+  letter-spacing: -0.06em;
+}
+.strata-logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.34em;
+  vertical-align: middle;
+  white-space: nowrap;
+  color: var(--brand-ink);
+  font-size: 1.375rem;
+  line-height: 1;
+}
+.strata-logo > img {
+  width: 1.36em;
+  height: 1.36em;
   flex-shrink: 0;
 }
-.terrence-backplate {
-  vector-effect: non-scaling-stroke;
+.strata-logo > span {
+  padding-bottom: 0.05em;
 }
-.terrence-mascot--animated .terrence-body {
-  animation: terrence-breathe 4s ease-in-out 1;
-  transform-origin: 160px 250px;
+.strata-contours {
+  width: 6rem;
+  aspect-ratio: 128 / 44;
+  flex: none;
+  background: var(--brand-mark);
+  mask: url("../public/brand/contours.svg") center / contain no-repeat;
 }
-.terrence-mascot--animated .terrence-wave {
-  animation: terrence-wave 4s ease-in-out 1;
-  transform-origin: 226px 165px;
+.strata-landscape {
+  height: auto;
+  aspect-ratio: 4 / 3;
+  object-fit: contain;
 }
-@keyframes terrence-breathe {
-  0%,
-  100% {
-    transform: translateY(0);
-  }
-  50% {
-    transform: translateY(-5px);
-  }
+.dark .strata-logo > img {
+  content: url("../public/brand/mark-dark.svg");
 }
-@keyframes terrence-wave {
-  0%,
-  65%,
-  100% {
-    transform: rotate(0);
-  }
-  73%,
-  89% {
-    transform: rotate(9deg);
-  }
-  81% {
-    transform: rotate(-5deg);
-  }
-}
-@media (prefers-contrast: more) {
-  .terrence-backplate {
-    fill: #fff;
-  }
+.dark .strata-landscape {
+  content: url("../public/brand/scene-dark.svg");
 }
 @media (forced-colors: active) {
-  .terrence-mascot {
+  .strata-contours,
+  .strata-landscape {
     display: none;
   }
 }
@@ -308,14 +320,16 @@
 .login-story {
   display: flex;
   flex-direction: column;
-  isolation: isolate;
-  position: relative;
   overflow: hidden;
   border-radius: 1.5rem;
   background: var(--brand-paper);
   color: var(--brand-ink);
 }
+.login-page .strata-logo {
+  font-size: 1.5625rem;
+}
 .login-brand {
+  display: inline-flex;
   width: fit-content;
   border-radius: 0.5rem;
   margin: clamp(1.5rem, 3vw, 3rem);
@@ -332,28 +346,20 @@
   text-align: center;
 }
 .login-scene h2 {
-  max-width: 15ch;
+  max-width: 31.25rem;
   margin: 1.75rem auto 1rem;
-  font-size: clamp(2.25rem, 3.4vw, 3.75rem);
-  font-weight: 700;
+  font-size: clamp(2.25rem, 3.4vw, 2.75rem);
   line-height: 1.05;
-  letter-spacing: -0.055em;
   text-wrap: balance;
 }
 .login-scene p {
   max-width: 40ch;
-  color: var(--brand-caption);
+  color: color-mix(in srgb, var(--brand-ink) 82%, var(--brand-paper));
   line-height: 1.6;
   text-wrap: pretty;
 }
-.login-mascot {
-  width: min(100%, 24vw, 35vh, 23rem);
-}
-.login-valley {
-  position: relative;
-  z-index: -1;
-  width: 100%;
-  margin-top: max(-5vw, -8vh);
+.login-scene .strata-landscape {
+  width: min(100%, 23.75rem, 45vh);
 }
 .login-form-panel {
   display: flex;
@@ -379,6 +385,7 @@
   gap: 0.625rem;
 }
 .login-card h1 {
+  color: var(--brand-ink);
   font-size: clamp(1.75rem, 2.4vw, 2.25rem);
   letter-spacing: -0.045em;
 }
@@ -405,10 +412,6 @@
   }
   .login-scene {
     padding-bottom: 2rem;
-  }
-  .login-valley {
-    margin-top: 0;
-    max-height: 9rem;
   }
 }
 @media (max-width: 899px) {

@@ -12,7 +12,7 @@ afterEach((): void => {
   globalThis.fetch = originalFetch;
 });
 
-test("health art distinguishes verified health, uncertain checks, and unavailable data", async (): Promise<void> => {
+test("the assessment summary distinguishes verified health, uncertain checks, and unavailable data", async (): Promise<void> => {
   const attributes = {
     status: "completed",
     drifted: false,
@@ -27,9 +27,9 @@ test("health art distinguishes verified health, uncertain checks, and unavailabl
   globalThis.fetch = response as unknown as typeof fetch;
   const view = render(<WorkspaceHealth workspace={workspace} onSaved={(): undefined => undefined} />);
   await waitFor((): void => {
-    expect(view.getByText("Everything healthy")).toBeTruthy();
+    expect(view.getByRole("heading", { name: "Everything healthy" })).toBeTruthy();
   });
-  expect(view.container.querySelector('[data-pose="healthy"]')).not.toBeNull();
+  expect(view.getByText("The latest assessment found no drift or failing checks.")).toBeTruthy();
   cleanup();
 
   attributes["checks-unknown"] = 1;
@@ -46,5 +46,5 @@ test("health art distinguishes verified health, uncertain checks, and unavailabl
     expect(unavailable.getByRole("alert").textContent).toContain("could not be loaded");
   });
   expect(unavailable.queryByText("No health assessment has run yet.")).toBeNull();
-  expect(unavailable.container.querySelector("[data-pose]")).toBeNull();
+  expect(unavailable.queryByText("Everything healthy")).toBeNull();
 });

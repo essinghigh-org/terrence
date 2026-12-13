@@ -342,7 +342,6 @@ function OrganizationProjects({ orgName }: Readonly<{ orgName: string }>): React
       ) : projects.length === 0 ? (
         <Card>
           <EmptyState
-            illustration="empty"
             title="No projects yet"
             description="Group workspaces that share access or execution settings. For a single workspace, you can keep the organization defaults."
             {...(canManageProjects

@@ -138,7 +138,9 @@ test("reserved organization names explain the route collision (issue #639)", asy
     </MemoryRouter>,
   );
 
-  fireEvent.click(view.getByRole("button", { name: "New organization" }));
+  expect(await view.findByRole("heading", { name: "Welcome to Terrence" })).toBeTruthy();
+  expect(view.queryByRole("img")).toBeNull();
+  fireEvent.click(view.getByRole("button", { name: "Create your organization" }));
   fireEvent.input(view.getByLabelText("Name"), { target: { value: "admin" } });
 
   await waitFor((): void => {

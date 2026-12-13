@@ -31,16 +31,18 @@ describe("StatusBadge", (): void => {
 
   it("styles running/planning statuses as active", (): void => {
     for (const status of ["planning", "applying", "pending", "policy_checking"]) {
-      expect(classNameOf(status)).toContain("text-primary");
-      expect(classNameOf(status)).toContain("bg-primary/10");
+      const className = classNameOf(status);
+      expect(className).toContain("text-info-foreground");
+      expect(className).toContain("bg-info/10");
+      expect(className).not.toContain("primary");
     }
   });
 
   it("styles finished statuses as success", (): void => {
     for (const status of ["applied", "planned_and_finished", "cost_estimated"]) {
       const className = classNameOf(status);
-      expect(className).toContain("text-success");
-      expect(className).toContain("bg-success/10");
+      expect(className).toContain("text-success-text");
+      expect(className).toContain("bg-success-surface");
     }
   });
 

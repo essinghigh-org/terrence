@@ -278,7 +278,6 @@ function Provider({
       {error !== null ? (
         <div role="alert">
           <EmptyState
-            illustration="failed"
             title="Provider unavailable"
             description={error}
             actionHref={registryPath}

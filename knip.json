@@ -35,5 +35,5 @@
       ]
     }
   },
-  "ignoreBinaries": ["rsvg-convert", "magick"]
+  "ignoreBinaries": ["rsvg-convert", "magick", "woff2_decompress"]
 }

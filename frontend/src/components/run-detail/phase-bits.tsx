@@ -9,7 +9,6 @@ import type { PhaseOpen } from "@/lib/use-phase-open";
 import type { TerraformDiagnostic } from "@/lib/diagnostics";
 import { DiagnosticsBanner } from "../DiagnosticsBanner";
 import { RunLogOutput } from "../RunLogOutput";
-import { Terrence } from "../brand/Terrence";
 import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
 import { Disclosure } from "../ui/disclosure";
@@ -61,7 +60,7 @@ export function ResourceCounts({
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-medium tabular-nums">
       {isNumber(imports) && imports > 0 && <span className="text-foreground">&amp;{imports} to import</span>}
       <span className="text-success-text">+{additions} to add</span>
-      <span className="text-primary">~{changes} to change</span>
+      <span className="text-info-foreground">~{changes} to change</span>
       <span className="text-destructive">−{destructions} to destroy</span>
     </div>
   );
@@ -283,14 +282,11 @@ export function RunPhase(props: RunPhaseProps): React.JSX.Element {
     >
       <PhaseSummary {...props} />
       {isPlan && ["errored", "failed", "unreachable"].includes(status) && (
-        <div className="flex items-center gap-4 border-b border-destructive/20 bg-destructive/5 px-5 py-3">
-          <Terrence pose="failed" detail="small" className="w-20 shrink-0 sm:w-24" />
-          <div>
-            <p className="font-medium text-destructive">Plan failed</p>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Review the diagnostics and logs below before starting another run.
-            </p>
-          </div>
+        <div className="border-b border-destructive/20 bg-destructive/5 px-5 py-3">
+          <p className="font-medium text-destructive">Plan failed</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Review the diagnostics and logs below before starting another run.
+          </p>
         </div>
       )}
       {errors.length > 0 ? (

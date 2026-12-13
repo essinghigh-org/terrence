@@ -168,7 +168,6 @@ function AgentPoolTableBody({
           <TableCell colSpan={5} className="h-32 text-center text-muted-foreground">
             <EmptyState
               compact
-              illustration={error === "" ? "empty" : undefined}
               title={error === "" ? "No agent pools yet" : "Agent pools unavailable"}
               description={
                 error === ""

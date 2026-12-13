@@ -16,27 +16,47 @@ function luminance(css: string): number {
 for (const { id, colors } of THEMES) {
   test(`workspace text meets AA contrast in ${id}`, (): void => {
     const color = (token: string): string => `hsl(${colors[token]})`;
-    const check = (text: string, surface: string): void => {
+    const resolved = (token: string): string =>
+      colors[token]?.replace(/var\(--([a-z-]+)\)/g, (_, name: string): string => colors[name] ?? "") ?? "";
+    const check = (text: string, surface: string, minimum = 4.5): void => {
       const a = luminance(text);
       const b = luminance(surface);
       const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
-      expect(ratio, `${text} on ${surface}`).toBeGreaterThanOrEqual(4.5);
+      expect(ratio, `${text} on ${surface}`).toBeGreaterThanOrEqual(minimum);
     };
 
     const card = color("card");
     check(`color-mix(in srgb, ${color("foreground")} 80%, ${card})`, card);
-    check(color("muted-foreground"), color("muted"));
-    check(color("accent-foreground"), color("accent"));
-    for (const token of ["primary", "destructive"]) {
-      check(color(token), card);
+    for (const token of [
+      "primary",
+      "secondary",
+      "accent",
+      "muted",
+      "destructive",
+      "success",
+      "warning",
+      "card",
+      "popover",
+      "topbar",
+    ]) {
       check(color(`${token}-foreground`), color(token));
     }
-    for (const token of ["success", "warning"]) {
-      const text = colors[`${token}-text`]?.replace(
-        /var\(--([a-z-]+)\)/g,
-        (_, name: string): string => colors[name] ?? "",
-      );
-      check(text ?? "", `color-mix(in srgb, ${color(token)} 10%, ${card})`);
+    check(resolved("success-text"), resolved("success-surface"));
+    for (const base of [card, color("background")]) {
+      const tint = (token: string, percentage: number): string =>
+        `color-mix(in srgb, ${color(token)} ${percentage}%, ${base})`;
+      check(color("input"), base, 3); // Control boundaries, WCAG 2.2 SC 1.4.11.
+      check(color("ring"), base, 3);
+      check(color("primary"), base);
+      check(color("muted-foreground"), base);
+      check(color("info-foreground"), tint("info", 10));
+      check(resolved("success-text"), tint("success", 10));
+      check(resolved("warning-text"), tint("warning", 15));
+      check(color("destructive"), tint("destructive", 15));
     }
+    const roles = ["primary", "success", "info", "warning", "destructive"].map((token) =>
+      Bun.color(color(token), "hex"),
+    );
+    expect(new Set(roles).size).toBe(roles.length);
   });
 }

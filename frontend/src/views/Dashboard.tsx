@@ -1,5 +1,5 @@
 import { OpenTofuMark, TerraformMark } from "../components/brand/EngineMarks";
-import { Terrence } from "../components/brand/Terrence";
+import { StrataLandscape } from "../components/brand/Terrence";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowRight, BookOpen, Box, Building2, ListChecks, Plus, Search } from "lucide-react";
 import { Link, useLocation, useNavigate, useOutletContext } from "react-router-dom";
@@ -34,10 +34,10 @@ const RESERVED_ORGANIZATION_NAMES = new Set(["account", "admin", "docs"]);
 function WelcomeSection({ onCreate }: Readonly<{ onCreate: () => void }>): React.JSX.Element {
   return (
     <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
-      <div className="flex flex-col-reverse items-center justify-between gap-4 bg-accent/65 px-6 py-8 sm:flex-row sm:gap-8 sm:p-12">
+      <div className="flex flex-col-reverse items-center justify-between gap-4 bg-[var(--brand-paper)] px-6 py-8 text-[color:var(--brand-ink)] sm:flex-row sm:gap-8 sm:p-12">
         <div className="max-w-md">
-          <h1 className="text-balance text-3xl font-bold sm:text-4xl">Welcome to Terrence</h1>
-          <p className="mt-3 max-w-[44ch] text-pretty leading-relaxed text-foreground/85">
+          <h1 className="strata-heading text-balance text-3xl sm:text-4xl">Welcome to Terrence</h1>
+          <p className="mt-3 max-w-[44ch] text-pretty leading-relaxed opacity-85">
             Start with an organization to hold your workspaces. One is usually enough for a homelab.
           </p>
           <Button className="mt-6 w-full sm:w-auto" onClick={onCreate}>
@@ -45,7 +45,7 @@ function WelcomeSection({ onCreate }: Readonly<{ onCreate: () => void }>): React
             <ArrowRight data-icon="inline-end" />
           </Button>
         </div>
-        <Terrence pose="guide" className="w-36 sm:w-48" />
+        <StrataLandscape className="w-44 shrink-0 sm:w-52 lg:w-64" />
       </div>
       <div className="grid gap-6 border-t p-6 sm:grid-cols-2 sm:px-12 sm:py-8">
         <div>

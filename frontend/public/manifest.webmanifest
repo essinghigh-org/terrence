@@ -1,12 +1,12 @@
 {
   "name": "Terrence",
   "short_name": "Terrence",
-  "description": "OpenTofu & Terraform automation platform.",
+  "description": "Run OpenTofu and Terraform on your own hardware. Review plans and keep state in one place.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#ffffff",
-  "theme_color": "#ffffff",
+  "background_color": "#fff4e6",
+  "theme_color": "#f9f8f6",
   "icons": [
     { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
     { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },

@@ -102,7 +102,6 @@ function ModuleNotFound({
     <PageShell>
       <div role={error !== null ? "alert" : undefined}>
         <EmptyState
-          illustration={error !== null ? "failed" : "lost"}
           title={error !== null ? "Module unavailable" : "Module not found"}
           description={error ?? "This module may have moved or been removed."}
         />

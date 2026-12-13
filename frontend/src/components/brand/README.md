@@ -1,22 +1,37 @@
-# Terrence visual language
+# Terrence brand guide
 
-Terrence has bracket ears, a three-point tuft, a pale face and belly, and short flippers. Keep that silhouette across poses. Reserve the compact face mark for branding and the full character for illustrations. Each illustration should sit beside text that explains the state and gives a useful next step.
+Strata pairs four rising contours with the Terrence name. Keep the product descriptor visible on the website and GitHub README. “Run Terraform and OpenTofu on your own hardware” tells readers what the software does.
 
-Use the ecosystem scene on sign-in, the box for a first-use empty state, the check for a completed plan with no changes, the diagnostic card for failed plans, the map for 404s, the hard hat for maintenance, and the book for introductory docs. Use `blocked` only for a full-page permission boundary and `interrupted` only when a page cannot load because its connection is unavailable. Leave brief reconnections, routine alerts, table rows, and filtered search results text-only. Never infer system health from the absence of data.
+## Typography
 
-## Using the illustrations
+| Typeface | Where to use it |
+| --- | --- |
+| Fraunces | Wordmark at weight 620 with `-0.06em` tracking. Reserve display type for one short welcome or marketing headline per page. |
+| DM Sans | Interface and documentation headings, body text, workspace names, buttons, tables, counts and durations. |
+| Monospace | Code, commands, resource addresses, run IDs, diffs and logs. |
 
-Use `Terrence` for inline art and `TerrenceLogo` for the mark or wordmark. Both are decorative. Give containing links an accessible name. Use one illustration per state, usually 96–176px in content. Opt-in CSS motion respects the global reduced-motion setting. Keep status labels visible in forced-colors mode when the art is hidden.
+## Contours and color
 
-Pass `detail="small"` at 128px or less. It keeps the silhouette, expression, prop, and grip while omitting secondary highlights, page lines, the map route, and the ground shadow. Inline art and downloadable SVGs have a transparent background. Pass `surface="paper"` to add a pale backplate.
+Use `TerrenceLogo` for the wordmark and `StrataLandscape` for the full scene. Both are decorative in the app. Give a logo-only link an accessible name. Keep the four waves recognizable in [monochrome](../../../public/brand/mark-mono.svg) and use the three-wave [favicon](../../../public/favicon.svg) at 16px.
 
-The illustration colors are ink #203553, cornflower #75A8FF, shadow #4D81E2, sky #BEDDFF, apricot #FFB58C, and paper #EDF3FF. Use semantic theme tokens for controls and status indicators. App headings and body copy share the sans-serif stack. Use monospace for technical values and shared controls for spacing, sizing, and focus treatment.
+Use `StrataContours` beside the next step in a spacious empty state or at the start of a guide. The full landscape fits a welcome screen, release announcement or marketing graphic. Keep lines clear of text and charts. Pair artwork with concrete examples, such as reviewing a DNS record change or inspecting a failed run.
 
-## Editing and exporting
+The mark uses vermilion (`#EA472E`) with cream (`#FFF4E6`) and dark brown (`#53291F`). Use theme tokens for controls, focus and status colors. Always state the result in words.
 
-Edit the flat color shapes in `Terrence.tsx`. Keep the ears, face, flippers, and props separate. A slight tilt distinguishes welcome and lost. Lowered ears and a slight squash indicate failure. Each flipper tip should overlap the object it holds and join the body at the shoulder. Leave the wrench shaft visible above and below the grip. Avoid gradients, detached hands, and realistic materials.
+## Display font subset
 
-Run these commands from the repository root. The second step is necessary only when changing the mark.
+The app loads a cacheable 620-weight subset for the wordmark and short English headings. The standalone gallery uses the Latin variable font. Both use the [Fraunces license](../../../public/fonts/fraunces-OFL.txt). To refresh the app subset, run FontTools from `frontend` with WOFF2 support enabled.
+
+```sh
+fonttools varLib.instancer public/fonts/fraunces-latin.woff2 wght=620 --output=/tmp/fraunces-620.woff2
+pyftsubset /tmp/fraunces-620.woff2 --unicodes=U+0020-007E --flavor=woff2 --layout-features='*' --output-file=src/assets/fraunces-display.woff2
+```
+
+## Editing the artwork
+
+Edit [mark.svg](../../../public/brand/mark.svg), [scene.svg](../../../public/brand/scene.svg) and [favicon.svg](../../../public/favicon.svg) directly. The [README wordmark](../../../public/brand/wordmark.svg) contains the mark and outlined lettering, so update it alongside the logo.
+
+Run the following commands from the repository root. The first generates the dark variants, gallery, social preview and standalone 404 page. The second refreshes the install icons from the four-wave mark. Rendering the PNGs requires `woff2_decompress`, `rsvg-convert`, ImageMagick and Fontconfig. The fonts ship with the project.
 
 ```sh
 bun run --cwd frontend scripts/brand-assets.tsx
@@ -24,30 +39,4 @@ bun run --cwd frontend scripts/brand-icons.ts
 bun run --cwd frontend scripts/brand-assets.tsx --check
 ```
 
-The first command exports the SVGs to `frontend/public/brand`, refreshes the gallery and social preview, updates `favicon.svg`, and embeds the canonical art in the standalone `404.html`. The second regenerates the regular, Apple touch, and maskable PNG icons and records their hashes in `icons/brand-manifest.json`. These exports used rsvg-convert 2.63.4 and ImageMagick 7.1.2-37. CI uses `--check` to verify the generated files without a rasterizer or local fonts.
-
-Review `frontend/public/brand/index.html` at narrow and wide widths. It shows each pose at 96, 128, and 176px, the 128px dark-surface treatments, the mark from 16 to 40px, and a motion preview. Check that grips are clear at 96px, props leave the face visible, and cables stay clear of the feet. Only the gallery reuses local SVG fragments. Each downloadable SVG stands alone.
-
-## README and social preview
-
-`public/brand/terrence-ecosystem.svg` is the README and sign-in illustration. The official Terraform and OpenTofu vector marks float on the dashed orbit. Their sources, provenance, and licenses are in `vendor/`. Keep the rear arc behind the body and the lower arc in front. Preserve the marks’ proportions and leave them unobstructed.
-
-`public/brand/github-social.png` is the 1280 × 640 social preview. Edit the composition in `scripts/brand-assets.tsx`, which generates `github-social.svg`, renders the PNG, and records both hashes. Regeneration requires rsvg-convert, Trebuchet MS, and Noto Sans. The PNG contains the rendered lettering. Uploading it through the repository’s social preview settings is a separate step.
-
-## Frontend audit coverage
-
-The September 2026 audit covers the route views and shared components, including their loading, empty, error, and populated branches. Shared primitives carry the visual changes into pages that do not need their own illustration.
-
-| Surface | Treatment |
-| --- | --- |
-| Login, registration, organization dashboard | Shared welcome layout; first-use organization art. Mobile prioritizes the form. |
-| Workspaces, projects, runs | First-run guidance and true empty collections; populated cards, tables, filters, resource graphs and logs remain compact. |
-| Plan and apply results, workspace health | Art supplements explicit results. A healthy assessment requires completed status, no drift, successful checks, no unknown checks and no error. Fetch failures never imply health or emptiness. |
-| Registry, module and provider details | Collection emptiness and full-page failures can use art; filtered misses and missing version metadata stay text-led. Errors include recovery navigation. |
-| Organization, account and workspace settings | Shared controls, labels, cards and dialog spacing. Variables, state, stacks, OIDC and policy collections receive explanations; repeated settings panels do not receive mascots. |
-| Agent pools, VCS, policy details, tags, CIDR ranges, SSH keys, team access | Permission-aware actions and compact configuration tables. Agent-pool first use may use art; inline validation and permissions remain text-led. |
-| Administration: users, organizations, workspaces, runs, audit, security, versions, authentication, SMTP, SCIM, logging, webhooks, plan explainer, database migration, compatibility | Shared navigation, controls, headings and status treatments; operational data and administrative warnings remain prominent without decorative characters. |
-| Maintenance and documentation | Maintenance first-use illustration and introductory documentation guide; document-load failure has recovery instructions. |
-| Server 404, application 404, crash boundary | Canonical lost/failed art with readable explanations and recovery links or reload action. Server 404 contains its own SVG and CSS. |
-
-Validation combines frontend unit tests, the existing browser/accessibility suite across supported themes, a mobile standalone-404 accessibility check, backend error-response tests, and manual desktop/mobile inspection. Browser fixtures verify presentation and interaction; they do not prove live cloud integration behavior.
+Review the [gallery](../../../public/brand/index.html) at narrow and wide widths. Check the wordmark against light and dark backgrounds. Updating the [1280 × 640 social preview](../../../public/brand/github-social.png) on GitHub requires a separate upload in the repository settings.

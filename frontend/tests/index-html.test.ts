@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { JsonObject } from "../src/lib/json";
+import { getTheme } from "../src/lib/theme";
 
 const indexHtml = readFileSync(join(import.meta.dir, "../index.html"), "utf8");
 const manifest = readFileSync(join(import.meta.dir, "../public/manifest.webmanifest"), "utf8");
@@ -16,9 +17,15 @@ describe("index.html document metadata", (): void => {
     expect(indexHtml).not.toContain("viewport-fit=cover");
   });
 
-  it("defaults static theme-colour to the original-light background", (): void => {
-    expect(indexHtml).toContain('media="(prefers-color-scheme: light)"');
-    expect(indexHtml).toContain('content="hsl(218 45% 98%)"');
+  it("uses the Strata backgrounds for browser chrome before JavaScript loads", (): void => {
+    const doc = new window.DOMParser().parseFromString(indexHtml, "text/html");
+    for (const mode of ["light", "dark"] as const) {
+      const meta = doc.querySelector(`meta[name="theme-color"][media="(prefers-color-scheme: ${mode})"]`);
+      expect(meta?.getAttribute("content")).toBe(`hsl(${getTheme(`original-${mode}`).colors["background"]})`);
+    }
+    expect(doc.querySelector('meta[name="theme-color"]:not([media])')?.getAttribute("content")).toBe(
+      `hsl(${getTheme(undefined).colors["background"]})`,
+    );
   });
 
   it("declares application metadata (name, color-scheme, theme-color)", (): void => {

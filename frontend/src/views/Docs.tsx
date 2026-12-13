@@ -1,7 +1,7 @@
 import { buttonVariants } from "../components/ui/button";
-import { Terrence } from "../components/brand/Terrence";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
+import { StrataContours } from "../components/brand/Terrence";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 
 import { fetchApi } from "../lib/api";
@@ -95,14 +95,14 @@ function DocArticle({
     <>
       {showIntro && (
         <aside className="flex items-center gap-4 rounded-lg border bg-accent/30 px-5 py-3">
-          <Terrence pose="guide" detail="small" className="w-24 shrink-0" />
           <div>
             <h2 className="font-heading font-semibold">A good place to start</h2>
             <p className="mt-1 text-sm text-muted-foreground">
-              Get to know Terrence, then connect your first workspace. Follow the guides in the sidebar at your own
-              pace.
+              Create a workspace for one part of your infrastructure, such as DNS. Connect a repository or run a plan
+              with the Terraform or OpenTofu CLI.
             </p>
           </div>
+          <StrataContours className="ml-auto hidden sm:block" />
         </aside>
       )}
       {/* A typographic measure, not a competing page width: prose stops
@@ -175,7 +175,6 @@ export function Docs(): React.JSX.Element {
       <PageShell variant="form">
         <PageHeader title="Documentation" description="The documentation could not be loaded." />
         <div role="alert" className="rounded-xl border bg-card px-6 py-10 text-center">
-          <Terrence pose="lost" className="mx-auto mb-4 w-44" />
           <h2 className="font-heading text-xl font-semibold">This guide is unavailable</h2>
           <p className="mx-auto mt-2 max-w-md text-sm text-muted-foreground">
             Choose another guide from the sidebar, or reload the page to try again.

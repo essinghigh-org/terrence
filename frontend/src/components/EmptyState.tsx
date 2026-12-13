@@ -1,6 +1,6 @@
-import { Terrence, type TerrencePose } from "./brand/Terrence";
 import { Link } from "react-router-dom";
 
+import { StrataContours } from "./brand/Terrence";
 import { Button, buttonVariants } from "./ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 
@@ -71,7 +71,6 @@ function DocsLink({
 
 export function EmptyState(
   props: Readonly<{
-    illustration?: TerrencePose | undefined;
     title: string;
     description?: string;
     actionLabel?: string;
@@ -92,28 +91,12 @@ export function EmptyState(
     headingLevel?: "h2" | "h3" | "h4";
   }>,
 ): React.JSX.Element {
-  const {
-    illustration,
-    title,
-    description,
-    actionLabel,
-    onAction,
-    actionHref,
-    docsHref,
-    compact,
-    headingLevel = "h2",
-  } = props;
+  const { title, description, actionLabel, onAction, actionHref, docsHref, compact, headingLevel = "h2" } = props;
   const hasAction = actionLabel !== undefined && (onAction !== undefined || actionHref !== undefined);
   const footerVisible = hasAction || docsHref !== undefined;
   return (
     <Empty className={compact === true ? "p-6" : "px-6 py-12"}>
-      {illustration !== undefined && (
-        <Terrence
-          pose={illustration}
-          detail={compact === true ? "small" : "full"}
-          className={compact === true ? "w-32" : "w-44"}
-        />
-      )}
+      {compact !== true && docsHref !== undefined && <StrataContours />}
       <EmptyHeader>
         {/* EmptyTitle is a div; render a real heading inside it so empty
             states still land in the document outline. */}

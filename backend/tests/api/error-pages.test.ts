@@ -13,7 +13,8 @@ describe("server-level error pages", () => {
     expect(res.headers.get("content-type")).toContain("text/html");
     const html = await res.text();
     expect(html).toContain("Page not found");
-    expect(html).toContain('data-pose="lost"');
+    expect(html).toContain('aria-label="Terrence home"');
+    expect(html).toContain('href="/app"');
     expect(html).toContain('href="/app/docs"');
     expect(html).not.toContain("<script");
   });
@@ -80,6 +81,23 @@ describe("production frontend delivery", () => {
 
   // CI builds the production site before running these tests. Local backend-only
   // or dev builds may have no production bundle.
+  it.skipIf(!built && process.env["CI"] === undefined)(
+    "canonicalizes the gallery URL so relative downloads resolve under /brand/",
+    async () => {
+      const redirect = await get("/brand", "identity");
+      expect(redirect.status).toBe(308);
+      expect(redirect.headers.get("location")).toBe("/brand/");
+      const gallery = new URL(redirect.headers.get("location")!, "http://localhost");
+      const response = await get(gallery.pathname, "identity");
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      expect(html).toContain('href="mark.svg"');
+      const mark = await get(new URL("mark.svg", gallery).pathname, "identity");
+      expect(mark.status).toBe(200);
+      expect(mark.headers.get("content-type")).toBe("image/svg+xml");
+    },
+  );
+
   it.skipIf(!built && process.env["CI"] === undefined)(
     "serves safe, revalidatable variants of the real shell and entry assets",
     async () => {

@@ -29,10 +29,10 @@ type DecisionProps = Readonly<{
 
 function DecisionIcon({ decision, status }: Pick<DecisionProps, "decision" | "status">): React.JSX.Element {
   if (decision.kind === "decide") return <CirclePause aria-hidden="true" className="size-5 text-warning-text" />;
-  if (decision.kind === "waiting") return <Clock aria-hidden="true" className="size-5 text-primary" />;
+  if (decision.kind === "waiting") return <Clock aria-hidden="true" className="size-5 text-info-foreground" />;
   const { outcome } = resolveRunDisplay({ status });
   if (outcome === "failed") return <CircleX aria-hidden="true" className="size-5 text-destructive" />;
-  if (outcome === "succeeded") return <CircleCheck aria-hidden="true" className="size-5 text-success" />;
+  if (outcome === "succeeded") return <CircleCheck aria-hidden="true" className="size-5 text-success-text" />;
   return <CircleAlert aria-hidden="true" className="size-5 text-muted-foreground" />;
 }
 
@@ -45,7 +45,7 @@ function PlannedChanges({ context, importCount }: Pick<DecisionProps, "context" 
     <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm font-medium tabular-nums">
       {isNumber(importCount) && importCount > 0 && <span>{importCount} to import</span>}
       <span className="text-success-text">{isNumber(additions) ? `+${additions}` : "—"} add</span>
-      <span className="text-primary">{isNumber(changes) ? `~${changes}` : "—"} change</span>
+      <span className="text-info-foreground">{isNumber(changes) ? `~${changes}` : "—"} change</span>
       <span className="text-destructive">{isNumber(destructions) ? `−${destructions}` : "—"} destroy</span>
     </div>
   );

@@ -614,7 +614,7 @@ test("renders structured terraform-style diff lines for changed list elements", 
   expect(text.indexOf("2 unchanged attributes hidden")).toBeLessThan(text.lastIndexOf("}"));
 });
 
-test("the healthy illustration requires a completed plan without changes or drift", async (): Promise<void> => {
+test("the success message requires a completed plan without changes or drift", async (): Promise<void> => {
   const fetchMock = mock(async (): Promise<Response> => json({ resource_changes: [], resource_drift: [] }));
   // SAFETY: this fetch mock returns the plan JSON endpoint contract.
   globalThis.fetch = fetchMock as unknown as typeof fetch;
@@ -622,10 +622,10 @@ test("the healthy illustration requires a completed plan without changes or drif
   await waitFor((): void => {
     expect(view.getByText("This plan has no resource changes.")).toBeTruthy();
   });
-  expect(view.container.querySelector('[data-pose="healthy"]')).toBeNull();
+  expect(view.queryByText("Plan complete. No changes proposed.")).toBeNull();
   view.rerender(<PlanOutput runId="run-quiet" status="planned_and_finished" planStatus="finished" />);
   await waitFor((): void => {
-    expect(view.container.querySelector('[data-pose="healthy"]')).not.toBeNull();
+    expect(view.getByRole("status").textContent).toContain("Plan complete. No changes proposed.");
   });
   cleanup();
   fetchMock.mockImplementation(
@@ -645,7 +645,7 @@ test("the healthy illustration requires a completed plan without changes or drif
   await waitFor((): void => {
     expect(drifted.getByText("This plan has no resource changes.")).toBeTruthy();
   });
-  expect(drifted.container.querySelector('[data-pose="healthy"]')).toBeNull();
+  expect(drifted.queryByText("Plan complete. No changes proposed.")).toBeNull();
 });
 
 test("keeps state removal and unsupported operations visible, and counts real deletion", async () => {
@@ -790,7 +790,7 @@ test("a generic response cannot imply a healthy plan", async () => {
   globalThis.fetch = mock(async (): Promise<Response> => json({ data: [] })) as unknown as typeof fetch;
   const view = render(<PlanOutput runId="run-missing-artifact" status="planned" planStatus="finished" />);
   expect(await view.findByText("The structured plan response was invalid.")).toBeTruthy();
-  expect(view.container.querySelector('[data-pose="healthy"]')).toBeNull();
+  expect(view.queryByText("Plan complete. No changes proposed.")).toBeNull();
 });
 
 test("an output-only artifact presents values without a resource filter or health claim", async () => {
@@ -801,7 +801,7 @@ test("an output-only artifact presents values without a resource filter or healt
   ) as unknown as typeof fetch;
   const view = render(<PlanOutput runId="run-outputs" status="planned" planStatus="finished" />);
   expect(await view.findByText("Output changes")).toBeTruthy();
-  expect(view.container.querySelector('[data-pose="healthy"]')).toBeNull();
+  expect(view.queryByText("Plan complete. No changes proposed.")).toBeNull();
   expect(view.queryByRole("searchbox")).toBeNull();
   expect(view.queryByText('"output-value"')).toBeNull();
   fireEvent.click(view.getByText("Output changes"));

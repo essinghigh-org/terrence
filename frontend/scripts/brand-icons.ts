@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { terrenceInk } from "../src/components/brand/Terrence";
+import { dirname, join, resolve } from "node:path";
 
 const publicDir = resolve(import.meta.dir, "../public");
 const manifestName = "brand-manifest.json";
@@ -51,11 +50,11 @@ function readManifest(path: string): IconManifest {
 }
 
 export function verifyBrandIcons(root = publicDir): void {
-  const faviconPath = join(root, "favicon.svg");
+  const markPath = join(root, "brand", "mark.svg");
   const manifest = readManifest(join(root, "icons", manifestName));
-  const sourceHash = sha256(readFileSync(faviconPath));
+  const sourceHash = sha256(readFileSync(markPath));
   if (manifest.sourceSha256 !== sourceHash) {
-    throw new Error(`Stale generated icons: ${faviconPath} changed. Run frontend/scripts/brand-icons.ts.`);
+    throw new Error(`Stale generated icons: ${markPath} changed. Run frontend/scripts/brand-icons.ts.`);
   }
   for (const spec of iconSpecs) {
     const path = join(root, "icons", spec.name);
@@ -71,12 +70,22 @@ export function verifyBrandIcons(root = publicDir): void {
 
 // The PNG Sub filter compresses the long, flat runs of color in this artwork.
 // Strip timestamps to make repeated exports byte-for-byte reproducible.
-export function renderBrandPng(source: string, output: string, width: number, height: number, maskSize?: number): void {
-  const input = execFileSync("rsvg-convert", ["-w", String(width), "-h", String(height), source]);
+export function renderBrandPng(
+  source: string,
+  output: string,
+  width: number,
+  height: number,
+  { maskSize, fontConfig }: Readonly<{ maskSize?: number; fontConfig?: string }> = {},
+): void {
+  const input = execFileSync(
+    "rsvg-convert",
+    ["-w", String(width), "-h", String(height), resolve(source)],
+    fontConfig === undefined ? {} : { cwd: dirname(fontConfig), env: { ...process.env, FONTCONFIG_FILE: fontConfig } },
+  );
   const layers =
     maskSize === undefined
       ? ["png:-"]
-      : ["-size", `${maskSize}x${maskSize}`, `xc:${terrenceInk}`, "png:-", "-gravity", "center", "-composite"];
+      : ["-size", `${maskSize}x${maskSize}`, "xc:#FFF4E6", "png:-", "-gravity", "center", "-composite"];
   execFileSync(
     "magick",
     [
@@ -95,12 +104,13 @@ export function renderBrandPng(source: string, output: string, width: number, he
 }
 
 export function generateBrandIcons(root = publicDir): void {
-  const source = join(root, "favicon.svg");
+  const source = join(root, "brand", "mark.svg");
   const outputDir = join(root, "icons");
   const icons = Object.fromEntries(
     iconSpecs.map(({ name, size }): [string, { size: number; sha256: string }] => {
       const path = join(outputDir, name);
-      if (name === "maskable-512.png") renderBrandPng(source, path, 360, 360, size);
+      if (name === "maskable-512.png") renderBrandPng(source, path, 360, 360, { maskSize: size });
+      else if (name === "apple-touch-icon.png") renderBrandPng(source, path, 144, 144, { maskSize: size });
       else renderBrandPng(source, path, size, size);
       return [name, { size, sha256: iconHash(path, size) }];
     }),

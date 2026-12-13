@@ -48,9 +48,9 @@ function appearance(status: string): Appearance {
   )
     return { variant: "info", icon: Loader2, tone: "animate-spin" };
   if (["applied", "planned_and_finished", "planned_and_saved", "cost_estimated"].includes(status))
-    return { variant: "success", icon: CheckCircle2, tone: "text-success" };
+    return { variant: "success", icon: CheckCircle2 };
   if (["planned", "needs_confirmation", "policy_soft_failed", "policy_override"].includes(status))
-    return { variant: "warning", icon: PauseCircle, tone: "text-warning" };
+    return { variant: "warning", icon: PauseCircle };
   if (status === "policy_hard_failed") return { variant: "destructive", icon: ShieldAlert };
   if (["errored", "failed", "unreachable", "canceled", "force_canceled"].includes(status))
     return { variant: "destructive", icon: XCircle };

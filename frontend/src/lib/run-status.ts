@@ -251,9 +251,9 @@ export type RunTone = "neutral" | "active" | "success" | "attention" | "danger";
 /** Foreground colour for icons and emphasis text in each tone. */
 export const TONE_ACCENT: Readonly<Record<RunTone, string>> = {
   neutral: "text-muted-foreground",
-  active: "text-primary",
-  success: "text-success",
-  attention: "text-warning",
+  active: "text-info-foreground",
+  success: "text-success-text",
+  attention: "text-warning-text",
   danger: "text-destructive",
 };
 

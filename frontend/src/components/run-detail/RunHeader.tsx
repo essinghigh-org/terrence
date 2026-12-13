@@ -90,12 +90,12 @@ function RunStatusBadges({
       )}
       {attributes["is-destroy"] === true && <Badge variant="destructive">Destroy</Badge>}
       {attributes["refresh-only"] === true && (
-        <Badge variant="outline" className="rounded text-primary border-primary/30 bg-primary/10">
+        <Badge variant="info" className="rounded">
           Refresh only
         </Badge>
       )}
       {attributes["allow-empty-apply"] === true && (
-        <Badge variant="outline" className="rounded text-primary border-primary/30 bg-primary/10">
+        <Badge variant="info" className="rounded">
           Allow empty apply
         </Badge>
       )}

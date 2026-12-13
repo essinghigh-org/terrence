@@ -440,6 +440,9 @@ const WorkspaceRow = memo(function WorkspaceRow({
   );
 });
 
+const selectedFilterColors =
+  "bg-accent text-accent-foreground hover:bg-accent hover:text-accent-foreground dark:hover:bg-accent";
+
 function WorkspaceTotalsBar({
   hasFilters,
   summary,
@@ -484,16 +487,17 @@ function WorkspaceTotalsBar({
             }
             className={cn(
               "h-auto min-h-10 min-w-0 shrink justify-start gap-2 whitespace-normal px-2 py-2 text-left text-xs text-muted-foreground @5xl:px-3 @5xl:text-sm",
-              selected && "bg-accent text-accent-foreground hover:bg-accent hover:text-accent-foreground",
+              selected && selectedFilterColors,
             )}
           >
-            <Icon aria-hidden="true" className={cn("@max-lg:hidden", alert && "text-destructive")} />
+            <Icon aria-hidden="true" className={cn("@max-lg:hidden", alert && !selected && "text-destructive")} />
             <span>{label}</span>
             <span
               className={cn(
                 "ml-auto min-w-5 rounded-md bg-muted px-1.5 py-0.5 text-center text-xs tabular-nums font-semibold text-foreground",
-                selected && "bg-card text-accent-foreground",
-                alert && "bg-destructive/10 text-destructive",
+                selected && "bg-card text-primary",
+                alert && "text-destructive",
+                alert && !selected && "bg-destructive/10",
               )}
             >
               {summary === undefined ? "—" : count}
@@ -607,8 +611,8 @@ function WorkspaceFilterBar({
         />
       </div>
       <Button
-        variant="outline"
-        className={cn("@4xl:hidden px-3", hasSecondaryFilter && "bg-accent text-accent-foreground border-primary/30")}
+        variant={hasSecondaryFilter ? "ghost" : "outline"}
+        className={cn("@4xl:hidden px-3", hasSecondaryFilter && selectedFilterColors)}
         aria-expanded={expanded}
         aria-controls="workspace-options"
         aria-label="Filters and display options"
@@ -758,7 +762,6 @@ function WorkspaceTable({
     return (
       <div role="alert" className="[overflow-wrap:anywhere]">
         <EmptyState
-          illustration="interrupted"
           title="Workspace data is unavailable"
           description={loadError}
           actionLabel="Try again"
@@ -1175,7 +1178,6 @@ function FirstWorkspaceSection({
   return (
     <section className="rounded-xl border bg-card">
       <EmptyState
-        illustration="guide"
         title={canManageWorkspaces ? "Create your first workspace" : "No workspaces yet"}
         description={
           canManageWorkspaces

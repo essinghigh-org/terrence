@@ -1,15 +1,17 @@
 <p align="center">
-  <img src="frontend/public/brand/terrence-ecosystem.svg" width="320" height="280" alt="Terrence with Terraform and OpenTofu orbiting nearby.">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="frontend/public/brand/scene-dark.svg">
+    <img src="frontend/public/brand/scene.svg" width="288" height="216" alt="">
+  </picture>
 </p>
 
 <h1 align="center">
-  <img src="frontend/public/favicon.svg" width="36" height="36" alt="">
-  Terrence
+  <img src="frontend/public/brand/wordmark.svg" width="256" alt="Terrence">
 </h1>
 
 <p align="center">
   <strong>Run Terraform and OpenTofu on your own hardware.</strong><br/>
-  Review plans, apply changes and keep state in one place.
+  Review plans, apply changes and track state by workspace.
 </p>
 
 <p align="center">
@@ -22,10 +24,12 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="backend/docs/">Documentation</a> ·
   <a href="#development">Development</a> ·
-  <a href="#meet-terrence">Meet Terrence</a>
+  <a href="#compatibility">Compatibility</a>
 </p>
 
 ## Features
+
+For example, keep your homelab’s DNS records and virtual machines in separate [workspaces](backend/docs/workspaces.md). To point `grafana.home.arpa` at a new IP address, run a plan in the DNS workspace and check which records would change.
 
 - Workspace management with run history and locking
 - Terraform and OpenTofu remote runs
@@ -106,27 +110,17 @@ bun install
 (cd backend && bun run index.ts)
 ```
 
+See the [brand guide](frontend/src/components/brand/README.md) for the logo, illustrations and icon exports.
+
 ## Documentation
 
-Full documentation is available in [`backend/docs/`](backend/docs/) or inside a running Terrence instance under the Documentation section.
+After setup, [run your first plan](backend/docs/quickstart.md) from the CLI and [follow the run](backend/docs/runs.md) in Terrence. Browse the [full documentation](backend/docs/) here or open **Documentation** in the app.
 
 ## Compatibility
 
 Terrence supports the official `hashicorp/tfe` Terraform provider and the Terraform/OpenTofu remote workflows it implements. The provider surface is tracked against an explicit released provider version and continuously exercised by end-to-end tests.
 
 We’re expanding Terraform Enterprise compatibility one workflow at a time. Before migrating, check the [tested versions](backend/docs/compatibility-version.md) and [current limits](backend/docs/compatibility.md). Some Terraform Enterprise features still require additional setup or are unavailable.
-
-## Meet Terrence
-
-Our infrastructure companion has bracket-shaped ears, a blue coat, and a few tools for the job. You'll meet Terrence on the sign-in page, in introductory guides, and when a workspace needs a next step.
-
-<p align="center">
-  <img src="frontend/public/brand/terrence-healthy.svg" width="144" height="126" alt="Terrence holding a green check mark.">
-  <img src="frontend/public/brand/terrence-maintenance.svg" width="144" height="126" alt="Terrence wearing a hard hat and carrying a wrench.">
-  <img src="frontend/public/brand/terrence-guide.svg" width="144" height="126" alt="Terrence reading a guide.">
-</p>
-
-The [SVG poses](frontend/public/brand/) share one character and palette. The [brand guide](frontend/src/components/brand/README.md) covers illustration placement, typography, spacing, and regenerating the assets. If you're contributing to the UI, reuse the shared character and controls to keep Terrence consistent.
 
 ## License
 

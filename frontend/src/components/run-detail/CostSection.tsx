@@ -111,7 +111,7 @@ export function CostSection({ cost }: Readonly<{ cost: CostModel }>): React.JSX.
       <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
         <div className="flex items-center gap-2">
           {cost.costPending ? (
-            <Clock className="size-5 shrink-0 text-primary" aria-hidden="true" />
+            <Clock className="size-5 shrink-0 text-info-foreground" aria-hidden="true" />
           ) : cost.costFailed ? (
             <XCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
           ) : cost.costUnavailable ? (

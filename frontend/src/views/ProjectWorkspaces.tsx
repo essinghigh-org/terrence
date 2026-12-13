@@ -173,7 +173,6 @@ function WorkspaceEmpty({
   ) : (
     <EmptyState
       compact
-      illustration="empty"
       title={mode === "assign" ? "No workspaces to assign" : "No workspaces in this project yet"}
       description={
         mode === "assign"

@@ -53,6 +53,8 @@ export function frontendAssets(directory: string): (pathname: string, headers: R
     const shell = key === "/login" || key === "/register" || key === "/app" || key.startsWith("/app/");
     const asset = assets.get(shell ? "/index.html" : key);
     if (asset === undefined) return undefined;
+    // Without the slash the browser resolves the gallery's relative downloads at the site root.
+    if (pathname === "/brand") return new Response(null, { status: 308, headers: { Location: "/brand/" } });
     const encoding = preferredEncoding(headers.get("accept-encoding"), asset.gzip !== undefined);
     if (encoding === null) {
       return new Response(null, { status: 406, headers: { Vary: VARY, "Cache-Control": "no-store" } });

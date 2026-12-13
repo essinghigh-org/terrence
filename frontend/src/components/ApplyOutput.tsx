@@ -347,9 +347,9 @@ function ExecutionBadge({ execution }: Readonly<{ execution: ResourceExecutionPr
   if (isInProgress(state)) {
     return (
       <Badge variant="info" className="gap-1.5 font-medium">
-        <Spinner className="size-3 text-primary" />
+        <Spinner className="size-3" />
         <span className="capitalize">{state}…</span>
-        {elapsed !== undefined && <span className="font-mono text-2xs text-primary">[{elapsed}]</span>}
+        {elapsed !== undefined && <span className="font-mono text-2xs">[{elapsed}]</span>}
       </Badge>
     );
   }
@@ -357,7 +357,7 @@ function ExecutionBadge({ execution }: Readonly<{ execution: ResourceExecutionPr
   if (state === "failed") {
     return (
       <Badge variant="destructive" className="gap-1">
-        <XCircle className="size-3 text-destructive" />
+        <XCircle className="size-3" />
         Failed
       </Badge>
     );
@@ -365,9 +365,9 @@ function ExecutionBadge({ execution }: Readonly<{ execution: ResourceExecutionPr
 
   return (
     <Badge variant="success" className="gap-1 font-medium">
-      <CheckCircle2 className="size-3 text-success" />
+      <CheckCircle2 className="size-3" />
       <span className="capitalize">{state}</span>
-      {elapsed !== undefined && <span className="font-mono text-2xs text-success-text">({elapsed})</span>}
+      {elapsed !== undefined && <span className="font-mono text-2xs">({elapsed})</span>}
     </Badge>
   );
 }
@@ -548,7 +548,7 @@ function ApplySession({ runId, status, applyStatus, applyLogs }: ApplyOutputProp
           <span className="text-sm font-semibold text-foreground">Apply output</span>
           {applyStatus === "running" && (
             <Badge variant="info" className="gap-1 text-2xs">
-              <Spinner className="size-3 text-primary" />
+              <Spinner className="size-3" />
               Apply in progress
             </Badge>
           )}

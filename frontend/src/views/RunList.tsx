@@ -822,7 +822,6 @@ function isFirstRun({ page, error }: HistoryState, search: string): boolean {
 function FirstRun({ onStart }: Readonly<{ onStart: (() => void) | undefined }>): React.JSX.Element {
   return (
     <EmptyState
-      illustration="guide"
       title={onStart !== undefined ? "Choose “Plan only” to preview changes" : "No runs yet"}
       description={
         onStart !== undefined
