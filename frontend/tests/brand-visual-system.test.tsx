@@ -65,8 +65,12 @@ test("the landscape stays aligned across themes and the 404 works without asset 
   const geometry = (doc: Document): (string | null)[] =>
     [...doc.querySelectorAll("path")].map((path): string | null => path.getAttribute("d"));
   expect(geometry(dark)).toEqual(geometry(light));
-  expect(dark.querySelector("path[fill]")?.getAttribute("fill")).toBe("#291F20");
-  expect(light.querySelector("path[fill]")?.getAttribute("fill")).toBe("#FFF4E6");
+  // Clip the sun at the horizon so the actual theme shows through the waves.
+  for (const scene of [light, dark]) {
+    expect(scene.querySelector("circle")?.getAttribute("clip-path")).toBe("url(#sky)");
+    expect(scene.querySelector("#sky path")).not.toBeNull();
+    expect(scene.querySelector("path[fill]")).toBeNull();
+  }
   const html = readFileSync(join(assets, "404.html"), "utf8");
   const fallback = new window.DOMParser().parseFromString(html, "text/html");
   expect(fallback.querySelector("script, img, link, [src]")).toBeNull();

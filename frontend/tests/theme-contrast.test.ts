@@ -14,7 +14,7 @@ function luminance(css: string): number {
 }
 
 test("Strata keeps sky blue activity and rose errors distinct from terracotta actions", (): void => {
-  for (const { colors, mode } of [getTheme("original-light"), getTheme("original-dark")]) {
+  for (const { colors, mode } of [getTheme("original-light"), getTheme("original-dark"), getTheme("strata-amoled")]) {
     const hue = (key: string): number => Number.parseFloat(colors[key] ?? "");
     for (const [key, min, max] of [
       ["primary", 5, 18],
@@ -74,7 +74,7 @@ for (const { id, colors } of THEMES) {
       check(resolved("success-text"), tint("success", 10));
       check(resolved("warning-text"), tint("warning", 15));
       check(color("destructive"), tint("destructive", 15));
-      check(color("attention"), tint("destructive", 10), id === "original-dark" ? 9 : 4.5);
+      check(color("attention"), tint("destructive", 10), id === "original-dark" || id === "strata-amoled" ? 9 : 4.5);
       check(color("attention"), base);
     }
     const roles = ["primary", "success", "info", "warning", "destructive"].map((token) =>

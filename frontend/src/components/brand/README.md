@@ -16,7 +16,9 @@ Use `TerrenceLogo` for the wordmark and `StrataLandscape` for the full scene. Bo
 
 Use `StrataContours` beside the next step in a spacious empty state or at the start of a guide. The full landscape fits a welcome screen, release announcement or marketing graphic. Keep lines clear of text and charts. Pair artwork with concrete examples, such as reviewing a DNS record change or inspecting a failed run.
 
-The mark uses vermilion (`#EA472E`) with cream (`#FFF4E6`) and dark brown (`#53291F`). Use theme tokens for controls, focus and status colors. Always state the result in words.
+The mark uses vermilion (`#EA472E`) with cream (`#FFF4E6`) and dark brown (`#53291F`). Keep action and focus colors separate. Across the Strata themes, show running work in sky blue, errors in rose and success in green. Use the brighter attention token for the alert count. Always state the result in words.
+
+Strata AMOLED uses true black for the canvas, cards, navigation and code. Use warm hairlines and slightly lighter surfaces to distinguish controls. Keep the landscape transparent between its lines so it fits both dark themes.
 
 ## Display font subset
 

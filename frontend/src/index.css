@@ -261,6 +261,9 @@
   --brand-paper: #291f20;
   --brand-ink: #fff4e6;
 }
+[data-theme="strata-amoled"] {
+  --brand-paper: hsl(var(--background));
+}
 .strata-logo,
 .strata-heading {
   font-family: "Fraunces", Georgia, serif;

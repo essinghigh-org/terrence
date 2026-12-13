@@ -68,6 +68,7 @@ test("lists extensible light/dark themes and persists a selection", async () => 
   expect(select.querySelectorAll("optgroup")).toHaveLength(2);
   expect(view.getByRole("option", { name: "Catppuccin Latte" })).toBeTruthy();
   expect(view.getByRole("option", { name: "Dracula" })).toBeTruthy();
+  expect(view.getByRole("option", { name: "Strata AMOLED" })).toBeTruthy();
 
   fireEvent.change(select, { target: { value: "dracula" } });
   await waitFor((): void => {
@@ -79,6 +80,19 @@ test("lists extensible light/dark themes and persists a selection", async () => 
   expect(document.documentElement.classList.contains("dark")).toBeTrue();
   expect(document.documentElement.style.getPropertyValue("--topbar")).toBe("232 18% 15%");
   expect(document.documentElement.style.getPropertyValue("--topbar-foreground")).toBe("60 30% 96%");
+
+  fireEvent.change(select, { target: { value: "strata-amoled" } });
+  await waitFor((): void => {
+    expect(updatedTheme).toBe("strata-amoled");
+    expect(select.disabled).toBe(false);
+  });
+  expect(localStorage.getItem("terrence-theme")).toBe("strata-amoled");
+  expect(applyTheme()).toBe("strata-amoled");
+  expect(document.documentElement.style.colorScheme).toBe("dark");
+  for (const token of ["background", "card", "topbar", "code-background"]) {
+    const color = document.documentElement.style.getPropertyValue("--" + token);
+    expect(Bun.color("hsl(" + color + ")", "hex")).toBe("#000000");
+  }
 });
 
 test("changes the display timezone locally without an account update", async () => {

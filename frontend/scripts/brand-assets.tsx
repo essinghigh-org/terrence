@@ -43,7 +43,6 @@ for (const [name, ink] of Object.entries({ dark: "#FF9B87", mono: "#000000", whi
 publish(
   `${brand}/scene-dark.svg`,
   scene
-    .replace(/#FFF4E6/g, "#291F20")
     .replace(/#53291F/g, "#FFD0AB")
     .replace(/#FF764D/g, "#FF986D")
     .replace(/#A43725/g, "#D8583D"),
