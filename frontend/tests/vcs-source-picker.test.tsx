@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { setAuthToken } from "../src/lib/api";
+import { consumeAuthExpiry, expireAuthSession, setAuthToken } from "../src/lib/api";
 import { CreateWorkspaceModal } from "../src/components/CreateWorkspaceModal";
 import { WorkspaceVcs, loadOrganizationVcsConnections } from "../src/components/WorkspaceVcs";
 import { isString } from "../src/lib/type-guards";
@@ -22,14 +22,13 @@ function requestUrl(input: string | URL | Request): string {
 }
 
 function changeInput(element: HTMLElement, value: string): void {
-  Reflect.set(element, "value", value);
   fireEvent.input(element, { target: { value } });
-  fireEvent.change(element, { target: { value } });
 }
 
 afterEach((): void => {
   cleanup();
-  localStorage.clear();
+  expireAuthSession();
+  consumeAuthExpiry();
   globalThis.fetch = originalFetch;
 });
 
@@ -39,7 +38,6 @@ test("creates a VCS workspace from choices listed for a manage-workspaces-only s
   const onCreated = mock((): void => {
     // Asserted below.
   });
-  localStorage.removeItem("tfe_token");
   setAuthToken("manage-workspaces-only");
   const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = requestUrl(input);
@@ -60,7 +58,7 @@ test("creates a VCS workspace from choices listed for a manage-workspaces-only s
     }
     throw new Error(`Unexpected request: ${url}`);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  globalThis.fetch = Object.assign(fetchMock, originalFetch);
 
   const view = render(
     // The modal's dead-end states link to organization settings.
@@ -88,10 +86,7 @@ test("creates a VCS workspace from choices listed for a manage-workspaces-only s
   fireEvent.change(view.getByLabelText(/VCS connection/i), {
     target: { value: "github-app:ghain-1" },
   });
-  await act(async (): Promise<void> => {
-    const form = view.getByRole("button", { name: "Create Workspace" }).closest("form");
-    if (form !== null) fireEvent.submit(form);
-  });
+  fireEvent.click(view.getByRole("button", { name: "Create Workspace" }));
 
   await waitFor((): void => {
     expect(onCreated).toHaveBeenCalledTimes(1);
@@ -170,7 +165,7 @@ test("switches an existing workspace to a registered OAuth connection", async ()
     }
     throw new Error(`Unexpected request: ${url}`);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  globalThis.fetch = Object.assign(fetchMock, originalFetch);
 
   const view = render(
     <MemoryRouter initialEntries={["/app/acme/workspaces/production/settings/version-control"]}>
@@ -183,23 +178,18 @@ test("switches an existing workspace to a registered OAuth connection", async ()
     </MemoryRouter>,
   );
 
-  await waitFor((): void => {
-    expect(view.getByRole("option", { name: "Legacy GitHub — GitHub (alice)" })).toBeTruthy();
-  });
-  expect((view.getByLabelText("VCS connection") as HTMLSelectElement).value).toBe("github-app:ghain-1");
+  const legacy = await view.findByRole("option", { name: "Legacy GitHub — GitHub (alice)" });
+  expect(view.getByRole("option", { selected: true, name: "Acme GitHub — GitHub App" }).getAttribute("value")).toBe(
+    "github-app:ghain-1",
+  );
   expect(view.getByRole("checkbox", { name: "Include submodules when cloning" }).getAttribute("aria-checked")).toBe(
     "true",
   );
-  expect((view.getByLabelText("Git tag regular expression") as HTMLInputElement).value).toBe("^v\\d+$");
+  expect(view.getByDisplayValue("^v\\d+$")).toBe(view.getByLabelText("Git tag regular expression"));
   expect(view.queryByLabelText(/installation id|oauth token id/i)).toBeNull();
 
-  fireEvent.change(view.getByLabelText("VCS connection"), {
-    target: { value: "oauth-token:ot-1" },
-  });
-  await act(async (): Promise<void> => {
-    const form = view.getByRole("button", { name: "Save VCS settings" }).closest("form");
-    if (form !== null) fireEvent.submit(form);
-  });
+  fireEvent.change(view.getByLabelText("VCS connection"), { target: { value: legacy.getAttribute("value") } });
+  fireEvent.click(view.getByRole("button", { name: "Save VCS settings" }));
 
   await waitFor((): void => {
     expect(onSaved).toHaveBeenCalledTimes(1);
@@ -221,57 +211,39 @@ test("switches an existing workspace to a registered OAuth connection", async ()
 });
 
 test("keeps local workspace creation independent from VCS connections", async () => {
-  let createBody: unknown;
-  const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  const lookups: string[] = [];
+  const created = mock(() => undefined);
+  let attributes: JsonObject = {};
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
     const url = requestUrl(input);
-    if (url === "/api/v2/organizations/acme/workspaces" && init?.method === "POST") {
-      // SAFETY: the request body was JSON.stringify'd by the caller before fetch.
-      createBody = JSON.parse(init.body as string);
+    if (url === "/api/v2/organizations/acme/workspaces" && init?.method === "POST" && isString(init.body)) {
+      attributes = JSON.parse(init.body).data.attributes;
       return json({ data: { id: "ws-local" } }, 201);
     }
+    if (url.includes("/github-app/") || url.includes("/oauth-")) lookups.push(url);
     throw new Error(`Unexpected request: ${url}`);
-  });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  }, originalFetch);
 
   const view = render(
     <MemoryRouter>
-      <CreateWorkspaceModal
-        orgName="acme"
-        open
-        onOpenChange={(): void => {
-          // Dialog state is controlled by the test.
-        }}
-        onCreated={(): void => {
-          // Payload is asserted below.
-        }}
-      />
+      <CreateWorkspaceModal orgName="acme" open onOpenChange={() => undefined} onCreated={created} />
     </MemoryRouter>,
   );
   changeInput(view.getByLabelText(/Workspace Name/i), "local");
   fireEvent.change(view.getByLabelText(/Workspace Source/i), { target: { value: "local" } });
   fireEvent.click(view.getByRole("button", { name: "Create Workspace" }));
 
-  await waitFor((): void => {
-    expect(
-      fetchMock.mock.calls.some(
-        ([input, init]): boolean =>
-          requestUrl(input) === "/api/v2/organizations/acme/workspaces" && init?.method === "POST",
-      ),
-    ).toBe(true);
+  await waitFor(() => {
+    expect(created).toHaveBeenCalledTimes(1);
   });
-  // SAFETY: the endpoint contract returns the JSON:API envelope with this data shape.
-  const attributes = (
-    createBody as {
-      data: { attributes: JsonObject };
-    }
-  ).data.attributes;
+  expect(lookups).toEqual([]);
   expect(attributes["source"]).toBe("local");
   expect(Object.hasOwn(attributes, "vcs-repo")).toBe(false);
 });
 
 test("offers Azure Services PAT connections to workspace selectors while hiding unsupported Server clients", async () => {
   const requests: string[] = [];
-  globalThis.fetch = mock(async (request: string | URL | Request): Promise<Response> => {
+  globalThis.fetch = Object.assign(async (request: string | URL | Request): Promise<Response> => {
     const url = requestUrl(request);
     requests.push(url);
     if (url.endsWith("/github-app/installations")) return json({ data: [] });
@@ -297,7 +269,7 @@ test("offers Azure Services PAT connections to workspace selectors while hiding 
     if (url === "/api/v2/oauth-clients/oc-ado/oauth-tokens") return json({ data: [{ id: "ot-ado", attributes: {} }] });
     if (url === "/api/v2/oauth-clients/oc-empty/oauth-tokens") return json({ data: [] });
     throw new Error(`Unexpected request: ${url}`);
-  }) as unknown as typeof fetch;
+  }, originalFetch);
   expect(await loadOrganizationVcsConnections("acme")).toEqual([
     {
       id: "ot-ado",
@@ -313,7 +285,7 @@ test("offers Azure Services PAT connections to workspace selectors while hiding 
 // Regression: 7a9c237
 test("Azure workspace saves preserve the selected submodule behavior after connection discovery", async () => {
   const patches: unknown[] = [];
-  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = requestUrl(input);
     if (url.endsWith("/github-app/installations") || url.endsWith("/repositories")) return json({ data: [] });
     if (url.endsWith("/oauth-clients")) {
@@ -336,7 +308,7 @@ test("Azure workspace saves preserve the selected submodule behavior after conne
       return json({ data: { id: "ws-ado", attributes: { name: "dns" } } });
     }
     throw new Error(`Unexpected request: ${url}`);
-  }) as unknown as typeof fetch;
+  }, originalFetch);
 
   const repo = { identifier: "lab/Network/_git/dns", branch: "main", "oauth-token-id": "ot-ado" };
   for (const initial of [true, false]) {

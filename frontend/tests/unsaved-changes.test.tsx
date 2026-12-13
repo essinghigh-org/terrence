@@ -1,240 +1,135 @@
 import { afterEach, expect, test } from "bun:test";
-import { StrictMode, useState } from "react";
+import { StrictMode } from "react";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import {
-  createBrowserRouter,
-  createMemoryRouter,
-  Link,
-  Route,
-  RouterProvider,
-  Routes,
-  useNavigate,
-} from "react-router-dom";
-import { UnsavedChangesProvider, useUnsavedChangesWarning } from "../src/lib/use-unsaved-changes";
+import { createMemoryRouter, Link, NavigationType, Outlet, RouterProvider } from "react-router-dom";
+import { UnsavedChangesProvider } from "../src/lib/use-unsaved-changes";
+import { isString } from "../src/lib/type-guards";
+import { AdminAppearance } from "../src/views/AdminAppearance";
 
-const routers: ReturnType<typeof createMemoryRouter>[] = [];
+const originalFetch = globalThis.fetch;
+let router: ReturnType<typeof createMemoryRouter>;
+const page = "/app/admin/appearance";
+const canCloseTab = () => window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+
 afterEach(() => {
   cleanup();
-  routers.splice(0).forEach((router) => {
-    router.dispose();
-  });
-  window.history.replaceState(null, "", "/");
+  router.dispose();
+  globalThis.fetch = originalFetch;
 });
 
-function Form({
-  initiallyDirty = true,
-  secondSection = false,
-}: Readonly<{ initiallyDirty?: boolean; secondSection?: boolean }>): React.JSX.Element {
-  const [dirty, setDirty] = useState(initiallyDirty);
-  const [otherDirty, setOtherDirty] = useState(secondSection);
-  const [error, setError] = useState("");
-  const navigate = useNavigate();
-  useUnsavedChangesWarning(dirty, "Unsaved settings will be lost.");
-  useUnsavedChangesWarning(otherDirty, "Unsaved comment will be lost.");
-  return (
-    <div>
-      <p>Form</p>
-      <Link to="/elsewhere">Breadcrumb</Link>
-      <Link to="?tab=other">Change tab</Link>
-      <button
-        onClick={() => {
-          void navigate("/elsewhere");
-        }}
-      >
-        Switch organization
-      </button>
-      <button
-        onClick={() => {
-          void navigate("/elsewhere", { replace: true });
-        }}
-      >
-        Replace route
-      </button>
-      <button
-        onClick={() => {
-          setDirty(false);
-        }}
-      >
-        Save settings
-      </button>
-      <button
-        onClick={() => {
-          setOtherDirty(false);
-        }}
-      >
-        Save comment
-      </button>
-      <button
-        onClick={() => {
-          setError("Save failed");
-        }}
-      >
-        Fail save
-      </button>
-      <p>{error}</p>
-    </div>
+async function openSettings(saveFooter?: () => Response | Promise<Response>) {
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url === "/api/v2/admin/banners") {
+      if (init?.method === "POST" && isString(init.body)) {
+        const { data } = JSON.parse(init.body);
+        return Response.json({ data: { ...data, id: "banner-1" } });
+      }
+      return Response.json({ data: [] });
+    }
+    if (url === "/api/v2/admin/customization-settings") {
+      if (init?.method === "PATCH" && saveFooter) return saveFooter();
+      return Response.json({ data: { attributes: { footer: "Old footer" } } });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, originalFetch);
+  router = createMemoryRouter(
+    [
+      {
+        element: (
+          <UnsavedChangesProvider>
+            <Link to="/app/admin">Administration</Link>
+            <Outlet />
+          </UnsavedChangesProvider>
+        ),
+        children: [
+          { path: page, element: <AdminAppearance /> },
+          { path: "/app/admin", element: <h1>Administration</h1> },
+        ],
+      },
+    ],
+    { initialEntries: [page] },
   );
-}
-
-function setup(options: { browser?: boolean; initiallyDirty?: boolean; secondSection?: boolean } = {}) {
-  const routes = [
-    {
-      path: "*",
-      element: (
-        <UnsavedChangesProvider>
-          <Routes>
-            <Route
-              path="/"
-              element={
-                <Form initiallyDirty={options.initiallyDirty ?? true} secondSection={options.secondSection ?? false} />
-              }
-            />
-            <Route path="/elsewhere" element={<p>Destination</p>} />
-          </Routes>
-        </UnsavedChangesProvider>
-      ),
-    },
-  ];
-  const router = options.browser ? createBrowserRouter(routes) : createMemoryRouter(routes);
-  routers.push(router);
   const view = render(
     <StrictMode>
       <RouterProvider router={router} />
     </StrictMode>,
   );
-  return { ...view, router };
+  await view.findByLabelText("Footer");
+  return view;
 }
 
-for (const control of ["Breadcrumb", "Change tab", "Switch organization", "Replace route"]) {
-  test(`${control} stays put when declined and retries the intended transition when confirmed`, async () => {
-    const view = setup();
-    const leave = () =>
-      fireEvent.click(
-        view.getByRole(control === "Breadcrumb" || control === "Change tab" ? "link" : "button", { name: control }),
-      );
+// Back and Forward through a real comment draft are covered in browser/unsaved-changes.test.ts.
+test("saving an announcement leaves a failed footer draft protected until retry succeeds", async () => {
+  let fail = true;
+  const view = await openSettings(() =>
+    fail
+      ? Response.json({ errors: [{ detail: "Unable to save footer" }] }, { status: 422 })
+      : Response.json({ data: { attributes: { footer: "Contact support" } } }),
+  );
+  const edit = (name: string, value: string) => fireEvent.input(view.getByLabelText(name), { target: { value } });
+  const click = (name: string) => fireEvent.click(view.getByRole("button", { name }));
+  const leave = () => fireEvent.click(view.getByRole("link", { name: "Administration" }));
+
+  const stay = async () => {
     leave();
-    await waitFor(() => {
-      expect(view.getByRole("dialog")).toBeTruthy();
-    });
-    expect(view.router.state.location.pathname).toBe("/");
-    fireEvent.click(view.getByRole("button", { name: "Stay" }));
+    expect(await view.findAllByRole("dialog")).toHaveLength(1);
+    click("Stay");
     await waitFor(() => {
       expect(view.queryByRole("dialog")).toBeNull();
     });
-    expect(view.router.state.location.search).toBe("");
-    leave();
-    await waitFor(() => {
-      expect(view.getByRole("dialog")).toBeTruthy();
-    });
-    fireEvent.click(view.getByRole("button", { name: "Discard and leave" }));
-    await waitFor(() => {
-      expect(control === "Change tab" ? view.router.state.location.search : view.router.state.location.pathname).toBe(
-        control === "Change tab" ? "?tab=other" : "/elsewhere",
-      );
-    });
-  });
-}
+  };
 
-test("browser Back is blocked, restored on Stay and retried on Discard", async () => {
-  window.history.replaceState(null, "", "/elsewhere");
-  const view = setup({ browser: true });
-  await act(async () => {
-    await view.router.navigate("/");
-  });
-  act(() => {
-    window.history.back();
-  });
-  await waitFor(() => {
-    expect(view.getByRole("dialog")).toBeTruthy();
-  });
-  fireEvent.click(view.getByRole("button", { name: "Stay" }));
-  await waitFor(() => {
-    expect(window.location.pathname).toBe("/");
-  });
-  expect(view.getByText("Form")).toBeTruthy();
-  act(() => {
-    window.history.back();
-  });
-  await waitFor(() => {
-    expect(view.getByRole("dialog")).toBeTruthy();
-  });
-  fireEvent.click(view.getByRole("button", { name: "Discard and leave" }));
-  await waitFor(() => {
-    expect(window.location.pathname).toBe("/elsewhere");
-  });
-  await waitFor(() => {
-    expect(view.getByText("Destination")).toBeTruthy();
-  });
-});
+  expect(canCloseTab()).toBe(true);
+  edit("Title", "Planned maintenance");
+  expect(canCloseTab()).toBe(false);
+  edit("Body", "Save your work before 18:00.");
+  edit("Footer", "Contact support");
+  await stay();
+  expect(view.getByDisplayValue("Planned maintenance")).toBeTruthy();
 
-test("browser Forward is blocked too", async () => {
-  const view = setup({ browser: true });
-  fireEvent.click(view.getByRole("link", { name: "Breadcrumb" }));
-  await waitFor(() => {
-    expect(view.getByRole("dialog")).toBeTruthy();
-  });
-  fireEvent.click(view.getByRole("button", { name: "Discard and leave" }));
-  await waitFor(() => {
-    expect(window.location.pathname).toBe("/elsewhere");
-  });
-  act(() => {
-    window.history.back();
-  });
-  await waitFor(() => {
-    expect(view.getByText("Form")).toBeTruthy();
-  });
-  act(() => {
-    window.history.forward();
-  });
-  await waitFor(() => {
-    expect(view.getByRole("dialog")).toBeTruthy();
-  });
-  fireEvent.click(view.getByRole("button", { name: "Stay" }));
-  await waitFor(() => {
-    expect(window.location.pathname).toBe("/");
-  });
-  act(() => {
-    window.history.forward();
-  });
-  await waitFor(() => {
-    expect(view.getByRole("dialog")).toBeTruthy();
-  });
-  fireEvent.click(view.getByRole("button", { name: "Discard and leave" }));
-  await waitFor(() => {
-    expect(window.location.pathname).toBe("/elsewhere");
-  });
-});
+  click("Save announcement");
+  await view.findByText("Announcement saved.");
+  click("Save customization");
+  await view.findByText(/Unable to save footer/);
+  expect(canCloseTab()).toBe(false);
+  await stay();
+  expect(view.getByDisplayValue("Contact support")).toBeTruthy();
 
-test("all dirty sections must save; failed saves keep one shared dialog and unload protection", async () => {
-  const view = setup({ secondSection: true });
-  fireEvent.click(view.getByRole("button", { name: "Save settings" }));
-  fireEvent.click(view.getByRole("button", { name: "Fail save" }));
-  expect(view.getByText("Save failed")).toBeTruthy();
-  expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
-  fireEvent.click(view.getByRole("link", { name: "Breadcrumb" }));
+  fail = false;
+  click("Save customization");
+  await view.findByText("Customization saved.");
   await waitFor(() => {
-    expect(view.getAllByRole("dialog")).toHaveLength(1);
+    expect(canCloseTab()).toBe(true);
   });
-  fireEvent.click(view.getByRole("button", { name: "Stay" }));
-  fireEvent.click(view.getByRole("button", { name: "Save comment" }));
-  expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
-  fireEvent.click(view.getByRole("link", { name: "Breadcrumb" }));
-  await waitFor(() => {
-    expect(view.getByText("Destination")).toBeTruthy();
-  });
+  leave();
+  await view.findByRole("heading", { name: "Administration" });
   expect(view.queryByRole("dialog")).toBeNull();
 });
 
-test("clean forms and unmounted guards never patch history or block navigation", async () => {
-  const push = Object.getOwnPropertyDescriptor(window.history, "pushState");
-  const replace = Object.getOwnPropertyDescriptor(window.history, "replaceState");
-  const view = setup({ initiallyDirty: false });
-  expect(Object.getOwnPropertyDescriptor(window.history, "pushState")).toEqual(push);
-  expect(Object.getOwnPropertyDescriptor(window.history, "replaceState")).toEqual(replace);
-  fireEvent.click(view.getByRole("link", { name: "Breadcrumb" }));
+test("discard proceeds to the latest requested section, even when only the fragment changes", async () => {
+  const view = await openSettings();
+  fireEvent.input(view.getByLabelText("Footer"), { target: { value: "Draft" } });
+  const replace = async (target: string) => {
+    await act(async () => {
+      await router.navigate(target, { replace: true });
+    });
+  };
+
+  await replace(page);
+  expect(view.queryByRole("dialog")).toBeNull();
+  await replace("?tab=banner");
+  fireEvent.click(await view.findByRole("button", { name: "Stay" }));
+  expect(router.state.location.search).toBe("");
+  expect(view.getByDisplayValue("Draft")).toBeTruthy();
+
+  await replace("#banner-title");
+  fireEvent.click(await view.findByRole("button", { name: "Discard and leave" }));
   await waitFor(() => {
-    expect(view.getByText("Destination")).toBeTruthy();
+    expect(router.state.location.hash).toBe("#banner-title");
   });
+  expect(router.state.location.search).toBe("");
+  expect(router.state.historyAction).toBe(NavigationType.Replace);
   view.unmount();
-  expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
+  expect(canCloseTab()).toBe(true);
 });

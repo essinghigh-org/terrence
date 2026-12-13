@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 
 import { CommandPalette } from "../src/components/CommandPalette";
@@ -22,14 +22,20 @@ function urlOf(input: string | URL | Request): string {
 }
 
 beforeEach((): void => {
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = urlOf(input);
-    if (url === "/api/v2/organizations?page[size]=20" || url.startsWith("/api/v2/organizations?page%5Bsize%5D=20&q=")) {
-      return json({ data: [{ id: "org-acme", attributes: { name: "acme" } }] });
-    }
-    if (url === "/api/v2/docs") return json({ data: [] });
-    throw new Error(`Unexpected request: ${url}`);
-  }) as unknown as typeof fetch;
+  globalThis.fetch = Object.assign(
+    mock(async (input: string | URL | Request): Promise<Response> => {
+      const url = urlOf(input);
+      if (
+        url === "/api/v2/organizations?page[size]=20" ||
+        url.startsWith("/api/v2/organizations?page%5Bsize%5D=20&q=")
+      ) {
+        return json({ data: [{ id: "org-acme", attributes: { name: "acme" } }] });
+      }
+      if (url === "/api/v2/docs") return json({ data: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    }),
+    originalFetch,
+  );
 });
 
 afterEach((): void => {
@@ -39,25 +45,14 @@ afterEach((): void => {
   Object.defineProperty(navigator, "clipboard", { value: originalClipboard, configurable: true });
 });
 
-let capturedPathname = "";
 function LocationProbe(): React.JSX.Element {
   const location = useLocation();
-  capturedPathname = location.pathname + location.search;
-  return <></>;
+  return <output aria-label="Current location">{location.pathname + location.search}</output>;
 }
 
-// SAFETY: React attaches the _valueTracker to controlled inputs in the test renderer.
-const changeInput = (element: HTMLElement, value: string): void => {
-  const tracker = (element as { _valueTracker?: { setValue: (v: string) => void } })._valueTracker;
-  if (tracker !== undefined) {
-    tracker.setValue(value === "" ? "x" : "");
-  }
-  Reflect.set(element, "value", value);
-  // Base UI portals swallow the native change event under jsdom (only the
-  // input event reaches React handlers), so fire input — matching how real
-  // browsers deliver text entry.
+function changeInput(element: HTMLElement, value: string): void {
   fireEvent.input(element, { target: { value } });
-};
+}
 
 function renderPalette(props: Partial<Parameters<typeof CommandPalette>[0]> = {}): ReturnType<typeof render> {
   return render(
@@ -74,83 +69,41 @@ function renderPalette(props: Partial<Parameters<typeof CommandPalette>[0]> = {}
   );
 }
 
-test("renders an ARIA combobox whose listbox owns every result row", async () => {
-  const view = renderPalette();
-
-  const input = await waitFor((): HTMLElement => view.getByRole("combobox"));
-  const listboxId = input.getAttribute("aria-controls");
-  expect(listboxId).not.toBeNull();
-  expect(view.getByRole("listbox")).toBeTruthy();
-  // Two navigation entries plus the acme organization.
-  expect(view.getAllByRole("option")).toHaveLength(3);
-  expect(input.getAttribute("aria-activedescendant")).toBe(`${listboxId}-option-0`);
-});
-
-test("arrow keys move the highlight and Enter activates the selection", async () => {
+test("the command palette announces the active result across wrapping, filtering and navigation", async () => {
   const onOpenChange = mock((): void => undefined);
   const view = renderPalette({ onOpenChange });
+  const input = await view.findByRole("combobox");
+  const list = view.getByRole("listbox");
+  const active = () => {
+    const selected = within(list).getByRole("option", { selected: true });
+    expect(selected.id).not.toBe("");
+    expect(input.getAttribute("aria-activedescendant")).toBe(selected.id);
+    return selected;
+  };
+  const press = (key: string) => fireEvent.keyDown(input, { key });
+  await view.findByRole("option", { name: "acme" });
+  expect(input.getAttribute("aria-controls")).toBe(list.id);
+  const options = within(list).getAllByRole("option");
+  expect(options[0]).toBe(active());
+  press("ArrowUp");
+  expect(options.at(-1)).toBe(active());
+  press("ArrowDown");
+  expect(options[0]).toBe(active());
+  press("End");
+  expect(options.at(-1)).toBe(active());
+  press("Home");
+  expect(options[0]).toBe(active());
+  press("ArrowDown");
+  expect(options[1]).toBe(active());
 
-  const input = await waitFor((): HTMLElement => view.getByRole("combobox"));
-  // Wait for the async organization row too, so the result set is complete
-  // before keyboard events are dispatched.
-  await waitFor((): void => {
-    expect(view.getAllByRole("option")).toHaveLength(3);
-  });
-  const listboxId = input.getAttribute("aria-controls") ?? "";
-
-  fireEvent.keyDown(input, { key: "ArrowDown" });
-  expect(input.getAttribute("aria-activedescendant")).toBe(`${listboxId}-option-1`);
-  expect(view.getAllByRole("option")[1]?.getAttribute("data-highlighted")).toBe("true");
-  expect(view.getAllByRole("option")[0]?.getAttribute("data-highlighted")).toBeNull();
-
-  fireEvent.keyDown(input, { key: "ArrowDown" });
-  expect(input.getAttribute("aria-activedescendant")).toBe(`${listboxId}-option-2`);
-
-  fireEvent.keyDown(input, { key: "Enter" });
-  await waitFor((): void => {
-    expect(capturedPathname).toBe("/app/acme/workspaces");
-  });
-  expect(onOpenChange).toHaveBeenCalledWith(false);
-});
-
-test("the highlight wraps around at both ends of the list", async () => {
-  const view = renderPalette();
-
-  const input = await waitFor((): HTMLElement => view.getByRole("combobox"));
-  await waitFor((): void => {
-    expect(view.getAllByRole("option")).toHaveLength(3);
-  });
-  const listboxId = input.getAttribute("aria-controls") ?? "";
-
-  // Up from the first row lands on the last one.
-  fireEvent.keyDown(input, { key: "ArrowUp" });
-  expect(input.getAttribute("aria-activedescendant")).toBe(`${listboxId}-option-2`);
-
-  // Down from the last row wraps back to the top.
-  fireEvent.keyDown(input, { key: "ArrowDown" });
-  expect(input.getAttribute("aria-activedescendant")).toBe(`${listboxId}-option-0`);
-
-  fireEvent.keyDown(input, { key: "End" });
-  expect(input.getAttribute("aria-activedescendant")).toBe(`${listboxId}-option-2`);
-  fireEvent.keyDown(input, { key: "Home" });
-  expect(input.getAttribute("aria-activedescendant")).toBe(`${listboxId}-option-0`);
-});
-
-test("typing filters results and resets the highlight to the top row", async () => {
-  const view = renderPalette();
-
-  const input = await waitFor((): HTMLElement => view.getByRole("combobox"));
-  const listboxId = input.getAttribute("aria-controls") ?? "";
-
-  fireEvent.keyDown(input, { key: "ArrowDown" });
-  fireEvent.keyDown(input, { key: "ArrowDown" });
   changeInput(input, "acme");
-
-  await waitFor((): void => {
-    expect(view.getAllByRole("option")).toHaveLength(1);
+  await waitFor(() => {
+    expect(within(list).getAllByRole("option")).toHaveLength(1);
   });
-  expect(input.getAttribute("aria-activedescendant")).toBe(`${listboxId}-option-0`);
-  expect(view.getByRole("option", { name: /acme/ })).toBeTruthy();
+  expect(active().textContent).toBe("acme");
+  press("Enter");
+  expect(view.getByLabelText("Current location").textContent).toBe("/app/acme/workspaces");
+  expect(onOpenChange).toHaveBeenCalledWith(false);
 });
 
 const workspaceProps = {
@@ -187,23 +140,25 @@ const destinations = [
 ] as const;
 
 // Regression: 5e6c8d7 72327c1
-for (const [index, [title, destination]] of destinations.entries()) {
-  test(`Enter activates the displayed option at index ${index} (${title})`, async () => {
+test("Enter activates each visible workspace command, including commands sharing a URL", async () => {
+  for (const [title, destination] of destinations) {
     recordWorkspaceVisit("acme", "dns");
     recordWorkspaceVisit("revoked", "old workspace");
     const writeText = mock(async (): Promise<void> => undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     const onOpenChange = mock((): void => undefined);
     const requests: string[] = [];
-    // SAFETY: the mock supplies only the two palette API responses.
-    globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
-      const url = urlOf(input);
-      requests.push(url);
-      if (url === previewUrl) return json({ data: [{ attributes: { name: "dns" } }] });
-      if (url === "/api/v2/workspaces/ws-edge/runs?page[size]=1&sort=-created-at")
-        return json({ data: [{ id: "run-7" }] });
-      throw new Error(`Unexpected request: ${url}`);
-    }) as unknown as typeof fetch;
+    globalThis.fetch = Object.assign(
+      mock(async (input: string | URL | Request): Promise<Response> => {
+        const url = urlOf(input);
+        requests.push(url);
+        if (url === previewUrl) return json({ data: [{ attributes: { name: "dns" } }] });
+        if (url === "/api/v2/workspaces/ws-edge/runs?page[size]=1&sort=-created-at")
+          return json({ data: [{ id: "run-7" }] });
+        throw new Error(`Unexpected request: ${url}`);
+      }),
+      originalFetch,
+    );
     const view = renderPalette({ ...workspaceProps, onOpenChange });
     const input = await view.findByRole("combobox");
     await waitFor((): void => {
@@ -211,21 +166,22 @@ for (const [index, [title, destination]] of destinations.entries()) {
     });
     expect(view.queryByText("old workspace")).toBeNull();
     const options = view.getAllByRole("option");
-    expect(options).toHaveLength(destinations.length);
+    const target = view.getByRole("option", { name: (name) => name.startsWith(title) });
+    const index = options.indexOf(target);
     for (let i = 0; i < index; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
-    const selected = options[index];
-    expect(selected?.textContent?.startsWith(title)).toBe(true);
-    expect(selected?.getAttribute("aria-selected")).toBe("true");
-    expect(input.getAttribute("aria-activedescendant")).toBe(selected?.id ?? null);
+    const selected = view.getByRole("option", { selected: true });
+    expect(selected).toBe(target);
+    expect(input.getAttribute("aria-activedescendant")).toBe(selected.id);
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor((): void => {
       expect(onOpenChange).toHaveBeenCalledWith(false);
     });
     if (destination === "clipboard") expect(writeText).toHaveBeenCalledWith("ws-edge");
-    else expect(capturedPathname).toBe(destination);
+    else expect(view.getByLabelText("Current location").textContent).toBe(destination);
     expect(requests).toHaveLength(title === "Open latest run" ? 2 : 1);
-  });
-}
+    view.unmount();
+  }
+});
 
 test("unavailable grants, read-only access and locks hide inapplicable actions", async () => {
   const view = renderPalette({
@@ -258,41 +214,37 @@ test("unavailable grants, read-only access and locks hide inapplicable actions",
 });
 
 test("keeps the selected organization stable when a workspace response arrives above it", async () => {
-  let finish!: (response: Response) => void;
-  // SAFETY: controlled HTTP response simulates a late workspace preview.
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      new Promise((resolve): void => {
-        finish = resolve;
-      }),
-  ) as unknown as typeof fetch;
+  const preview = Promise.withResolvers<Response>();
+  globalThis.fetch = Object.assign(() => preview.promise, originalFetch);
   const view = renderPalette({ currentOrgName: "acme", organizationNames: ["acme", "second"] });
   const input = await view.findByRole("combobox");
   fireEvent.keyDown(input, { key: "End" });
   await act(async (): Promise<void> => {
-    finish(json({ data: [{ attributes: { name: "late" } }] }));
+    preview.resolve(json({ data: [{ attributes: { name: "late" } }] }));
   });
   await view.findByText("late");
   expect(view.getByRole("option", { selected: true }).textContent).toBe("second");
   fireEvent.keyDown(input, { key: "Enter" });
-  expect(capturedPathname).toBe("/app/second/workspaces");
+  expect(view.getByLabelText("Current location").textContent).toBe("/app/second/workspaces");
 });
 
 test("a slow preview never replaces typed results, clearing the query restores the preview", async () => {
   const requests: string[] = [];
   let finish!: (response: Response) => void;
-  // SAFETY: controlled response order mimics an out-of-order HTTP preview.
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = urlOf(input);
-    requests.push(url);
-    if (url === previewUrl)
-      return new Promise((resolve): void => {
-        finish = resolve;
-      });
-    if (url === previewUrl + "&search%5Bname%5D=gateway")
-      return json({ data: [{ attributes: { name: "gateway-test" } }] });
-    throw new Error(url);
-  }) as unknown as typeof fetch;
+  globalThis.fetch = Object.assign(
+    mock(async (input: string | URL | Request): Promise<Response> => {
+      const url = urlOf(input);
+      requests.push(url);
+      if (url === previewUrl)
+        return new Promise((resolve): void => {
+          finish = resolve;
+        });
+      if (url === previewUrl + "&search%5Bname%5D=gateway")
+        return json({ data: [{ attributes: { name: "gateway-test" } }] });
+      throw new Error(url);
+    }),
+    originalFetch,
+  );
   const view = renderPalette({ currentOrgName: "acme", organizationNames: ["acme"] });
   const input = await view.findByRole("combobox");
   for (const value of ["ga", "gate", "gateway"]) changeInput(input, value);
@@ -309,23 +261,25 @@ test("a slow preview never replaces typed results, clearing the query restores t
 
 test("closed search stays idle and the first open shares the docs index with later visits", async () => {
   const requests: string[] = [];
-  // SAFETY: only the docs index can be requested with this directory.
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
-    requests.push(urlOf(input));
-    return json({
-      data: [
-        {
-          attributes: {
-            slug: "quick-start",
-            title: "Quick start",
-            category: "Basics",
-            order: 1,
-            description: "Start here.",
+  globalThis.fetch = Object.assign(
+    mock(async (input: string | URL | Request): Promise<Response> => {
+      requests.push(urlOf(input));
+      return json({
+        data: [
+          {
+            attributes: {
+              slug: "quick-start",
+              title: "Quick start",
+              category: "Basics",
+              order: 1,
+              description: "Start here.",
+            },
           },
-        },
-      ],
-    });
-  }) as unknown as typeof fetch;
+        ],
+      });
+    }),
+    originalFetch,
+  );
   const renderState = (open: boolean, enabled: boolean): React.JSX.Element => (
     <MemoryRouter initialEntries={["/app"]}>
       <LocationProbe />
@@ -343,7 +297,7 @@ test("closed search stays idle and the first open shares the docs index with lat
   expect(requests).toHaveLength(0);
   view.rerender(renderState(true, false));
   fireEvent.click(await view.findByText("Quick start"));
-  expect(capturedPathname).toBe("/app/docs/quick-start");
+  expect(view.getByLabelText("Current location").textContent).toBe("/app/docs/quick-start");
   view.rerender(renderState(false, true));
   expect(requests).toEqual(["/api/v2/docs"]);
 });
@@ -356,17 +310,19 @@ test("a large local directory returns a bounded list and promotes an exact match
   expect(view.getAllByRole("option")).toHaveLength(20);
   expect(view.getByRole("option", { selected: true }).textContent).toBe("lab");
   fireEvent.keyDown(input, { key: "Enter" });
-  expect(capturedPathname).toBe("/app/lab/workspaces");
+  expect(view.getByLabelText("Current location").textContent).toBe("/app/lab/workspaces");
   expect(globalThis.fetch).not.toHaveBeenCalled();
 });
 
 test("a complete one-page workspace preview searches locally without another request", async () => {
   const requests: string[] = [];
-  // SAFETY: the mock returns a complete single-page workspace list.
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
-    requests.push(urlOf(input));
-    return json({ data: [{ attributes: { name: "proxy" } }], meta: { pagination: { "total-count": 1 } } });
-  }) as unknown as typeof fetch;
+  globalThis.fetch = Object.assign(
+    mock(async (input: string | URL | Request): Promise<Response> => {
+      requests.push(urlOf(input));
+      return json({ data: [{ attributes: { name: "proxy" } }], meta: { pagination: { "total-count": 1 } } });
+    }),
+    originalFetch,
+  );
   const view = renderPalette({ currentOrgName: "acme", organizationNames: ["acme"] });
   await view.findByText("proxy");
   const input = view.getByRole("combobox");
@@ -374,6 +330,6 @@ test("a complete one-page workspace preview searches locally without another req
   expect(view.getByRole("listbox").getAttribute("aria-busy")).toBe("false");
   expect(view.getByRole("option").textContent).toContain("proxy");
   fireEvent.keyDown(input, { key: "Enter" });
-  expect(capturedPathname).toBe("/app/acme/workspaces/proxy");
+  expect(view.getByLabelText("Current location").textContent).toBe("/app/acme/workspaces/proxy");
   expect(requests).toEqual([previewUrl]);
 });

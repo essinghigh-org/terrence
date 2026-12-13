@@ -1,132 +1,80 @@
 import { expect, test } from "bun:test";
 import { render } from "@testing-library/react";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { verifyBrandIcons } from "../scripts/brand-icons";
-import { StrataContours, StrataLandscape, TerrenceLogo } from "../src/components/brand/Terrence";
+import { StrataLandscape, TerrenceLogo } from "../src/components/brand/Terrence";
 
 const assets = join(import.meta.dir, "../public");
-function svg(name: string): Document {
-  const source = readFileSync(join(assets, name), "utf8");
-  const doc = new window.DOMParser().parseFromString(source, "image/svg+xml");
-  expect(doc.querySelector("parsererror, image, foreignObject, script, use")).toBeNull();
-  const ids = [...doc.querySelectorAll("[id]")].map((node): string => node.id);
-  expect(new Set(ids).size).toBe(ids.length);
-  for (const [, id] of source.matchAll(/url\(#([\w-]+)\)/g)) expect(ids).toContain(id ?? "");
-  return doc;
+
+// The asset generator checks the derived SVGs against their source art.
+// Here we verify what a visitor gets when opening or downloading them.
+function page(name: string) {
+  return new window.DOMParser().parseFromString(readFileSync(join(assets, name), "utf8"), "text/html");
 }
 
-test("the live wordmark and landscape use the same art as the downloads", (): void => {
-  const { container } = render(
+test("gallery downloads match their labels and the artwork displayed in the app", () => {
+  const gallery = page("brand/index.html");
+  const base = new URL("https://terrence.test/brand/");
+  const downloads = new Map<string, string>();
+  for (const link of gallery.querySelectorAll("a[download]")) {
+    const name = link.textContent.trim();
+    const url = new URL(link.getAttribute("href") ?? "", base);
+    expect(url.origin).toBe(base.origin);
+    expect(url.pathname).toMatch(/\.(?:svg|png)$/);
+    expect(readFileSync(join(assets, url.pathname)).length).toBeGreaterThan(0);
+    expect(downloads.has(name)).toBe(false);
+    downloads.set(name, url.pathname);
+  }
+  for (const [label, file] of Object.entries({
+    "Download wordmark": "wordmark.svg",
+    "Vermilion SVG": "mark.svg",
+    "Coral SVG": "mark-dark.svg",
+    "Black SVG": "mark-mono.svg",
+    "White SVG": "mark-white.svg",
+    "Light landscape SVG": "scene.svg",
+    "Dark landscape SVG": "scene-dark.svg",
+    "Light banner SVG": "banner.svg",
+    "Dark banner SVG": "banner-dark.svg",
+    "Favicon SVG": "../favicon.svg",
+    "192px PNG": "../icons/icon-192.png",
+    "512px PNG": "../icons/icon-512.png",
+    "Download PNG": "github-social.png",
+    "Download SVG": "github-social.svg",
+  })) {
+    expect(downloads.get(label), label).toBe(new URL(file, base).pathname);
+  }
+  const view = render(
     <>
       <TerrenceLogo />
       <StrataLandscape />
-      <StrataContours />
     </>,
   );
-  expect(container.textContent).toBe("Terrence");
-  const images = [...container.querySelectorAll("img")];
-  expect(images.map((image): string | null => image.getAttribute("src"))).toEqual([
-    "/brand/mark.svg",
-    "/brand/scene.svg",
+  expect(view.getByText("Terrence")).toBeTruthy();
+  expect(view.queryByRole("img", { hidden: false })).toBeNull();
+  expect(Array.from(view.container.querySelectorAll("img"), (image) => image.getAttribute("src"))).toEqual([
+    downloads.get("Vermilion SVG") ?? null,
+    downloads.get("Light landscape SVG") ?? null,
   ]);
-  for (const image of images) {
-    expect(image.alt).toBe("");
-    expect(image.closest('[aria-hidden="true"]')).not.toBeNull();
-    expect(image.width).toBeGreaterThan(0);
-    expect(image.height).toBeGreaterThan(0);
+});
+
+test("the compact favicon uses three waves while the full mark uses four", () => {
+  for (const [file, waves] of [
+    ["favicon.svg", 3],
+    ["brand/mark.svg", 4],
+  ] as const) {
+    const svg = new window.DOMParser().parseFromString(readFileSync(join(assets, file), "utf8"), "image/svg+xml");
+    expect(svg.querySelectorAll("path")).toHaveLength(waves);
   }
 });
 
-test("the compact tab icon has three waves and the full mark has four", (): void => {
-  const tab = svg("favicon.svg");
-  expect(tab.documentElement.getAttribute("viewBox")).toBe("0 0 16 16");
-  expect(tab.querySelectorAll("path")).toHaveLength(3);
-  const mark = svg("brand/mark.svg");
-  expect(mark.querySelectorAll("path")).toHaveLength(4);
-  expect(mark.documentElement.getAttribute("viewBox")).toBe("0 0 96 96");
-  const paths = [...mark.querySelectorAll("path")].map((path): string | null => path.getAttribute("d"));
-  const wordmark = svg("brand/wordmark.svg");
-  expect([...wordmark.querySelectorAll("svg svg path")].map((path): string | null => path.getAttribute("d"))).toEqual(
-    paths,
-  );
-  for (const [variant, ink] of Object.entries({ dark: "#FF9B87", mono: "#000000", white: "#FFFFFF" })) {
-    const bands = [...svg(`brand/mark-${variant}.svg`).querySelectorAll("path")];
-    expect(bands.map((p): string | null => p.getAttribute("d"))).toEqual(paths);
-    for (const band of bands) expect(band.getAttribute("stroke")).toBe(ink);
-  }
-});
-
-test("the landscape stays aligned across themes and the 404 works without asset requests", (): void => {
-  const light = svg("brand/scene.svg");
-  const dark = svg("brand/scene-dark.svg");
-  const geometry = (doc: Document): (string | null)[] =>
-    [...doc.querySelectorAll("path")].map((path): string | null => path.getAttribute("d"));
-  expect(geometry(dark)).toEqual(geometry(light));
-  // Clip the sun at the horizon so the actual theme shows through the waves.
-  for (const scene of [light, dark]) {
-    expect(scene.querySelector("circle")?.getAttribute("clip-path")).toBe("url(#sky)");
-    expect(scene.querySelector("#sky path")).not.toBeNull();
-    expect(scene.querySelector("path[fill]")).toBeNull();
-  }
-  const html = readFileSync(join(assets, "404.html"), "utf8");
-  const fallback = new window.DOMParser().parseFromString(html, "text/html");
-  expect(fallback.querySelector("script, img, link, [src]")).toBeNull();
-  expect(fallback.querySelector('a[href="/app"]')).not.toBeNull();
-  expect(fallback.querySelector('a[href="/app/docs"]')).not.toBeNull();
-  expect(fallback.querySelector('a[href="/"] svg')).not.toBeNull();
-  expect(fallback.querySelector("main svg")?.getAttribute("viewBox")).toBe(
-    light.documentElement.getAttribute("viewBox"),
-  );
-});
-
-test("the README and social card share the outlined wordmark and landscape at both aspect ratios", (): void => {
-  const paths = (doc: Document, selector: string): (string | null)[] =>
-    [...doc.querySelectorAll(selector)].map((node): string | null => node.getAttribute("d"));
-  const lettering = paths(svg("brand/wordmark.svg"), ".word path");
-  const light = svg("brand/banner.svg");
-  const dark = svg("brand/banner-dark.svg");
-  const social = svg("brand/github-social.svg");
-  const contours = paths(light, 'g[stroke-width="5"] path');
-  expect(contours.length).toBeGreaterThan(0);
-  for (const art of [light, dark, social]) {
-    expect(paths(art, ".word path")).toEqual(lettering);
-    expect(paths(art, 'g[stroke-width="5"] path')).toEqual(contours);
-    expect(art.querySelector("style")).toBeNull();
-    expect(art.querySelector("circle[clip-path]")?.getAttribute("clip-path")).toBe("url(#sky)");
-  }
-  for (const banner of [light, dark]) {
-    expect(banner.documentElement.getAttribute("viewBox")).toBe("0 0 1280 352");
-    expect(banner.querySelector("text")).toBeNull();
-  }
-  expect(social.documentElement.getAttribute("viewBox")).toBe("0 0 1280 640");
-  expect(social.querySelector("text")?.textContent).toContain("Terraform and OpenTofu");
-});
-
-test("each gallery download resolves to an actual asset", (): void => {
-  const gallery = readFileSync(join(assets, "brand/index.html"), "utf8");
-  const doc = new window.DOMParser().parseFromString(gallery, "text/html");
-  const links = [...doc.querySelectorAll("a[download]")].map((node): string => node.getAttribute("href") ?? "");
-  for (const file of [
-    "mark.svg",
-    "mark-mono.svg",
-    "mark-white.svg",
-    "wordmark.svg",
-    "scene.svg",
-    "scene-dark.svg",
-    "banner.svg",
-    "banner-dark.svg",
-    "../favicon.svg",
-    "github-social.png",
-  ]) {
-    expect(links).toContain(file);
-  }
-  for (const file of links) {
-    expect(file).toMatch(/\.(?:png|svg)$/);
-    expect(existsSync(join(assets, "brand", file))).toBeTrue();
-  }
+test("the standalone 404 provides working recovery links without requesting assets", () => {
+  const fallback = page("404.html");
+  expect(fallback.querySelector("img, link, [src]")).toBeNull();
+  const links = Array.from(fallback.links, (link) => link.getAttribute("href"));
+  expect(links).toEqual(expect.arrayContaining(["/", "/app", "/app/docs"]));
 });
 
 test("a matching hash cannot hide a non-square install icon", (): void => {

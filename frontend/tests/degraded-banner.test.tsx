@@ -1,33 +1,17 @@
-import { describe, expect, it } from "bun:test";
-import { render } from "@testing-library/react";
+import { expect, mock, test } from "bun:test";
+import { fireEvent, render, within } from "@testing-library/react";
 import { DegradedBanner } from "../src/components/DegradedBanner";
 
-describe("DegradedBanner (kanban 14.13)", () => {
-  it("renders the title with an alert role", () => {
-    const { getByRole, getByText } = render(<DegradedBanner title="Run history may be out of date." />);
-    expect(getByRole("alert")).toBeDefined();
-    expect(getByText("Run history may be out of date.")).toBeDefined();
-  });
+test("a stale-data warning offers retry only when an action is available", () => {
+  const title = "Run history may be out of date.";
+  const retry = mock(() => undefined);
+  const view = render(<DegradedBanner title={title} actionLabel="Retry" onAction={retry} />);
+  const warning = within(view.getByRole("alert"));
+  expect(warning.getByText(title)).toBeTruthy();
+  fireEvent.click(warning.getByRole("button", { name: "Retry" }));
+  expect(retry).toHaveBeenCalledTimes(1);
 
-  it("omits the action button when no action is provided", () => {
-    const { queryByRole } = render(<DegradedBanner title="Stale data" />);
-    expect(queryByRole("button")).toBeNull();
-  });
-
-  it("fires onAction from the action button", () => {
-    let clicked = 0;
-    const { getByRole } = render(
-      <DegradedBanner
-        title="Stale data"
-        actionLabel="Try again"
-        onAction={(): void => {
-          clicked += 1;
-        }}
-      />,
-    );
-    const button = getByRole("button");
-    expect(button.textContent).toBe("Try again");
-    button.click();
-    expect(clicked).toBe(1);
-  });
+  view.rerender(<DegradedBanner title={title} actionLabel="Retry" />);
+  expect(view.getByRole("alert").textContent).toContain(title);
+  expect(view.queryByRole("button")).toBeNull();
 });

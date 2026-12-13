@@ -1,11 +1,7 @@
-import { afterEach, expect, test } from "bun:test";
-import { cleanup, render } from "@testing-library/react";
+import { expect, test } from "bun:test";
+import { render, within } from "@testing-library/react";
 
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../src/components/ui/table";
-
-afterEach((): void => {
-  cleanup();
-});
 
 test("tables expose a keyboard-focusable horizontal scroll region", () => {
   const view = render(
@@ -23,6 +19,10 @@ test("tables expose a keyboard-focusable horizontal scroll region", () => {
     </Table>,
   );
   const region = view.getByRole("region", { name: "Workspace results" });
-  expect(region.getAttribute("tabindex")).toBe("0");
-  expect(region.getAttribute("data-scrollable")).toBe("true");
+  expect(region.tabIndex).toBe(0);
+  region.focus();
+  expect(document.activeElement).toBe(region);
+  const results = within(region);
+  expect(results.getByRole("columnheader", { name: "Name" })).toBeTruthy();
+  expect(results.getByRole("cell", { name: "production" })).toBeTruthy();
 });
