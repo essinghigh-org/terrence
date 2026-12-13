@@ -2486,7 +2486,10 @@ async function persistWebhookRun(
     workspace,
     configurationVersionId,
     configuration,
-    workspace.iacBinary ?? organization?.defaultIacBinary ?? "terraform",
+    // An unset agent engine means Terraform in the tfc-agent contract.
+    // Capture it before dispatch so the manifest and pool selection agree.
+    workspace.iacBinary ??
+      (workspace.executionMode === "agent" ? "terraform" : (organization?.defaultIacBinary ?? "terraform")),
     workspace.terraformVersion ?? organization?.defaultTerraformVersion ?? null,
     runId,
     createdAt,

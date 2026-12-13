@@ -229,6 +229,7 @@ describe("GitHub Webhooks", () => {
         .update(organizations)
         .set({
           aggregatedCommitStatusEnabled: true,
+          defaultIacBinary: "terraform",
           sendPassingStatusesForUntriggeredSpeculativePlans: false,
         })
         .where(eq(organizations.id, orgId));
@@ -323,6 +324,33 @@ describe("GitHub Webhooks", () => {
       ).toBeUndefined();
     }
     expect(await workspaceRuns()).toHaveLength(0);
+  });
+
+  test("a push pins Terraform for unset agent engines without changing explicit or local defaults", async () => {
+    await db.update(organizations).set({ defaultIacBinary: "tofu" }).where(eq(organizations.id, orgId));
+    const pinned = "ws-webhook-pinned";
+    await db.insert(workspaces).values(
+      [secondWorkspaceId, pinned].map((id) => ({
+        id,
+        orgId,
+        name: id,
+        vcsRepo: githubRepo,
+        queueAllRuns: true,
+        executionMode: "agent",
+        iacBinary: id === pinned ? "tofu" : null,
+      })),
+    );
+    await sendWebhook("push", pushPayload);
+    const manifests = await db
+      .select({ workspaceId: runs.workspaceId, manifest: runProvenanceCapsules.publicManifest })
+      .from(runs)
+      .innerJoin(runProvenanceCapsules, eq(runProvenanceCapsules.runId, runs.id))
+      .where(inArray(runs.workspaceId, [workspaceId, secondWorkspaceId, pinned]));
+    expect(manifests).toHaveLength(3);
+    for (const row of manifests) {
+      const binary = row.workspaceId === secondWorkspaceId ? "terraform" : "tofu";
+      expect(row.manifest).toMatchObject({ engine: { binary } });
+    }
   });
 
   test("a squash merge attributes the run and events to the sender and reports its outcome", async () => {
