@@ -10,7 +10,7 @@ import {
   runs,
   workspaces,
 } from "../../src/db/schema";
-import { confirmRunForApply } from "../../src/lib/operations";
+import { confirmRunForApply } from "../../src/lib/run-actions";
 import { pollAssessmentQueue, pollWorkerQueue } from "../../src/worker";
 import { canTransitionRunStatus } from "../../src/lib/run-status";
 
@@ -209,7 +209,10 @@ describe("concurrency: queue claim races", () => {
   // Regression: 5880c50
   it("a run can be confirmed for apply exactly once under a 16-way race", async () => {
     const attempts = await Promise.all(
-      Array.from({ length: 16 }, (): Promise<{ ok: boolean }> => confirmRunForApply(CONFIRM_RUN)),
+      Array.from(
+        { length: 16 },
+        (): Promise<{ ok: boolean }> => confirmRunForApply(CONFIRM_RUN, { source: "approval-webhook" }),
+      ),
     );
     const successes = attempts.filter((a) => a.ok);
     expect(successes.length).toBe(1);
@@ -225,7 +228,10 @@ describe("concurrency: queue claim races", () => {
     expect(jobs[0]?.phase).toBe("apply");
     // A second wave against the apply_queued run must not re-queue it.
     const secondWave = await Promise.all(
-      Array.from({ length: 8 }, (): Promise<{ ok: boolean }> => confirmRunForApply(CONFIRM_RUN)),
+      Array.from(
+        { length: 8 },
+        (): Promise<{ ok: boolean }> => confirmRunForApply(CONFIRM_RUN, { source: "approval-webhook" }),
+      ),
     );
     expect(secondWave.every((a) => !a.ok)).toBe(true);
     expect(await runStatus(CONFIRM_RUN)).toBe("apply_queued");
@@ -268,7 +274,7 @@ describe("concurrency: queue claim races", () => {
       // two-step path left the run confirmed-with-no-job, permanently stuck.
       await db.delete(agentPools).where(eq(agentPools.id, stalePoolId));
 
-      const result = await confirmRunForApply(staleRunId);
+      const result = await confirmRunForApply(staleRunId, { source: "approval-webhook" });
       expect(result.ok).toBe(false);
       expect(await runStatus(staleRunId)).toBe("planned");
       const jobs = await db.query.agentJobs.findMany({ where: eq(agentJobs.runId, staleRunId) });

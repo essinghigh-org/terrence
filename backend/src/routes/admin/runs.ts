@@ -1,14 +1,13 @@
-import { cancelAgentJobsForRun } from "../../lib/agent-jobs";
+import { stopRun } from "../../lib/run-actions";
 import { Elysia } from "elysia";
 import { authPlugin } from "../../auth";
 import { db } from "../../db";
 import { databaseMetrics } from "../../db";
 import { runs, workspaces } from "../../db/schema";
-import { eq, and, desc, notInArray } from "drizzle-orm";
+import { eq, desc, notInArray } from "drizzle-orm";
 import { runResource } from "../../lib/response";
 import { linkageForRuns } from "../runs";
 import { FINAL_RUN_STATUSES } from "../../lib/utils";
-import { auditLog } from "../../lib/utils";
 import { inspectRunQueues } from "../../lib/queue-inspector";
 import providerSurface from "../../data/provider_surface.json";
 import providerLifecycleContract from "../../data/provider_lifecycle_contract.json" with { type: "json" };
@@ -22,6 +21,32 @@ const adminAccess = {
   admin: true,
   overridePolicy: false,
 } as const;
+
+async function adminRun({ params, user, set }: ParamCtx, action?: "cancel" | "force-cancel"): Promise<unknown> {
+  const runId = params["run_id"] ?? "";
+  const missing = (): unknown => {
+    (set as { status: number }).status = 404;
+    return { errors: [{ status: "404", title: "Not Found" }] };
+  };
+  if (user?.isSiteAdmin !== true) return missing();
+  let run = await db.query.runs.findFirst({ where: eq(runs.id, runId) });
+  if (run === undefined) return missing();
+  if (action !== undefined) {
+    const workspace = await db.query.workspaces.findFirst({
+      where: eq(workspaces.id, run.workspaceId),
+      columns: { id: true, orgId: true },
+    });
+    if (workspace === undefined) return missing();
+    if (!(await stopRun(run, workspace, action, { source: "site-admin-queue-inspector", userId: user.id }))) {
+      (set as { status: number }).status = 409;
+      return { errors: [{ status: "409", title: "Conflict", detail: `Run is not ${action}able` }] };
+    }
+    run = await db.query.runs.findFirst({ where: eq(runs.id, runId) });
+    if (run === undefined) return missing();
+  }
+  const linkage = await linkageForRuns([run]);
+  return { data: runResource(run, adminAccess, undefined, undefined, linkage.get(run.id)) };
+}
 
 export const runsRoutes = new Elysia({ name: "admin-runs" })
   .use(authPlugin)
@@ -125,84 +150,9 @@ export const runsRoutes = new Elysia({ name: "admin-runs" })
     }
     return { data: await databaseMetrics() };
   })
-  .get("/api/v2/admin/runs/:run_id", async ({ params, user, set }: ParamCtx): Promise<unknown> => {
-    const runId = params["run_id"] ?? "";
-    if (user?.isSiteAdmin !== true) {
-      (set as { status: number }).status = 404;
-      return { errors: [{ status: "404", title: "Not Found" }] };
-    }
-    const run = await db.query.runs.findFirst({ where: eq(runs.id, runId) });
-    if (run === undefined) {
-      (set as { status: number }).status = 404;
-      return { errors: [{ status: "404", title: "Not Found" }] };
-    }
-    const linkage = await linkageForRuns([run]);
-    return { data: runResource(run, adminAccess, undefined, undefined, linkage.get(run.id)) };
-  })
-  .post("/api/v2/admin/runs/:run_id/actions/cancel", async ({ params, user, set }: ParamCtx): Promise<unknown> => {
-    const runId = params["run_id"] ?? "";
-    if (user?.isSiteAdmin !== true) {
-      (set as { status: number }).status = 404;
-      return { errors: [{ status: "404", title: "Not Found" }] };
-    }
-    const run = await db.query.runs.findFirst({ where: eq(runs.id, runId) });
-    if (run === undefined) {
-      (set as { status: number }).status = 404;
-      return { errors: [{ status: "404", title: "Not Found" }] };
-    }
-    const workspace = await db.query.workspaces.findFirst({ where: eq(workspaces.id, run.workspaceId) });
-    const updated = await db
-      .update(runs)
-      .set({ status: "canceled" })
-      .where(and(eq(runs.id, runId), notInArray(runs.status, FINAL_RUN_STATUSES)))
-      .returning();
-    if (updated.length === 0 || updated[0] === undefined) {
-      (set as { status: number }).status = 409;
-      return { errors: [{ status: "409", title: "Conflict", detail: "Run is not cancelable" }] };
-    }
-    await auditLog("cancel", "runs", runId, user.id, workspace?.orgId ?? null, {
-      source: "site-admin-queue-inspector",
-      before: { status: run.status },
-      after: { status: "canceled" },
-    });
-    const { cancelRunExecution, cleanupSavedPlan } = await import("../../worker");
-    cancelRunExecution(runId);
-    await Promise.allSettled([cleanupSavedPlan(runId), cancelAgentJobsForRun(runId)]);
-    const linkage = await linkageForRuns([updated[0]]);
-    return { data: runResource(updated[0], adminAccess, undefined, undefined, linkage.get(updated[0].id)) };
-  })
+  .get("/api/v2/admin/runs/:run_id", async (ctx: ParamCtx): Promise<unknown> => adminRun(ctx))
+  .post("/api/v2/admin/runs/:run_id/actions/cancel", async (ctx: ParamCtx): Promise<unknown> => adminRun(ctx, "cancel"))
   .post(
     "/api/v2/admin/runs/:run_id/actions/force-cancel",
-    async ({ params, user, set }: ParamCtx): Promise<unknown> => {
-      const runId = params["run_id"] ?? "";
-      if (user?.isSiteAdmin !== true) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const run = await db.query.runs.findFirst({ where: eq(runs.id, runId) });
-      if (run === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const workspace = await db.query.workspaces.findFirst({ where: eq(workspaces.id, run.workspaceId) });
-      const updated = await db
-        .update(runs)
-        .set({ status: "force_canceled" })
-        .where(and(eq(runs.id, runId), notInArray(runs.status, FINAL_RUN_STATUSES)))
-        .returning();
-      if (updated.length === 0 || updated[0] === undefined) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict", detail: "Run is not force-cancelable" }] };
-      }
-      await auditLog("force-cancel", "runs", runId, user.id, workspace?.orgId ?? null, {
-        source: "site-admin-queue-inspector",
-        before: { status: run.status },
-        after: { status: "force_canceled" },
-      });
-      const { cancelRunExecution, cleanupSavedPlan } = await import("../../worker");
-      cancelRunExecution(runId, true);
-      await Promise.allSettled([cleanupSavedPlan(runId), cancelAgentJobsForRun(runId)]);
-      const linkage = await linkageForRuns([updated[0]]);
-      return { data: runResource(updated[0], adminAccess, undefined, undefined, linkage.get(updated[0].id)) };
-    },
+    async (ctx: ParamCtx): Promise<unknown> => adminRun(ctx, "force-cancel"),
   );

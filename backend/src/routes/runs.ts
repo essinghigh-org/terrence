@@ -1,8 +1,4 @@
-import {
-  isPolicyEvaluationCheckpoint,
-  overridableWorkspacePolicyChecks,
-  workspacePolicyExecutionError,
-} from "../lib/workspace-policy-gate";
+import { isPolicyEvaluationCheckpoint, overridableWorkspacePolicyChecks } from "../lib/workspace-policy-gate";
 import { log } from "../lib/log";
 import { normalizeRunVariables, type runVariablesForWrite } from "../lib/run-variables";
 import { newResourceId } from "../lib/resource-id";
@@ -15,7 +11,6 @@ import { db } from "../db";
 import { storageDir } from "../db/driver";
 import {
   agentJobs,
-  agentPools,
   runs,
   runProvenanceCapsules,
   workspaces,
@@ -56,22 +51,19 @@ import {
 } from "../lib/plan-json";
 import { readCostEstimateArtifact } from "../lib/cost-estimate";
 import { costEstimationEnabledForOrganization } from "../lib/settings";
-import { applyGateBlockReason } from "../lib/operations";
+import { confirmRunForApply, createRunComment, lockedWorkspaceDetail, stopRun } from "../lib/run-actions";
 import { preflightBinaryAvailability } from "../binaryManager";
 import { authPlugin } from "../auth";
 import { queueRunNotification } from "../lib/notifications";
-import { agentPoolAllowsWorkspace } from "../lib/agent-pool-scope";
-import { cancelAgentJobsForRun, insertAgentApplyJobTx } from "../lib/agent-jobs";
+import { cancelAgentJobsForRun } from "../lib/agent-jobs";
 import { revokeRunTokens } from "../lib/run-token";
 import { publish } from "../lib/event-bus";
 import {
   canForceCancelRun,
   isPlanIncompleteRunStatus,
   type RunAccess,
-  CANCELABLE_RUN_STATUSES,
   CONFIRMABLE_RUN_STATUSES,
   DISCARDABLE_RUN_STATUSES,
-  FORCE_CANCELABLE_RUN_STATUSES,
   FORCE_EXECUTABLE_RUN_STATUS,
 } from "../lib/run-status";
 import { AvatarService } from "../lib/avatars";
@@ -527,38 +519,6 @@ function validateRunInputs(
     if (variableError !== null) return invalidRunInput(set, variableError);
   }
   return null;
-}
-
-/**
- * Persist a run comment and publish `comment.created` so SSE clients can
- * refresh the comment list without refetching the whole run. All run comment
- * inserts route through here so the event can never be missed. Returns the
- * persisted id and timestamp (callers that echo them in a response).
- */
-async function createRunComment(
-  input: Readonly<{
-    runId: string;
-    userId: string | null;
-    body: string;
-    workspaceId: string;
-    orgId: string;
-  }>,
-): Promise<Readonly<{ id: string; createdAt: number }>> {
-  const id = newResourceId("rc");
-  const createdAt = Date.now();
-  await db.insert(runComments).values({ id, runId: input.runId, userId: input.userId, body: input.body, createdAt });
-  await auditLog("create", "run-comments", id, input.userId, input.orgId, {
-    runId: input.runId,
-    workspaceId: input.workspaceId,
-    bodyBytes: Buffer.byteLength(input.body, "utf8"),
-  });
-  publish("comment.created", {
-    "run-id": input.runId,
-    "workspace-id": input.workspaceId,
-    "org-id": input.orgId,
-    "comment-id": id,
-  });
-  return { id, createdAt };
 }
 
 function actionComment(body: unknown): string {
@@ -1411,48 +1371,6 @@ async function authorizeRunAction(
   return { authorized };
 }
 
-async function resolveApplyAgentPool(
-  workspace: AuthorizedRun["workspace"],
-  set: SetObj,
-): Promise<Readonly<{ agentPoolId: string | null } | { failure: Record<string, unknown> }>> {
-  if (workspace.executionMode !== "agent") return { agentPoolId: null };
-  const pool =
-    workspace.agentPoolId === null
-      ? undefined
-      : await db.query.agentPools.findFirst({ where: eq(agentPools.id, workspace.agentPoolId) });
-  if (pool?.orgId !== workspace.orgId || !(await agentPoolAllowsWorkspace(pool, workspace.id, workspace.projectId))) {
-    (set as { status: number }).status = 409;
-    return {
-      failure: {
-        errors: [{ status: "409", title: "Conflict", detail: "The workspace does not have an allowed agent pool" }],
-      },
-    };
-  }
-  return { agentPoolId: pool.id };
-}
-
-async function logApplyConfirmation(
-  runId: string,
-  userId: string | null,
-  orgId: string,
-  workspaceId: string,
-  teamId: string | null | undefined,
-  fromStatus: string,
-  toStatus: string,
-  body: unknown,
-  workspace: AuthorizedRun["workspace"],
-): Promise<void> {
-  await auditLog("apply", "runs", runId, userId, orgId, {
-    workspaceId,
-    fromStatus,
-    toStatus,
-    ...(teamId !== null && teamId !== undefined ? { teamId } : {}),
-  });
-  const commentStr = actionComment(body);
-  if (commentStr !== "")
-    await createRunComment({ runId, userId, body: commentStr, workspaceId: workspace.id, orgId: workspace.orgId });
-}
-
 async function rejectMissingConfiguration(
   workspace: typeof workspaces.$inferSelect,
   cvId: string | undefined,
@@ -1796,52 +1714,6 @@ async function publishScheduleConfirmation(
   return { data: { id: runId, type: "runs", attributes: { status: "confirmed", "scheduled-at": scheduledAt } } };
 }
 
-async function confirmDirectApply(
-  runId: string,
-  before: typeof runs.$inferSelect,
-  userId: string | null,
-  teamId: string | null | undefined,
-  body: unknown,
-  authorized: AuthorizedRun,
-  set: SetObj,
-): Promise<unknown> {
-  const confirmed = await db
-    .update(runs)
-    .set({
-      status: "confirmed",
-      scheduledAt: null,
-      statusTimestamps: {
-        ...(before.statusTimestamps ?? {}),
-        "confirmed-at": new Date().toISOString(),
-      },
-    })
-    .where(and(eq(runs.id, runId), eq(runs.status, before.status)))
-    .returning({ id: runs.id });
-  if (confirmed.length === 0) {
-    (set as { status: number }).status = 409;
-    return { errors: [{ status: "409", title: "Conflict", detail: "Run apply is already queued" }] };
-  }
-  await logApplyConfirmation(
-    runId,
-    userId,
-    authorized.workspace.orgId,
-    authorized.workspace.id,
-    teamId,
-    before.status,
-    "confirmed",
-    body,
-    authorized.workspace,
-  );
-  const { executeApply } = await import("../worker");
-  executeApply(authorized.run.id).catch((err: unknown): void => {
-    if (err !== null && err !== undefined) {
-      console.error(err);
-    }
-  });
-  (set as { status: number }).status = 202;
-  return new Response(null, { status: 202 });
-}
-
 type RunCreateEnvelope = Readonly<{
   payload: Record<string, unknown>;
   attributes: Record<string, unknown>;
@@ -2166,43 +2038,24 @@ async function queuePendingRun(
   return { data: await actionRunResource(updatedRun, authorized.workspace, user?.id, orgId ?? null, teamId ?? null) };
 }
 
-async function forceCancelActiveRun(
+async function stopAuthorizedRun(
   authorized: AuthorizedRun,
-  runId: string,
-  user: ParamCtx["user"],
-  teamId: string | null | undefined,
-  set: SetObj,
-): Promise<Readonly<{ ok: true } | { failure: unknown }>> {
-  const updated = await db
-    .update(runs)
-    .set({ status: "force_canceled" })
-    .where(
-      and(
-        eq(runs.id, runId),
-        eq(runs.status, authorized.run.status),
-        inArray(runs.status, [...FORCE_CANCELABLE_RUN_STATUSES]),
-      ),
-    )
-    .returning();
-  if (updated.length === 0) {
-    (set as { status: number }).status = 409;
-    return { failure: { errors: [{ status: "409", title: "Conflict", detail: "Run is not force-cancelable" }] } };
-  }
-  await revokeRunTokens(runId);
-  const { cancelRunExecution, cleanupSavedPlan, scheduleRunWorkDirCleanup } = await import("../worker");
-  cancelRunExecution(runId, true);
-  scheduleRunWorkDirCleanup(runId);
-  await cleanupSavedPlan(runId);
-  await cancelAgentJobsForRun(runId);
-  await auditLog("force-cancel", "runs", runId, user?.id ?? null, authorized.workspace.orgId, {
-    workspaceId: authorized.workspace.id,
-    fromStatus: authorized.run.status,
-    toStatus: "force_canceled",
-    ...(teamId !== null && teamId !== undefined ? { teamId } : {}),
+  action: "cancel" | "discard" | "force-cancel",
+  ctx: ParamCtx,
+): Promise<unknown> {
+  const { user, teamId, body, set } = ctx;
+  const stopped = await stopRun(authorized.run, authorized.workspace, action, {
+    source: "api",
+    userId: user?.id ?? null,
+    teamId: teamId ?? null,
+    comment: actionComment(body),
   });
-  queueRunNotification(runId, "run:errored", "force_canceled");
-  (set as { status: number }).status = 202;
-  return { ok: true as const };
+  if (!stopped) {
+    set.status = 409;
+    return { errors: [{ status: "409", title: "Conflict", detail: `Run is not ${action}able` }] };
+  }
+  set.status = 202;
+  return new Response(null, { status: 202 });
 }
 
 type RunActorLookup = ReadonlyMap<string, { username: string; email: string | null }>;
@@ -2677,17 +2530,6 @@ function parseRunSort(request: RequestWithUrl): ReturnType<typeof desc>[] {
     return [descending ? desc(runs.createdAt) : asc(runs.createdAt), desc(runs.id)];
   }
   return [desc(runs.createdAt), desc(runs.id)];
-}
-
-/**
- * Human-readable detail for the workspace-locked rejection used by run
- * creation and apply. Mirrors the single-run detail payload's
- * workspace-locked-reason attribute (unit tests assert both places agree).
- */
-function lockedWorkspaceDetail(reason: string | null | undefined): string {
-  return reason !== undefined && reason !== null && reason !== ""
-    ? `Workspace is locked: ${reason}`
-    : "Workspace is locked";
 }
 
 type RunCursor = Readonly<{ createdAt: number; id: string }>;
@@ -3379,79 +3221,28 @@ export const runRoutes = new Elysia({ name: "runs" })
       const runId = params["run_id"] ?? "";
       const access = await authorizeRunAction(runId, user, orgId, teamId, set);
       if ("failure" in access) return access.failure;
-      const { authorized } = access;
-      if (authorized.workspace.locked === true) {
-        (set as { status: number }).status = 422;
+      const result = await confirmRunForApply(runId, {
+        source: "api",
+        workspaceId: access.authorized.workspace.id,
+        userId: user?.id ?? null,
+        teamId: teamId ?? null,
+        comment: actionComment(body),
+      });
+      if (!result.ok) {
+        const status = result.locked === true ? 422 : 409;
+        set.status = status;
         return {
           errors: [
             {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: lockedWorkspaceDetail(authorized.workspace.lockedReason),
+              status: String(status),
+              title: status === 422 ? "Unprocessable Entity" : "Conflict",
+              detail: result.reason,
             },
           ],
         };
       }
-      const before = await db.query.runs.findFirst({
-        where: and(eq(runs.id, runId), inArray(runs.status, CONFIRMABLE_RUN_STATUSES)),
-      });
-      if (before === undefined) {
-        (set as { status: number }).status = 409;
-        return {
-          errors: [{ status: "409", title: "Conflict", detail: "Run must have a completed saved plan before apply" }],
-        };
-      }
-      const policyError = await workspacePolicyExecutionError(db, authorized.workspace, runId);
-      if (policyError !== null) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict", detail: policyError }] };
-      }
-      const gateBlockReason = await applyGateBlockReason(new Date());
-      if (gateBlockReason !== null) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict", detail: gateBlockReason }] };
-      }
-      const pool = await resolveApplyAgentPool(authorized.workspace, set);
-      if ("failure" in pool) return pool.failure;
-      const { agentPoolId } = pool;
-      if (agentPoolId !== null) {
-        const confirmedTimestamps = {
-          ...(before.statusTimestamps ?? {}),
-          "confirmed-at": new Date().toISOString(),
-        };
-        const job = await db.transaction(async (transaction) => {
-          const tx = transaction as unknown as typeof db;
-          const confirmed = await tx
-            .update(runs)
-            .set({
-              status: "confirmed",
-              scheduledAt: null,
-              statusTimestamps: confirmedTimestamps,
-            })
-            .where(and(eq(runs.id, runId), eq(runs.status, before.status)))
-            .returning({ id: runs.id });
-          if (confirmed.length === 0) return undefined;
-          return insertAgentApplyJobTx(tx, runId, agentPoolId, confirmedTimestamps);
-        });
-        if (job === undefined) {
-          (set as { status: number }).status = 409;
-          return { errors: [{ status: "409", title: "Conflict", detail: "Run apply is already queued" }] };
-        }
-        await logApplyConfirmation(
-          runId,
-          user?.id ?? null,
-          authorized.workspace.orgId,
-          authorized.workspace.id,
-          teamId,
-          before.status,
-          "apply_queued",
-          body,
-          authorized.workspace,
-        );
-        (set as { status: number }).status = 202;
-        return new Response(null, { status: 202 });
-      }
-      return await confirmDirectApply(runId, before, user?.id ?? null, teamId, body, authorized, set);
+      set.status = 202;
+      return new Response(null, { status: 202 });
     },
   )
   .post(
@@ -3522,121 +3313,36 @@ export const runRoutes = new Elysia({ name: "runs" })
       );
     },
   )
-  .post(
-    "/api/v2/runs/:run_id/actions/discard",
-    async ({ params, body, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {
-      const runId = params["run_id"] ?? "";
-      const access = await authorizeRunAction(runId, user, orgId, teamId, set, "discard");
-      if ("failure" in access) return access.failure;
-      const { authorized } = access;
-      const updated = await db
-        .update(runs)
-        .set({ status: "discarded" })
-        .where(
-          and(
-            eq(runs.id, runId),
-            eq(runs.status, authorized.run.status),
-            inArray(runs.status, DISCARDABLE_RUN_STATUSES),
-          ),
-        )
-        .returning();
-      if (updated.length === 0) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict", detail: "Run is not discardable" }] };
-      }
-      await revokeRunTokens(runId);
-      const { cleanupRunWorkDir, cleanupSavedPlan } = await import("../worker");
-      await cleanupSavedPlan(runId);
-      await cleanupRunWorkDir(runId);
-      const commentStr = actionComment(body);
-      if (commentStr !== "")
-        await createRunComment({
-          runId,
-          userId: user?.id ?? null,
-          body: commentStr,
-          workspaceId: authorized.workspace.id,
-          orgId: authorized.workspace.orgId,
-        });
-      await auditLog("discard", "runs", runId, user?.id ?? null, authorized.workspace.orgId, {
-        workspaceId: authorized.workspace.id,
-        fromStatus: authorized.run.status,
-        toStatus: "discarded",
-        ...(teamId !== null && teamId !== undefined ? { teamId } : {}),
-      });
-      queueRunNotification(runId, "run:errored", "discarded");
-      (set as { status: number }).status = 202;
-      return new Response(null, { status: 202 });
-    },
-  )
-  .post(
-    "/api/v2/runs/:run_id/actions/cancel",
-    async ({ params, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {
-      const runId = params["run_id"] ?? "";
-      const access = await authorizeRunAction(runId, user, orgId, teamId, set, "cancel");
-      if ("failure" in access) return access.failure;
-      const { authorized } = access;
-      const canceledAt = new Date().toISOString();
-      const updated = await db
-        .update(runs)
-        .set({
-          status: "canceled",
-          statusTimestamps: {
-            ...(authorized.run.statusTimestamps ?? {}),
-            "cancel-requested-at": canceledAt,
-            "canceled-at": canceledAt,
-          },
-        })
-        .where(
-          and(
-            eq(runs.id, runId),
-            eq(runs.status, authorized.run.status),
-            inArray(runs.status, CANCELABLE_RUN_STATUSES),
-          ),
-        )
-        .returning();
-      if (updated.length === 0) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict", detail: "Run is not cancelable" }] };
-      }
-      await revokeRunTokens(runId);
-      const { cancelRunExecution, cleanupSavedPlan, scheduleRunWorkDirCleanup } = await import("../worker");
-      cancelRunExecution(runId);
-      scheduleRunWorkDirCleanup(runId);
-      await cleanupSavedPlan(runId);
-      await cancelAgentJobsForRun(runId);
-      await auditLog("cancel", "runs", runId, user?.id ?? null, authorized.workspace.orgId, {
-        workspaceId: authorized.workspace.id,
-        fromStatus: authorized.run.status,
-        toStatus: "canceled",
-        ...(teamId !== null && teamId !== undefined ? { teamId } : {}),
-      });
-      queueRunNotification(runId, "run:errored", "canceled");
-      (set as { status: number }).status = 202;
-      return new Response(null, { status: 202 });
-    },
-  )
-  .post(
-    "/api/v2/runs/:run_id/actions/force-cancel",
-    async ({ params, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {
-      const runId = params["run_id"] ?? "";
-      const authorized = await findAuthorizedRun(runId, user?.id, orgId ?? null, teamId ?? null);
-      if (authorized === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (!(await checkWorkspacePermission(authorized.workspace, user?.id, orgId ?? null, teamId ?? null, "admin"))) {
-        (set as { status: number }).status = 403;
-        return { errors: [{ status: "403", title: "Forbidden" }] };
-      }
-      if (!canForceCancelRun(authorized.run)) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict", detail: "Cancel the run before force-canceling it" }] };
-      }
-      const canceled = await forceCancelActiveRun(authorized, runId, user, teamId, set);
-      if ("failure" in canceled) return canceled.failure;
-      return new Response(null, { status: 202 });
-    },
-  )
+  .post("/api/v2/runs/:run_id/actions/discard", async (ctx: ParamCtx): Promise<unknown> => {
+    const { params, user, orgId, teamId, set } = ctx;
+    const access = await authorizeRunAction(params["run_id"] ?? "", user, orgId, teamId, set, "discard");
+    if ("failure" in access) return access.failure;
+    return stopAuthorizedRun(access.authorized, "discard", ctx);
+  })
+  .post("/api/v2/runs/:run_id/actions/cancel", async (ctx: ParamCtx): Promise<unknown> => {
+    const { params, user, orgId, teamId, set } = ctx;
+    const access = await authorizeRunAction(params["run_id"] ?? "", user, orgId, teamId, set, "cancel");
+    if ("failure" in access) return access.failure;
+    return stopAuthorizedRun(access.authorized, "cancel", ctx);
+  })
+  .post("/api/v2/runs/:run_id/actions/force-cancel", async (ctx: ParamCtx): Promise<unknown> => {
+    const { params, user, orgId, teamId, set } = ctx;
+    const runId = params["run_id"] ?? "";
+    const authorized = await findAuthorizedRun(runId, user?.id, orgId ?? null, teamId ?? null);
+    if (authorized === undefined) {
+      (set as { status: number }).status = 404;
+      return { errors: [{ status: "404", title: "Not Found" }] };
+    }
+    if (!(await checkWorkspacePermission(authorized.workspace, user?.id, orgId ?? null, teamId ?? null, "admin"))) {
+      (set as { status: number }).status = 403;
+      return { errors: [{ status: "403", title: "Forbidden" }] };
+    }
+    if (!canForceCancelRun(authorized.run)) {
+      (set as { status: number }).status = 409;
+      return { errors: [{ status: "409", title: "Conflict", detail: "Cancel the run before force-canceling it" }] };
+    }
+    return stopAuthorizedRun(authorized, "force-cancel", ctx);
+  })
   .post(
     "/api/v2/runs/:run_id/actions/override-policy",
     async ({ params, body, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {

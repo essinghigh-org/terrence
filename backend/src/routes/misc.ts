@@ -33,7 +33,7 @@ import { variableValueForWrite, variableValueForRead } from "../lib/variable-cry
 import { validVariableAttributes } from "../lib/validation";
 import { enqueueVcsWebhookJob, vcsWebhookDeliveryId, type VcsWebhookProvider } from "../lib/webhook-jobs";
 import { costEstimationEnabledForOrganization, getSettings, getSiteCapabilities } from "../lib/settings";
-import { confirmRunForApply } from "../lib/operations";
+import { confirmRunForApply } from "../lib/run-actions";
 import {
   emptyCostEstimate,
   readCostEstimateArtifact,
@@ -586,7 +586,7 @@ async function confirmRunApplyForWebhook(runId: string, set: SetObj): Promise<un
   // The HMAC is the actor for this path; do not leave the event looking like
   // an anonymous browser request merely because the webhook has no bearer.
   setAuditPrincipal({ userId: null, credentialClass: "system-token", authenticated: true });
-  const outcome = await confirmRunForApply(runId, { isWebhookApproval: true });
+  const outcome = await confirmRunForApply(runId, { source: "approval-webhook" });
   if (!outcome.ok) {
     await auditLog(
       "apply",

@@ -11,6 +11,10 @@ import {
   agentJobs,
   agentPools,
   apiTokens,
+  auditLogs,
+  policySets,
+  policySetWorkspaces,
+  runComments,
   durableJobs,
   logs,
   runExplanations,
@@ -19,7 +23,7 @@ import {
   workspaces,
 } from "../../src/db/schema";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { cleanupSeed, persistSeed, seedOrg } from "./compat_contract_helpers";
+import { cleanupSeed, persistSeed, seedOrg, request as contractRequest, jsonHeaders } from "./compat_contract_helpers";
 import {
   getSettings,
   invalidateSettingsCache,
@@ -105,6 +109,23 @@ function request(
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     }),
   );
+}
+
+async function applyThroughMcp(id: string, comment?: string) {
+  const response = await contractRequest("/mcp", {
+    method: "POST",
+    headers: jsonHeaders(token),
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "apply_run", arguments: { run_id: id, comment } },
+    }),
+  });
+  expect(response.status).toBe(200);
+  const body = await response.json();
+  expect(body.error).toBeUndefined();
+  return body.result.structuredContent;
 }
 
 async function setSettings(group: string, values: Record<string, unknown>): Promise<void> {
@@ -296,7 +317,9 @@ describe("maintenance windows (21.6)", () => {
       });
     const blocked = await apply();
     expect(blocked.status).toBe(409);
-    expect((await blocked.json()).errors[0].detail).toContain("maintenance");
+    const detail = (await blocked.json()).errors[0].detail;
+    expect(detail).toContain("maintenance");
+    expect(await applyThroughMcp(planRunId)).toEqual({ error: { category: "invalid_request", message: detail } });
     expect(await db.query.runs.findFirst({ where: eq(runs.id, planRunId) })).toMatchObject({ status: "planned" });
     expect(await db.query.agentJobs.findFirst({ where: eq(agentJobs.runId, planRunId) })).toBeUndefined();
 
@@ -330,13 +353,22 @@ describe("external approval webhook", () => {
       data: { type: "runs", attributes: {} },
     });
     expect(response.status).toBe(409);
-    expect((await response.json()).errors[0].detail).toContain("external");
+    const detail = (await response.json()).errors[0].detail;
+    expect(detail).toContain("external");
+    expect(await applyThroughMcp(webhookRunId)).toEqual({ error: { category: "invalid_request", message: detail } });
     expect((await webhook("confirm")).status).toBe(401);
     expect((await webhook("confirm", "another-secret")).status).toBe(401);
     expect((await webhook("approve", secret)).status).toBe(422);
     const jobs = () => db.query.agentJobs.findMany({ where: eq(agentJobs.runId, webhookRunId) });
     expect(await jobs()).toEqual([]);
 
+    const target = eq(workspaces.id, `ws-webhook-${suffix}`);
+    await db.update(workspaces).set({ locked: true, lockedReason: "Maintenance" }).where(target);
+    const locked = await webhook("confirm", secret);
+    expect(locked.status).toBe(409);
+    expect((await locked.json()).errors[0].detail).toContain("locked");
+    expect(await jobs()).toEqual([]);
+    await db.update(workspaces).set({ locked: false, lockedReason: null }).where(target);
     const confirmed = await webhook("confirm", secret);
     expect(confirmed.status).toBe(200);
     expect((await confirmed.json()).data).toMatchObject({ id: webhookRunId, attributes: { status: "apply_queued" } });
@@ -346,6 +378,48 @@ describe("external approval webhook", () => {
       status: "apply_queued",
     });
   });
+});
+
+it("checks the same policy generation and agent pool on MCP and API confirmation, then records one decision", async () => {
+  await setSettings("approval-webhook", { enabled: false });
+  await setSettings("maintenance-windows", { enabled: false, windows: [] });
+  const id = `review-${suffix}`;
+  const ws = `ws-review-${suffix}`;
+  const pool = `pool-review-${suffix}`;
+  const policy = `set-review-${suffix}`;
+  await db.insert(agentPools).values({ id: pool, orgId, name: pool, organizationScoped: false });
+  await db.insert(workspaces).values({ id: ws, orgId, name: ws, executionMode: "agent", agentPoolId: pool });
+  await db
+    .insert(runs)
+    .values({ id, workspaceId: ws, status: "planned_and_saved", savePlan: true, createdAt: Date.now() });
+  const jobs = () => db.query.agentJobs.findMany({ where: eq(agentJobs.runId, id) });
+  const verifyBlocked = async (reason: string) => {
+    const blocked = await request(`/api/v2/runs/${id}/actions/apply`, "POST");
+    expect(blocked.status).toBe(409);
+    const message = (await blocked.json()).errors[0].detail;
+    expect(message).toContain(reason);
+    expect(await applyThroughMcp(id, "Do not record a rejected approval")).toEqual({
+      error: { category: "invalid_request", message },
+    });
+    expect(await jobs()).toEqual([]);
+    expect(await db.query.runs.findFirst({ where: eq(runs.id, id) })).toMatchObject({ status: "planned_and_saved" });
+  };
+  await verifyBlocked("agent pool");
+  await db.update(agentPools).set({ organizationScoped: true }).where(eq(agentPools.id, pool));
+  await db.insert(policySets).values({ id: policy, orgId, name: policy, kind: "sentinel" });
+  await db.insert(policySetWorkspaces).values({ id: policy, policySetId: policy, workspaceId: ws });
+  await verifyBlocked("policy");
+  await db.delete(policySets).where(eq(policySets.id, policy));
+  expect(await applyThroughMcp(id, " Approved after review ")).toEqual({ id, status: "apply_queued" });
+  expect((await request(`/api/v2/runs/${id}/actions/apply`, "POST")).status).toBe(409);
+  expect(await jobs()).toMatchObject([{ phase: "apply", status: "queued", agentPoolId: pool }]);
+  expect(await db.query.runComments.findMany({ where: eq(runComments.runId, id) })).toMatchObject([
+    { body: "Approved after review", userId: seed.userId },
+  ]);
+  const audit = await db.query.auditLogs.findMany({ where: eq(auditLogs.resourceId, id) });
+  expect(audit.filter((entry) => entry.action === "apply")).toMatchObject([
+    { userId: seed.userId, details: { source: "mcp", fromStatus: "planned_and_saved", toStatus: "apply_queued" } },
+  ]);
 });
 
 describe("AI plan explainer (21.2)", () => {

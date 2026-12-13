@@ -253,6 +253,13 @@ describe("openapi contract", () => {
   });
 
   it("derives route-specific success and error responses", () => {
+    for (const action of ["apply", "discard", "cancel", "force-cancel"]) {
+      const operation = paths[`/api/v2/runs/{run_id}/actions/${action}`]?.["post"] as
+        | { responses?: Record<string, unknown> }
+        | undefined;
+      expect(operation?.responses?.["202"], action).toBeDefined();
+      expect(operation?.responses?.["200"], action).toBeUndefined();
+    }
     const createOperation = paths["/api/v2/organizations"]?.["post"] as
       | { responses?: Record<string, unknown> }
       | undefined;

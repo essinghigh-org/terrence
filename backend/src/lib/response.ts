@@ -977,7 +977,7 @@ function buildRunAttributes(
   }> | null,
 ): Record<string, unknown> {
   const cancel = access.cancel && CANCELABLE_RUN_STATUSES.includes(run.status);
-  const apply = access.apply && CONFIRMABLE_RUN_STATUSES.includes(run.status);
+  const apply = access.apply && !run.planOnly && CONFIRMABLE_RUN_STATUSES.includes(run.status);
   const discard = access.discard && DISCARDABLE_RUN_STATUSES.includes(run.status);
   const forceCancel = access.admin && canForceCancelRun(run);
   return {
