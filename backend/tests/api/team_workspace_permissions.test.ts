@@ -114,9 +114,12 @@ describe("team workspace permission validation", () => {
         { id: `${scopeId}-local`, workspaceId, key: "LOCAL_FIXTURE", value: "local" },
         { id: `${scopeId}-other`, workspaceId: otherWorkspaceId, key: "OTHER_FIXTURE", value: "other" },
       ]);
-      const ids = await workspaceIdsForPermission(orgId, userId, null, null, "variables-read");
-      expect(ids).toContain(workspaceId);
-      expect(ids).not.toContain(otherWorkspaceId);
+      // Regression: 691973a
+      for (const permission of ["read", "run-read", "variables-read", "state-read", "state-outputs"] as const) {
+        const ids = await workspaceIdsForPermission(orgId, userId, null, null, permission);
+        expect(ids).toContain(workspaceId);
+        expect(ids).not.toContain(otherWorkspaceId);
+      }
       await db.insert(apiTokens).values({
         id: scopeId,
         userId,
@@ -139,15 +142,26 @@ describe("team workspace permission validation", () => {
   });
 
   it("validates relationship grants and blocks policy overrides from workspace admins", async () => {
-    const invalidAccess = await request("/api/v2/team-workspaces", "POST", relationshipBody({ access: "superuser" }));
-    expect(invalidAccess.status).toBe(422);
-
-    const invalidPermissions = await request(
-      "/api/v2/team-workspaces",
-      "POST",
-      relationshipBody({ access: "custom", permissions: { runs: "execute" } }),
-    );
-    expect(invalidPermissions.status).toBe(422);
+    // Regression: 9620586
+    for (const attributes of [
+      { access: "superuser" },
+      ...[
+        { runs: "execute" },
+        { variables: "plan" },
+        { "state-versions": "admin" },
+        { "policy-overrides": "true" },
+        { "run-tasks": 1 },
+        { "workspace-locking": null },
+        { "sentinel-mocks": "write" },
+        { unknown: true },
+      ].map((permissions) => ({ access: "custom", permissions })),
+    ]) {
+      const response = await request("/api/v2/team-workspaces", "POST", relationshipBody(attributes));
+      expect(response.status).toBe(422);
+      expect(
+        await db.query.teamWorkspaces.findFirst({ where: eq(teamWorkspaces.teamId, targetTeamId) }),
+      ).toBeUndefined();
+    }
 
     const deniedCreate = await request(
       "/api/v2/team-workspaces",

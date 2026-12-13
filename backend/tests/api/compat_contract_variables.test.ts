@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { eq } from "drizzle-orm";
+import * as fc from "fast-check";
 import { db } from "../../src/db";
 import { workspaceVariables, workspaces } from "../../src/db/schema";
+import { variableValueForRead } from "../../src/lib/variable-crypto";
 import {
   cleanupSeed,
   expectCollection,
@@ -60,21 +62,45 @@ describe("remote-workflow variables contract", () => {
     expectSelfLink(resource, "/api/v2/workspaces/");
   });
 
-  it("rejects a duplicate variable key with 422 instead of 500 (issue #594)", async () => {
-    const response = await request(`/api/v2/workspaces/${workspaceId}/vars`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        data: {
-          type: "vars",
-          attributes: { key: "region", value: "eu-west-1", category: "terraform" },
+  // Regression: 263ecfb bb067fc
+  it("rejects duplicate variables with 422 and preserves the original secret, even for envelope-like inputs", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.nat(),
+        fc.constantFrom("env", "terraform"),
+        fc.string({ unit: "binary", maxLength: 32 }),
+        async (index, category, input) => {
+          const key = `DUP_${index}`;
+          const original = `enc:v1:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA==:${Buffer.from(input).toString("base64")}`;
+          const create = (value: string) =>
+            request(`/api/v2/workspaces/${workspaceId}/vars`, {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ data: { type: "vars", attributes: { key, category, value, sensitive: true } } }),
+            });
+          const created = await expectSuccessResponse(await create(original), 201, "vars");
+          try {
+            expect(created.attributes["value"]).toBeNull();
+            const response = await create("replacement");
+            expect(response.status).toBe(422);
+            expect((await response.json()).errors[0]).toMatchObject({
+              status: "422",
+              detail: "Variable key already exists in this workspace",
+            });
+            const stored = await db.query.workspaceVariables.findFirst({
+              where: eq(workspaceVariables.id, created.id),
+            });
+            if (stored === undefined) throw new Error("original variable disappeared");
+            expect(stored.value).toBe("");
+            expect(stored.valueEncrypted).not.toBe(original);
+            expect(await variableValueForRead(stored)).toBe(original);
+          } finally {
+            await db.delete(workspaceVariables).where(eq(workspaceVariables.id, created.id));
+          }
         },
-      }),
-    });
-    expect(response.status).toBe(422);
-    const body = (await response.json()) as { errors: { status?: string; detail?: string }[] };
-    expect(body.errors[0]?.status).toBe("422");
-    expect(body.errors[0]?.detail).toBe("Variable key already exists in this workspace");
+      ),
+      { seed: 594, numRuns: 8 },
+    );
   });
 
   it("creates an environment variable and hides sensitive values on read", async () => {

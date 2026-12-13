@@ -1,3 +1,4 @@
+import * as fc from "fast-check";
 import { afterEach, describe, expect, test } from "bun:test";
 import { fetchVcsUrl } from "../../src/lib/webhooks";
 import { setExternalUrlTransportForTests } from "../../src/lib/url-safety";
@@ -56,6 +57,35 @@ describe("validated VCS transport", () => {
       authorization: null,
       url: "http://other-vcs.example.test/final",
     });
+  });
+
+  // Regression: daefdf1
+  test("authorization stays stripped after a cross-origin hop, including a return to the original host", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.constantFrom(301, 302, 303, 307, 308), { minLength: 2, maxLength: 5 }),
+        fc.integer({ min: 1024, max: 65535 }),
+        async (statuses, port) => {
+          const requests: ObservedRequest[] = [];
+          setExternalUrlTransportForTests(async (target, init) => {
+            const index = requests.length;
+            requests.push(observe(target, init));
+            const status = statuses[index];
+            if (status === undefined) return new Response("done");
+            const location = index === 0 ? `https://vcs.example.test:${port}/hop` : `https://vcs.example.test/${index}`;
+            return new Response(null, { status, headers: { Location: location } });
+          });
+          const response = await fetchVcsUrl("https://vcs.example.test/start", {
+            headers: { Authorization: "Bearer fixture" },
+          });
+          expect(response.status).toBe(200);
+          expect(requests).toHaveLength(statuses.length + 1);
+          expect(requests[0]?.authorization).toBe("Bearer fixture");
+          expect(requests.slice(1).every((r) => r.authorization === null)).toBeTrue();
+        },
+      ),
+      { seed: 548, numRuns: 12 },
+    );
   });
 
   test("matches native Fetch method and body handling for every redirect status", async () => {

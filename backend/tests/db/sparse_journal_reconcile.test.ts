@@ -190,7 +190,72 @@ test("boots cleanly on the 2026-08-23 prod shape: journal at 0025 plus seven out
   }
 }, 60_000);
 
-test("plan classifier: skips existing objects, runs missing ones, leaves untouched migrations to drizzle", () => {
+// Regression: efeb8c4 4b0dc47 463ef60
+test("property: every partial replica schema advances through the next column repair exactly once", () => {
+  const entries = readBundledMigrationJournal(DRIZZLE_DIR).slice(25, 27);
+  const rows = readBundledMigrationJournalRows(DRIZZLE_DIR);
+  const replicas = ["locks", "oauth_handshake_states", "registry_sync_leases"];
+  // Each table is absent, present without its expiry index, or fully present.
+  for (let shape = 0; shape < 3 ** replicas.length; shape++) {
+    const tables = new Set(["refresh_sessions", "api_tokens"]);
+    const indexes = new Set<string>();
+    const skip: boolean[] = [];
+    for (const [i, name] of replicas.entries()) {
+      const state = Math.floor(shape / 3 ** i) % 3;
+      if (state > 0) tables.add(name);
+      if (state === 2) indexes.add(`${name}_expires_idx`);
+      skip.push(state > 0, state === 2);
+    }
+    for (const hasLegacy of [false, true]) {
+      const columns = new Set(hasLegacy ? ["api_tokens.legacy"] : []);
+      const facts = { appliedRows: rows.slice(23, 25), tables, indexes, columns };
+      const plan = sparseJournalReconcilePlan(DRIZZLE_DIR, entries, facts);
+      expect(plan.map(({ hash, when }) => ({ hash, createdAt: when }))).toEqual(rows.slice(25, 27));
+      expect(plan[0]?.statements.map((statement) => statement.skip)).toEqual([...skip, false]);
+      // An unjournaled installation may also replay 0025 directly.
+      expect(plan[0]?.statements.slice(0, 6).every(({ sql }) => sql.includes("IF NOT EXISTS"))).toBe(true);
+      expect(plan[1]?.statements[0]?.skip).toBe(hasLegacy);
+      expect(plan[1]?.statements.slice(1).every((statement) => !statement.skip)).toBe(true);
+      expect(sparseJournalReconcilePlan(DRIZZLE_DIR, entries, { ...facts, appliedRows: rows.slice(23, 27) })).toEqual(
+        [],
+      );
+    }
+  }
+});
+
+// Regression: 259f85e
+test("property: rebuilding a table always recreates its unique indexes, even across consecutive rebuilds", () => {
+  const entries = readBundledMigrationJournal(DRIZZLE_DIR);
+  const rows = readBundledMigrationJournalRows(DRIZZLE_DIR);
+  for (const [start, end, names] of [
+    [22, 22, ["organizations_name_unique"]],
+    [48, 49, ["stack_agent_jobs_step_phase_idx", "stack_state_locks_stack_deployment_idx"]],
+  ] as const) {
+    for (let mask = 0; mask < 2 ** names.length; mask++) {
+      const indexes = new Set(names.filter((_, index) => (mask & (1 << index)) !== 0));
+      const plan = sparseJournalReconcilePlan(DRIZZLE_DIR, entries.slice(start, end + 1), {
+        appliedRows: rows.slice(start - 1, start),
+        tables: new Set([
+          "organizations",
+          "notification_configurations",
+          "policy_sets",
+          "stack_agent_jobs",
+          "stack_state_locks",
+        ]),
+        indexes,
+        columns: new Set(),
+      });
+      expect(plan).toHaveLength(end - start + 1);
+      for (const entry of plan) {
+        const unique = entry.statements.filter(({ sql }) => sql.startsWith("CREATE UNIQUE INDEX"));
+        expect(unique.length).toBeGreaterThan(0);
+        expect(unique.every(({ skip }) => !skip)).toBe(true);
+      }
+    }
+  }
+});
+
+test("plan classifier: skips existing objects and runs missing ones", () => {
   const entries = readBundledMigrationJournal(DRIZZLE_DIR);
   const entry26 = entries.find((entry) => entry.idx === 26)!;
   const entry27 = entries.find((entry) => entry.idx === 27)!;

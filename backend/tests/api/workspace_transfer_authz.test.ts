@@ -106,12 +106,7 @@ describe("workspace transfer authorization", () => {
     await db.delete(users).where(eq(users.id, memberOnlyId));
   });
 
-  it("401s when unauthenticated", async () => {
-    const res = await request("/api/v2/workspace-transfers", "POST", createTransferBody(wsId, dstOrgId));
-    expect(res.status).toBe(401);
-  });
-
-  it("422s when the source workspace or destination org is missing", async () => {
+  it("404s when the source workspace or destination org is missing", async () => {
     const noWs = await request(
       "/api/v2/workspace-transfers",
       "POST",
@@ -128,31 +123,23 @@ describe("workspace transfer authorization", () => {
     expect(noOrg.status).toBe(404);
   });
 
-  it("rejects creation by a user who is not an admin of the source workspace", async () => {
-    // outsider has no relationship with either org.
-    const res = await request("/api/v2/workspace-transfers", "POST", createTransferBody(wsId, dstOrgId), outsiderToken);
-    expect(res.status).toBe(404);
-  });
-
-  it("rejects creation by a non-owner member of the destination organization", async () => {
-    // memberOnlyId belongs to both orgs but owns neither.
-    const res = await request("/api/v2/workspace-transfers", "POST", createTransferBody(wsId, dstOrgId), memberToken);
-    expect(res.status).toBe(404);
-  });
-
-  it("allows creation for a source-workspace admin who owns the destination org", async () => {
-    const res = await request("/api/v2/workspace-transfers", "POST", createTransferBody(wsId, dstOrgId), ownerToken);
-    expect(res.status).toBe(201);
-    const body = (await res.json()) as { data: { id: string } };
-    expect(body.data.id.startsWith("wt-")).toBeTrue();
-    createdTransferIds.push(body.data.id);
-  });
-
-  it("allows creation for a site admin", async () => {
-    const res = await request("/api/v2/workspace-transfers", "POST", createTransferBody(wsId, dstOrgId), adminToken);
-    expect(res.status).toBe(201);
-    const adminBody = (await res.json()) as { data: { id: string } };
-    createdTransferIds.push(adminBody.data.id);
+  // Regression: 7d0d35c
+  it("creates transfers only for authorized owners and site admins", async () => {
+    for (const [token, status] of [
+      [undefined, 401],
+      [outsiderToken, 404],
+      [memberToken, 404],
+      [ownerToken, 201],
+      [adminToken, 201],
+    ] as const) {
+      const response = await request("/api/v2/workspace-transfers", "POST", createTransferBody(wsId, dstOrgId), token);
+      expect(response.status).toBe(status);
+      if (status === 201) {
+        const body = (await response.json()) as { data: { id: string } };
+        expect(body.data.id).toStartWith("wt-");
+        createdTransferIds.push(body.data.id);
+      }
+    }
   });
 
   it("422s when the destination project belongs to another organization", async () => {
@@ -213,39 +200,23 @@ describe("workspace transfer authorization", () => {
     const pausedId = ((await paused.json()) as { data: { id: string } }).data.id;
     createdTransferIds.push(pausedId);
 
-    const outsiderCancel = await request(
-      `/api/v2/workspace-transfers/${created}/actions/cancel`,
-      "POST",
-      {},
-      outsiderToken,
-    );
-    expect(outsiderCancel.status).toBe(404);
-    const outsiderResume = await request(
-      `/api/v2/workspace-transfers/${pausedId}/actions/resume`,
-      "POST",
-      {},
-      outsiderToken,
-    );
-    expect(outsiderResume.status).toBe(404);
-
-    // Issue #614: a non-owner member of both orgs can SEE the transfer but
-    // must not cancel or resume it — lifecycle needs the creation bar.
-    const memberGet = await request(`/api/v2/workspace-transfers/${created}`, "GET", undefined, memberToken);
-    expect(memberGet.status).toBe(200);
-    const memberCancel = await request(
-      `/api/v2/workspace-transfers/${created}/actions/cancel`,
-      "POST",
-      {},
-      memberToken,
-    );
-    expect(memberCancel.status).toBe(404);
-    const memberResume = await request(
-      `/api/v2/workspace-transfers/${pausedId}/actions/resume`,
-      "POST",
-      {},
-      memberToken,
-    );
-    expect(memberResume.status).toBe(404);
+    // Regression: 7d0d35c 4c8ba0f
+    // Membership permits viewing the transfer but does not grant lifecycle actions.
+    for (const [caller, readStatus] of [
+      [outsiderToken, 404],
+      [memberToken, 200],
+    ] as const) {
+      expect((await request(`/api/v2/workspace-transfers/${created}`, "GET", undefined, caller)).status).toBe(
+        readStatus,
+      );
+      for (const [id, action] of [
+        [created, "cancel"],
+        [pausedId, "resume"],
+      ] as const) {
+        const denied = await request(`/api/v2/workspace-transfers/${id}/actions/${action}`, "POST", {}, caller);
+        expect(denied.status).toBe(404);
+      }
+    }
 
     const resume = await request(`/api/v2/workspace-transfers/${pausedId}/actions/resume`, "POST", {}, ownerToken);
     expect(resume.status).toBe(200);

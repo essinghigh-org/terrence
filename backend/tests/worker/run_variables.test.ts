@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import * as fc from "fast-check";
+import { runVariablesForWrite } from "../../src/lib/run-variables";
 import {
   buildRunPhaseEnv,
   buildSanitizedEnv,
@@ -7,9 +9,8 @@ import {
 } from "../../src/worker";
 
 // Issue #577: per-run variables respect category. Env-category keys land in
-// the environment directly (never TF_VAR_-prefixed, never -var flags);
-// sensitive terraform keys arrive as TF_VAR_ entries; non-sensitive
-// terraform keys are left for the run tfvars file (absent from env).
+// the environment directly. Terraform keys travel in the private run
+// tfvars file, regardless of their sensitivity.
 describe("run variable normalization and env composition (#577)", () => {
   it("defaults missing category to terraform", () => {
     expect(normalizeRunVariables([{ key: "region", value: "us-east-1" }])).toEqual([
@@ -86,9 +87,7 @@ describe("run variable normalization and env composition (#577)", () => {
 
 // Issues #607, #608: plan and apply build their environments from one
 // recipe, so provider credentials injected at plan time are present at apply
-// time with identical routing — env keys verbatim (never TF_VAR_-prefixed),
-// sensitive terraform as TF_VAR_, non-sensitive terraform left for the
-// tfvars files.
+// time with identical routing.
 describe("run variable env parity across phases (#607, #608)", () => {
   const workspaceVars = [
     { key: "WS_REGION", value: "us-east-1", category: "env" },
@@ -102,10 +101,41 @@ describe("run variable env parity across phases (#607, #608)", () => {
     { key: "legacy", value: "v" },
   ];
 
-  it("routes run variables identically for plan and apply", () => {
-    const plan = buildRunPhaseEnv(workspaceVars, runVariables, { TF_CLI_CONFIG_FILE: "/plan" });
-    const apply = buildRunPhaseEnv(workspaceVars, runVariables, { TF_CLI_CONFIG_FILE: "/apply" });
-    expect(plan).toEqual({ ...apply, TF_CLI_CONFIG_FILE: "/plan" });
+  // Regression: 2a8774a 26ced77 4b99ac8
+  it("preserves run inputs across persistence, plan and apply with independent category precedence", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.string({ unit: "binary", maxLength: 80 }),
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        async (value, sensitive, envPriority, tfPriority) => {
+          const key = "DEPLOY_REGION";
+          const workspace = [
+            { key, category: "terraform", value: "workspace-tf", priority: tfPriority },
+            { key, category: "env", value: "workspace-env", priority: envPriority },
+          ];
+          const run = await runVariablesForWrite([
+            { key, value, sensitive },
+            { key, value: "run-env", category: "env", sensitive },
+          ]);
+          if (sensitive) expect(run.every((v) => v.value === "" && v.valueEncrypted !== undefined)).toBe(true);
+          const plan = buildRunPhaseEnv(workspace, run, { TF_CLI_CONFIG_FILE: "/plan" });
+          const apply = buildRunPhaseEnv(workspace, run, { TF_CLI_CONFIG_FILE: "/apply" });
+          expect(plan).toEqual({ ...apply, TF_CLI_CONFIG_FILE: "/plan" });
+          expect(plan[key]).toBe(envPriority ? "workspace-env" : "run-env");
+          expect(plan["TF_VAR_DEPLOY_REGION"]).toBeUndefined();
+          const lines = runTerraformVariableLines(run, workspace);
+          if (tfPriority) expect(lines).toEqual([]);
+          else {
+            expect(lines).toHaveLength(1);
+            expect(lines[0]).toStartWith(`${key} = "`);
+            expect(JSON.parse((lines[0] ?? "").slice(key.length + 3))).toBe(value);
+          }
+        },
+      ),
+      { seed: 607, numRuns: 48 },
+    );
   });
 
   it("keeps run Terraform secrets exclusively in private files while preserving environment inputs", () => {

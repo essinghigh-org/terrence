@@ -53,7 +53,7 @@ describe("Admin Operations API contract", () => {
     ]);
     await db.insert(organizations).values([
       { id: orgId, name: orgName },
-      { id: isolatedOrgId, name: isolatedOrgName, defaultIacBinary: "tofu" },
+      { id: isolatedOrgId, name: isolatedOrgName, defaultIacBinary: "tofu", defaultTerraformVersion: "1.9.0" },
     ]);
     await db.insert(organizationMemberships).values([{ id: crypto.randomUUID(), userId, orgId, role: "owner" }]);
     // Token stored as hash
@@ -69,7 +69,7 @@ describe("Admin Operations API contract", () => {
     await db.insert(workspaces).values([{ id: workspaceId, name: `ws-${suffix}`, orgId }]);
     await db
       .insert(workspaces)
-      .values([{ id: isolatedWorkspaceId, name: `isolated-ws-${suffix}`, orgId: isolatedOrgId }]);
+      .values([{ id: isolatedWorkspaceId, name: `isolated-ws-${suffix}`, orgId: isolatedOrgId, autoApply: true }]);
     await db.insert(runs).values([
       {
         id: activeRunId,
@@ -140,11 +140,18 @@ describe("Admin Operations API contract", () => {
     const isolatedRow = getOrgsBody.data.find((o: any) => o.id === isolatedOrgName);
     expect(isolatedRow?.attributes?.["default-iac-binary"]).toBe("tofu");
 
+    expect(isolatedRow?.attributes?.["default-terraform-version"]).toBe("1.9.0");
+
     // 4. Admin Workspaces list
     const getWsRes = await request("/api/v2/admin/workspaces");
     expect(getWsRes.status).toBe(200);
     const getWsBody = await getWsRes.json();
     expect(getWsBody.data.some((w: any) => w.id === workspaceId)).toBeTrue();
+
+    expect(getWsBody.data.find((w: { id: string }) => w.id === isolatedWorkspaceId)?.attributes).toMatchObject({
+      "organization-name": isolatedOrgName,
+      "auto-apply": true,
+    });
 
     // 5. Admin active runs list
     const getRunsRes = await request("/api/v2/admin/runs");

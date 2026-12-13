@@ -61,12 +61,22 @@ describe("run relationship linkage (audit finding 6)", () => {
       isDestroy: false,
       createdAt: Date.now(),
     });
-    await db.insert(policyChecks).values({
-      id: checkId,
-      runId,
-      status: "failed",
-      result: { error: "rule violated" },
-    });
+    // The linkage loader projects results only for unscoped checks. Only the
+    // literal boolean marker denotes an internal evaluation checkpoint.
+    await db.insert(policyChecks).values([
+      {
+        id: checkId,
+        runId,
+        status: "failed",
+        result: { error: "rule violated", "policy-evaluation-checkpoint": "true" },
+      },
+      {
+        id: `checkpoint-${suffix}`,
+        runId,
+        status: "passed",
+        result: { "policy-evaluation-checkpoint": true },
+      },
+    ]);
     await db.insert(taskStages).values({
       id: stageId,
       runId,

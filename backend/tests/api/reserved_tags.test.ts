@@ -191,6 +191,13 @@ describe("reserved tag keys", () => {
         })
       ).status,
     ).toBe(200);
+    const bulkMove = await request("POST", `/api/v2/projects/${projectId}/relationships/workspaces`, {
+      data: [{ type: "workspaces", id: detachedWorkspaceId }],
+    });
+    expect(bulkMove.status).toBe(422);
+    expect(
+      (await db.query.workspaces.findFirst({ where: eq(workspaces.id, detachedWorkspaceId) }))?.projectId,
+    ).toBeNull();
     const move = {
       data: {
         type: "workspaces",

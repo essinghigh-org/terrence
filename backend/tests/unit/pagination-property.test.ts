@@ -1,34 +1,6 @@
-/**
- * pagination-property.test.ts — property tests for the shared pagination
- * helpers in src/lib/utils.ts (kanban 22.7).
- *
- * Covers the empty page, exact page, last-partial-page and invalid-value
- * cases called out in the task, plus randomized properties over the
- * `pageRequest` parser and the `pagination` link/meta builder:
- *
- *   - pageRequest: absent/NaN/zero/negative/float/huge/garbage inputs fall
- *     back to the documented defaults; size is clamped to the 100 cap.
- *   - pagination: prev/next/first/last link presence and targets are
- *     consistent with ceil(totalCount / pageSize); meta mirrors links.
- *   - Partition property: walking pages 1..totalPages with the same slicing
- *     the routes use reproduces the original list exactly (no loss, no
- *     duplication, order preserved) for every (N, size) pair in a small
- *     exhaustive grid including empty, exact, and partial final pages.
- */
 import { describe, expect, test } from "bun:test";
-import { pageRequest, pagination, type RequestWithUrl } from "../../src/lib/utils";
-
-/** Deterministic mulberry32 PRNG so fuzz runs are reproducible. */
-function mulberry32(seed: number): () => number {
-  let state = seed >>> 0;
-  return (): number => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = state;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+import * as fc from "fast-check";
+import { cursorPagination, pageRequest, pagination, type RequestWithUrl } from "../../src/lib/pagination";
 
 function requestWithQuery(query: string): RequestWithUrl {
   return { url: `http://test.local/api/v2/organizations/acme/workspaces?${query}` };
@@ -92,19 +64,23 @@ describe("pageRequest (query parser)", () => {
   });
 
   test("fuzz: random query strings never throw and never exceed the cap", () => {
-    const rand = mulberry32(22_07);
-    const tokens = ["", "0", "1", "-3", "12abc", "1e2", "abc", "100", "101", "99999999999999999999", " 5 ", "%00"];
-    for (let i = 0; i < 2000; i++) {
-      const numberTok = tokens[Math.floor(rand() * tokens.length)];
-      const sizeTok = tokens[Math.floor(rand() * tokens.length)];
-      const parsed = pageRequest(requestWithQuery(`page[number]=${numberTok}&page[size]=${sizeTok}`));
-      expect(Number.isSafeInteger(parsed.number)).toBe(true);
-      expect(parsed.number).toBeGreaterThanOrEqual(1);
-      expect(Number.isSafeInteger(parsed.size)).toBe(true);
-      expect(parsed.size).toBeGreaterThanOrEqual(1);
-      expect(parsed.size).toBeLessThanOrEqual(100);
-      if (sizeTok === "100" || sizeTok === "101") expect(parsed.size).toBe(100);
-    }
+    const token = fc.oneof(
+      fc.constantFrom("", "0", "1", "-3", "12abc", "1e2", "abc", "100", "101", "99999999999999999999", " 5 ", "%00"),
+      fc.string(),
+    );
+    fc.assert(
+      fc.property(token, token, (numberToken, sizeToken) => {
+        const params = new URLSearchParams({ "page[number]": numberToken, "page[size]": sizeToken });
+        const parsed = pageRequest(requestWithQuery(params.toString()));
+        expect(Number.isSafeInteger(parsed.number)).toBe(true);
+        expect(parsed.number).toBeGreaterThanOrEqual(1);
+        expect(Number.isSafeInteger(parsed.size)).toBe(true);
+        expect(parsed.size).toBeGreaterThanOrEqual(1);
+        expect(parsed.size).toBeLessThanOrEqual(100);
+        if (sizeToken === "100" || sizeToken === "101") expect(parsed.size).toBe(100);
+      }),
+      { numRuns: 2000, seed: 22_07 },
+    );
   });
 });
 
@@ -169,82 +145,88 @@ describe("pagination (link/meta builder)", () => {
     expect(p.links["self"]).toBe(request.url);
   });
 
-  test("fuzz: link presence/targets match ceil(total/size) for arbitrary inputs", () => {
-    const rand = mulberry32(0x5eed);
-    const pageLink = (base: RequestWithUrl, page: number, size: number): string => {
-      const url = new URL(base.url);
-      url.searchParams.set("page[number]", String(page));
-      url.searchParams.set("page[size]", String(size));
-      return url.toString();
-    };
-    for (let i = 0; i < 5000; i++) {
-      const totalCount = Math.floor(rand() * 5000);
-      const pageSize = 1 + Math.floor(rand() * 100);
-      // Empty collections still have a page-1 link, so the implementation
-      // reports one page even when the collection has no items.
-      const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
-      const currentPage = 1 + Math.floor(rand() * (totalPages + 5)); // includes over-page
-      const req = requestWithQuery(`page[number]=${currentPage}&page[size]=${pageSize}`);
-      const p = pagination(req, currentPage, pageSize, totalCount);
-      const meta = p.meta["pagination"] as Record<string, unknown>;
-      const self = p.links["self"]!;
-
-      expect(meta["total-pages"]).toBe(totalPages);
-      expect(meta["total-count"]).toBe(totalCount);
-      expect(meta["current-page"]).toBe(currentPage);
-      expect(meta["page-size"]).toBe(pageSize);
-      expect(meta["prev-page"]).toBe(currentPage > 1 ? currentPage - 1 : null);
-      expect(meta["next-page"]).toBe(currentPage < totalPages ? currentPage + 1 : null);
-      expect(p.links["prev"]).toBe(currentPage > 1 ? pageLink(req, currentPage - 1, pageSize) : null);
-      expect(p.links["next"]).toBe(currentPage < totalPages ? pageLink(req, currentPage + 1, pageSize) : null);
-      expect(p.links["first"]).toBe(pageLink(req, 1, pageSize));
-      expect(p.links["last"]).toBe(pageLink(req, totalPages, pageSize));
-      expect(self).toBe(req.url);
-      // every generated link round-trips to a valid page param
-      for (const link of [p.links["self"], p.links["first"], p.links["prev"], p.links["next"], p.links["last"]]) {
-        if (link === null || link === undefined) continue;
-        const params = new URL(link).searchParams;
-        const num = Number(params.get("page[number]"));
-        const size = Number(params.get("page[size]"));
-        expect(Number.isInteger(num)).toBe(true);
-        expect(num).toBeGreaterThanOrEqual(1);
-        expect(size).toBe(pageSize);
-      }
-    }
+  // Regression: a91fabe
+  test("metadata and links agree for empty, populated and out-of-range pages", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 5000 }),
+        fc.integer({ min: 1, max: 100 }),
+        fc.integer({ min: 1, max: 5005 }),
+        (count, size, pick) => {
+          const last = Math.max(1, Math.ceil(count / size));
+          const page = 1 + (pick % (last + 5));
+          const request = requestWithQuery(`filter[status]=pending&page[number]=${page}&page[size]=${size}`);
+          const { links, meta } = pagination(request, page, size, count);
+          const prev = page > 1 ? page - 1 : null;
+          const next = page < last ? page + 1 : null;
+          expect(meta["pagination"]).toEqual({
+            "current-page": page,
+            "page-size": size,
+            "total-count": count,
+            "total-pages": last,
+            "prev-page": prev,
+            "next-page": next,
+          });
+          expect(links["self"]).toBe(request.url);
+          for (const [key, target] of Object.entries({ first: 1, last, prev, next })) {
+            if (target === null) {
+              expect(links[key]).toBeNull();
+              continue;
+            }
+            const url = new URL(links[key] ?? "");
+            expect(url.searchParams.get("filter[status]")).toBe("pending");
+            expect(pageRequest({ url: url.href })).toEqual({ number: target, size });
+          }
+        },
+      ),
+      { numRuns: 5000, seed: 0x5eed },
+    );
   });
 });
 
-describe("partition property: paging a list reproduces it exactly", () => {
-  test("exhaustive grid over empty, exact, and partial final pages", () => {
-    for (let n = 0; n <= 40; n++) {
-      const items = Array.from({ length: n }, (_, i) => `item-${i}`);
-      for (let size = 1; size <= 20; size++) {
-        const totalPages = Math.max(1, Math.ceil(n / size));
-        const collected: string[] = [];
-        for (let page = 1; page <= totalPages; page++) {
-          const slice = items.slice((page - 1) * size, page * size);
-          // every page except the last must be exactly full
-          if (page < totalPages) expect(slice.length).toBe(size);
-          collected.push(...slice);
-        }
-        // no loss, no duplication, order preserved
-        expect(collected).toEqual(items);
+// Regression: 3590d4b
+test("cursor links round-trip opaque values and repeated filters, and terminate without a successor", () => {
+  const request = requestWithQuery("page[cursor]=old&page[cursor]=duplicate&page[size]=1&filter[tag]=a&filter[tag]=b");
+  const cursor = fc.option(fc.oneof(fc.string({ unit: "binary" }), fc.constant("a+b/#?%&=")));
+  fc.assert(
+    fc.property(cursor, fc.boolean(), fc.integer({ min: 1, max: 100 }), (value, hasMore, size) => {
+      const { links, meta } = cursorPagination(request, value, size, hasMore);
+      expect(links["self"]).toBe(request.url);
+      expect(meta["pagination"]).toEqual({
+        "page-size": size,
+        "next-cursor": hasMore ? value : null,
+        cursor: value,
+      });
+      if (value === null || !hasMore) {
+        expect(links["next"]).toBeNull();
+        return;
       }
-    }
-  });
+      const params = new URL(links["next"] ?? "").searchParams;
+      expect(params.getAll("page[cursor]")).toEqual([value]);
+      expect(params.getAll("page[size]")).toEqual([String(size)]);
+      expect(params.getAll("filter[tag]")).toEqual(["a", "b"]);
+    }),
+    { numRuns: 500, seed: 0x3590d4b },
+  );
+});
 
-  test("fuzz: random (count, size) pairs over larger lists", () => {
-    const rand = mulberry32(0x7a67e);
-    for (let i = 0; i < 300; i++) {
-      const n = Math.floor(rand() * 1000);
-      const size = 1 + Math.floor(rand() * 100);
-      const items = Array.from({ length: n }, (_, idx) => idx);
-      const totalPages = Math.max(1, Math.ceil(n / size));
+// Regression: a91fabe
+test("walking real next links visits every item once and stops after the final page", () => {
+  for (let count = 0; count <= 40; count++) {
+    const items = Array.from({ length: count }, (_, index) => index);
+    for (let size = 1; size <= 20; size++) {
       const collected: number[] = [];
-      for (let page = 1; page <= totalPages; page++) {
-        collected.push(...items.slice((page - 1) * size, page * size));
+      let url: string | null | undefined = requestWithQuery(`page[size]=${size}`).url;
+      for (let page = 1; page <= Math.max(1, Math.ceil(count / size)); page++) {
+        const request: RequestWithUrl = { url: url ?? "" };
+        const parsed = pageRequest(request);
+        expect(parsed).toEqual({ number: page, size });
+        const start = (parsed.number - 1) * parsed.size;
+        collected.push(...items.slice(start, start + parsed.size));
+        url = pagination(request, parsed.number, parsed.size, count).links["next"];
       }
+      expect(url).toBeNull();
       expect(collected).toEqual(items);
     }
-  });
+  }
 });

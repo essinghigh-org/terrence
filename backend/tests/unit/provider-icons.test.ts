@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fc from "fast-check";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -189,56 +190,60 @@ test("resolves exact provider artwork through the Terraform Registry v2 API", as
   }
 });
 
-test("resolves legacy GitHub slug artwork through the Registry owner avatar", async () => {
+// Regression: 5795789 f83ca38 4338e4a
+test("canonical aliases share one v2 discovery and legacy artwork follows the exact owner", async () => {
   fixtureDirectory = await mkdtemp(join("/tmp", "terrence-provider-icons-"));
   setFixtureStorage(fixtureDirectory);
-
   const originalFetch = globalThis.fetch;
-  const requestedUrls: string[] = [];
-  const expectedArtworkUrl = "https://avatars.githubusercontent.com/u/314135?v=4";
-  const expectedAvatarKey = AvatarService.cacheKey("provider-icon", expectedArtworkUrl);
-  globalThis.fetch = (async (input: string | Request): Promise<Response> => {
-    const requestUrl = typeof input === "string" ? input : input.url;
-    requestedUrls.push(requestUrl);
-    const parsed = new URL(requestUrl);
-    if (parsed.pathname === "/v2/providers") {
-      expect(parsed.searchParams.get("filter[namespace]")).toBe("cloudflare");
-      expect(parsed.searchParams.get("filter[name]")).toBe("cloudflare");
-      return new Response(
-        JSON.stringify({
-          data: [
-            {
-              attributes: {
-                namespace: "cloudflare",
-                name: "cloudflare",
-                "full-name": "cloudflare/cloudflare",
-                "logo-url": "https://avatars3.githubusercontent.com/cloudflare",
-              },
-            },
-          ],
-        }),
-        { status: 200, headers: { "content-type": "application/vnd.api+json" } },
-      );
-    }
-    expect(parsed.pathname).toBe("/github/users/cloudflare");
-    return new Response(
-      JSON.stringify({
-        login: "cloudflare",
-        avatar_url: expectedArtworkUrl,
-      }),
-      { status: 200, headers: { "content-type": "application/json" } },
-    );
-  }) as unknown as typeof fetch;
-
+  let iteration = 0;
   try {
-    const avatarUrl = await resolveProviderIconUrl("registry.terraform.io/cloudflare/cloudflare");
-    expect(avatarUrl).toBe(`/api/v2/avatars/${expectedAvatarKey}`);
-    const metadata = await AvatarService.readMeta(expectedAvatarKey);
-    expect(metadata?.url).toBe(expectedArtworkUrl);
-    expect(requestedUrls).toHaveLength(2);
-    expect(requestedUrls[0]).not.toContain("/v1/providers/");
-
-    expect(requestedUrls[1]).toBe("https://registry.terraform.io/github/users/cloudflare");
+    await fc.assert(
+      fc.asyncProperty(
+        fc.stringMatching(/^[a-z][a-z0-9]{1,12}$/),
+        fc.constantFrom("", "1", "3", "12"),
+        fc.boolean(),
+        async (namespace, shard, explicit) => {
+          const name = `widget-${++iteration}`;
+          const short = `${namespace}/${name}`;
+          const full = `registry.terraform.io/${short}`;
+          const artwork = `https://avatars.githubusercontent.com/u/${iteration}?v=4`;
+          const key = AvatarService.cacheKey("provider-icon", artwork);
+          const requests: URL[] = [];
+          globalThis.fetch = (async (input: string) => {
+            requests.push(new URL(input));
+            if (requests.length > 1) return Response.json({ login: namespace, avatar_url: artwork });
+            return Response.json({
+              data: [
+                {
+                  attributes: { name, namespace, "full-name": `${namespace}-other/${name}`, "logo-url": "/wrong.svg" },
+                },
+                { attributes: { name, namespace: `${namespace}-other`, "full-name": short, "logo-url": "/wrong.svg" } },
+                {
+                  attributes: {
+                    name,
+                    namespace,
+                    "full-name": (explicit ? full : short).toUpperCase(),
+                    "logo-url": `https://avatars${shard}.githubusercontent.com/${namespace}`,
+                  },
+                },
+              ],
+            });
+          }) as unknown as typeof fetch;
+          const result = await Promise.all(
+            [short, full.toUpperCase(), `registry.opentofu.org/${short}`].map(resolveProviderIconUrl),
+          );
+          expect(result).toEqual([`/api/v2/avatars/${key}`, `/api/v2/avatars/${key}`, null]);
+          expect((await AvatarService.readMeta(key))?.url).toBe(artwork);
+          expect(requests.map((url) => url.origin + url.pathname)).toEqual([
+            "https://registry.terraform.io/v2/providers",
+            `https://registry.terraform.io/github/users/${namespace}`,
+          ]);
+          expect(requests[0]?.searchParams.get("filter[namespace]")).toBe(namespace);
+          expect(requests[0]?.searchParams.get("filter[name]")).toBe(name);
+        },
+      ),
+      { seed: 214, numRuns: 16 },
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }

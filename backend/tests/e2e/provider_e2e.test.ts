@@ -792,6 +792,7 @@ function mainTf(suffix: string, username: string): string {
 resource "tfe_project" "proj" {
   organization = tfe_organization.org.name
   name         = "pe2e-proj-${suffix}"
+  tags         = { environment = "lab" }
 }
 
 resource "tfe_workspace" "ws" {
@@ -1498,6 +1499,7 @@ output "ds_ws2_name"     { value = data.tfe_workspace.d_ws2.name }
 output "ds_wsids_full"   { value = data.tfe_workspace_ids.d_wsids.full_names }
 output "hyid"            { value = tfe_hyok_configuration.hyok.id }
 output "ds_proj_name"    { value = data.tfe_project.d_proj.name }
+output "ds_proj_env"     { value = data.tfe_project.d_proj.effective_tags["environment"] }
 output "ds_projs_names"  { value = [for p in data.tfe_projects.d_projs.projects : p.name] }
 output "ds_team_name"    { value = data.tfe_team.d_team.name }
 output "ds_teams_names"  { value = data.tfe_teams.d_teams.names }
@@ -2158,6 +2160,7 @@ data "tfe_hyok_encrypted_data_key" "d_hyok_dek" {
             expect.arrayContaining([`pe2e-org-${suffix}/pe2e-ws-${suffix}`]),
           );
           expect(val("ds_proj_name")).toBe(`pe2e-proj-${suffix}`);
+          expect(val("ds_proj_env")).toBe("lab");
           expect(val("ds_projs_names")).toEqual(expect.arrayContaining([`pe2e-proj-${suffix}`]));
           expect(val("ds_team_name")).toBe(`pe2e-team-${suffix}`);
           expect(val("ds_teams_names")).toEqual(expect.arrayContaining([`pe2e-team-${suffix}`]));

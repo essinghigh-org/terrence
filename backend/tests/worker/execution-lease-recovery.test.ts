@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { eq, inArray } from "drizzle-orm";
+import { RUN_TERMINAL_STATUSES } from "../../src/lib/run-status";
 
 const previousHa = process.env["TERRENCE_HA_ENABLED"];
 const previousNodeId = process.env["TERRENCE_NODE_ID"];
@@ -260,15 +261,19 @@ describe("expired local execution recovery", () => {
     expect(recovered?.lockOwnerId).toBeNull();
   });
 
-  test("recovery pages past a full batch of live owners to release a later terminal lock", async () => {
+  // Regression: d739c9e
+  test("recovery pages past a full batch of live owners and releases every terminal status", async () => {
     const held = Array.from({ length: 500 }, (_, index) => ({
       workspaceId: `aaa-live-lock-${suffix}-${String(index).padStart(3, "0")}`,
       runId: `run-live-lock-${suffix}-${index}`,
+      status: RUN_TERMINAL_STATUSES[index] ?? "planning",
     }));
-    const terminalWorkspace = `zzz-terminal-lock-${suffix}`;
-    const terminalRun = `run-terminal-lock-${suffix}`;
-    const allWorkspaceIds = [...held.map((item) => item.workspaceId), terminalWorkspace];
-    const allRunIds = [...held.map((item) => item.runId), terminalRun];
+    const finished = RUN_TERMINAL_STATUSES.map((status) => ({
+      workspaceId: `zzz-terminal-lock-${suffix}-${status}`,
+      runId: `run-terminal-lock-${suffix}-${status}`,
+      status,
+    }));
+    const all = [...held, ...finished];
     const liveUntil = Date.now() + 120_000;
     try {
       for (let offset = 0; offset < held.length; offset += 100) {
@@ -283,38 +288,56 @@ describe("expired local execution recovery", () => {
         );
         await db
           .insert(runs)
-          .values(batch.map((item) => executionRun(item.runId, item.workspaceId, "planning", "plan", liveUntil)));
+          .values(batch.map((item) => executionRun(item.runId, item.workspaceId, item.status, "plan", liveUntil)));
       }
-      await db.insert(workspaces).values({
-        id: terminalWorkspace,
-        orgId,
-        name: terminalWorkspace,
-        locked: true,
-        lockOwnerType: "run",
-        lockOwnerId: terminalRun,
-      });
-      await db.insert(runs).values({
-        id: terminalRun,
-        workspaceId: terminalWorkspace,
-        status: "applied",
-        createdAt: Date.now(),
-      });
+      await db.insert(workspaces).values(
+        finished.map(({ workspaceId, runId }) => ({
+          id: workspaceId,
+          orgId,
+          name: workspaceId,
+          locked: true,
+          lockOwnerType: "run",
+          lockOwnerId: runId,
+        })),
+      );
+      await db
+        .insert(runs)
+        .values(
+          finished.map(({ workspaceId, runId, status }) => ({ id: runId, workspaceId, status, createdAt: Date.now() })),
+        );
 
       await reconcileInterruptedLocalRuns();
-      const recovered = await db.query.workspaces.findFirst({ where: eq(workspaces.id, terminalWorkspace) });
-      expect(recovered).toMatchObject({ locked: false, lockOwnerId: null, lockOwnerType: null });
-      const active = await db.query.workspaces.findMany({
+      const locks = await db.query.workspaces.findMany({
         where: inArray(
           workspaces.id,
-          held.map((item) => item.workspaceId),
+          all.map((item) => item.workspaceId),
         ),
-        columns: { locked: true },
+        columns: { id: true, locked: true, lockOwnerId: true, lockOwnerType: true },
       });
-      expect(active).toHaveLength(500);
-      expect(active.every((workspace) => workspace.locked)).toBe(true);
+      const byId = new Map(locks.map((lock) => [lock.id, lock]));
+      for (const item of held) {
+        expect(byId.get(item.workspaceId)).toMatchObject({
+          locked: true,
+          lockOwnerId: item.runId,
+          lockOwnerType: "run",
+        });
+      }
+      for (const item of finished) {
+        expect(byId.get(item.workspaceId)).toMatchObject({ locked: false, lockOwnerId: null, lockOwnerType: null });
+      }
     } finally {
-      await db.delete(runs).where(inArray(runs.id, allRunIds));
-      await db.delete(workspaces).where(inArray(workspaces.id, allWorkspaceIds));
+      await db.delete(runs).where(
+        inArray(
+          runs.id,
+          all.map((item) => item.runId),
+        ),
+      );
+      await db.delete(workspaces).where(
+        inArray(
+          workspaces.id,
+          all.map((item) => item.workspaceId),
+        ),
+      );
     }
   });
 });

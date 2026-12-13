@@ -143,6 +143,7 @@ const generatedUrlArbitrary: fc.Arbitrary<GenUrl> = fc
   }));
 
 describe("fuzz: outbound URL validator", () => {
+  // Regression: 7dfaeaf
   it("rejects private literals and accepts public literals across 3000 generated URLs", (): void => {
     fc.assert(
       fc.property(generatedUrlArbitrary, ({ url, expectBlocked }) => {
@@ -293,26 +294,38 @@ describe("fuzz: outbound URL validator", () => {
     expect(await validateExternalUrlResolved("http://example.com/", false, failingResolver)).toContain("resolve");
   });
 
-  it("returns a validated address that callers can pin without a second DNS lookup", async () => {
-    let resolutions = 0;
-    const result = await resolveExternalUrl("https://example.com/hook", false, async () => {
-      resolutions += 1;
-      return ["93.184.216.34"];
-    });
-    expect(result).toEqual({ target: { address: "93.184.216.34", url: "https://example.com/hook" } });
-    expect(resolutions).toBe(1);
+  // Regression: fec60bd 17e212a 375c930 3b79a61
+  it("pins the first answer after checking every address against the outbound policy", async () => {
+    const saved = process.env["TERRENCE_OUTBOUND_ALLOW_CIDRS"];
+    process.env["TERRENCE_OUTBOUND_ALLOW_CIDRS"] = "10.100.0.0/24";
+    try {
+      const allowed = ["93.184.216.34", "10.100.0.25", "2001:4860:4860::8888"];
+      const answers = fc.shuffledSubarray([...allowed, "127.0.0.1", "10.100.1.25"]);
+      await fc.assert(
+        fc.asyncProperty(answers, async (addresses) => {
+          let lookups = 0;
+          const url = "https://example.com/hook";
+          const result = await resolveExternalUrl(url, false, () => {
+            lookups += 1;
+            return Promise.resolve(addresses);
+          });
+          expect(lookups).toBe(1);
+          if (addresses[0] === undefined) expect(result).toEqual({ error: "URL could not be resolved safely" });
+          else if (addresses.every((ip) => allowed.includes(ip)))
+            expect(result).toEqual({ target: { address: addresses[0], url } });
+          else expect(result).toEqual({ error: "URL points to a private or loopback address" });
+        }),
+        { seed: 0x375c930, numRuns: 64, examples: [[["10.100.0.25", "10.100.1.25"]], [allowed]] },
+      );
 
-    const literal = await resolveExternalUrl("https://93.184.216.34/hook", false, async () => {
-      resolutions += 1;
-      return [];
-    });
-    expect(literal).toEqual({ target: { address: "93.184.216.34", url: "https://93.184.216.34/hook" } });
-    expect(resolutions).toBe(1);
-
-    const mixed = await resolveExternalUrl("https://example.com/hook", false, async () => [
-      "93.184.216.34",
-      "127.0.0.1",
-    ]);
-    expect("error" in mixed ? mixed.error : "").toContain("private");
+      for (const address of ["93.184.216.34", "10.100.0.25"]) {
+        const url = `https://${address}/hook`;
+        const literal = await resolveExternalUrl(url, false, () => Promise.reject(new Error("unexpected lookup")));
+        expect(literal).toEqual({ target: { address, url } });
+      }
+    } finally {
+      if (saved === undefined) delete process.env["TERRENCE_OUTBOUND_ALLOW_CIDRS"];
+      else process.env["TERRENCE_OUTBOUND_ALLOW_CIDRS"] = saved;
+    }
   });
 });

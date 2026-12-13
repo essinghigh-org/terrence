@@ -44,6 +44,21 @@ ln -sf ../../scripts/pre-commit .git/hooks/pre-commit
   - **Frontend**: React Testing Library with mocked `fetch` via `bun:test-mock`
   - **Flow tests**: `frontend/tests/flows.test.tsx` — integration-level UI flows
 
+### Regression history
+
+Run `bun backend/scripts/regression-history.ts --summary` in a full clone to
+check links between past fixes and current property tests. `--gaps` prints
+candidate fixes without links. Omit both flags to inspect every non-merge
+commit reachable from HEAD, including its changed source and test paths.
+The report is JSON and uses tests in the working tree.
+
+Place a line such as `// Regression: 01ea597 fb4cfbe` above a property or
+exhaustive test to link it to one or more fixes. Use at least seven hex digits
+per commit. Ambiguous or missing links fail the command in a full clone.
+The subject filter is a triage aid. A single commit can fix several bugs, and
+tests changed alongside a fix may exercise different behavior. Inspect the
+linked assertion and run its suite before treating the invariant as verified.
+
 ### Compatibility ownership
 
 The ownership manifest in `backend/src/data/compatibility_ownership.json` is the source of truth for major surfaces:

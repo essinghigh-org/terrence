@@ -3,13 +3,15 @@ import { createHash } from "node:crypto";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
+import * as fc from "fast-check";
 import { app } from "../../src/app";
-import { db } from "../../src/db";
+import { db, getQueryCount, resetQueryCount } from "../../src/db";
 import {
   apiTokens,
   organizationMemberships,
   organizations,
+  registryGpgKeys,
   registryModules,
   registryProviders,
   teams,
@@ -234,5 +236,69 @@ describe("private registry GPG keys", () => {
     expect((await request(movedPath)).status).toBe(200);
     expect((await request(movedPath, "DELETE")).status).toBe(204);
     expect((await request(movedPath)).status).toBe(404);
+  });
+
+  // Regression: 53be9e4
+  it("paginates tied timestamps in a stable order within the caller's namespaces", async () => {
+    const keys = Array.from({ length: 12 }, (_, index) => ({
+      id: `key-${suffix}-${index.toString().padStart(2, "0")}`,
+      keyId: index.toString(16).padStart(16, "0"),
+      fingerprint,
+      asciiArmor,
+      orgId: index % 2 === 0 ? orgId : otherOrgId,
+      namespace: index % 2 === 0 ? orgName : otherOrgName,
+      createdAt: 100,
+    }));
+    await db.insert(registryGpgKeys).values(keys);
+    const path = "/api/registry/private/v2/gpg-keys?filter[namespace]=";
+    try {
+      await fc.assert(
+        fc.asyncProperty(fc.integer({ min: 1, max: 6 }), fc.boolean(), async (size, team) => {
+          const visible = keys.filter((key) => !team || key.orgId === orgId).reverse();
+          const ids: string[] = [];
+          let current = `${path}${orgName},${otherOrgName},${orgName}&page[size]=${size}`;
+          for (let offset = 0; offset < visible.length; offset += size) {
+            const response = await request(current, "GET", undefined, team ? moduleToken : userToken);
+            expect(response.status).toBe(200);
+            const page = await response.json();
+            expect(page.meta.pagination["total-count"]).toBe(visible.length);
+            expect(page.data.length).toBe(Math.min(size, visible.length - offset));
+            for (const key of page.data) ids.push(key.id);
+            if (offset + size >= visible.length) expect(page.links.next).toBeNull();
+            else {
+              const next = new URL(page.links.next);
+              current = next.pathname + next.search;
+            }
+          }
+          expect(ids).toEqual(visible.map((key) => key.id));
+        }),
+        { numRuns: 8, seed: 0x53be9e4 },
+      );
+    } finally {
+      await db.delete(registryGpgKeys).where(
+        inArray(
+          registryGpgKeys.id,
+          keys.map((key) => key.id),
+        ),
+      );
+    }
+  });
+
+  it("resolves unknown namespace filters in a bounded number of queries", async () => {
+    const previous = process.env["TERRENCE_QUERY_COUNT"];
+    process.env["TERRENCE_QUERY_COUNT"] = "1";
+    try {
+      const missing = Array.from({ length: 99 }, (_, i) => `missing-${i}`);
+      resetQueryCount();
+      const response = await request(
+        `/api/registry/private/v2/gpg-keys?filter[namespace]=${[orgName, ...missing].join(",")}`,
+      );
+      expect(response.status).toBe(200);
+      expect(getQueryCount()).toBeGreaterThan(0);
+      expect(getQueryCount()).toBeLessThan(20);
+    } finally {
+      if (previous === undefined) delete process.env["TERRENCE_QUERY_COUNT"];
+      else process.env["TERRENCE_QUERY_COUNT"] = previous;
+    }
   });
 });

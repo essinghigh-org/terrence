@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { Elysia } from "elysia";
+import * as fc from "fast-check";
 import { eq } from "drizzle-orm";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { app } from "../../src/app";
@@ -59,7 +60,7 @@ async function browserRefreshCookie(): Promise<string> {
 /** Drive the full OAuth handshake: GET redirects to /login and stashes state
  *  in an HttpOnly cookie; a browser session (terrence_refresh) then completes
  *  it via /oauth/authorization/complete. */
-async function fullHandshake(beforeComplete?: () => void) {
+async function fullHandshake(beforeComplete?: () => void, session?: string) {
   const params = await authorizationParameters();
   const begin = await oauthApp.handle(
     new Request(`http://localhost/oauth/authorization?${new URLSearchParams(params)}`),
@@ -69,7 +70,7 @@ async function fullHandshake(beforeComplete?: () => void) {
   expect(oauthState).toBeDefined();
 
   // Establish a browser session the way the SPA login would (no MFA here).
-  const refreshCookie = await browserRefreshCookie();
+  const refreshCookie = session ?? (await browserRefreshCookie());
   const cookies = `terraform_oauth_state=${oauthState}; ${refreshCookie}`;
   beforeComplete?.();
 
@@ -79,6 +80,24 @@ async function fullHandshake(beforeComplete?: () => void) {
     }),
   );
   return { begin, complete, oauthState: oauthState! };
+}
+
+function exchangeCode(code: string): Promise<Response> {
+  return oauthApp.handle(
+    new Request("http://localhost/oauth/token", {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${btoa("terraform-cli:")}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        code,
+        code_verifier: verifier,
+        grant_type: "authorization_code",
+        redirect_uri: "http://localhost:10000/login",
+      }),
+    }),
+  );
 }
 
 describe("Terraform login OAuth", () => {
@@ -192,24 +211,7 @@ describe("Terraform login OAuth", () => {
     expect(callback.searchParams.get("state")).toBe("test-state");
     const code = callback.searchParams.get("code")!;
 
-    const tokenRequest = () =>
-      oauthApp.handle(
-        new Request("http://localhost/oauth/token", {
-          method: "POST",
-          headers: {
-            Authorization: `Basic ${btoa("terraform-cli:")}`,
-            "Content-Type": "application/x-www-form-urlencoded",
-          },
-          body: new URLSearchParams({
-            code,
-            code_verifier: verifier,
-            grant_type: "authorization_code",
-            redirect_uri: "http://localhost:10000/login",
-          }),
-        }),
-      );
-
-    const tokenResponse = await tokenRequest();
+    const tokenResponse = await exchangeCode(code);
     expect(tokenResponse.status).toBe(200);
     const token = await tokenResponse.json();
     expect(token.token_type).toBe("bearer");
@@ -223,7 +225,7 @@ describe("Terraform login OAuth", () => {
       description: "Terraform CLI login",
     });
 
-    const replay = await tokenRequest();
+    const replay = await exchangeCode(code);
     expect(replay.status).toBe(400);
     expect(await replay.json()).toEqual({ error: "invalid_grant" });
   });
@@ -289,21 +291,7 @@ describe("Terraform login OAuth", () => {
       return originalTransaction(callback, ...options);
     });
     try {
-      const response = await oauthApp.handle(
-        new Request("http://localhost/oauth/token", {
-          method: "POST",
-          headers: {
-            Authorization: `Basic ${btoa("terraform-cli:")}`,
-            "Content-Type": "application/x-www-form-urlencoded",
-          },
-          body: new URLSearchParams({
-            code,
-            code_verifier: verifier,
-            grant_type: "authorization_code",
-            redirect_uri: "http://localhost:10000/login",
-          }),
-        }),
-      );
+      const response = await exchangeCode(code);
       expect(changed).toBeTrue();
       expect(response.status).toBe(400);
       expect(await response.json()).toEqual({ error: "invalid_grant" });
@@ -315,64 +303,69 @@ describe("Terraform login OAuth", () => {
     }
   });
 
-  it("does not exchange an authorization code for a blocked account", async () => {
-    const { complete } = await fullHandshake();
-    const callback = new URL(complete.headers.get("Location")!);
-    const code = callback.searchParams.get("code")!;
-    const before = await db.query.apiTokens.findMany({ where: eq(apiTokens.userId, userId) });
-    await db.update(users).set({ isSuspended: true }).where(eq(users.id, userId));
-
-    try {
-      const tokenResponse = await oauthApp.handle(
-        new Request("http://localhost/oauth/token", {
-          method: "POST",
-          headers: {
-            Authorization: `Basic ${btoa("terraform-cli:")}`,
-            "Content-Type": "application/x-www-form-urlencoded",
-          },
-          body: new URLSearchParams({
-            code,
-            code_verifier: verifier,
-            grant_type: "authorization_code",
-            redirect_uri: "http://localhost:10000/login",
-          }),
-        }),
-      );
-      expect(tokenResponse.status).toBe(400);
-      expect(await tokenResponse.json()).toEqual({ error: "invalid_grant" });
-      expect((await db.query.apiTokens.findMany({ where: eq(apiTokens.userId, userId) })).length).toBe(before.length);
-    } finally {
-      await db.update(users).set({ isSuspended: false }).where(eq(users.id, userId));
-    }
+  // Regression: 07f9f42 6c4de45 1c29559
+  it("retires grants denied at exchange even if the account becomes eligible again", async () => {
+    const session = await browserRefreshCookie();
+    const tokenIds = async () =>
+      (await db.select({ id: apiTokens.id }).from(apiTokens).where(eq(apiTokens.userId, userId)))
+        .map(({ id }) => id)
+        .sort();
+    const before = await tokenIds();
+    const eligible = { isSuspended: false, isProvisional: false, mustChangePassword: false };
+    await fc.assert(
+      fc.asyncProperty(fc.subarray(Object.keys(eligible), { minLength: 1 }), async (reasons) => {
+        const { complete } = await fullHandshake(undefined, session);
+        expect(complete.status).toBe(302);
+        const code = new URL(complete.headers.get("Location")!).searchParams.get("code")!;
+        expect(code).toBeTruthy();
+        await db
+          .update(users)
+          .set(Object.fromEntries(reasons.map((key) => [key, true])))
+          .where(eq(users.id, userId));
+        try {
+          const denied = await exchangeCode(code);
+          expect(denied.status).toBe(400);
+          expect(await denied.json()).toEqual({ error: "invalid_grant" });
+        } finally {
+          await db.update(users).set(eligible).where(eq(users.id, userId));
+        }
+        const replay = await exchangeCode(code);
+        expect(replay.status).toBe(400);
+        expect(await replay.json()).toEqual({ error: "invalid_grant" });
+        expect(await tokenIds()).toEqual(before);
+      }),
+      {
+        seed: 0x542560,
+        numRuns: 12,
+        examples: [[["isSuspended"]], [["isProvisional"]], [["mustChangePassword"]]],
+      },
+    );
   });
 
-  it("does not auto-approve OAuth from a cross-site browser navigation", async () => {
-    const params = await authorizationParameters();
-    const refreshCookie = await browserRefreshCookie();
-
-    const response = await oauthApp.handle(
-      new Request(`http://localhost/oauth/authorization?${new URLSearchParams(params)}`, {
-        headers: {
-          Cookie: refreshCookie,
-          "Sec-Fetch-Site": "cross-site",
+  // Regression: 07f9f42
+  it("never auto-approves a session with missing or conflicting browser provenance", async () => {
+    const params = new URLSearchParams(await authorizationParameters());
+    const cookie = await browserRefreshCookie();
+    const conflicting = fc
+      .tuple(
+        fc.constantFrom("same-origin", "same-site", "none"),
+        fc.constantFrom("Origin", "Referer"),
+        fc.constantFrom("https://localhost", "http://localhost:8080", "http://example.test", "null"),
+      )
+      .map(([site, header, value]) => ({ "Sec-Fetch-Site": site, [header]: value }));
+    await fc.assert(
+      fc.asyncProperty(
+        fc.oneof(fc.constant({}), fc.constant({ "Sec-Fetch-Site": "cross-site" }), conflicting),
+        async (headers) => {
+          const response = await oauthApp.handle(
+            new Request(`http://localhost/oauth/authorization?${params}`, { headers: { Cookie: cookie, ...headers } }),
+          );
+          expect(response.status).toBe(302);
+          expect(response.headers.get("Location")).toStartWith("/login?oauth_state=");
         },
-      }),
+      ),
+      { seed: 0x07f9f42, numRuns: 24, examples: [[{}], [{ "Sec-Fetch-Site": "cross-site" }]] },
     );
-    expect(response.status).toBe(302);
-    expect(response.headers.get("Location")).toStartWith("/login?oauth_state=");
-  });
-
-  it("does not auto-approve OAuth without browser provenance", async () => {
-    const params = await authorizationParameters();
-    const refreshCookie = await browserRefreshCookie();
-    const response = await oauthApp.handle(
-      new Request(`http://localhost/oauth/authorization?${new URLSearchParams(params)}`, {
-        headers: { Cookie: refreshCookie },
-      }),
-    );
-
-    expect(response.status).toBe(302);
-    expect(response.headers.get("Location")).toStartWith("/login?oauth_state=");
   });
 
   it("consumes a code after a failed PKCE verification", async () => {
@@ -399,48 +392,24 @@ describe("Terraform login OAuth", () => {
     expect(await retry.json()).toEqual({ error: "invalid_grant" });
   });
 
-  it("uses a constant-time comparison for valid and mismatched PKCE challenges", async () => {
-    const expected = await challenge();
-    expect(await verifyPkceVerifier(verifier, expected)).toBe(true);
-    expect(await verifyPkceVerifier("wrong-verifier-that-is-long-enough-012345678901", expected)).toBe(false);
-  });
-
-  it("rejects malformed and out-of-range PKCE verifier boundaries before comparing", async () => {
-    const validVerifier = "a".repeat(43);
-    const expected = await challenge(validVerifier);
-
-    expect(await verifyPkceVerifier("a".repeat(42), expected)).toBe(false);
-    expect(await verifyPkceVerifier(`${"a".repeat(42)}!`, expected)).toBe(false);
-    expect(await verifyPkceVerifier("a".repeat(129), expected)).toBe(false);
-    expect(await verifyPkceVerifier(validVerifier, "a".repeat(42))).toBe(false);
-  });
-
-  it("does not exchange an authorization code for a provisional account", async () => {
-    const { complete } = await fullHandshake();
-    const callback = new URL(complete.headers.get("Location")!);
-    const code = callback.searchParams.get("code")!;
-    await db.update(users).set({ isProvisional: true }).where(eq(users.id, userId));
-
-    try {
-      const tokenResponse = await oauthApp.handle(
-        new Request("http://localhost/oauth/token", {
-          method: "POST",
-          headers: {
-            Authorization: `Basic ${btoa("terraform-cli:")}`,
-            "Content-Type": "application/x-www-form-urlencoded",
-          },
-          body: new URLSearchParams({
-            code,
-            code_verifier: verifier,
-            grant_type: "authorization_code",
-            redirect_uri: "http://localhost:10000/login",
-          }),
-        }),
-      );
-      expect(tokenResponse.status).toBe(400);
-      expect(await tokenResponse.json()).toEqual({ error: "invalid_grant" });
-    } finally {
-      await db.update(users).set({ isProvisional: false }).where(eq(users.id, userId));
-    }
+  // Regression: 6c4de45
+  // Hash invalid inputs too so a digest mismatch cannot mask a missing syntax check.
+  it("accepts matching S256 challenges only for well-formed PKCE verifiers", async () => {
+    const unreserved = fc.constantFrom(
+      ...Array.from("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"),
+    );
+    await fc.assert(
+      fc.asyncProperty(fc.string({ unit: unreserved, minLength: 43, maxLength: 128 }), async (valid) => {
+        const expected = await challenge(valid);
+        expect(await verifyPkceVerifier(valid, expected)).toBeTrue();
+        expect(await verifyPkceVerifier(valid, expected.slice(1))).toBeFalse();
+        const changed = (valid.startsWith("a") ? "b" : "a") + valid.slice(1);
+        expect(await verifyPkceVerifier(changed, expected)).toBeFalse();
+        for (const invalid of [valid.slice(0, 42), valid.padEnd(129, "a"), valid.slice(1) + "!"]) {
+          expect(await verifyPkceVerifier(invalid, await challenge(invalid))).toBeFalse();
+        }
+      }),
+      { seed: 0x6c4de45, numRuns: 96, examples: [["a".repeat(43)], ["a".repeat(128)]] },
+    );
   });
 });

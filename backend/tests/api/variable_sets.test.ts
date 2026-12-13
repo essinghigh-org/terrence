@@ -2,11 +2,13 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq, inArray } from "drizzle-orm";
 import { app } from "../../src/app";
-import { db } from "../../src/db";
+import { db, getQueryCount, resetQueryCount } from "../../src/db";
 import {
   apiTokens,
   organizationMemberships,
   organizations,
+  projects,
+  stacks,
   users,
   variableSets,
   variableSetVariables,
@@ -347,5 +349,226 @@ describe("organization variable set API contract", () => {
         where: eq(variableSetWorkspaces.variableSetId, variableSetId),
       }),
     ).toHaveLength(0);
+  });
+  it("accepts the provider's parent relation, keeping project ownership immutable", async () => {
+    const projectId = `prj-owner-${suffix}`;
+    const foreignProjectId = `prj-other-${suffix}`;
+    await db.insert(projects).values([
+      { id: projectId, name: "owner", orgId },
+      { id: foreignProjectId, name: "foreign", orgId: unrelatedOrgId },
+    ]);
+    const endpoint = `/api/v2/organizations/${orgName}/varsets`;
+    const project = { data: { type: "projects", id: projectId } };
+    const attributes = { global: false, name: "owned", priority: false };
+    const created = await request(endpoint, "POST", {
+      data: { type: "varsets", attributes, relationships: { parent: project } },
+    });
+    expect(created.status).toBe(201);
+    const item = (await created.json()).data;
+    expect(item.relationships.parent).toEqual(project);
+    expect(item.attributes["parent-project-id"]).toBe(projectId);
+    const url = `/api/v2/varsets/${item.id}`;
+    const changed = await request(url, "PATCH", {
+      data: {
+        type: "varsets",
+        attributes: { name: "mutated" },
+        relationships: { parent: { data: { type: "organizations", id: orgName } } },
+      },
+    });
+    expect(changed.status).toBe(422);
+    expect((await db.query.variableSets.findFirst({ where: eq(variableSets.id, item.id) }))?.name).toBe("owned");
+    for (const [attrs, parent] of [
+      [{ ...attributes, global: true }, project],
+      [{ ...attributes, "parent-project-id": null }, project],
+      [attributes, { data: { type: "projects", id: foreignProjectId } }],
+      [attributes, { data: { type: "organizations", id: "wrong" } }],
+      [attributes, { data: { type: "workspaces", id: projectId } }],
+    ]) {
+      expect(
+        (await request(endpoint, "POST", { data: { type: "varsets", attributes: attrs, relationships: { parent } } }))
+          .status,
+      ).toBe(422);
+    }
+    await db.delete(variableSets).where(eq(variableSets.id, item.id));
+  });
+
+  it("applies, replaces and clears provider assignments atomically and resolves import names", async () => {
+    const projectId = `prj-import-${suffix}`;
+    const stackId = `st-import-${suffix}`;
+    await db.insert(projects).values({ id: projectId, orgId, name: "import" });
+    await db.insert(stacks).values({ id: stackId, orgId, name: "import" });
+    const endpoint = `/api/v2/organizations/${orgName}/varsets`;
+    const project = { data: [{ type: "projects", id: projectId }] };
+    const assignedStack = { data: [{ type: "stacks", id: stackId }] };
+    const created = await request(endpoint, "POST", {
+      data: {
+        type: "varsets",
+        attributes: { name: "shared/import" },
+        relationships: { projects: project, parent: { data: { type: "organizations", id: orgName } } },
+      },
+    });
+    expect(created.status).toBe(201);
+    const item = (await created.json()).data;
+    expect(item.relationships.projects).toEqual(project);
+    const url = `/api/v2/varsets/${item.id}`;
+    const patch = (kind: string, ids: readonly string[]) =>
+      request(`${url}?include=${kind}`, "PATCH", {
+        data: {
+          type: "varsets",
+          attributes: { global: false },
+          relationships: { [kind]: { data: ids.map((id) => ({ type: kind, id })) } },
+        },
+      });
+    expect((await patch("workspaces", workspaceIds)).status).toBe(200);
+    expect((await patch("stacks", [stackId])).status).toBe(200);
+    const projectList = `/api/v2/projects/${projectId}/varsets?include=`;
+    expect((await request(projectList, "GET", undefined, unrelatedToken)).status).toBe(404);
+    const projectPage = await request(projectList);
+    expect(projectPage.status).toBe(200);
+    expect((await projectPage.json()).data).toMatchObject([{ id: item.id, attributes: { name: "shared/import" } }]);
+
+    const bad = await request(url, "PATCH", {
+      data: {
+        type: "varsets",
+        attributes: { name: "not persisted" },
+        relationships: {
+          stacks: { data: [] },
+          workspaces: { data: [{ type: "workspaces", id: unrelatedWorkspaceId }] },
+        },
+      },
+    });
+    expect(bad.status).toBe(422);
+    const after = (await (await request(url)).json()).data;
+    expect(after.attributes).toMatchObject({ name: "shared/import", "workspace-count": 2 });
+    expect(after.relationships.stacks).toEqual(assignedStack);
+    expect(after.relationships.projects).toEqual(project);
+    expect((await patch("workspaces", [workspaceIds[0]!])).status).toBe(200);
+    const list = await request(`${endpoint}?include=workspaces`);
+    expect((await list.json()).included).toMatchObject([
+      { id: workspaceIds[0], type: "workspaces", attributes: { name: `alpha-${suffix}` } },
+    ]);
+    expect((await patch("workspaces", [])).status).toBe(200);
+    expect((await patch("stacks", [])).status).toBe(200);
+    expect((await (await request(url)).json()).data.relationships).toMatchObject({
+      workspaces: { data: [] },
+      stacks: { data: [] },
+      projects: project,
+    });
+    await db.delete(variableSets).where(eq(variableSets.id, item.id));
+  });
+
+  it("expands inherited rows only with variable-set access and rolls back conflicting inline variables", async () => {
+    const projectId = `prj-inherit-${suffix}`;
+    await db.insert(projects).values({ id: projectId, orgId, name: "inherit" });
+    await db.update(workspaces).set({ projectId }).where(eq(workspaces.id, detachedWorkspaceId));
+    const endpoint = `/api/v2/organizations/${orgName}/varsets`;
+    const variables = {
+      data: [
+        { type: "vars", attributes: { key: "REGION", value: "lab-west" } },
+        { type: "vars", attributes: { key: "SECRET", value: "never-exposed", sensitive: true } },
+      ],
+    };
+    const create = async (
+      attributes: Record<string, unknown>,
+      relationships: Record<string, unknown>,
+    ): Promise<string> => {
+      const result = await request(endpoint, "POST", { data: { type: "varsets", attributes, relationships } });
+      expect(result.status).toBe(201);
+      return (await result.json()).data.id as string;
+    };
+    const project = { data: [{ type: "projects", id: projectId }] };
+    const attached = await create({ name: "project" }, { vars: variables, projects: project });
+    const global = await create({ name: "global", global: true }, {});
+    const foreign = await create(
+      { name: "other" },
+      { workspaces: { data: [{ type: "workspaces", id: workspaceIds[1] }] } },
+    );
+    const path = `/api/v2/workspaces/${detachedWorkspaceId}/varsets?include=vars`;
+    const response = await request(path);
+    const page = await response.json();
+    expect(page.data.map((row: { id: string }) => row.id)).toEqual([global, attached]);
+    expect(page.data[1].relationships.vars.data).toMatchObject([
+      { attributes: { key: "REGION", value: "lab-west" } },
+      { attributes: { key: "SECRET", value: null, sensitive: true } },
+    ]);
+    expect(JSON.stringify(page)).not.toContain("never-exposed");
+    const restricted = `workspace-read-${suffix}`;
+    await db.insert(apiTokens).values({
+      id: crypto.randomUUID(),
+      token: hashAuthenticationToken(restricted),
+      userId,
+      scopes: JSON.stringify({ version: 1, orgs: [orgId], permissions: { "variables:read": true } }),
+    });
+    const restrictedList = await request(path, "GET", undefined, restricted);
+    expect(restrictedList.status).toBe(200);
+    const restrictedPage = await restrictedList.json();
+    expect(restrictedPage.data[1].relationships.vars.meta["can-read-values"]).toBe(false);
+    expect(JSON.stringify(restrictedPage)).not.toContain("lab-west");
+    const projectList = await request(`/api/v2/projects/${projectId}/varsets?page[size]=1&page[number]=2`);
+    const projectPage = await projectList.json();
+    expect(projectPage.meta.pagination["total-count"]).toBe(2);
+    expect(projectPage.data.map((row: { id: string }) => row.id)).toEqual([attached]);
+    const failed = await request(`/api/v2/varsets/${attached}`, "PATCH", {
+      data: {
+        type: "varsets",
+        attributes: { name: "bad" },
+        relationships: { vars: variables, projects: { data: [] } },
+      },
+    });
+    expect(failed.status).toBe(422);
+    const refreshed = await request(`/api/v2/varsets/${attached}`);
+    expect((await refreshed.json()).data).toMatchObject({
+      attributes: { name: "project", "var-count": 2 },
+      relationships: { projects: project },
+    });
+    await db.delete(variableSets).where(inArray(variableSets.id, [global, attached, foreign]));
+  });
+
+  it("loads a page of assignments with bounded query count and without variable payloads", async () => {
+    const rows = Array.from({ length: 24 }, (_, i) => ({
+      id: `varset-page-${i}-${suffix}`,
+      orgId,
+      name: `page-${i}`,
+    }));
+    await db.insert(variableSets).values(rows);
+    await db.insert(variableSetWorkspaces).values(
+      rows.map((row) => ({
+        id: `link-${row.id}`,
+        variableSetId: row.id,
+        workspaceId: detachedWorkspaceId,
+      })),
+    );
+    await db.insert(variableSetVariables).values(
+      rows.map((row) => ({
+        id: `var-${row.id}`,
+        variableSetId: row.id,
+        key: "shared",
+        value: "not-in-summary",
+      })),
+    );
+    const previous = process.env["TERRENCE_QUERY_COUNT"];
+    process.env["TERRENCE_QUERY_COUNT"] = "1";
+    try {
+      for (const path of [`organizations/${orgName}`, `workspaces/${detachedWorkspaceId}`]) {
+        resetQueryCount();
+        const response = await request(`/api/v2/${path}/varsets?page[size]=100`);
+        const queryCount = getQueryCount();
+        const body = await response.json();
+        expect(body.data).toHaveLength(rows.length);
+        expect(body.data[0].relationships.vars.data).toEqual([{ type: "vars", id: `var-${body.data[0].id}` }]);
+        expect(JSON.stringify(body)).not.toContain("not-in-summary");
+        expect(queryCount).toBeGreaterThan(0);
+        expect(queryCount).toBeLessThan(20);
+      }
+    } finally {
+      if (previous === undefined) delete process.env["TERRENCE_QUERY_COUNT"];
+      else process.env["TERRENCE_QUERY_COUNT"] = previous;
+      await db.delete(variableSets).where(
+        inArray(
+          variableSets.id,
+          rows.map((row) => row.id),
+        ),
+      );
+    }
   });
 });

@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, test } from "bun:test";
+import * as fc from "fast-check";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
@@ -374,20 +375,40 @@ describe("terraform login.v1 OAuth flow", () => {
     );
     const mfaSessionCookies = parseCookies(mfaRes);
 
-    // 2. Hit /oauth/authorization with the MFA-verified session cookie
-    const res = await app.handle(
-      new Request(`http://localhost${AUTHZ}`, {
-        headers: {
-          Cookie: cookieHeader(mfaSessionCookies, ["terrence_refresh"]),
-          "Sec-Fetch-Site": "none",
-        },
+    // Regression: 19825f1 5c1c054
+    // The same account has two browser sessions. The session completing MFA
+    // can skip the login form. The older one must still complete MFA.
+    expect(mfaRes.status).toBe(200);
+    await fc.assert(
+      fc.asyncProperty(fc.constantFrom("same-origin", "same-site", "none"), fc.boolean(), async (site, verified) => {
+        const response = await app.handle(
+          new Request(`http://localhost${AUTHZ}`, {
+            headers: {
+              Cookie: cookieHeader(verified ? mfaSessionCookies : jar, ["terrence_refresh"]),
+              "Sec-Fetch-Site": site,
+            },
+          }),
+        );
+        expect(response.status).toBe(302);
+        const location = response.headers.get("Location") ?? "";
+        if (!verified) {
+          expect(location).toStartWith("/login?oauth_state=");
+          return;
+        }
+        const callback = new URL(location);
+        expect(callback.host).toBe("localhost:10000");
+        expect(callback.pathname).toBe("/login");
+        expect(callback.searchParams.get("state")).toBe("st-12345");
+        expect(callback.searchParams.get("code")).toBeTruthy();
       }),
+      {
+        seed: 0x19825f1,
+        numRuns: 8,
+        examples: [
+          ["none", true],
+          ["none", false],
+        ],
+      },
     );
-    expect(res.status).toBe(302);
-    const callback = new URL(res.headers.get("Location") ?? "");
-    expect(callback.host).toBe("localhost:10000");
-    expect(callback.pathname).toBe("/login");
-    expect(callback.searchParams.get("state")).toBe("st-12345");
-    expect(callback.searchParams.get("code")).not.toBeNull();
   });
 });

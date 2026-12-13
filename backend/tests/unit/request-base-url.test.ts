@@ -1,7 +1,18 @@
 import { describe, expect, it } from "bun:test";
-import { requestBaseUrl } from "../../src/lib/utils";
+import { eq } from "drizzle-orm";
+import * as fc from "fast-check";
+import { db } from "../../src/db";
+import { adminSettings } from "../../src/db/schema";
+import { getSettingsFresh, invalidateSettingsCache } from "../../src/lib/settings";
+import { recordRequestPeer, requestBaseUrl } from "../../src/lib/utils";
 import { isIPv4InCidr } from "../../src/lib/url-safety";
-import { refreshTrustedClientIpHeaders } from "../../src/lib/client-ip";
+import {
+  refreshTrustedClientIpHeaders,
+  requestIsHttps,
+  resolveClientIp,
+  trustedClientIpForPeer,
+  trustedForwardedProtocol,
+} from "../../src/lib/client-ip";
 
 // Issue #576: generated links prefer PUBLIC_URL, then proxy headers, then
 // the connection address. PUBLIC_URL is read at module load, so these run
@@ -32,74 +43,51 @@ describe("request base URL resolution (#576, #648)", () => {
     ...(peerAddress === undefined ? {} : { peerAddress }),
   });
 
-  it("uses X-Forwarded-Host and Proto from a trusted proxy peer", async () => {
-    if (publicUrlSet) return;
-    await withTrustedProxyCidrs("127.0.0.0/8", (): void => {
-      expect(
-        requestBaseUrl(
-          req(
-            "http://terrence:3000/x",
-            {
-              "x-forwarded-host": "terraform.example.com",
-              "x-forwarded-proto": "https",
-            },
-            "127.0.0.1",
-          ),
-        ),
-      ).toBe("https://terraform.example.com");
-      expect(
-        requestBaseUrl(
-          req(
-            "http://terrence:3000/x",
-            {
-              "x-forwarded-host": "terraform.example.com",
-              "x-forwarded-proto": "https",
-            },
-            "::ffff:127.0.0.1",
-          ),
-        ),
-      ).toBe("https://terraform.example.com");
-      expect(
-        requestBaseUrl(
-          req(
-            "http://terrence:3000/x",
-            {
-              "x-forwarded-host": "terraform.example.com",
-              "x-forwarded-proto": "https",
-            },
-            "::ffff:192.0.2.1",
-          ),
-        ),
-      ).toBe("http://terrence:3000");
-    });
-  });
-
-  it("ignores X-Forwarded-Host from an untrusted peer", async () => {
-    if (publicUrlSet) return;
-    await withTrustedProxyCidrs("10.0.0.0/8", (): void => {
-      // Peer is outside the trusted range: fall back to the origin.
-      expect(
-        requestBaseUrl(
-          req(
-            "http://terrence:3000/x",
-            {
-              "x-forwarded-host": "terraform.example.com",
-              "x-forwarded-proto": "https",
-            },
-            "192.0.2.1",
-          ),
-        ),
-      ).toBe("http://terrence:3000");
-      // No peer known (background callers, tests): same fallback.
-      expect(
-        requestBaseUrl(
-          req("http://terrence:3000/x", {
+  // Regression: 34de3d7 01bbdf8 2a8774a 3b79a61 4b99ac8
+  it("binds forwarded identity, scheme and origin to one trusted socket peer", async () => {
+    const previous = await getSettingsFresh("general");
+    const configure = async (values: Record<string, unknown>): Promise<void> => {
+      await db.update(adminSettings).set({ values }).where(eq(adminSettings.id, "general"));
+      invalidateSettingsCache();
+      await refreshTrustedClientIpHeaders();
+    };
+    try {
+      await configure({
+        "trusted-client-ip-cidrs": ["127.0.0.0/8"],
+        "trusted-client-ip-headers": ["x-real-ip", "x-forwarded-for"],
+      });
+      await fc.assert(
+        fc.asyncProperty(fc.ipV4(), fc.ipV4(), fc.boolean(), fc.boolean(), async (client, chain, mapped, preferred) => {
+          const origin = "http://terrence:3000";
+          const expectedClient = preferred ? client : chain;
+          const headers = {
             "x-forwarded-host": "terraform.example.com",
-            "x-forwarded-proto": "https",
-          }),
-        ),
-      ).toBe("http://terrence:3000");
-    });
+            "x-forwarded-proto": "https, http",
+            "x-forwarded-for": `${chain}, 127.0.0.1`,
+            ...(preferred ? { "x-real-ip": client } : {}),
+          };
+          const prefix = mapped ? "::ffff:" : "";
+          for (const [peer, trusted] of [
+            [`${prefix}127.0.0.1`, true],
+            [`${prefix}192.0.2.1`, false],
+            [null, false],
+          ] as const) {
+            const request = new Request(`${origin}/x`, { headers });
+            const server = peer === null ? null : { requestIP: () => ({ address: peer }) };
+            recordRequestPeer(request, peer);
+            expect(await resolveClientIp(request, server)).toBe(trusted ? expectedClient : peer);
+            expect(trustedClientIpForPeer(request, peer)).toBe(trusted ? expectedClient : null);
+            expect(trustedForwardedProtocol(request, server)).toBe(trusted ? "https" : null);
+            // Without a socket peer the scheme must come from the URL alone.
+            expect(requestIsHttps(request)).toBeFalse();
+            if (!publicUrlSet) expect(requestBaseUrl(request)).toBe(trusted ? "https://terraform.example.com" : origin);
+          }
+        }),
+        { seed: 0x34de3d7, numRuns: 32 },
+      );
+    } finally {
+      await configure(previous);
+    }
   });
 
   it("falls back to the Host header", () => {

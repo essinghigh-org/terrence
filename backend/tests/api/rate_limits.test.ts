@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import * as fc from "fast-check";
 import { createHash } from "node:crypto";
 import { inArray } from "drizzle-orm";
 import { app, fixedWindowContext } from "../../src/app";
+import { sensitivePath } from "../../src/lib/endpoint-policy";
 import { COMPATIBILITY_VERSION } from "../../src/lib/constants";
 import { db, isPostgres } from "../../src/db";
 import { distributedFixedWindowContext } from "../../src/lib/distributed-rate-limit";
@@ -206,6 +208,24 @@ describe("rate limiting", () => {
         body: "{}",
       });
     expect((await pollToThrottle(5, 404, (): Promise<Response> => app.handle(bootstrapRequest()))).status).toBe(429);
+  });
+
+  // Regression: c698d53
+  it("keeps OAuth and MFA in their own sensitive buckets across query variants", () => {
+    fc.assert(
+      fc.property(fc.string(), fc.string(), (state, next) => {
+        const query = new URLSearchParams({ state, next });
+        for (const [method, path] of [
+          ["GET", "/oauth/authorization"],
+          ["GET", "/oauth/authorization/complete"],
+          ["POST", "/api/v2/account/mfa/verify"],
+          ["DELETE", "/api/v2/account/mfa"],
+        ] as const) {
+          expect(sensitivePath({ method, url: `http://localhost${path}?${query}` })).toBe(path);
+        }
+      }),
+      { seed: 0xc698d53, numRuns: 32 },
+    );
   });
 
   it("applies the sensitive bucket to OAuth GET and MFA verification/removal endpoints", async () => {

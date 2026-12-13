@@ -2,6 +2,10 @@ import { buildStateSummary } from "../../src/lib/state-summary";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { createHash } from "node:crypto";
+import { gunzipSync } from "node:zlib";
+import * as fc from "fast-check";
+import { insertStateVersionWithSerialRetry } from "../../src/lib/state-serial";
+import { encryptStatePayload, encryptStateFields, CLIENT_ENCRYPTED_STATE_ERROR } from "../../src/lib/validation";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { MAX_LEGACY_STATE_OUTPUT_CANDIDATES } from "../../src/routes/state-versions";
@@ -13,6 +17,7 @@ import {
   organizations,
   runs,
   stateVersions,
+  stateOutputIndex,
   users,
   workspaces,
 } from "../../src/db/schema";
@@ -311,6 +316,72 @@ describe("workspace run history and state metadata", () => {
     }
   });
 
+  it("only compresses standalone state downloads for clients accepting gzip, without changing bytes", async () => {
+    const raw = `{ "version":4, "serial":1, "lineage":"${suffix}", "resources":[], "outputs":{}, "wide":9007199254740993, "label":"${"🌍".repeat(4096)}" }\n`;
+    const json = JSON.stringify({ values: { label: "é".repeat(10000) } });
+    const id = `download-${suffix}`;
+    await insertStateVersionWithSerialRetry({
+      id,
+      workspaceId: otherWorkspaceId,
+      statePayload: await encryptStatePayload(raw),
+      jsonState: await encryptStatePayload(json),
+    });
+    try {
+      for (const [path, payload] of [
+        ["download", raw],
+        ["json-download", json],
+      ] as const) {
+        for (const [encoding, gzip] of [
+          [undefined, false],
+          ["gzip", true],
+          ["br, gzip;q=0.5", true],
+          ["*;q=1, gzip;q=0", false],
+          ["gzip;q=0.5, identity", false],
+        ] as const) {
+          const headers = new Headers({ Authorization: `Bearer ${token}` });
+          if (encoding !== undefined) headers.set("Accept-Encoding", encoding);
+          const response = await app.handle(
+            new Request(`http://terrence.test/api/v2/state-versions/${id}/${path}`, { headers }),
+          );
+          expect(response.status).toBe(200);
+          expect(response.headers.get("content-type")).toContain("application/json");
+          expect(response.headers.get("cache-control")).toBe("no-store");
+          expect(response.headers.get("vary")).toContain("Accept-Encoding");
+          expect(response.headers.get("content-encoding")).toBe(gzip ? "gzip" : null);
+          const bytes = Buffer.from(await response.arrayBuffer());
+          if (gzip) expect(bytes.byteLength).toBeLessThan(Buffer.byteLength(payload) / 4);
+          expect((gzip ? gunzipSync(bytes) : bytes).toString("utf8")).toBe(payload);
+        }
+      }
+    } finally {
+      await db.delete(stateVersions).where(eq(stateVersions.id, id));
+    }
+  });
+
+  it("keeps history totals exact on a full page, a partial page and beyond the end", async () => {
+    const ids = [1, 2, 3].map((serial) => `page-${suffix}-${serial}`);
+    await db
+      .insert(stateVersions)
+      .values(ids.map((id, i) => ({ id, workspaceId: otherWorkspaceId, serial: i + 1, statePayload })));
+    try {
+      for (const [page, expected] of [
+        [1, [3, 2]],
+        [2, [1]],
+        [3, []],
+      ] as const) {
+        const response = await request(
+          `/api/v2/workspaces/${otherWorkspaceId}/state-versions?page[size]=2&page[number]=${page}`,
+        );
+        expect(response.status).toBe(200);
+        const body = await response.json();
+        expect(body.data.map((sv: { attributes: { serial: number } }) => sv.attributes.serial)).toEqual(expected);
+        expect(body.meta.pagination).toMatchObject({ "total-count": 3, "total-pages": 2 });
+      }
+    } finally {
+      for (const id of ids) await db.delete(stateVersions).where(eq(stateVersions.id, id));
+    }
+  });
+
   it("reports missing and stale summaries without falling back to state payloads", async () => {
     const ids = [`legacy-${suffix}`, `stale-${suffix}`];
     const summary = buildStateSummary(statePayload);
@@ -398,6 +469,7 @@ describe("workspace run history and state metadata", () => {
     const showResponse = await request(`/api/v2/state-versions/${stateId}`);
     expect(showResponse.status).toBe(200);
     expect((await showResponse.json()).data.attributes.state).toBe(statePayload);
+    expect((await request(`/api/v2/state-versions/${stateId}/json-download`)).status).toBe(404);
 
     const outputsResponse = await request(
       `/api/v2/state-versions/${stateId}/state-version-outputs?page[number]=2&page[size]=1`,
@@ -462,8 +534,8 @@ describe("workspace run history and state metadata", () => {
     expect((await request(`/api/v2/state-versions/${stateId}/state-version-outputs`, false)).status).toBe(401);
   });
 
+  // Regression: ee5506b
   it("bounds valid-shaped output misses instead of scanning all state history", async () => {
-    const unknownOutputId = `wsout-${"f".repeat(64)}`;
     const stateVersionQuery = db.query.stateVersions as unknown as {
       findMany: (config?: unknown) => Promise<unknown>;
     };
@@ -475,8 +547,14 @@ describe("workspace run history and state metadata", () => {
     };
 
     try {
-      const response = await request(`/api/v2/state-version-outputs/${unknownOutputId}`);
-      expect(response.status).toBe(404);
+      await fc.assert(
+        fc.asyncProperty(fc.uuid(), async (unknownVersion) => {
+          const digest = createHash("sha256").update(`${unknownVersion}\0greeting`).digest("hex");
+          const response = await request(`/api/v2/state-version-outputs/wsout-${digest}`);
+          expect(response.status).toBe(404);
+        }),
+        { numRuns: 8 },
+      );
     } finally {
       stateVersionQuery.findMany = originalFindMany;
     }
@@ -484,9 +562,42 @@ describe("workspace run history and state metadata", () => {
     const boundedCalls = calls.filter(
       (config): config is { limit?: unknown } => config !== null && typeof config === "object" && "limit" in config,
     );
-    expect(boundedCalls).toHaveLength(1);
-    expect(boundedCalls[0]?.limit).toBe(MAX_LEGACY_STATE_OUTPUT_CANDIDATES);
+    expect(boundedCalls).toHaveLength(8);
+    for (const call of boundedCalls) expect(call.limit).toBe(MAX_LEGACY_STATE_OUTPUT_CANDIDATES);
     expect(calls).not.toContain(undefined);
+  });
+
+  it("resolves old short index IDs through their full output links after upgrade", async () => {
+    const id = `old-output-${suffix}`;
+    const name = "greeting";
+    const digest = createHash("sha256").update(`${id}\0${name}`).digest("hex");
+    await db.insert(stateVersions).values({ id, workspaceId: otherWorkspaceId, serial: 1, statePayload });
+    try {
+      await db.insert(stateOutputIndex).values({
+        outputId: `wsout-${digest.slice(0, 16)}`,
+        workspaceId: otherWorkspaceId,
+        stateVersionId: id,
+        name,
+      });
+      const response = await request(`/api/v2/state-version-outputs/wsout-${digest}`);
+      expect(response.status).toBe(200);
+      expect((await response.json()).data.attributes).toMatchObject({ name, value: "hello" });
+    } finally {
+      await db.delete(stateVersions).where(eq(stateVersions.id, id));
+    }
+  });
+
+  it("refuses a client-encrypted payload before any state row or output index becomes visible", async () => {
+    const raw = JSON.stringify({ encryption_version: "v0", encrypted_data: "opaque", outputs: state.outputs });
+    const id = `opaque-${suffix}`;
+    const error = await insertStateVersionWithSerialRetry({
+      id,
+      workspaceId: otherWorkspaceId,
+      ...(await encryptStateFields(raw, raw, null)),
+    }).catch((error: unknown) => error);
+    expect(error).toEqual(new Error(CLIENT_ENCRYPTED_STATE_ERROR));
+    expect(await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, id) })).toBeUndefined();
+    expect(await db.query.stateOutputIndex.findMany({ where: eq(stateOutputIndex.stateVersionId, id) })).toEqual([]);
   });
 
   it("authorizes legacy candidates before fetching their state payloads", async () => {
@@ -503,6 +614,12 @@ describe("workspace run history and state metadata", () => {
       createdAt: Date.now() + 1,
     });
 
+    const indexedId = `indexed-${suffix}`;
+    await insertStateVersionWithSerialRetry({
+      id: indexedId,
+      workspaceId: otherWorkspaceId,
+      ...(await encryptStateFields(statePayload, statePayload, null)),
+    });
     const stateVersionQuery = db.query.stateVersions as unknown as {
       findFirst: (config?: unknown) => Promise<unknown>;
     };
@@ -518,11 +635,12 @@ describe("workspace run history and state metadata", () => {
       expect(response.status).toBe(404);
     } finally {
       stateVersionQuery.findFirst = originalFindFirst;
+      await db.delete(stateVersions).where(eq(stateVersions.id, indexedId));
       await db.delete(organizations).where(eq(organizations.id, outsiderOrgId));
     }
 
-    // Only the authorized workspace's payload may be fetched. The outsider
-    // candidate is rejected while its state is still metadata-only.
+    // Only the authorized legacy payload may be fetched. The modern
+    // indexed version and the outsider both stay metadata-only.
     expect(calls).toHaveLength(1);
   });
 });

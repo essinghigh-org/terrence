@@ -1,5 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as fc from "fast-check";
 import {
+  createSqliteSource,
   digestTable,
   verifyTransfer,
   type TransferSource,
@@ -17,66 +23,121 @@ const table: TransferTable = {
   ],
 };
 
+test("inspecting the transfer schema does not initialize the deployment database", () => {
+  const directory = mkdtempSync(join(tmpdir(), "terrence-schema-"));
+  try {
+    const path = join(directory, "terrence.db");
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        'import { schemaTables } from "./src/lib/db-transfer"; if (!schemaTables().length) process.exit(1);',
+      ],
+      {
+        cwd: join(import.meta.dir, "../.."),
+        env: { ...process.env, DATABASE_URL: `file:${path}`, STORAGE_DIR: directory },
+      },
+    );
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    expect(existsSync(path)).toBe(false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// Regression: 614ee34
+test("SQLite transfer keeps a single ordered snapshot across batches and verification", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "terrence-transfer-"));
+  const path = join(directory, "source.db");
+  const writer = new Database(path);
+  try {
+    writer.run("PRAGMA journal_mode = WAL");
+    writer.run("CREATE TABLE things (id INTEGER NOT NULL, label TEXT)");
+    const columns = table.columns.map((column) => ({ ...column, primary: false }));
+    const insert = writer.query("INSERT INTO things VALUES (?, ?)");
+    const rows = fc.array(fc.tuple(fc.integer({ min: 1, max: 4 }), fc.option(fc.string({ maxLength: 8 }))), {
+      minLength: 4,
+      maxLength: 24,
+    });
+    await fc.assert(
+      fc.asyncProperty(rows, fc.integer({ min: 1, max: 3 }), async (values, batchSize) => {
+        writer.transaction(() => {
+          writer.run("DELETE FROM things");
+          for (const [id, label] of values) insert.run(id, label);
+        })();
+        const expected = writer.query("SELECT id, label FROM things ORDER BY id, label").values();
+        const source = createSqliteSource(path);
+        try {
+          await source.beginSnapshot();
+          expect(await source.count(table.name)).toBe(values.length);
+          const received: unknown[][] = [];
+          await source.streamRows(table.name, columns, batchSize, (batch) => {
+            expect(batch.length).toBeGreaterThan(0);
+            expect(batch.length).toBeLessThanOrEqual(batchSize);
+            if (received.length === 0) insert.run(0, "arrived during export");
+            for (const item of batch) received.push([...item]);
+          });
+          expect(received).toEqual(expected);
+          expect(await source.count(table.name)).toBe(values.length);
+        } finally {
+          await source.endSnapshot();
+        }
+      }),
+      { numRuns: 32, seed: 0x614ee34 },
+    );
+  } finally {
+    writer.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 type Rows = readonly (readonly unknown[])[];
 
-function makeDigestable(rows: Rows): {
-  calls: { stream: number; sample: number; sampleLimit: number };
-  api: {
-    count(n: string): Promise<number>;
-    streamRows(n: string, c: unknown, b: number, onBatch: (r: Rows) => Promise<void> | void): Promise<void>;
-    readSampleRows(n: string, c: unknown, o: unknown, limit: number): Promise<Rows>;
-  };
-} {
-  const calls = { stream: 0, sample: 0, sampleLimit: 0 };
-  return {
-    calls,
-    api: {
-      count: async (): Promise<number> => rows.length,
-      streamRows: async (_n, _c, _b, onBatch): Promise<void> => {
-        calls.stream += 1;
-        await onBatch(rows);
-      },
-      readSampleRows: async (_n, _c, _o, limit): Promise<Rows> => {
-        calls.sample += 1;
-        calls.sampleLimit = limit;
-        return rows.slice(0, limit);
-      },
-    },
-  };
-}
-
-function row(id: number): readonly unknown[] {
-  return [id, "label-" + String(id)];
-}
-
-describe("digestTable coverage", (): void => {
-  test("hashes small tables fully without sampling", async (): Promise<void> => {
-    const source = makeDigestable([row(1), row(2), row(3)]);
-    const result = await digestTable(source.api, table);
-    expect(result.full).toBe(true);
-    expect(result.rows).toBe(3);
-    expect(source.calls.stream).toBe(1);
-    expect(source.calls.sample).toBe(0);
-  });
-
-  test("samples tables over the full-digest limit and says so", async (): Promise<void> => {
-    const rows = Array.from({ length: 10 }, (_, index): readonly unknown[] => row(index));
-    const source = makeDigestable(rows);
-    const result = await digestTable(source.api, table, { fullDigestLimit: 5, sampleLimit: 4 });
-    expect(result.full).toBe(false);
-    expect(result.rows).toBe(4);
-    expect(source.calls.stream).toBe(0);
-    expect(source.calls.sampleLimit).toBe(4);
-  });
-
-  test("honors a raised full-digest limit", async (): Promise<void> => {
-    const rows = Array.from({ length: 10 }, (_, index): readonly unknown[] => row(index));
-    const source = makeDigestable(rows);
-    const result = await digestTable(source.api, table, { fullDigestLimit: 20 });
-    expect(result.full).toBe(true);
-    expect(result.rows).toBe(10);
-    expect(source.calls.stream).toBe(1);
-  });
+// Regression: 9e81dc2
+test("digest coverage follows operator limits and samples ignore insertion order", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "terrence-digest-"));
+  const path = join(directory, "source.db");
+  const writer = new Database(path);
+  try {
+    writer.run("CREATE TABLE things (id INTEGER NOT NULL UNIQUE, label TEXT)");
+    writer.run("CREATE TABLE reversed (id INTEGER NOT NULL UNIQUE, label TEXT)");
+    const insert = writer.query("INSERT INTO things VALUES (?, ?)");
+    const bound = fc.integer({ min: 1, max: 16 });
+    const joinColumns = table.columns.map((column) => ({ ...column, primary: false }));
+    await fc.assert(
+      fc.asyncProperty(fc.integer({ min: 0, max: 24 }), bound, bound, async (count, fullDigestLimit, sampleLimit) => {
+        writer.transaction(() => {
+          writer.run("DELETE FROM things");
+          writer.run("DELETE FROM reversed");
+          for (let index = 0; index < count; index++) insert.run(index, `item-${index}`);
+          writer.run("INSERT INTO reversed SELECT * FROM things ORDER BY id DESC");
+        })();
+        const source = createSqliteSource(path);
+        try {
+          await source.beginSnapshot();
+          const limits = { fullDigestLimit, sampleLimit };
+          const stream = spyOn(source, "streamRows");
+          const sample = spyOn(source, "readSampleRows");
+          const keyed = await digestTable(source, table, limits);
+          expect(stream).toHaveBeenCalledTimes(count <= fullDigestLimit ? 1 : 0);
+          expect(sample).toHaveBeenCalledTimes(count <= fullDigestLimit ? 0 : 1);
+          expect(keyed.full).toBe(count <= fullDigestLimit);
+          expect(keyed.rows).toBe(keyed.full ? count : Math.min(sampleLimit, count));
+          expect(await digestTable(source, { ...table, name: "reversed" }, limits)).toEqual(keyed);
+          const sampled = await digestTable(source, { ...table, columns: joinColumns }, limits);
+          expect(sampled.full).toBe(false);
+          expect(sampled.rows).toBe(Math.min(sampleLimit, count));
+          expect(await digestTable(source, { name: "reversed", columns: joinColumns }, limits)).toEqual(sampled);
+        } finally {
+          await source.endSnapshot();
+        }
+      }),
+      { numRuns: 48, seed: 0x9e81dc2 },
+    );
+  } finally {
+    writer.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 describe("verifyTransfer coverage reporting", (): void => {

@@ -140,103 +140,35 @@ test("only an administrator can revoke; removed readers cannot renew; rotation i
   expect(await db.query.auditLogs.findFirst({ where: eq(auditLogs.resourceId, runId) })).toBeDefined();
 });
 
-test("removing an organization membership immediately invalidates issued links (issue #699)", async () => {
-  const targetRunId = `rot-${seed.suffix}`;
-  await db
-    .insert(runs)
-    .values({ id: targetRunId, workspaceId, status: "applying", logToken: crypto.randomUUID(), createdAt: Date.now() });
-  await db
-    .insert(logs)
-    .values({ id: crypto.randomUUID(), runId: targetRunId, phase: "plan", outputText: canary, createdAt: Date.now() });
-  try {
-    const leaverId = `leaver-${seed.suffix}`;
-    const leaverMemId = `leaver-mem-${seed.suffix}`;
-    await db.insert(users).values({ id: leaverId, username: `leaver-${seed.suffix}`, passwordHash: "unused" });
-    await db
-      .insert(organizationMemberships)
-      .values({ id: leaverMemId, userId: leaverId, orgId: seed.orgId, role: "member" });
-
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/plans/plan-${targetRunId}`, { headers: owner }),
-      200,
-      "plans",
-    );
-    const before = resource.attributes["log-read-url"] as string;
-    expect((await request(before)).status).toBe(200);
-
-    const removed = await request(`/api/v2/organization-memberships/${leaverMemId}`, {
-      method: "DELETE",
-      headers: owner,
-    });
-    expect(removed.status).toBe(204);
-    // The removed member's captured link dies with the rotation, while the
-    // remaining owner fetches a fresh working link (active polling survives).
-    expect((await request(before)).status).toBe(404);
-    const fresh = await expectSuccessResponse(
-      await request(`/api/v2/plans/plan-${targetRunId}`, { headers: owner }),
-      200,
-      "plans",
-    );
-    expect((await request(fresh.attributes["log-read-url"] as string)).status).toBe(200);
-  } finally {
-    await db.delete(logs).where(eq(logs.runId, targetRunId));
-    await db.delete(runs).where(eq(runs.id, targetRunId));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.userId, `leaver-${seed.suffix}`));
-    await db.delete(users).where(eq(users.id, `leaver-${seed.suffix}`));
-  }
-});
-
-test("demoting a membership from active also invalidates issued links (issue #699)", async () => {
-  const targetRunId = `dem-${seed.suffix}`;
-  await db
-    .insert(runs)
-    .values({ id: targetRunId, workspaceId, status: "applying", logToken: crypto.randomUUID(), createdAt: Date.now() });
-  await db
-    .insert(logs)
-    .values({ id: crypto.randomUUID(), runId: targetRunId, phase: "plan", outputText: canary, createdAt: Date.now() });
-  try {
-    const demoteeId = `demotee-${seed.suffix}`;
-    const demoteeMemId = `demotee-mem-${seed.suffix}`;
-    await db.insert(users).values({ id: demoteeId, username: `demotee-${seed.suffix}`, passwordHash: "unused" });
-    await db
-      .insert(organizationMemberships)
-      .values({ id: demoteeMemId, userId: demoteeId, orgId: seed.orgId, role: "member" });
-
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/plans/plan-${targetRunId}`, { headers: owner }),
-      200,
-      "plans",
-    );
-    const before = resource.attributes["log-read-url"] as string;
-    expect((await request(before)).status).toBe(200);
-
-    const demoted = await request(`/api/v2/organization-memberships/${demoteeMemId}`, {
-      method: "PATCH",
-      headers: owner,
-      body: JSON.stringify({ data: { type: "organization-memberships", attributes: { status: "invited" } } }),
-    });
-    expect(demoted.status).toBe(200);
-    expect((await request(before)).status).toBe(404);
-    expect(
-      (
-        await request(
-          (
-            await expectSuccessResponse(
-              await request(`/api/v2/plans/plan-${targetRunId}`, { headers: owner }),
-              200,
-              "plans",
-            )
-          ).attributes["log-read-url"] as string,
-        )
-      ).status,
-    ).toBe(200);
-  } finally {
-    await db.delete(logs).where(eq(logs.runId, targetRunId));
-    await db.delete(runs).where(eq(runs.id, targetRunId));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.userId, `demotee-${seed.suffix}`));
-    await db.delete(users).where(eq(users.id, `demotee-${seed.suffix}`));
-  }
-});
+// Regression: 23b7306
+for (const method of ["DELETE", "PATCH"] as const) {
+  test(`membership ${method} losing active access rotates both plan and apply links (#699)`, async () => {
+    const userId = `leaver-${method}-${seed.suffix}`;
+    const membershipId = `mem-${userId}`;
+    await db.insert(users).values({ id: userId, username: userId, passwordHash: "unused" });
+    try {
+      await db.insert(organizationMemberships).values({ id: membershipId, userId, orgId: seed.orgId, role: "member" });
+      const phases = ["plan", "apply"] as const;
+      const before = await Promise.all(phases.map((phase) => link(phase)));
+      for (const url of before) expect(await (await request(url)).text()).toBe(canary);
+      const changed = await request(`/api/v2/organization-memberships/${membershipId}`, {
+        method,
+        headers: owner,
+        ...(method === "PATCH"
+          ? {
+              body: JSON.stringify({ data: { type: "organization-memberships", attributes: { status: "invited" } } }),
+            }
+          : {}),
+      });
+      expect(changed.status).toBe(method === "DELETE" ? 204 : 200);
+      for (const url of before) expect((await request(url)).status).toBe(404);
+      for (const phase of phases) expect(await (await request(await link(phase))).text()).toBe(canary);
+    } finally {
+      await db.delete(organizationMemberships).where(eq(organizationMemberships.id, membershipId));
+      await db.delete(users).where(eq(users.id, userId));
+    }
+  });
+}
 
 test("retained archives remain readable until revocation; soft-deleted runs cannot issue or use capabilities", async () => {
   const issued = await link("plan");

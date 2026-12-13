@@ -99,14 +99,14 @@ describe("authorized operations search candidates", () => {
     }
   });
 
-  it("supports organization tokens on the operations search alias", async () => {
-    expect(await search(orgToken, "/api/v2/operations/search")).toEqual(
-      [hiddenWorkspaceId, projectId, runId, workspaceId].sort(),
-    );
-  });
-
-  it("keeps team tokens within their readable workspace grants", async () => {
-    expect(await search(teamToken)).toEqual([projectId, runId, workspaceId].sort());
+  // Regression: 7349f18
+  it("applies identical visibility before candidate limits on both search routes for every principal", async () => {
+    const limited = [projectId, runId, workspaceId].sort();
+    const full = [...limited, hiddenWorkspaceId].sort();
+    for (const path of ["/api/v2/search", "/api/v2/operations/search"]) {
+      for (const token of [seed.token, orgToken]) expect(await search(token, path)).toEqual(full);
+      for (const token of [teamToken, scopedToken]) expect(await search(token, path)).toEqual(limited);
+    }
   });
 
   it("applies fine-grained workspace scopes for owners and site administrators", async () => {

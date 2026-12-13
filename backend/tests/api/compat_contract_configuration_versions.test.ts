@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { eq } from "drizzle-orm";
 import { db } from "../../src/db";
-import { apiTokens, configurationVersions, workspaces } from "../../src/db/schema";
+import { apiTokens, configurationVersions, runs, workspaces } from "../../src/db/schema";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import {
   cleanupSeed,
@@ -30,6 +30,7 @@ describe("remote-workflow configuration versions contract", () => {
   });
 
   afterAll(async () => {
+    await db.delete(runs).where(eq(runs.workspaceId, workspaceId));
     await db.delete(configurationVersions).where(eq(configurationVersions.workspaceId, workspaceId));
     await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
     await cleanupSeed(seed);
@@ -143,5 +144,54 @@ describe("remote-workflow configuration versions contract", () => {
       await request(`/api/v2/configuration-versions/${cvId}/ingress-attributes`, { headers }),
       404,
     );
+  });
+
+  // Regression: 3608ec0 5163810 82dadb9
+  it("keeps public IDs and run attribution consistent across configuration clients", async () => {
+    for (const [agent, source, message] of [
+      ["Terraform/1.11", "tfe-cli", "Triggered via CLI"],
+      ["tofu/1.9", "tfe-cli", "Triggered via CLI"],
+      ["Terragrunt/0.82", "tfe-cli", "Triggered via CLI"],
+      ["terraform-exporter/1.0", "tfe-api", "Triggered via UI"],
+    ] as const) {
+      const version = await expectSuccessResponse(
+        await request(`/api/v2/workspaces/${workspaceId}/configuration-versions`, {
+          method: "POST",
+          headers: { ...headers, "User-Agent": agent },
+          body: JSON.stringify({
+            data: { type: "configuration-versions", attributes: { speculative: true, "auto-queue-runs": false } },
+          }),
+        }),
+        201,
+        "configuration-versions",
+      );
+      expect(version.id).toMatch(/^cv-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+      expect(version.attributes["source"]).toBe(source);
+      // Seed upload completion only. This contract covers the HTTP handoff
+      // from the configuration to a queued run without executing a client.
+      await db
+        .update(configurationVersions)
+        .set({ status: "uploaded" })
+        .where(eq(configurationVersions.id, version.id));
+      const run = await expectSuccessResponse(
+        await request(`/api/v2/workspaces/${workspaceId}/runs`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            data: {
+              type: "runs",
+              relationships: { "configuration-version": { data: { type: "configuration-versions", id: version.id } } },
+            },
+          }),
+        }),
+        201,
+        "runs",
+      );
+      expect(run.id).toMatch(/^run-[a-f0-9]{14}$/);
+      expect(run.attributes).toMatchObject({ message, "plan-only": true });
+      expect(run.relationships?.["configuration-version"]).toMatchObject({
+        data: { type: "configuration-versions", id: version.id },
+      });
+    }
   });
 });

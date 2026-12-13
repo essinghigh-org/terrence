@@ -390,6 +390,19 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
     out.duplicateCompletionCode = duplicateBody.errors?.[0]?.code;
     out.planArtifactAfterDuplicate = (await Bun.file(join(process.env.STORAGE_DIR, "plan-json", "run1.json")).json()).format_version;
 
+    // The saved manifest names the plan job. terrence-agent must verify
+    // that identity even though the apply claim receives a fresh job ID.
+    const { insertAgentApplyJobTx } = await import("./src/lib/agent-jobs.ts");
+    await db.transaction(async tx => {
+      await tx.update(runs).set({ status: "confirmed" }).where(eq(runs.id, "run1"));
+      await insertAgentApplyJobTx(tx, "run1", "apool", runAfterComplete.statusTimestamps);
+    });
+    const applyResponse = await app.fetch(new Request(base + "/api/agent/jobs", {
+      headers: { authorization: "Bearer " + agentToken, "tfc-agent-id": reg.id, "tfc-agent-accept": "apply" },
+    }));
+    const apply = await applyResponse.json();
+    out.applySource = [apply.type, apply.data.run_id, apply.data.plan_job_id, apply.job_id !== job.job_id];
+
     console.log(JSON.stringify(out));
     process.exit(0);
   `);
@@ -457,6 +470,7 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
   expect(result["duplicateCompletionStatus"]).toBe(409);
   expect(result["duplicateCompletionCode"]).toBe("stale-agent-lease");
   expect(result["planArtifactAfterDuplicate"]).toBe("1.2");
+  expect(result["applySource"]).toEqual(["apply", "run1", "ajob1", true]);
   expect(result["configVersionStatus"]).toBe(404);
   expect(result["configVersionServedStatus"]).toBe(200);
   expect(result["configVersionMembers"]).toContain("./main.tf");

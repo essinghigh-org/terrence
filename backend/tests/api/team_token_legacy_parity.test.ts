@@ -126,6 +126,19 @@ describe("team token legacy/plural separation (TFE parity)", () => {
       expiresAt: null,
     });
 
+    // Regression: 9c6af93 d1c5790
+    // The plural and generic endpoints must not revoke either legacy format.
+    const modernList = await request(`/api/v2/teams/${teamId}/authentication-tokens`);
+    expect(modernList.status).toBe(200);
+    const listed = (await modernList.json()) as { data: { id: string }[] };
+    expect(listed.data.map(({ id }) => id).sort()).toEqual([...modernIds].sort());
+    for (const id of [legacyId, `pre-upgrade-${suffix}`]) {
+      for (const prefix of [`teams/${teamId}/`, ""]) {
+        const denied = await request(`/api/v2/${prefix}authentication-tokens/${id}`, "DELETE", undefined, authC);
+        expect(denied.status).toBe(prefix === "" ? 404 : 204);
+      }
+    }
+
     expect(await countTeamTokens(true)).toBe(1);
     expect(await countTeamTokens(false)).toBe(4);
     expect(await legacyHashExists(legacySecret)).toBe(true);

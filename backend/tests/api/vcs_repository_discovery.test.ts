@@ -1,3 +1,4 @@
+import * as fc from "fast-check";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { and, eq, inArray } from "drizzle-orm";
 import { app } from "../../src/app";
@@ -307,9 +308,25 @@ describe("VCS OAuth repository discovery", () => {
     expect(calls.slice(1).every((call) => call.url.includes("/2.0/repositories/team-"))).toBe(true);
   });
 
-  test("does not decrypt or contact a cross-organization OAuth connection", async () => {
-    const response = await request(outsiderTokenId);
-    expect(response.status).toBe(404);
-    expect(calls).toHaveLength(0);
+  // Regression: 71a5cff
+  test("repository discovery dispatches raw and prefixed tokens within their organization only", async () => {
+    const providers = [
+      [githubTokenId, "api.github.com"],
+      [githubEnterpriseTokenId, "github.enterprise.test"],
+      [gitlabTokenId, "gitlab.enterprise.test"],
+      [bitbucketTokenId, "api.bitbucket.org"],
+      [outsiderTokenId, null],
+    ] as const;
+    await fc.assert(
+      fc.asyncProperty(fc.boolean(), async (prefixed) => {
+        for (const [id, host] of providers) {
+          calls.length = 0;
+          const response = await request(prefixed ? `oauth-token:${id}` : id);
+          expect(response.status).toBe(host === null ? 404 : 200);
+          expect([...new Set(calls.map((call) => new URL(call.url).hostname))]).toEqual(host === null ? [] : [host]);
+        }
+      }),
+      { seed: 194, numRuns: 2, examples: [[false], [true]] },
+    );
   });
 });

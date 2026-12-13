@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { beforeAll, beforeEach, afterAll, describe, expect, test } from "bun:test";
 import { and, eq } from "drizzle-orm";
+import * as fc from "fast-check";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import {
@@ -28,8 +29,6 @@ const bitbucketTokenId = "ot-provider-bitbucket";
 const originalFetch = globalThis.fetch;
 const originalGitlabSecret = process.env["GITLAB_WEBHOOK_SECRET"];
 const originalBitbucketSecret = process.env["BITBUCKET_WEBHOOK_SECRET"];
-const gitlabHeaderDeliveryUuid = "gitlab-header-delivery-uuid";
-const bitbucketHeaderDeliveryUuid = "bitbucket-header-delivery-uuid";
 const fetches: { authorization: string | null; url: string }[] = [];
 const requestBodies: { body: string; url: string }[] = [];
 
@@ -316,57 +315,68 @@ describe("GitLab and Bitbucket webhooks", () => {
     }
   });
 
-  test("prefers provider delivery UUID headers for durable identity", async () => {
-    const gitlabBody = JSON.stringify(gitlabPayload);
-    const gitlabResponse = await app.handle(
-      new Request("http://127.0.0.1/api/webhooks/gitlab", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          "x-gitlab-event": "Push Hook",
-          "x-gitlab-token": "gitlab-secret",
-          "x-gitlab-event-uuid": gitlabHeaderDeliveryUuid,
-        },
-        body: gitlabBody,
+  // Regression: 9f8d7e3
+  test("each provider delivery UUID dispatches once across concurrent and later retries", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.uuid(), fc.integer({ min: 2, max: 4 }), async (uuid, copies) => {
+        for (const provider of ["gitlab", "bitbucket"] as const) {
+          const delivery = eq(githubWebhookDeliveries.id, `${provider}:${uuid}`);
+          await db.delete(githubWebhookDeliveries).where(delivery);
+          const workspaceId = provider === "gitlab" ? gitlabWorkspaceId : bitbucketWorkspaceId;
+          const body = JSON.stringify(provider === "gitlab" ? gitlabPayload : bitbucketPayload);
+          const headers =
+            provider === "gitlab"
+              ? { "x-gitlab-event": "Push Hook", "x-gitlab-token": "gitlab-secret", "x-gitlab-event-uuid": uuid }
+              : { "x-event-key": "repo:push", "x-hub-signature": bitbucketSignature(body), "x-request-uuid": uuid };
+          const send = async () => {
+            const response = await app.handle(
+              new Request(`http://127.0.0.1/api/webhooks/${provider}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/vnd.api+json", ...headers },
+                body,
+              }),
+            );
+            expect(response.status).toBe(200);
+          };
+          const runCount = async () =>
+            (await db.query.runs.findMany({ columns: { id: true }, where: eq(runs.workspaceId, workspaceId) })).length;
+          const before = await runCount();
+          await Promise.all(Array.from({ length: copies }, send));
+          await send();
+          expect((await db.query.githubWebhookDeliveries.findFirst({ where: delivery }))?.status).toBe("processed");
+          expect(await runCount()).toBe(before + 1);
+        }
       }),
+      { seed: 196, numRuns: 4 },
     );
-    expect(gitlabResponse.status).toBe(200);
+  });
+
+  test("a failed inline delivery can be retried with the same provider UUID", async () => {
+    const send = async (changes: readonly unknown[]) => {
+      const body = JSON.stringify({ ...bitbucketPayload, push: { changes } });
+      return app.handle(
+        new Request("http://127.0.0.1/api/webhooks/bitbucket", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/vnd.api+json",
+            "x-event-key": "repo:push",
+            "x-hub-signature": bitbucketSignature(body),
+            "x-request-uuid": "retry-oversized",
+          },
+          body,
+        }),
+      );
+    };
+    expect((await send(Array.from({ length: 33 }, () => ({})))).ok).toBe(false);
     expect(
       (
         await db.query.githubWebhookDeliveries.findFirst({
-          where: eq(githubWebhookDeliveries.id, `gitlab:${gitlabHeaderDeliveryUuid}`),
+          where: eq(githubWebhookDeliveries.id, "bitbucket:retry-oversized"),
         })
       )?.status,
-    ).toBe("processed");
-
-    const bitbucketBody = JSON.stringify(bitbucketPayload);
-    const bitbucketResponse = await app.handle(
-      new Request("http://127.0.0.1/api/webhooks/bitbucket", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          "x-event-key": "repo:push",
-          "x-hub-signature": bitbucketSignature(bitbucketBody),
-          "x-request-uuid": bitbucketHeaderDeliveryUuid,
-        },
-        body: bitbucketBody,
-      }),
-    );
-    expect(bitbucketResponse.status).toBe(200);
-    expect(
-      (
-        await db.query.githubWebhookDeliveries.findFirst({
-          where: eq(githubWebhookDeliveries.id, `bitbucket:${bitbucketHeaderDeliveryUuid}`),
-        })
-      )?.status,
-    ).toBe("processed");
-
-    await db
-      .delete(githubWebhookDeliveries)
-      .where(eq(githubWebhookDeliveries.id, `gitlab:${gitlabHeaderDeliveryUuid}`));
-    await db
-      .delete(githubWebhookDeliveries)
-      .where(eq(githubWebhookDeliveries.id, `bitbucket:${bitbucketHeaderDeliveryUuid}`));
+    ).toBe("queued");
+    expect((await send(bitbucketPayload.push.changes)).status).toBe(200);
+    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, bitbucketWorkspaceId) })).toHaveLength(1);
   });
 
   test("empty-commit GitLab push creates no run", async () => {
@@ -390,17 +400,19 @@ describe("GitLab and Bitbucket webhooks", () => {
           "Content-Type": "application/vnd.api+json",
           "x-gitlab-event": "Push Hook",
           "x-gitlab-token": "gitlab-secret",
+          "x-gitlab-event-uuid": "empty-commit",
         },
         body: rawBody,
       }),
     );
     expect(response.status).toBe(200);
-    const deadline = Date.now() + 1_000;
-    while (Date.now() < deadline) {
-      const runCount = (await db.query.runs.findMany({ where: eq(runs.workspaceId, gitlabWorkspaceId) })).length;
-      if (runCount > 0) break;
-      await Bun.sleep(25);
-    }
+    expect(
+      (
+        await db.query.githubWebhookDeliveries.findFirst({
+          where: eq(githubWebhookDeliveries.id, "gitlab:empty-commit"),
+        })
+      )?.status,
+    ).toBe("processed");
     expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, gitlabWorkspaceId) })).toHaveLength(0);
     expect(
       await db.query.configurationVersions.findMany({
@@ -467,17 +479,18 @@ describe("GitLab and Bitbucket webhooks", () => {
     ).toBe(true);
   });
 
+  // Regression: 9952f23
   test("rejects an oversized delivery before issuing source requests", async () => {
-    const payload = { ...bitbucketPayload, push: { changes: Array.from({ length: 33 }, () => ({})) } };
-    let rejection: unknown;
-    try {
-      await handleBitbucketWebhook("repo:push", payload);
-    } catch (error: unknown) {
-      rejection = error;
-    }
-    expect(rejection).toBeInstanceOf(Error);
-    expect((rejection as Error).message).toContain("ref changes");
-    expect(fetches).toHaveLength(0);
+    await fc.assert(
+      fc.asyncProperty(fc.integer({ min: 33, max: 256 }), async (length) => {
+        const payload = { ...bitbucketPayload, push: { changes: Array.from({ length }, () => ({})) } };
+        const rejection = await handleBitbucketWebhook("repo:push", payload).catch((error: unknown) => error);
+        expect(rejection).toBeInstanceOf(Error);
+        expect((rejection as Error).message).toContain("ref changes");
+        expect(fetches).toHaveLength(0);
+      }),
+      { seed: 1011, examples: [[33]] },
+    );
   });
 
   test("processes valid branch and tag changes in a multi-ref push", async () => {

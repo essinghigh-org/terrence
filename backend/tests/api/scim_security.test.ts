@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import * as fc from "fast-check";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import {
@@ -133,7 +134,8 @@ afterAll(async () => {
   }
 });
 
-test("reuses mixed-case email identities and applies string active values", async () => {
+// Regression: d5f5a38
+test("SCIM reuses mixed-case email identities and persists active across encodings (#546)", async () => {
   const created = await request("POST", "/scim/v2/Users", {
     userName: `scim-managed-${suffix}`,
     emails: [{ value: `MIXED-${suffix}@EXAMPLE.com`, primary: true }],
@@ -161,13 +163,20 @@ test("reuses mixed-case email identities and applies string active values", asyn
   expect(reactivated.status).toBe(200);
   expect((await reactivated.json()).active).toBeTrue();
 
-  const patched = await request("PATCH", `/scim/v2/Users/${identityId}`, {
-    schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
-    Operations: [{ op: "replace", path: "active", value: "False" }],
-  });
-  expect(patched.status).toBe(200);
-  expect((await patched.json()).active).toBeFalse();
-  expect((await db.query.users.findFirst({ where: eq(users.id, mixedUserId) }))?.isSuspended).toBeTrue();
+  await fc.assert(
+    fc.asyncProperty(fc.boolean(), fc.constantFrom("boolean", "text", "padded"), async (active, encoding) => {
+      const text = active ? "True" : "False";
+      const value = encoding === "boolean" ? active : encoding === "text" ? text : ` ${text.toUpperCase()}\t`;
+      const patched = await request("PATCH", `/scim/v2/Users/${identityId}`, {
+        schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        Operations: [{ op: "replace", path: "active", value }],
+      });
+      expect(patched.status).toBe(200);
+      expect((await patched.json()).active).toBe(active);
+      expect((await db.query.users.findFirst({ where: eq(users.id, mixedUserId) }))?.isSuspended).toBe(!active);
+    }),
+    { seed: 546, numRuns: 10, examples: [[false, "text"]] },
+  );
 });
 
 test("preserves an existing suspension when create omits active", async () => {
@@ -180,58 +189,114 @@ test("preserves an existing suspension when create omits active", async () => {
   expect((await db.query.users.findFirst({ where: eq(users.id, omittedActiveUserId) }))?.isSuspended).toBeTrue();
 });
 
-test("filters SCIM lists and enforces bounded startIndex/count pagination", async () => {
-  const target = directoryRows[42];
-  if (target === undefined) throw new Error("directory fixture is incomplete");
-  const filter = encodeURIComponent(`userName eq "${target.username}"`);
-  const filtered = await request("GET", `/scim/v2/Users?filter=${filter}&startIndex=1&count=10`);
-  expect(filtered.status).toBe(200);
-  const filteredBody = await filtered.json();
-  expect(filteredBody.totalResults).toBe(1);
-  expect(filteredBody.startIndex).toBe(1);
-  expect(filteredBody.itemsPerPage).toBe(1);
-  expect(filteredBody.Resources).toHaveLength(1);
-  expect(filteredBody.Resources[0].userName).toBe(target.username);
-
-  const invalidFilter = await request(
-    "GET",
-    `/scim/v2/Users?filter=${encodeURIComponent(`userName ne "${target.username}"`)}`,
+// Regression: d5f5a38
+test("SCIM filters both resources before counting and paging (#546)", async () => {
+  await fc.assert(
+    fc.asyncProperty(fc.constantFrom(...directoryRows), fc.constantFrom(...groupRows), async (user, group) => {
+      for (const [path, filter, expected] of [
+        ["Users", `userName eq "${user.username.toUpperCase()}"`, { id: user.identityId, userName: user.username }],
+        ["Groups", `displayName eq "${group.name.toLowerCase()}"`, { id: group.id, displayName: group.name }],
+      ] as const) {
+        const response = await request("GET", `/scim/v2/${path}?filter=${encodeURIComponent(filter)}&count=1`);
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({
+          totalResults: 1,
+          startIndex: 1,
+          itemsPerPage: 1,
+          Resources: [expected],
+        });
+      }
+    }),
+    { seed: 546, numRuns: 10 },
   );
+  const invalidFilter = await request("GET", `/scim/v2/Users?filter=${encodeURIComponent('userName ne "someone"')}`);
   expect(invalidFilter.status).toBe(400);
   expect((await invalidFilter.json()).status).toBe("400");
+});
 
-  const page = await request("GET", "/scim/v2/Users?startIndex=2&count=2");
-  expect(page.status).toBe(200);
-  const pageBody = await page.json();
-  expect(pageBody.totalResults).toBeGreaterThanOrEqual(205);
-  expect(pageBody.startIndex).toBe(2);
-  expect(pageBody.itemsPerPage).toBe(2);
-  expect(pageBody.Resources).toHaveLength(2);
+// Regression: d5f5a38
+test("SCIM pages preserve order and total, including empty and capped pages (#546)", async () => {
+  const usersById = await db
+    .select({ id: scimUserIdentities.id })
+    .from(scimUserIdentities)
+    .orderBy(scimUserIdentities.id);
+  const groupsById = await db.select({ id: scimGroups.id }).from(scimGroups).orderBy(scimGroups.id);
+  for (const [path, rows] of [
+    ["Users", usersById],
+    ["Groups", groupsById],
+  ] as const) {
+    await fc.assert(
+      fc.asyncProperty(fc.integer({ min: 1, max: rows.length + 1 }), fc.nat(250), async (startIndex, count) => {
+        const response = await request("GET", `/scim/v2/${path}?startIndex=${startIndex}&count=${count}`);
+        expect(response.status).toBe(200);
+        const expected = rows.slice(startIndex - 1).slice(0, Math.min(200, count));
+        const body = await response.json();
+        expect(body).toMatchObject({ totalResults: rows.length, startIndex, itemsPerPage: expected.length });
+        expect(body.Resources.map(({ id }: { id: string }) => id)).toEqual(expected.map((row) => row.id));
+      }),
+      {
+        seed: 546,
+        numRuns: 15,
+        examples: [
+          [1, 10000],
+          [1, 0],
+          [2, 1],
+          [rows.length + 1, 2],
+        ],
+      },
+    );
+  }
+});
 
-  const capped = await request("GET", "/scim/v2/Users?count=10000");
-  expect(capped.status).toBe(200);
-  const cappedBody = await capped.json();
-  expect(cappedBody.totalResults).toBeGreaterThanOrEqual(205);
-  expect(cappedBody.itemsPerPage).toBe(200);
-  expect(cappedBody.Resources).toHaveLength(200);
+test("SCIM group changes preserve untouched links and reject partial updates", async () => {
+  const group = groupRows[0]!;
+  const path = `/scim/v2/Groups/${group.id}`;
+  const members = directoryRows.slice(0, 20).map((user) => ({ value: user.identityId }));
+  const original = await request("PUT", path, { members });
+  expect(original.status).toBe(200);
+  const ids = async () =>
+    (await db.query.scimGroupMemberships.findMany({ where: eq(scimGroupMemberships.groupId, group.id) }))
+      .map((member) => member.id)
+      .sort();
+  const links = await ids();
+  expect(links).toHaveLength(members.length);
+  const invalid = await request("PATCH", path, {
+    Operations: [
+      { op: "replace", path: "displayName", value: "Uncommitted" },
+      { op: "replace", path: "members", value: [{ value: "missing" }] },
+    ],
+  });
+  expect(invalid.status).toBe(404);
+  expect(await ids()).toEqual(links);
 
-  const groupTarget = groupRows[1];
-  if (groupTarget === undefined) throw new Error("group fixture is incomplete");
-  const filteredGroups = await request(
-    "GET",
-    `/scim/v2/Groups?filter=${encodeURIComponent(`displayName eq "${groupTarget.name}"`)}&startIndex=1&count=1`,
+  await fc.assert(
+    fc.asyncProperty(fc.shuffledSubarray(members), async (subset) => {
+      const response = await request("PATCH", path, {
+        Operations: [
+          { op: "remove", path: "members", value: subset },
+          { op: "add", path: "members", value: [...subset, ...subset] },
+        ],
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body.displayName).toBe(group.name);
+      expect(body.members).toHaveLength(members.length);
+      expect(await ids()).toEqual(links);
+    }),
+    { seed: 0x5c1, numRuns: 12, examples: [[members], [[]]] },
   );
-  expect(filteredGroups.status).toBe(200);
-  const filteredGroupsBody = await filteredGroups.json();
-  expect(filteredGroupsBody.totalResults).toBe(1);
-  expect(filteredGroupsBody.itemsPerPage).toBe(1);
-  expect(filteredGroupsBody.Resources[0].displayName).toBe(groupTarget.name);
 
-  const groupPage = await request("GET", "/scim/v2/Groups?startIndex=2&count=1");
-  expect(groupPage.status).toBe(200);
-  const groupPageBody = await groupPage.json();
-  expect(groupPageBody.totalResults).toBeGreaterThanOrEqual(3);
-  expect(groupPageBody.startIndex).toBe(2);
-  expect(groupPageBody.itemsPerPage).toBe(1);
-  expect(groupPageBody.Resources).toHaveLength(1);
+  const responses = await Promise.all(
+    members
+      .slice(0, 2)
+      .map((member) => request("PATCH", path, { Operations: [{ op: "remove", path: "members", value: [member] }] })),
+  );
+  for (const res of responses) expect(res.status).toBe(200);
+  const expected = directoryRows.slice(2, 20).map((row) => ({ value: row.identityId, display: row.username }));
+  const shown = await request("GET", path);
+  const actual = (await shown.json()).members;
+  expect(actual).toHaveLength(expected.length);
+  expect(actual).toEqual(expect.arrayContaining(expected));
+  const listed = await request("GET", `/scim/v2/Groups?filter=${encodeURIComponent(`id eq "${group.id}"`)}`);
+  expect((await listed.json()).Resources[0].members).toEqual(actual);
 });

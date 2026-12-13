@@ -803,6 +803,7 @@ test("fails an apply explicitly when saved-plan metadata is corrupt", async () =
   });
 }, 30_000);
 
+// Regression: c48a7c7 7537387 75dc58f
 test("runs signed pre-plan and post-plan tasks around cost and policy stages", async () => {
   const result = await runWorkerScript(
     `\n    process.env.TERRENCE_ALLOW_PRIVATE_URLS = "true";
@@ -819,8 +820,10 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
     const { app } = await import("./src/app.ts");
     const { executeRun } = await import("./src/worker.ts");
     const { encryptSecret } = await import("./src/lib/secrets.ts");
+    const { validSignedApiURL } = await import("./src/lib/capabilities.ts");
 
     const received = [];
+    const started = Math.floor(Date.now() / 1000);
     let planJsonAccessStatus;
     let planJsonApiUrl;
     const server = Bun.serve({
@@ -929,9 +932,37 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
     const taskResults = await db.query.runTaskResults.findMany({
       where: (row, { eq }) => eq(row.runId, "run"),
     });
+    const finished = Math.floor(Date.now() / 1000);
+    const postPlan = received.map(({ body }) => JSON.parse(body)).find(task => task.stage === "post_plan");
+    const retries = [];
+    for (const status of ["passed", "failed", "running"]) {
+      const res = await app.handle(new Request(postPlan.task_result_callback_url, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/vnd.api+json" },
+        body: JSON.stringify({ data: { type: "task-results", attributes: { status } } }),
+      }));
+      retries.push(res.status);
+    }
+    const scoped = (url, path, method, otherMethod) => {
+      const parsed = new URL(url);
+      const expiry = Number(parsed.searchParams.get("expires"));
+      // The one-second task timeout plus the callback's 60-second grace.
+      return parsed.pathname === path &&
+        expiry >= started + 61 && expiry <= finished + 61 &&
+        validSignedApiURL({ url }, path, method) &&
+        !validSignedApiURL({ url }, path, otherMethod) &&
+        !validSignedApiURL({ url }, path + "-other", method);
+    };
     console.log(JSON.stringify({
       status: completed?.status,
       planJsonAccessStatus,
+      retries,
+      scopedCapabilities: received.every(({ body }) => {
+        const payload = JSON.parse(body);
+        const callback = "/api/v2/task-results/" + payload.task_result_id + "/callback";
+        return scoped(payload.plan_json_api_url, "/api/v2/plans/plan-run/json-output", "GET", "PATCH") &&
+          scoped(payload.task_result_callback_url, callback, "PATCH", "GET");
+      }),
       planJsonApiUrlIsAbsolute: typeof planJsonApiUrl === "string" && new URL(planJsonApiUrl).origin !== "",
       taskPayloadsOmitAccessToken: received.every(({ body }) => !("access_token" in JSON.parse(body))),
       statusKeys: Object.keys(completed?.statusTimestamps ?? {}),
@@ -956,6 +987,8 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
 
   expect(result.status).toBe("applied");
   expect(result.planJsonAccessStatus).toBe(200);
+  expect(result.retries).toEqual([200, 409, 409]);
+  expect(result.scopedCapabilities).toBe(true);
   expect(result.planJsonApiUrlIsAbsolute).toBe(true);
   expect(result.taskPayloadsOmitAccessToken).toBe(true);
   expect(result.tasks).toEqual([
@@ -1595,6 +1628,7 @@ test("scans past ineligible pending runs to reach newer eligible ones (kanban 1.
   expect(result.eligibleStatus).toBe("applied");
 }, 30_000);
 
+// Regression: 4c8ba0f
 test("cancel during a run-task wait stops promptly with a canceled result (issue #584)", async () => {
   const result = await runWorkerScript(
     `
@@ -1603,23 +1637,31 @@ test("cancel during a run-task wait stops promptly with a canceled result (issue
     const { and, eq } = await import("drizzle-orm");
     const { logs, organizations, runs, runTaskResults, runTasks, workspaceRunTasks, workspaces } = await import("./src/db/schema.ts");
     const { executeRun } = await import("./src/worker.ts");
+    const { app } = await import("./src/app.ts");
 
-    // A task endpoint that accepts the run but never settles: without a
-    // cancel check the worker would sit in the wait for RUN_TASK_TIMEOUT_MS.
+    // Cancel during the second task. The first verdict must survive and
+    // the remaining requests must never leave the worker.
+    const delivered = [];
+    let callback;
     const server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       async fetch(request) {
-        await request.text();
+        const payload = await request.json();
+        delivered.push(new URL(request.url).pathname);
+        if (delivered.length === 1) return Response.json({ status: "passed" });
+        callback = payload.task_result_callback_url;
         return Response.json({ data: { attributes: { status: "running", message: "working" } } });
       },
     });
     const endpoint = server.url.toString().replace(/\\/$/, "");
     await db.insert(organizations).values({ id: "org", name: "org" });
     await db.insert(workspaces).values({ id: "workspace", name: "workspace", orgId: "org", autoApply: false });
-    await db.insert(runTasks).values([{ id: "task", orgId: "org", name: "task", url: endpoint + "/hook" }]);
-    await db.insert(workspaceRunTasks).values([
-      { id: "binding", workspaceId: "workspace", runTaskId: "task", stage: "pre_plan", enforcementLevel: "advisory" },
-    ]);
+    const tasks = ["finished", "task", "later", "last"];
+    await db.insert(runTasks).values(tasks.map(id => ({ id, orgId: "org", name: id, url: endpoint + "/" + id })));
+    await db.insert(workspaceRunTasks).values(tasks.map((runTaskId, i) => ({
+      id: "binding-" + i, workspaceId: "workspace", runTaskId, stage: "pre_plan", enforcementLevel: "advisory",
+    })));
     await db.insert(runs).values({ id: "run", workspaceId: "workspace", status: "pending", autoApply: false, createdAt: Date.now() });
 
     const started = Date.now();
@@ -1639,6 +1681,11 @@ test("cancel during a run-task wait stops promptly with a canceled result (issue
     const elapsed = Date.now() - started;
     server.stop(true);
 
+    const late = await app.handle(new Request(callback, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/vnd.api+json" },
+      body: JSON.stringify({ data: { type: "task-results", attributes: { status: "passed" } } }),
+    }));
     const final = await db.query.runs.findFirst({ where: eq(runs.id, "run") });
     const results = await db.query.runTaskResults.findMany({ where: eq(runTaskResults.runId, "run") });
     const planLogs = await db.query.logs.findMany({
@@ -1649,7 +1696,9 @@ test("cancel during a run-task wait stops promptly with a canceled result (issue
     console.log(JSON.stringify({
       elapsed,
       status: final?.status,
-      resultStatuses: results.map((row) => row.status),
+      delivered,
+      lateStatus: late.status,
+      resultStatuses: Object.fromEntries(results.map((row) => [row.runTaskId, row.status])),
       taskCanceledLine: text.includes('run task "task" canceled.'),
       stateMachineLeak: text.includes("Illegal run status transition"),
       errorLeak: text.includes("[terrence ERROR]"),
@@ -1667,7 +1716,9 @@ test("cancel during a run-task wait stops promptly with a canceled result (issue
   // The 20s task timeout must not be waited out: cancellation ends the wait.
   expect(result.elapsed).toBeLessThan(15000);
   expect(result.status).toBe("canceled");
-  expect(result.resultStatuses).toEqual(["canceled"]);
+  expect(result.delivered).toEqual(["/finished", "/task"]);
+  expect(result.resultStatuses).toEqual({ finished: "passed", task: "canceled", later: "canceled", last: "canceled" });
+  expect(result.lateStatus).toBe(409);
   expect(result.taskCanceledLine).toBe(true);
   expect(result.stateMachineLeak).toBe(false);
   expect(result.errorLeak).toBe(false);

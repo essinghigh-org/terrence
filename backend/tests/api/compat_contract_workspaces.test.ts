@@ -117,23 +117,49 @@ describe("remote-workflow workspaces contract", () => {
     await expectErrorResponse(response, 404);
   });
 
-  it("updates workspace attributes", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/organizations/${seed.orgName}/workspaces/${workspaceName}`, {
-        method: "PATCH",
-        headers,
-        body: JSON.stringify({
-          data: {
-            type: "workspaces",
-            attributes: { "auto-apply": true, description: "updated" },
-          },
-        }),
-      }),
+  // Regression: 6f399a4
+  it("rejects stale updates through either workspace alias without changing the accepted edit", async () => {
+    const named = `/api/v2/organizations/${seed.orgName}/workspaces/${workspaceName}`;
+    const initial = await expectSuccessResponse(await request(named, { headers }), 200, "workspaces");
+    for (const path of [named, `/api/v2/workspaces/${initial.id}`]) {
+      const patch = (match: string, description: string) =>
+        request(path, {
+          method: "PATCH",
+          headers: { ...headers, "If-Match": match },
+          body: JSON.stringify({ data: { type: "workspaces", attributes: { "auto-apply": true, description } } }),
+        });
+      const etag = (await request(path, { headers })).headers.get("etag");
+      expect(etag).toBeTruthy();
+      const updated = await expectSuccessResponse(await patch(etag ?? "", path), 200, "workspaces");
+      expect(updated.attributes["auto-apply"]).toBe(true);
+      await expectErrorResponse(await patch(etag ?? "", "stale"), 412);
+      expect((await (await request(named, { headers })).json()).data.attributes.description).toBe(path);
+    }
+  });
+
+  // Regression: 1ccea37
+  it("returns created once per retention scope and keeps the ID stable on replacement", async () => {
+    const org = `/api/v2/organizations/${seed.orgName}`;
+    const workspace = await expectSuccessResponse(
+      await request(`${org}/workspaces/${workspaceName}`, { headers }),
       200,
       "workspaces",
     );
-    expect(resource.attributes["auto-apply"]).toBe(true);
-    expect(resource.attributes["description"]).toBe("updated");
+    for (const parent of [org, `/api/v2/workspaces/${workspace.id}`]) {
+      const path = parent + "/relationships/data-retention-policy";
+      let id: string | undefined;
+      for (const days of [30, 7, 7]) {
+        const data = { type: "data-retention-policy-delete-olders", attributes: { "delete-older-than-n-days": days } };
+        const policy = await expectSuccessResponse(
+          await request(path, { method: "POST", headers, body: JSON.stringify({ data }) }),
+          id === undefined ? 201 : 200,
+          data.type,
+        );
+        id ??= policy.id;
+        expect(policy.id).toBe(id);
+        expect(policy.attributes["delete-older-than-n-days"]).toBe(days);
+      }
+    }
   });
 
   it("persists provider HYOK metadata and forbids reversing enablement", async () => {
@@ -188,7 +214,8 @@ describe("remote-workflow workspaces contract", () => {
     expect(persisted?.description).not.toBe("must not save");
   });
 
-  it("validates and persists lock reasons, then clears them when unlocked", async () => {
+  // Regression: 2d03c97
+  it("validates and persists lock reasons and only releases each lock once", async () => {
     const lockWorkspaceId = `lock-workspace-${seed.suffix}`;
     await db.insert(workspaces).values({ id: lockWorkspaceId, name: `lock-${seed.suffix}`, orgId: seed.orgId });
     try {
@@ -218,6 +245,14 @@ describe("remote-workflow workspaces contract", () => {
       );
       expect(unlocked.attributes["locked"]).toBe(false);
       expect(unlocked.attributes["locked-reason"]).toBeNull();
+      const act = (action: string) =>
+        request(`/api/v2/workspaces/${lockWorkspaceId}/actions/${action}`, { method: "POST", headers });
+      for (const release of ["unlock", "force-unlock"]) {
+        await expectErrorResponse(await act(release), 409);
+        expect((await act("lock")).status).toBe(200);
+        expect((await act(release)).status).toBe(200);
+        await expectErrorResponse(await act(release), 409);
+      }
     } finally {
       await db.delete(workspaces).where(eq(workspaces.id, lockWorkspaceId));
     }

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as fc from "fast-check";
 import {
   formatSyslogMessage,
   pri,
@@ -87,7 +88,9 @@ describe("RFC 5424 formatting", (): void => {
     expect(severityForLevel("warn")).toBe(4);
     expect(severityForLevel("info")).toBe(6);
     expect(severityForLevel("debug")).toBe(7);
-    expect(severityForLevel("bogus")).toBe(6);
+    for (const unknown of ["bogus", ...Object.getOwnPropertyNames(Object.prototype)]) {
+      expect(severityForLevel(unknown)).toBe(6);
+    }
   });
 
   it("computes PRI as facility*8+severity", (): void => {
@@ -189,6 +192,64 @@ describe("RFC 5424 formatting", (): void => {
     expect((body["message"] as string).startsWith("m")).toBeTrue();
   });
 
+  // Regression: 01ea597 fb4cfbe
+  it("keeps the longest complete Unicode prefix in a capped JSON message", () => {
+    const chars = fc.array(fc.constantFrom("a", "è", "😎", "🍒", "\n", "\0", '"', "\\", "中"), { maxLength: 80 });
+    const envelope = {
+      timestamp: base.timestamp,
+      level: base.level,
+      hostname: IDENTITY.hostname,
+      app: IDENTITY.appName,
+      message: "",
+      truncated: true,
+    };
+    const fixedBytes = Buffer.byteLength(JSON.stringify(envelope));
+    fc.assert(
+      fc.property(chars, fc.integer({ min: 0, max: 150 }), (letters, spare) => {
+        const message = letters.join("");
+        const maxBodyBytes = fixedBytes + spare;
+        const json = formatSyslogMessage(
+          { ...base, message, meta: { huge: "x".repeat(512), message: "ignored" } },
+          IDENTITY,
+          { ...JSON_OPTS, maxBodyBytes },
+        );
+        expect(Buffer.byteLength(json)).toBeLessThanOrEqual(maxBodyBytes);
+        const received = JSON.parse(json) as { message: string };
+        expect(received).toEqual({ ...envelope, message: received.message });
+        // The full message has no marker, so it can fit even when some
+        // shortened candidates would be longer than the available space.
+        const fits = (value: string): boolean =>
+          Buffer.byteLength(JSON.stringify({ ...envelope, message: value })) <= maxBodyBytes;
+        if (fits(message)) return received.message === message;
+        if (received.message === "") return !fits("[truncated]");
+        expect(received.message.endsWith("[truncated]")).toBeTrue();
+        const prefix = received.message.slice(0, -"[truncated]".length);
+        const count = Array.from(prefix).length;
+        expect(prefix).toBe(letters.slice(0, count).join(""));
+        return !fits(letters.slice(0, count + 1).join("") + "[truncated]");
+      }),
+      { seed: 0x192532, numRuns: 500 },
+    );
+  });
+
+  it("fits wide metadata without re-running serializers while dropping the largest fields", () => {
+    let calls = 0;
+    const detail = {
+      toJSON: (): string => {
+        calls += 1;
+        return "large".repeat(200);
+      },
+    };
+    const fields = Object.fromEntries(Array.from({ length: 128 }, (_, i) => [String(i), detail]));
+    const frame = formatSyslogMessage({ ...base, meta: { ...fields, small: 1 } }, IDENTITY, {
+      ...JSON_OPTS,
+      maxBodyBytes: 896,
+    });
+    expect(calls).toBe(128);
+    expect(JSON.parse(frame)).toMatchObject({ small: 1, truncated: true, message: base.message });
+    expect(Buffer.byteLength(frame)).toBeLessThanOrEqual(896);
+  });
+
   it("uses a fitting fallback when fixed fields exceed the budget", (): void => {
     const line = formatSyslogMessage({ ...base, message: "hello" }, IDENTITY, { maxBodyBytes: 64, format: "json" });
     expect(Buffer.byteLength(line, "utf8")).toBeLessThanOrEqual(64);
@@ -232,6 +293,17 @@ describe("RFC 5424 formatting", (): void => {
     expect(line).toContain(' nested.spaced_field="two"');
     expect(line).toContain(` ${`nested.${"x".repeat(40)}`.slice(0, 32)}="three"`);
     expect(line).not.toContain('quoted"field');
+  });
+
+  // Regression: cc190e9 65c9219
+  it("bounds the full dotted parameter name including arbitrary child keys", () => {
+    fc.assert(
+      fc.property(fc.string({ unit: "grapheme", maxLength: 100 }), (key) => {
+        const frame = formatSyslogMessage({ ...base, meta: { http: { [key]: [200] } } }, IDENTITY);
+        expect(frame).toMatch(/ \[terrence@65024 http\.[\w.\-/]{1,27}="200"\] request completed$/);
+      }),
+      { seed: 0x521, numRuns: 200 },
+    );
   });
 
   it("resolves the syslog format defensively", (): void => {

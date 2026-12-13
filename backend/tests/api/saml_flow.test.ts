@@ -1,6 +1,7 @@
 import { createHash, createSign } from "node:crypto";
 import { deflateRawSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import * as fc from "fast-check";
 import { and, eq, inArray, like } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
@@ -275,14 +276,20 @@ describe("SAML SSO flow", () => {
       email: `${username}@example.com`,
       inResponseTo: firstRequestId,
     });
-    const mismatched = await app.handle(
-      samlAcsRequest(assertion, undefined, {
-        Cookie: `terrence_saml_state=${secondState}`,
+    // Regression: 144e6d8
+    // A different pending flow must neither provision nor consume the
+    // original assertion, regardless of unrelated cookies in the request.
+    const browserState = `terrence_saml_state=${secondState}`;
+    const cookies = [browserState, "theme=blue", "lang=en"];
+    await fc.assert(
+      fc.asyncProperty(fc.shuffledSubarray(cookies, { minLength: cookies.length }), async (parts) => {
+        const mismatched = await app.handle(samlAcsRequest(assertion, undefined, { Cookie: parts.join("; ") }));
+        expect(mismatched.status).toBe(400);
+        expect(await mismatched.text()).toContain("browser");
+        expect(await db.query.users.findFirst({ where: eq(users.username, username) })).toBeUndefined();
       }),
+      { seed: 0x144e6d8, numRuns: 5, examples: [[[browserState]]] },
     );
-    expect(mismatched.status).toBe(400);
-    expect(await mismatched.text()).toContain("browser");
-    expect(await db.query.users.findFirst({ where: eq(users.username, username) })).toBeUndefined();
 
     const matched = await app.handle(
       samlAcsRequest(assertion, undefined, {

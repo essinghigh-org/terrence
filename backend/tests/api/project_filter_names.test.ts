@@ -76,6 +76,12 @@ describe("projects filter[names] (audit finding 11)", () => {
     expect(body.meta.pagination["total-count"]).toBe(0);
   });
 
+  it("uses case-insensitive q before pagination unless exact names take precedence", async () => {
+    const base = `/api/v2/organizations/${orgName}/projects`;
+    expect(await namesOf(await request(`${base}?q=ET&page[size]=1`))).toEqual(["beta"]);
+    expect(await namesOf(await request(`${base}?q=ET&filter[names]=gamma`))).toEqual(["gamma"]);
+  });
+
   it("lists everything without the filter", async () => {
     const res = await request(`/api/v2/organizations/${orgName}/projects`);
     expect(res.status).toBe(200);

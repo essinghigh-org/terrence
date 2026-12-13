@@ -89,6 +89,42 @@ describe("remote-workflow projects contract", () => {
     expectPaginationMeta(body);
   });
 
+  // Regression: 19d7edb
+  it("rejects mismatched resource types and blank project names without a partial rename", async () => {
+    const path = `/api/v2/projects/${projectId}`;
+    for (const [type, name] of [
+      ["workspaces", "invalid-rename"],
+      ["projects", ""],
+      ["projects", " \t"],
+    ]) {
+      const body = JSON.stringify({ data: { type, attributes: { name } } });
+      await expectErrorResponse(await request(path, { method: "PATCH", headers, body }), 422);
+    }
+    expect((await (await request(path, { headers })).json()).data.attributes.name).toBe(
+      `contract-project-${seed.suffix}`,
+    );
+  });
+
+  // Regression: aafead7
+  it("applies the same validation to POST and PATCH without saving partial tag lists", async () => {
+    const path = `/api/v2/projects/${projectId}/tag-bindings`;
+    const valid = { type: "tag-bindings", attributes: { key: "region", value: "west" } };
+    for (const method of ["POST", "PATCH"]) {
+      for (const invalid of [
+        valid,
+        valid.attributes,
+        { attributes: { key: "", value: "v" } },
+        { attributes: { key: "name", value: null } },
+      ]) {
+        await expectErrorResponse(
+          await request(path, { method, headers, body: JSON.stringify({ data: [valid, invalid] }) }),
+          422,
+        );
+      }
+      expect((await (await request(path, { headers })).json()).data).toEqual([]);
+    }
+  });
+
   it("updates a project", async () => {
     const resource = await expectSuccessResponse(
       await request(`/api/v2/projects/${projectId}`, {

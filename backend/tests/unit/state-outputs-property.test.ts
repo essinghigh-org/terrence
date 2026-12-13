@@ -17,7 +17,16 @@
  */
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { stateOutputResources, type StateParam } from "../../src/lib/response";
+import * as fc from "fast-check";
+import { prepareStateIndex } from "../../src/lib/state-output-index";
+import { encryptStatePayload } from "../../src/lib/validation";
+import {
+  stateOutputResources,
+  stateOutputById,
+  stateOutputPage,
+  stateVersionResource,
+  type StateParam,
+} from "../../src/lib/response";
 
 /** Minimal state-version row carrying only what stateOutputResources reads. */
 function stateRow(id: string, payload: string | null): StateParam {
@@ -86,6 +95,61 @@ describe("stateOutputResources (STATE-001/002)", () => {
     expect((byName["flagged"]!["attributes"] as Record<string, unknown>)["sensitive"]).toBe(true);
     expect((byName["flagged"]!["attributes"] as Record<string, unknown>)["type"]).toBe("string");
     expect((byName["flagged"]!["attributes"] as Record<string, unknown>)["detailed-type"]).toBe("string");
+  });
+
+  // Regression: 7beb891
+  test("history index, detail references and outputs agree across stored state representations", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.uuid(),
+        fc.dictionary(
+          fc.string({ minLength: 1, maxLength: 24 }),
+          fc.record({ value: fc.jsonValue(), sensitive: fc.boolean() }),
+          { maxKeys: 6 },
+        ),
+        fc.boolean(),
+        fc.boolean(),
+        async (id, outputs, base64, encrypted) => {
+          const payload = ` { "version": 4, "serial": 1, "lineage": "test", "resources": [], "wide":9007199254740993, "outputs": ${JSON.stringify(outputs)} }\n`;
+          const encoded = base64 ? Buffer.from(payload).toString("base64") : payload;
+          const stored = encrypted ? (await encryptStatePayload(encoded))! : encoded;
+          const { columns, rows } = prepareStateIndex(id, "workspace", stored, null);
+          expect(columns.uploadSha256).toBe(createHash("sha256").update(payload).digest("hex"));
+          expect(JSON.parse(columns.stateSummary!)).toMatchObject({
+            outputCount: Object.keys(outputs).length,
+            size: Buffer.byteLength(payload),
+          });
+          const state = { ...stateRow(id, stored), createdAt: 0 };
+          const detail = stateVersionResource(state, { url: "http://terrence.test" }, true);
+          expect(detail["attributes"]).toMatchObject({
+            state: payload,
+            md5: createHash("md5").update(payload).digest("hex"),
+          });
+          const refs = Object.keys(outputs).map((name) => ({
+            id: expectedId(id, name),
+            type: "state-version-outputs",
+          }));
+          expect(detail["relationships"]).toMatchObject({ outputs: { data: refs } });
+          expect(rows.map((row) => row.outputId)).toEqual(refs.map((ref) => ref.id));
+          const all = stateOutputResources(state);
+          expect(all.map(({ id, type }) => ({ id, type }))).toEqual(refs);
+          for (const [index, row] of rows.entries()) {
+            expect(stateOutputById(state, row.outputId, row.name)).toEqual(all[index]!);
+            expect(stateOutputById(state, row.outputId)).toEqual(all[index]!);
+            expect(stateOutputById(state, row.outputId, `${row.name}-wrong`)).toBeNull();
+            expect(stateOutputPage(state, { number: index + 1, size: 1 }, false)).toEqual({
+              data: [all[index]!],
+              total: all.length,
+            });
+          }
+          expect(stateOutputPage(state, { number: all.length + 1, size: 1 }, false)).toEqual({
+            data: [],
+            total: all.length,
+          });
+        },
+      ),
+      { numRuns: 64 },
+    );
   });
 
   test("empty / malformed state payloads yield no output resources", () => {

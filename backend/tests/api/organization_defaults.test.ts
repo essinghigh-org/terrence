@@ -90,6 +90,11 @@ describe("Organization create/update defaults (ORG-010)", () => {
     });
     expect(created.status).toBe(201);
 
+    const projects = await request(`/api/v2/organizations/${orgName}/projects`);
+    expect((await projects.json()).data[0].attributes).toMatchObject({
+      "is-default": true,
+      "default-execution-mode": "local",
+    });
     // PATCH only the email — everything else must be preserved.
     const patched = await request(`/api/v2/organizations/${orgName}`, "PATCH", {
       data: {

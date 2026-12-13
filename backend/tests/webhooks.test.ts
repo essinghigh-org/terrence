@@ -1,10 +1,11 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
+import * as fc from "fast-check";
 import { app } from "../src/app";
 import { db } from "../src/db";
 import { setExternalUrlTransportForTests } from "../src/lib/url-safety";
-import { clearDefaultBranchCacheForTests, reportRunVcsStatus } from "../src/lib/webhooks";
+import { clearDefaultBranchCacheForTests, handleGithubWebhook, reportRunVcsStatus } from "../src/lib/webhooks";
 import {
   apiTokens,
   configurationVersions,
@@ -563,11 +564,29 @@ describe("GitHub Webhooks", () => {
     });
   });
 
-  test("non-matching branch creates no run", async () => {
-    const deliveryId = crypto.randomUUID();
-    await sendWebhook("push", { ...pushPayload, ref: "refs/heads/release" }, deliveryId);
-    await waitForDelivery(deliveryId);
-    expect((await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).length).toBe(0);
+  // Regression: 1e02449
+  test("only an exact branch match can trigger pinned or default-branch workspaces", async () => {
+    const repository = { identifier: pushPayload.repository.full_name, githubAppInstallationId: installationId };
+    await fc.assert(
+      fc.asyncProperty(fc.stringMatching(/^[a-z][a-z0-9-]{0,12}$/), fc.boolean(), async (branch, pinned) => {
+        await db.delete(runs).where(eq(runs.workspaceId, workspaceId));
+        defaultBranchResponse = branch;
+        clearDefaultBranchCacheForTests();
+        await db
+          .update(workspaces)
+          .set({
+            vcsRepo: pinned ? { ...repository, branch } : repository,
+          })
+          .where(eq(workspaces.id, workspaceId));
+        // A same-prefix feature branch must never queue an applyable run.
+        await handleGithubWebhook("push", { ...pushPayload, ref: `refs/heads/${branch}/feature` });
+        expect(await db.query.runs.findFirst({ where: eq(runs.workspaceId, workspaceId) })).toBeUndefined();
+        await handleGithubWebhook("push", { ...pushPayload, ref: `refs/heads/${branch}` });
+        expect(await db.query.runs.findFirst({ where: eq(runs.workspaceId, workspaceId) })).toBeDefined();
+      }),
+      { seed: 115, numRuns: 12 },
+    );
+    clearDefaultBranchCacheForTests();
   });
 
   test("does not retain a stale default-branch decision after cache invalidation", async () => {
@@ -790,6 +809,7 @@ describe("GitHub Webhooks", () => {
     expect(tarballFetches).toBe(1);
   });
 
+  // Regression: 0e4e9b8 5dc9b22 8ae7c9a
   test("aggregates same-commit runs across distinct GitHub installations", async () => {
     await db.insert(githubAppInstallations).values({
       id: secondaryInstallationId,
@@ -823,43 +843,73 @@ describe("GitHub Webhooks", () => {
     expect(secondaryRun).toBeDefined();
     if (primaryRun === undefined || secondaryRun === undefined) return;
 
+    // Keep an older failed attempt and a *newer* failure on an unrelated
+    // revision. Neither may displace the selected commit's latest attempt.
     await db.update(runs).set({ status: "errored" }).where(eq(runs.id, primaryRun.id));
     await db.update(runs).set({ status: "applied" }).where(eq(runs.id, secondaryRun.id));
-    commitStatuses.length = 0;
-    await reportRunVcsStatus(secondaryRun.id, "applied");
-
-    expect(commitStatuses.at(-1)).toMatchObject({
-      state: "failure",
-      context: "terrence",
-      description: "2 workspace runs: failure",
+    await db.insert(configurationVersions).values({
+      id: "cv-other-revision",
+      workspaceId,
+      source: "github",
+      ingressAttributes: { commitSha: "f".repeat(40) },
     });
-
-    await db.update(runs).set({ status: "discarded" }).where(eq(runs.id, primaryRun.id));
-    commitStatuses.length = 0;
-    await reportRunVcsStatus(secondaryRun.id, "applied");
-
-    expect(commitStatuses.at(-1)).toMatchObject({
-      state: "failure",
-      context: "terrence",
-      description: "2 workspace runs: failure",
-    });
-
-    await db.update(runs).set({ status: "errored" }).where(eq(runs.id, primaryRun.id));
-    await db.insert(runs).values({
-      id: crypto.randomUUID(),
-      workspaceId: primaryRun.workspaceId,
-      configurationVersionId: primaryRun.configurationVersionId,
-      status: "canceled",
-      createdAt: primaryRun.createdAt + 1,
-    });
-    commitStatuses.length = 0;
-    await reportRunVcsStatus(secondaryRun.id, "applied");
-
-    expect(commitStatuses.at(-1)).toMatchObject({
-      state: "failure",
-      context: "terrence",
-      description: "2 workspace runs: failure",
-    });
+    await db.insert(runs).values([
+      {
+        id: "run-other",
+        workspaceId,
+        configurationVersionId: "cv-other-revision",
+        status: "errored",
+        createdAt: primaryRun.createdAt + 3,
+      },
+      {
+        id: "run-a",
+        workspaceId,
+        configurationVersionId: primaryRun.configurationVersionId,
+        status: "errored",
+        createdAt: primaryRun.createdAt + 1,
+      },
+      {
+        id: "run-z",
+        workspaceId,
+        configurationVersionId: primaryRun.configurationVersionId,
+        status: "pending",
+        createdAt: primaryRun.createdAt + 2,
+      },
+    ]);
+    const outcomes = fc.constantFrom(
+      ["errored", "failure"],
+      ["discarded", "failure"],
+      ["canceled", "failure"],
+      ["force_canceled", "failure"],
+      ["planning", "pending"],
+      ["applied", "success"],
+      ["planned_and_finished", "success"],
+    );
+    await fc.assert(
+      fc.asyncProperty(outcomes, fc.boolean(), async ([status, state], sameTimestamp) => {
+        await db
+          .update(runs)
+          .set({ status, createdAt: primaryRun.createdAt + (sameTimestamp ? 1 : 2) })
+          .where(eq(runs.id, "run-z"));
+        commitStatuses.length = 0;
+        await reportRunVcsStatus(secondaryRun.id, "applied");
+        expect(commitStatuses.at(-1)).toMatchObject({
+          state,
+          context: "terrence",
+          description: `2 workspace runs: ${state}`,
+        });
+      }),
+      {
+        seed: 967,
+        numRuns: 20,
+        examples: [
+          [["canceled", "failure"], false],
+          [["force_canceled", "failure"], false],
+          [["discarded", "failure"], false],
+          [["applied", "success"], true],
+        ],
+      },
+    );
   });
 
   test("does not route a GitHub event to a non-GitHub workspace with the same identifier", async () => {
@@ -1082,13 +1132,34 @@ describe("GitHub Webhooks", () => {
     expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, secondWorkspaceId) })).toHaveLength(0);
   });
 
-  test("reopened pull request creates a speculative run", async () => {
-    const deliveryId = crypto.randomUUID();
-    const payload = pullRequestPayload();
-    payload["action"] = "reopened";
-    expect((await sendWebhook("pull_request", payload, deliveryId)).status).toBe(200);
-    const runList = await waitForRuns((items): boolean => items.some((run): boolean => run.planOnly));
-    await waitForDelivery(deliveryId);
-    expect(runList.find((run): boolean => run.workspaceId === workspaceId && run.planOnly)).toBeDefined();
+  // Regression: 43ff209 587eb9a
+  test("reopened pull requests admit only same-repository speculative plans", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.integer({ min: 1, max: 1_000_000 }), fc.boolean(), async (repoId, same) => {
+        await db.delete(runs).where(eq(runs.workspaceId, workspaceId));
+        const payload = pullRequestPayload();
+        payload["action"] = "reopened";
+        const pr = payload["pull_request"] as Record<string, unknown>;
+        (payload["repository"] as Record<string, unknown>)["id"] = repoId;
+        (pr["base"] as Record<string, unknown>)["repo"] = { id: repoId };
+        (pr["head"] as Record<string, unknown>)["repo"] = { id: same ? repoId : repoId + 1 };
+        const deliveryId = crypto.randomUUID();
+        expect((await sendWebhook("pull_request", payload, deliveryId)).status).toBe(200);
+        await waitForDelivery(deliveryId);
+        const created = await db.query.runs.findMany({
+          where: eq(runs.workspaceId, workspaceId),
+          columns: { planOnly: true },
+        });
+        expect(created).toEqual(same ? [{ planOnly: true }] : []);
+      }),
+      {
+        seed: 202,
+        numRuns: 6,
+        examples: [
+          [123, true],
+          [123, false],
+        ],
+      },
+    );
   });
 });

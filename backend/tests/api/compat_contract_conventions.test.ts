@@ -7,7 +7,7 @@ import {
   request,
   seedOrg,
 } from "./compat_contract_helpers";
-import { TFP_API_VERSION } from "../../src/lib/constants";
+import { COMPATIBILITY_VERSION, TFP_API_VERSION } from "../../src/lib/constants";
 
 describe("remote-workflow API global conventions", () => {
   const seed = seedOrg("conv");
@@ -34,13 +34,27 @@ describe("remote-workflow API global conventions", () => {
     expect(await authenticated.text()).toBe("pong");
   });
 
-  it("reports the compatibility version headers", async () => {
-    const response = await request("/api/v2/ping", { headers });
-    expect(response.status).toBe(200);
-    expect(response.headers.get("TFP-API-Version")).toBe(TFP_API_VERSION);
-    // TFP-AppName is intentionally omitted: its literal value is a vendor
-    // trademark string and is not required by any run/registry flow.
-    expect(response.headers.get("TFP-AppName")).toBeNull();
+  // Regression: 561dc85
+  it("negotiates matching API and product versions on both discovery endpoints", async () => {
+    for (const path of ["/api/v2/ping", "/api/v2/capabilities"]) {
+      const response = await request(path, { headers });
+      expect(response.status).toBe(200);
+      const api = response.headers.get("TFP-API-Version");
+      const product = response.headers.get("X-TFE-Version");
+      expect(api).toBe(TFP_API_VERSION);
+      const [major = 0, minor = 0] = (api ?? "").split(".").map(Number);
+      expect(major > 2 || (major === 2 && minor >= 6)).toBeTrue();
+      expect(product).toBe(COMPATIBILITY_VERSION);
+      expect(product).toMatch(/^\d+(?:\.\d+)+$/);
+      expect(response.headers.get("TFE-Version")).toBe(product);
+      expect(response.headers.get("TFP-AppName")).toBeNull();
+      if (path.endsWith("/capabilities")) {
+        expect((await response.json()).data.attributes).toMatchObject({
+          "tfe-version": product,
+          "tfp-api-version": api,
+        });
+      }
+    }
   });
 
   it("serves the terraform discovery document", async () => {

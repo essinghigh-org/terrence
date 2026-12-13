@@ -1,5 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { rejects } from "node:assert/strict";
 import { eq, like } from "drizzle-orm";
+import * as fc from "fast-check";
 import { db } from "../../src/db";
 import {
   organizations,
@@ -14,6 +16,8 @@ import {
 import { executionVariables } from "../../src/worker";
 import { effectiveWorkspaceVariables } from "../../src/lib/effective-variables";
 import { agentEnvironment } from "../../src/lib/agent-api";
+import { variableValueForWrite } from "../../src/lib/variable-crypto";
+import { compareCodePoints } from "../../src/lib/variable-set-precedence";
 
 // VAR-005: executable variable precedence matrix.
 //
@@ -173,6 +177,47 @@ describe("variable precedence matrix (VAR-005)", () => {
     expect(withoutProject.get("terraform:fromProject")).toBeUndefined();
   });
 
+  it("keeps provider-owned secrets out of unrelated workspaces through assignment, moves and removal", async () => {
+    const variableSetId = `owned-${suffix}`;
+    const secret = `private-${suffix}`;
+    await db.insert(variableSets).values({
+      id: variableSetId,
+      orgId,
+      name: "Selective",
+      parentProjectId: projectId,
+      implicitProjectAssignment: false,
+    });
+    await db.insert(variableSetVariables).values({
+      id: `vsv-owned-${suffix}`,
+      variableSetId,
+      key: "selective",
+      sensitive: true,
+      ...(await variableValueForWrite(true, secret)),
+    });
+    const check = async (project: string | null, visible: boolean) => {
+      const [display, local, agent] = await Promise.all([
+        effectiveWorkspaceVariables(wsId, orgId, project),
+        executionVariables(wsId, orgId, project),
+        agentEnvironment(wsId, orgId, project),
+      ]);
+      expect(display).toHaveLength(visible ? 1 : 0);
+      expect(JSON.stringify(display)).not.toContain(secret);
+      expect(local.map((row) => row.value)).toEqual(visible ? [secret] : []);
+      expect(agent).toEqual(visible ? { TF_VAR_selective: secret } : {});
+    };
+    await check(projectId, false);
+    await db.insert(variableSetWorkspaces).values({ id: `vsw-${suffix}`, variableSetId, workspaceId: wsId });
+    await check(projectId, true);
+    await check(null, false);
+    await check("another-project", false);
+    await db.delete(variableSetWorkspaces).where(eq(variableSetWorkspaces.variableSetId, variableSetId));
+    await check(projectId, false);
+    await db.insert(variableSetProjects).values({ id: `vsp-${suffix}`, variableSetId, projectId });
+    await check(projectId, true);
+    await db.delete(variableSetProjects).where(eq(variableSetProjects.variableSetId, variableSetId));
+    await check(projectId, false);
+  });
+
   it("terraform and env vars with the same key resolve independently", async () => {
     const wsVarTf = `wv-tf-${suffix}`;
     const wsVarEnv = `wv-env-${suffix}`;
@@ -322,15 +367,97 @@ describe("variable precedence matrix (VAR-005)", () => {
     expect(displayed.filter((row) => row.variable.key === "dupekey")).toHaveLength(1);
   });
 
-  it("code-point comparison orders case and non-ASCII deterministically (issue #704)", async () => {
-    const { compareCodePoints } = await import("../../src/lib/variable-set-precedence");
-    // Uppercase sorts before lowercase in code points; supplementary-plane
-    // characters sort after the BMP (UTF-16 comparison would disagree).
-    expect(compareCodePoints("B", "a")).toBeLessThan(0);
-    expect(compareCodePoints("a", "B")).toBeGreaterThan(0);
-    expect(compareCodePoints("z", "𝌆")).toBeLessThan(0);
-    expect(compareCodePoints("é", "Ω")).toBeLessThan(0);
-    expect(compareCodePoints("same", "same")).toBe(0);
+  // Regression: 99db265
+  it("compares arbitrary names in UTF-8 order, even after a common prefix", () => {
+    const name = fc.string({ unit: "binary", maxLength: 24 });
+    fc.assert(
+      fc.property(name, name, name, (prefix, a, b) => {
+        const left = prefix + a;
+        const right = prefix + b;
+        expect(Math.sign(compareCodePoints(left, right))).toBe(Buffer.compare(Buffer.from(left), Buffer.from(right)));
+      }),
+      {
+        seed: 704,
+        numRuns: 256,
+        examples: [
+          ["abc", "\uE000", "😀"],
+          ["", "B", "a"],
+          ["", "same", "same"],
+        ],
+      },
+    );
+  });
+
+  // Regression: ffb3afd 99db265 9e81dc2
+  it("project ownership and Unicode ties agree across display, execution and agent", async () => {
+    // Code-point order is explicit here. Neither database collation, link order,
+    // row IDs nor the sensitivity of the winning value should change the result.
+    const names = ["B", "a", "é", "Ω", "\uE000", "😀"];
+    await fc.assert(
+      fc.asyncProperty(
+        fc.shuffledSubarray(names, { minLength: 2 }),
+        fc.boolean(),
+        fc.boolean(),
+        async (order, priority, sensitive) => {
+          const first = names.find((name) => order.includes(name));
+          if (first === undefined) throw new Error("expected at least two names");
+          const sets = order.map((name, i) => ({
+            id: `vs-${i}-${suffix}`,
+            orgId,
+            name,
+            priority,
+            parentProjectId: projectId,
+          }));
+          try {
+            await db.insert(variableSets).values(sets);
+            await db.insert(variableSetVariables).values(
+              await Promise.all(
+                sets.map(async (set, i) => ({
+                  id: `vsv-${i}-${suffix}`,
+                  variableSetId: set.id,
+                  key: "region",
+                  sensitive,
+                  ...(await variableValueForWrite(sensitive, set.name)),
+                })),
+              ),
+            );
+            const [display, local, agent, unrelated] = await Promise.all([
+              effectiveWorkspaceVariables(wsId, orgId, projectId),
+              executionVariables(wsId, orgId, projectId),
+              agentEnvironment(wsId, orgId, projectId),
+              executionVariables(wsId, orgId, null),
+            ]);
+            expect(display).toMatchObject([
+              { source: "varset", setName: first, variable: { value: sensitive ? "" : first } },
+            ]);
+            expect(local).toEqual([
+              { key: "region", category: "terraform", value: first, hcl: false, sensitive, priority },
+            ]);
+            expect(agent).toEqual({ TF_VAR_region: first });
+            expect(unrelated).toEqual([]);
+          } finally {
+            await teardownSuiteRows();
+          }
+        },
+      ),
+      { seed: 691, numRuns: 16 },
+    );
+  });
+
+  it("decrypts only the winning value and still rejects an unreadable winner", async () => {
+    const set = `vs-shadowed-${suffix}`;
+    await db.insert(variableSets).values({ id: set, orgId, name: "shared", global: true });
+    await db.insert(variableSetVariables).values({
+      id: `vsv-shadowed-${suffix}`,
+      variableSetId: set,
+      key: "password",
+      sensitive: true,
+      value: "",
+      valueEncrypted: "enc:v1:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA==:AA==",
+    });
+    const replacement = { key: "password", value: "replacement", category: "terraform", sensitive: true, hcl: false };
+    expect(await executionVariables(wsId, orgId, null, [replacement])).toEqual([{ ...replacement, priority: false }]);
+    await rejects(executionVariables(wsId, orgId, null));
   });
 
   it("display order follows code points across letter case (issue #704)", async () => {

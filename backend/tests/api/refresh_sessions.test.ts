@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { eq, inArray } from "drizzle-orm";
+import * as fc from "fast-check";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import { apiTokens, refreshSessions, ssoChallenges, user2FA, users } from "../../src/db/schema";
@@ -188,48 +189,84 @@ describe("browser refresh sessions", () => {
     });
   }
 
-  for (const order of ["rotated-first", "live-first"] as const) {
-    test(`checks every refresh-session family with ${order} cookie fixtures`, async () => {
-      const fixture = `refresh-candidates-${crypto.randomUUID()}`;
-      const rotatedToken = `refresh-${crypto.randomUUID()}`;
-      const liveToken = `refresh-${crypto.randomUUID()}`;
-      const now = Date.now();
-      await db.insert(refreshSessions).values([
-        {
-          id: `${fixture}-old`,
-          familyId: `${fixture}-old`,
-          userId,
-          accessTokenId: `${fixture}-access-old`,
-          tokenHash: hashAuthenticationToken(rotatedToken),
-          expiresAt: now + 60_000,
-          rotatedAt: now - 60_000,
-          rotatedAtMs: now - 60_000,
+  // Regression: 142bae1 1c29559
+  // A legacy browser can send the old path-scoped cookie alongside the live one.
+  // Only a stale cookie from the same family is tolerated outside the grace window.
+  test("refresh distinguishes legacy cookies from independent families in any order", async () => {
+    const parts = ["old", "live", "unknown", "empty", "unrelated", "live"];
+    await fc.assert(
+      fc.asyncProperty(
+        fc.boolean(),
+        fc.shuffledSubarray(parts, { minLength: parts.length }),
+        async (sameFamily, order) => {
+          const fixture = crypto.randomUUID();
+          const old = `${fixture}-old`;
+          const live = `${fixture}-live`;
+          const now = Date.now();
+          const session = (id: string) => ({
+            id,
+            familyId: id,
+            userId,
+            accessTokenId: `${id}-access`,
+            tokenHash: hashAuthenticationToken(id),
+            expiresAt: now + 60_000,
+          });
+          await db.insert(refreshSessions).values([
+            {
+              ...session(old),
+              familyId: sameFamily ? live : old,
+              rotatedAt: now - 60_000,
+              rotatedAtMs: now - 60_000,
+            },
+            session(live),
+          ]);
+          const cookies: Record<string, string> = {
+            old: `terrence_refresh=${old}`,
+            live: `terrence_refresh=${live}`,
+            unknown: "terrence_refresh=unknown",
+            empty: "terrence_refresh=",
+            unrelated: "theme=light",
+          };
+          try {
+            const response = await request("/api/v2/users/refresh", undefined, {
+              Cookie: order.map((part) => cookies[part]).join("; "),
+            });
+            const rows = await db.query.refreshSessions.findMany({
+              where: inArray(refreshSessions.familyId, [old, live]),
+            });
+            expect(rows).toHaveLength(sameFamily ? 3 : 2);
+            if (sameFamily) {
+              expect(response.status).toBe(200);
+              expect(rows.every((row) => row.revokedAt === null)).toBeTrue();
+              const active = rows.filter((row) => row.rotatedAt === null);
+              expect(active).toHaveLength(1);
+              expect(active[0]).toMatchObject({
+                tokenHash: hashAuthenticationToken(rawCookieToken(cookie(response))),
+                familyId: live,
+              });
+            } else {
+              expect(response.status).toBe(401);
+              expect(rows.find((row) => row.id === old)?.revokedAt).toBeNumber();
+              expect(rows.find((row) => row.id === live)).toMatchObject({ rotatedAt: null, revokedAt: null });
+            }
+          } finally {
+            await db.delete(apiTokens).where(eq(apiTokens.refreshFamilyId, live));
+            await db.delete(refreshSessions).where(inArray(refreshSessions.familyId, [old, live]));
+          }
         },
-        {
-          id: `${fixture}-live`,
-          familyId: `${fixture}-live`,
-          userId,
-          accessTokenId: `${fixture}-access-live`,
-          tokenHash: hashAuthenticationToken(liveToken),
-          expiresAt: now + 60_000,
-        },
-      ]);
-      try {
-        const cookies = [rotatedToken, liveToken].map((token): string => `terrence_refresh=${token}`);
-        if (order === "live-first") cookies.reverse();
-        const response = await request("/api/v2/users/refresh", undefined, { Cookie: cookies.join("; ") });
-        expect(response.status).toBe(401);
-        expect(
-          (await db.query.refreshSessions.findFirst({ where: eq(refreshSessions.id, `${fixture}-old`) }))?.revokedAt,
-        ).not.toBeNull();
-        expect(
-          await db.query.refreshSessions.findFirst({ where: eq(refreshSessions.id, `${fixture}-live`) }),
-        ).toMatchObject({ rotatedAt: null, revokedAt: null });
-      } finally {
-        await db.delete(refreshSessions).where(inArray(refreshSessions.id, [`${fixture}-old`, `${fixture}-live`]));
-      }
-    });
-  }
+      ),
+      {
+        seed: 0x142bae1,
+        numRuns: 16,
+        examples: [
+          [false, ["old", "live"]],
+          [false, ["live", "old"]],
+          [true, ["old", "live"]],
+          [true, ["live", "old"]],
+        ],
+      },
+    );
+  });
 
   test("keeps API login tokens unchanged", async () => {
     const response = await login(false);

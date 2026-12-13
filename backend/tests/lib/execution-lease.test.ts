@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
+import * as fc from "fast-check";
 import { db } from "../../src/db";
 import { isPostgres } from "../../src/db/driver";
 import { organizations, runs, stateVersions, workspaces } from "../../src/db/schema";
@@ -7,6 +8,7 @@ import {
   StaleRunExecutionLeaseError,
   assertRunExecutionFenceTx,
   claimRunExecutionLease,
+  clearExpiredRunExecutionLease,
   releaseRunExecutionLease,
   renewRunExecutionLease,
 } from "../../src/lib/execution-lease";
@@ -38,6 +40,49 @@ afterEach(async (): Promise<void> => {
 });
 
 describe("run execution leases", () => {
+  // Regression: cd0037c
+  test("expiry transfers exclusive ownership even when an identity or run is reused", async () => {
+    // Start each generated trace (including shrinks) past all previous deadlines.
+    let now = 0;
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 60_000 }),
+        fc.boolean(),
+        fc.boolean(),
+        async (ttl, sameRun, sameOwner) => {
+          now += 180_000;
+          const old = await claimRunExecutionLease(runA, "plan", identityA, now, ttl);
+          if (old === null) throw new Error("expected initial ownership");
+          const id = sameRun ? runA : runB;
+          const owner = sameOwner ? identityA : identityB;
+          const boundary = now + ttl;
+          expect(await claimRunExecutionLease(id, "apply", owner, boundary - 1, ttl)).toBeNull();
+          expect(await renewRunExecutionLease(old, boundary, ttl)).toBeNull();
+          const current = await claimRunExecutionLease(id, "apply", owner, boundary, ttl);
+          if (current === null) throw new Error("expired owner blocked takeover");
+          if (sameRun) expect(current.fencingToken).toBeGreaterThan(old.fencingToken);
+
+          // A late recovery sweep may clear the old run, never its successor.
+          expect(await clearExpiredRunExecutionLease(runA, boundary)).toBe(!sameRun);
+          expect(await renewRunExecutionLease(old, boundary, ttl)).toBeNull();
+          expect(await releaseRunExecutionLease(old)).toBe(false);
+          expect(await renewRunExecutionLease(current, boundary, ttl)).toEqual(current);
+          expect(await releaseRunExecutionLease(current)).toBe(true);
+        },
+      ),
+      {
+        seed: 902,
+        numRuns: 12,
+        examples: [
+          [1, true, true],
+          [1, false, true],
+          [1, true, false],
+          [1, false, false],
+        ],
+      },
+    );
+  });
+
   test("serializes a workspace, renews ownership, and monotonically fences takeover", async () => {
     const first = await claimRunExecutionLease(runA, "plan", identityA, 1_000, 100);
     expect(first).toMatchObject({

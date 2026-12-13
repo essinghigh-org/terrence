@@ -57,24 +57,16 @@ describe("single workspace current-run include (audit finding 9)", () => {
     return body.data.relationships?.["current-run"]?.data;
   };
 
-  it("attaches the newest run on the by-id read with include=current_run", async () => {
-    const res = await request(`/api/v2/workspaces/${workspaceId}?include=current_run`);
-    expect(res.status).toBe(200);
-    expect(await currentRunIdOf(res)).toEqual({ id: newRunId, type: "runs" });
-  });
-
-  it("attaches the newest run on the by-org/name read with include=current_run", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/workspaces/${workspaceName}?include=current_run`);
-    expect(res.status).toBe(200);
-    expect(await currentRunIdOf(res)).toEqual({ id: newRunId, type: "runs" });
-  });
-
-  it("omits the relationship without the include", async () => {
-    const res = await request(`/api/v2/workspaces/${workspaceId}`);
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      data: { relationships?: Record<string, unknown> };
-    };
-    expect(body.data.relationships?.["current-run"]).toBeUndefined();
+  // Regression: e272f44
+  it("returns the newest run exactly when requested on either workspace route", async () => {
+    const paths = [`/api/v2/workspaces/${workspaceId}`, `/api/v2/organizations/${orgName}/workspaces/${workspaceName}`];
+    for (const path of paths) {
+      for (const include of ["", "current_run", "project, current_run", "current_run,project", "current_runs"]) {
+        const res = await request(include ? `${path}?include=${encodeURIComponent(include)}` : path);
+        expect(res.status).toBe(200);
+        const requested = /(?:^|,\s*)current_run(?:,|$)/.test(include);
+        expect(await currentRunIdOf(res)).toEqual(requested ? { id: newRunId, type: "runs" } : undefined);
+      }
+    }
   });
 });

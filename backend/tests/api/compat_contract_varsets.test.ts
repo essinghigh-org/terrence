@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import fc from "fast-check";
 import { eq } from "drizzle-orm";
 import { db } from "../../src/db";
 import { variableSets, workspaces } from "../../src/db/schema";
@@ -122,6 +123,28 @@ describe("remote-workflow variable sets contract", () => {
     );
     expect(resource.attributes["description"]).toBe("updated");
     expect(resource.attributes["priority"]).toBe(true);
+  });
+
+  it("converges under repeated workspace replacement, including duplicates and clears", async () => {
+    const secondId = `ws-second-${seed.suffix}`;
+    await db.insert(workspaces).values({ id: secondId, name: "second", orgId: seed.orgId });
+    const url = `/api/v2/varsets/${varsetId}?include=workspaces`;
+    await fc.assert(
+      fc.asyncProperty(fc.array(fc.constantFrom(workspaceId, secondId), { maxLength: 6 }), async (ids) => {
+        const data = ids.map((id) => ({ id, type: "workspaces" }));
+        for (let i = 0; i < 2; i++) {
+          const patch = await request(url, {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify({ data: { type: "varsets", relationships: { workspaces: { data } } } }),
+          });
+          expect(patch.status).toBe(200);
+          const links = (await patch.json()).data.relationships.workspaces.data as { id: string }[];
+          expect(links.map((link) => link.id).sort()).toEqual([...new Set(ids)].sort());
+        }
+      }),
+      { numRuns: 16, seed: 8400, examples: [[[]], [[secondId, secondId]]] },
+    );
   });
 
   it("destroys a variable set", async () => {

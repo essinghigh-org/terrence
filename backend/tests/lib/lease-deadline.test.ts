@@ -1,7 +1,28 @@
 import { describe, expect, test } from "bun:test";
+import * as fc from "fast-check";
 import { conservativeLeaseRemainingMs } from "../../src/lib/lease-deadline";
 
 describe("conservativeLeaseRemainingMs", () => {
+  // Regression: 48dc73a
+  test("a slower reply cannot extend the deadline or restore an expired lease", () => {
+    const duration = fc.integer({ min: 0, max: 60_000 });
+    fc.assert(
+      fc.property(duration, duration, duration, (ttl, elapsed, extra) => {
+        const now = 1_750_000_000_000;
+        const start = 1_024.5;
+        const remaining = (delay: number): number => conservativeLeaseRemainingMs(now + ttl, now, start, start + delay);
+        const early = remaining(elapsed);
+        const late = remaining(elapsed + extra);
+        expect(late).toBeGreaterThanOrEqual(0);
+        expect(late).toBeLessThanOrEqual(early);
+        expect(remaining(ttl)).toBe(0);
+        expect(remaining(-extra)).toBe(ttl);
+        if (late > 0) expect(elapsed + extra + late).toBe(ttl);
+      }),
+      { seed: 0x48dc73a },
+    );
+  });
+
   test("subtracts database response latency from local lease authority", () => {
     expect(conservativeLeaseRemainingMs(31_000, 1_000, 100, 350)).toBe(29_750);
   });

@@ -91,29 +91,17 @@ describe("actions api authorization", () => {
     await db.delete(users).where(eq(users.id, otherUserId));
   });
 
-  it("401s an unauthenticated list of all actions", async () => {
-    const res = await request("/api/v2/actions");
-    expect(res.status).toBe(401);
-  });
-
-  it("401s an unauthenticated read of a single action", async () => {
-    const res = await request(`/api/v2/actions/${actionId}`);
-    expect(res.status).toBe(401);
-  });
-
-  it("401s an unauthenticated read of action output", async () => {
-    const res = await request(`/api/v2/actions/${actionId}/output`);
-    expect(res.status).toBe(401);
-  });
-
-  it("401s an unauthenticated read of run action invocations", async () => {
-    const res = await request(`/api/v2/runs/run-xyz/actions`);
-    expect(res.status).toBe(401);
-  });
-
-  it("401s an unauthenticated read of stack action invocations", async () => {
-    const res = await request(`/api/v2/stacks/stack-xyz/actions`);
-    expect(res.status).toBe(401);
+  // Regression: 6ae4a0b
+  it("requires authentication across every action read surface", async () => {
+    for (const path of [
+      "/api/v2/actions",
+      `/api/v2/actions/${actionId}`,
+      `/api/v2/actions/${actionId}/output`,
+      "/api/v2/runs/run-xyz/actions",
+      "/api/v2/stacks/stack-xyz/actions",
+    ]) {
+      expect((await request(path)).status, path).toBe(401);
+    }
   });
 
   it("hides other organizations' actions from an unscoped listing", async () => {
@@ -130,13 +118,12 @@ describe("actions api authorization", () => {
     expect(body2.data.some((row): boolean => row.id === actionId)).toBeFalse();
   });
 
-  it("404s a single-action read from a non-member", async () => {
-    const res = await request(`/api/v2/actions/${actionId}`, outsiderToken);
-    expect(res.status).toBe(404);
-  });
-
-  it("200s a single-action read for a member of the owning org", async () => {
-    const res = await request(`/api/v2/actions/${actionId}`, userToken);
-    expect(res.status).toBe(200);
+  it("scopes action detail and output to the owning organization", async () => {
+    for (const path of [`/api/v2/actions/${actionId}`, `/api/v2/actions/${actionId}/output`]) {
+      const denied = await request(path, outsiderToken);
+      expect(denied.status, path).toBe(404);
+      expect(await denied.text()).not.toContain("secret-output");
+      expect((await request(path, userToken)).status, path).toBe(200);
+    }
   });
 });

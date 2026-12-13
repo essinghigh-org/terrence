@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { and, eq, inArray } from "drizzle-orm";
+import * as fc from "fast-check";
 import { app } from "../../src/app";
 import { db, isPostgres } from "../../src/db";
 import {
@@ -229,20 +230,21 @@ test("implements the documented admin SCIM lifecycle and linked-team restriction
     groupId: auditorGroupId,
     scimUserId: `scim-user-${suffix}`,
   });
-  const linkedAuditor = await request("PATCH", "/api/v2/admin/scim-settings", adminToken, {
-    data: {
-      type: "scim-settings",
-      attributes: { "site-auditor-group-scim-id": auditorGroupId },
-    },
-  });
-  expect(linkedAuditor.status).toBe(200);
-  expect((await linkedAuditor.json()).data.attributes).toMatchObject({
-    "site-auditor-group-scim-id": auditorGroupId,
-    "site-auditor-group-display-name": `Terrence Auditors ${suffix}`,
-  });
-  const grantedScimAuditor = await db.query.users.findFirst({ where: eq(users.id, groupUserId) });
-  expect(grantedScimAuditor?.isSiteAuditor).toBeTrue();
-  expect(grantedScimAuditor?.scimSiteAuditor).toBeTrue();
+  // Regression: 61143aa
+  // Changing the auditor group must leave the admin link intact.
+  for (const linked of [true, false, true]) {
+    const auditor = await request("PATCH", "/api/v2/admin/scim-settings", adminToken, {
+      data: { type: "scim-settings", attributes: { "site-auditor-group-scim-id": linked ? auditorGroupId : "" } },
+    });
+    expect(auditor.status).toBe(200);
+    expect((await auditor.json()).data.attributes).toMatchObject({
+      "site-admin-group-scim-id": adminGroupId,
+      "site-auditor-group-scim-id": linked ? auditorGroupId : null,
+      "site-auditor-group-display-name": linked ? `Terrence Auditors ${suffix}` : null,
+    });
+    const user = await db.query.users.findFirst({ where: eq(users.id, groupUserId) });
+    expect(user).toMatchObject({ isSiteAuditor: linked, scimSiteAuditor: linked, scimSiteAdmin: true });
+  }
   expect(
     (await request("POST", `/api/v2/admin/users/${groupUserId}/actions/revoke_site_auditor`, adminToken)).status,
   ).toBe(409);
@@ -431,37 +433,59 @@ test("implements the documented admin SCIM lifecycle and linked-team restriction
     }),
   ).toBeDefined();
 
-  // Simulate an upgrade from a release that did not record SCIM provenance.
-  await db
-    .update(teamMemberships)
-    .set({ ssoSource: null })
-    .where(and(eq(teamMemberships.teamId, teamId), eq(teamMemberships.userId, groupUserId)));
-  const removeLegacyMember = await request(
-    "PATCH",
-    `/scim/v2/Groups/${engineeringGroupId}`,
-    secondToken.attributes.token,
+  // Regression: 767876f
+  // Legacy rows lack provenance. Only rows created at or after the mapping
+  // were directory-managed. Older manual grants must survive a group removal.
+  const mapping = await db.query.teamScimGroupMappings.findFirst({ where: eq(teamScimGroupMappings.teamId, teamId) });
+  if (!mapping) throw new Error("missing SCIM team mapping");
+  const linked = and(eq(teamMemberships.teamId, teamId), eq(teamMemberships.userId, groupUserId));
+  const patch = async (operation: unknown) => {
+    const response = await request("PATCH", `/scim/v2/Groups/${engineeringGroupId}`, secondToken.attributes.token, {
+      Operations: [operation],
+    });
+    expect(response.status).toBe(200);
+  };
+  const memberValue = [{ value: `scim-user-${suffix}` }];
+  await patch({ op: "add", path: "members", value: memberValue });
+  const unchanged = await db.query.teamMemberships.findMany({ where: eq(teamMemberships.teamId, teamId) });
+  expect(unchanged).toHaveLength(syncedMembers.length);
+  expect(unchanged).toEqual(expect.arrayContaining(syncedMembers));
+  await fc.assert(
+    fc.asyncProperty(
+      fc.integer({ min: -60_000, max: 60_000 }),
+      fc.boolean(),
+      fc.boolean(),
+      async (offset, byFilter, saml) => {
+        await db
+          .update(teamMemberships)
+          .set({ ssoSource: saml ? "saml" : null, createdAt: mapping.updatedAt + offset })
+          .where(linked);
+        const value = memberValue;
+        await patch(
+          byFilter
+            ? { op: "remove", path: `members[value eq "scim-user-${suffix}"]` }
+            : { op: "remove", path: "members", value },
+        );
+        const remaining = await db.query.teamMemberships.findMany({ where: eq(teamMemberships.teamId, teamId) });
+        expect(remaining.map((member) => member.userId).sort()).toEqual(
+          saml || offset < 0 ? [groupUserId, replacedUserId].sort() : [replacedUserId],
+        );
+        if (saml || offset < 0) await db.delete(teamMemberships).where(linked);
+        await patch({ op: "add", path: "members", value });
+        expect(await db.query.teamMemberships.findFirst({ where: linked })).toMatchObject({ ssoSource: "scim" });
+      },
+    ),
     {
-      Operations: [{ op: "remove", path: `members[value eq "scim-user-${suffix}"]` }],
+      seed: 964,
+      numRuns: 8,
+      examples: [
+        [0, true, false],
+        [-1, false, false],
+        [1, false, false],
+        [1, false, true],
+      ],
     },
   );
-  expect(removeLegacyMember.status).toBe(200);
-  expect(
-    await db.query.teamMemberships.findFirst({
-      where: and(eq(teamMemberships.teamId, teamId), eq(teamMemberships.userId, groupUserId)),
-    }),
-  ).toBeUndefined();
-  expect(
-    await db.query.teamMemberships.findFirst({
-      where: and(eq(teamMemberships.teamId, teamId), eq(teamMemberships.userId, replacedUserId)),
-    }),
-  ).toBeDefined();
-  expect(
-    (
-      await request("PATCH", `/scim/v2/Groups/${engineeringGroupId}`, secondToken.attributes.token, {
-        Operations: [{ op: "add", path: "members", value: [{ value: `scim-user-${suffix}` }] }],
-      })
-    ).status,
-  ).toBe(200);
 
   let shownTeam = await request("GET", `/api/v2/teams/${teamId}`, ownerToken);
   expect((await shownTeam.json()).data.attributes).toMatchObject({

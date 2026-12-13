@@ -1174,7 +1174,8 @@ test("routes agent jobs by declared iac-binaries capability", async () => {
   });
 }, 30_000);
 
-test("stale agent recovery advances the fencing token", async () => {
+// Regression: ca87fa8 7664c57
+test("stale agent recovery drains the oldest leases in bounded batches and fences each exactly once", async () => {
   const result = await runAgentProtocolScript(`
     const { db } = await import("./src/db/index.ts");
     const { eq } = await import("drizzle-orm");
@@ -1184,32 +1185,34 @@ test("stale agent recovery advances the fencing token", async () => {
     await db.insert(organizations).values({ id: "org", name: "org" });
     await db.insert(agentPools).values({ id: "pool", orgId: "org", name: "pool", organizationScoped: true });
     await db.insert(agents).values({ id: "agent", agentPoolId: "pool", name: "agent", status: "exited", lastPingAt: now - (2 * 60_000) });
-    await db.insert(workspaces).values({ id: "workspace", orgId: "org", name: "workspace", executionMode: "agent", agentPoolId: "pool" });
-    await db.insert(runs).values({ id: "run", workspaceId: "workspace", agentPoolId: "pool", status: "planning", createdAt: now });
-    await db.insert(agentJobs).values({
-      id: "job",
-      runId: "run",
-      agentPoolId: "pool",
-      agentId: "agent",
-      phase: "plan",
-      status: "claimed",
-      claimedAt: now - (2 * 60_000),
-      fencingToken: 7,
-      createdAt: now,
-    });
-    const recovered = await recoverStaleAgentJobs(now);
-    const row = await db.query.agentJobs.findFirst({ where: eq(agentJobs.id, "job") });
-    const staleLookup = await findClaimedAgentJob("agent", "job", 7);
-    const recoveredRun = await db.query.runs.findFirst({ where: eq(runs.id, "run") });
-    console.log(JSON.stringify({ recovered, status: row?.status, fencingToken: row?.fencingToken, runStatus: recoveredRun?.status, staleLookup: staleLookup === undefined }));
+    const ids = Array.from({length: 103}, (_, i) => "lease-" + i);
+    await db.insert(workspaces).values(ids.map(id => ({
+      id, orgId:"org", name:id, executionMode:"agent", agentPoolId:"pool", locked:true, lockOwnerType:"agent-run", lockOwnerId:id,
+    })));
+    await db.insert(runs).values(ids.map((id,i) => ({
+      id, workspaceId:id, agentPoolId:"pool", status:i%2===0?"planning":"applying", createdAt:now,
+    })));
+    await db.insert(agentJobs).values(ids.map((id,i) => ({
+      id,runId:id,agentPoolId:"pool",agentId:"agent",phase:i%2===0?"plan":"apply",status:"claimed",claimedAt:i+1,fencingToken:i+7,
+    })).reverse());
+    const batches = [await recoverStaleAgentJobs(now),await recoverStaleAgentJobs(now),await recoverStaleAgentJobs(now)];
+    const staleLookup = await findClaimedAgentJob("agent",ids[0],7);
+    const jobs = await db.query.agentJobs.findMany();
+    const states = await db.query.runs.findMany();
+    const unlocked = (await db.query.workspaces.findMany({where:eq(workspaces.locked,false)})).map(ws=>ws.id);
+    console.log(JSON.stringify({batches,staleLookup:staleLookup===undefined,unlocked,
+      jobs:Object.fromEntries(jobs.map(job=>[job.id,[job.status,job.fencingToken]])),
+      states:Object.fromEntries(states.map(run=>[run.id,run.status])),
+    }));
   `);
-  expect(result).toEqual({
-    recovered: ["job"],
-    status: "queued",
-    fencingToken: 8,
-    runStatus: "plan_queued",
-    staleLookup: true,
-  });
+  const ids = Array.from({ length: 103 }, (_, i) => `lease-${i}`);
+  expect(result["batches"]).toEqual([ids.slice(0, 100), ids.slice(100), []]);
+  expect(result["staleLookup"]).toBeTrue();
+  expect(new Set(result["unlocked"] as string[])).toEqual(new Set(ids.filter((_, i) => i % 2 === 1)));
+  expect(result["jobs"]).toEqual(Object.fromEntries(ids.map((id, i) => [id, ["queued", i + 8]])));
+  expect(result["states"]).toEqual(
+    Object.fromEntries(ids.map((id, i) => [id, i % 2 === 0 ? "plan_queued" : "apply_queued"])),
+  );
 }, 30_000);
 
 test("cancel holds the workspace lock while a claimed agent job is outstanding (issue #617)", async () => {
@@ -1301,6 +1304,7 @@ test("cancel releases the workspace lock when only queued agent jobs existed (is
   expect(result).toEqual({ jobStatus: "canceled", locked: false, owner: null });
 }, 30_000);
 
+// Regression: c5af8a6
 test("stale sweep releases a cancel-held lock only after the heartbeat lease expires (issue #617)", async () => {
   const result = await runAgentProtocolScript(`
     process.env.AGENT_HEARTBEAT_TIMEOUT_MS = "1000";
@@ -1338,10 +1342,15 @@ test("stale sweep releases a cancel-held lock only after the heartbeat lease exp
     await recoverStaleAgentJobs(now);
     const deadWs = await db.query.workspaces.findFirst({ where: eq(workspaces.id, "dead-workspace") });
     const liveWs = await db.query.workspaces.findFirst({ where: eq(workspaces.id, "live-workspace") });
-    console.log(JSON.stringify({ deadLocked: deadWs?.locked, liveLocked: liveWs?.locked }));
+    const timeline = [];
+    for (const age of [1, 999, 1001, 5000]) {
+      await recoverStaleAgentJobs(now + age);
+      timeline.push((await db.query.workspaces.findFirst({where:eq(workspaces.id,"live-workspace")})).locked);
+    }
+    console.log(JSON.stringify({ deadLocked: deadWs?.locked, liveLocked: liveWs?.locked, timeline }));
     process.exit(0);
   `);
-  expect(result).toEqual({ deadLocked: false, liveLocked: true });
+  expect(result).toEqual({ deadLocked: false, liveLocked: true, timeline: [true, true, false, false] });
 }, 30_000);
 
 test.each([
@@ -1651,6 +1660,40 @@ test("agent policy results fail closed while preserving advisory and authorized 
   }
 }, 30_000);
 
+// Regression: 5dfaa6c 3b79a61
+test("missing apply state never publishes a success and stops requeueing after three attempts", async () => {
+  const result = await runAgentProtocolScript(`
+    const { eq } = await import("drizzle-orm");
+    const { db } = await import("./src/db/index.ts");
+    const s = await import("./src/db/schema.ts");
+    const { completeAgentJob } = await import("./src/lib/agent-jobs.ts");
+    await db.insert(s.organizations).values({id:"org",name:"org"});
+    await db.insert(s.agentPools).values({id:"pool",orgId:"org",name:"pool"});
+    await db.insert(s.agents).values({id:"agent",agentPoolId:"pool",name:"agent",status:"busy"});
+    const outcomes = [];
+    for (const attempts of [0,1,2]) {
+      const id = "apply-" + attempts;
+      await db.insert(s.workspaces).values({id,orgId:"org",name:id,locked:true,lockOwnerType:"agent-run",lockOwnerId:id});
+      await db.insert(s.runs).values({id,workspaceId:id,agentId:"agent",status:"applying",createdAt:Date.now()});
+      await db.insert(s.agentJobs).values({id,runId:id,agentPoolId:"pool",agentId:"agent",phase:"apply",status:"claimed",fencingToken:7,requeueAttempts:attempts});
+      const accepted = await completeAgentJob("agent",id,7,{status:"completed",errorMessage:null,resourceAdditions:1,resourceChanges:0,resourceDestructions:0,resourceImports:0,planJson:null,statePayload:null,jsonState:null,jsonStateOutputs:null,result:{}});
+      const job = await db.query.agentJobs.findFirst({where:eq(s.agentJobs.id,id)});
+      const run = await db.query.runs.findFirst({where:eq(s.runs.id,id)});
+      outcomes.push([accepted !== undefined,job.status,run.status,job.requeueAttempts]);
+    }
+    console.log(JSON.stringify({outcomes,states:(await db.query.stateVersions.findMany()).length}));
+  `);
+  expect(result).toEqual({
+    outcomes: [
+      [false, "queued", "apply_queued", 1],
+      [false, "queued", "apply_queued", 2],
+      [false, "canceled", "errored", 3],
+    ],
+    states: 0,
+  });
+});
+
+// Regression: 03a91cd
 test("native apply lease loss holds the workspace until returned state is durably recovered", async () => {
   const result = await runAgentProtocolScript(`
     const { eq } = await import("drizzle-orm");
@@ -1671,13 +1714,17 @@ test("native apply lease loss holds the workspace until returned state is durabl
     const held=await isLiveRunLock(workspace);
     const completion={status:"completed",errorMessage:null,resourceAdditions:1,resourceChanges:0,resourceDestructions:0,resourceImports:0,planJson:null,statePayload:null,jsonState:null,jsonStateOutputs:null,result:{}};
     const missing=await completeAgentJob("agent","job",7,completion);
-    const wrong=await completeAgentJob("agent","job",8,{...completion,statePayload:'{"version":4,"serial":1,"lineage":"proof","resources":[]}'});
+    const wrong=[];
+    for (const fence of [1,6,8,999]) {
+      const answer=await completeAgentJob("agent","job",fence,{...completion,statePayload:'{"version":4,"serial":1,"lineage":"proof","resources":[]}'});
+      wrong.push(answer===undefined);
+    }
     const payload='{"version":4,"serial":1,"lineage":"proof","resources":[]}';
     const recovered=await completeAgentJob("agent","job",7,{...completion,statePayload:payload});
     const replay=await completeAgentJob("agent","job",7,{...completion,statePayload:payload});
     const states=await db.query.stateVersions.findMany({where:eq(s.stateVersions.workspaceId,"ws")});
     const after=await db.query.workspaces.findFirst({where:eq(s.workspaces.id,"ws")});
-    console.log(JSON.stringify({jobStatus:job.status,runStatus:run.status,fence:job.fencingToken,recovery:job.result.nativeRecoveryRequired,held,locked:workspace.locked,missing:missing===undefined,wrong:wrong===undefined,recovered:recovered?.runStatus,replay:replay?.runStatus,states:states.length,payload:decryptStatePayload(states[0].statePayload),unlocked:!after.locked}));
+    console.log(JSON.stringify({jobStatus:job.status,runStatus:run.status,fence:job.fencingToken,recovery:job.result.nativeRecoveryRequired,held,locked:workspace.locked,missing:missing===undefined,wrong,recovered:recovered?.runStatus,replay:replay?.runStatus,states:states.length,payload:decryptStatePayload(states[0].statePayload),unlocked:!after.locked}));
   `);
   expect(result).toEqual({
     jobStatus: "errored",
@@ -1687,7 +1734,7 @@ test("native apply lease loss holds the workspace until returned state is durabl
     held: true,
     locked: true,
     missing: true,
-    wrong: true,
+    wrong: [true, true, true, true],
     recovered: "errored",
     replay: "errored",
     states: 1,
@@ -1921,6 +1968,7 @@ test("valid native state survives cancellation and malformed completion without 
   );
 });
 
+// Regression: 491d069 03a91cd
 test("stale native recovery distinguishes undelivered leases from possible and older deliveries", async () => {
   const result = await runAgentProtocolScript(`
     const { eq }=await import("drizzle-orm");
@@ -1930,11 +1978,11 @@ test("stale native recovery distinguishes undelivered leases from possible and o
     await db.insert(s.organizations).values({id:"org",name:"org"});
     await db.insert(s.agentPools).values({id:"pool",orgId:"org",name:"pool",organizationScoped:true});
     await db.insert(s.agents).values({id:"agent",agentPoolId:"pool",name:"native",status:"busy",lastPingAt:1});
-    const cases=["undelivered","wrong-fence","possible","recovery","older"];
+    const cases=["undelivered","wrong-fence","possible","recovery","older","prior-tracking"];
     for(const id of cases){
       await db.insert(s.workspaces).values({id,orgId:"org",name:id,locked:true,lockOwnerType:"agent-run",lockOwnerId:id});
       await db.insert(s.runs).values({id,workspaceId:id,agentId:"agent",status:"applying",createdAt:Date.now()});
-      await db.insert(s.agentJobs).values({id,runId:id,agentPoolId:"pool",agentId:"agent",phase:"apply",status:"claimed",fencingToken:7,claimedAt:1,result:{nativePolicyEvaluationId:"eval",policyApplyAdmissionToken:7,...(id!=="older"?{payloadDeliveryTrackingToken:7}:{}),...(id==="wrong-fence"?{payloadDeliveryToken:6}:{}),...(id==="recovery"?{nativeRecoveryRequired:true}:{})}});
+      await db.insert(s.agentJobs).values({id,runId:id,agentPoolId:"pool",agentId:"agent",phase:"apply",status:"claimed",fencingToken:7,claimedAt:1,result:{nativePolicyEvaluationId:"eval",policyApplyAdmissionToken:7,...(id!=="older"?{payloadDeliveryTrackingToken:id==="prior-tracking"?6:7}:{}),...(id==="wrong-fence"?{payloadDeliveryToken:6}:{}),...(id==="recovery"?{nativeRecoveryRequired:true}:{})}});
       await mintRunToken(id,id,"org");
       if(id==="possible")await markAgentJobPayloadDelivered(await db.query.agentJobs.findFirst({where:eq(s.agentJobs.id,id)}),true);
     }
@@ -1950,7 +1998,7 @@ test("stale native recovery distinguishes undelivered leases from possible and o
     console.log(JSON.stringify({outcomes}));
   `);
   expect(result["outcomes"]).toEqual(
-    ["undelivered", "wrong-fence", "possible", "recovery", "older"].map((id) => ({
+    ["undelivered", "wrong-fence", "possible", "recovery", "older", "prior-tracking"].map((id) => ({
       id,
       job: "errored",
       run: "errored",
@@ -1989,6 +2037,7 @@ test("canceled native lock sweep releases only tracked undelivered jobs even wit
 });
 
 for (const scenario of ["active", "canceled", "force_canceled", "lost-lease", "native-recovery"]) {
+  // Regression: e07309a
   test(`delivery failure reports only its committed run status (${scenario})`, async () => {
     const result = await runAgentProtocolScript(`
       const { spyOn } = await import("bun:test");
@@ -2012,6 +2061,7 @@ for (const scenario of ["active", "canceled", "force_canceled", "lost-lease", "n
       spyOn(notifications,"queueRunNotification").mockImplementation((...args)=>{queued.push(args);});
       spyOn(webhooks,"reportRunVcsStatus").mockImplementation(async (...args)=>{vcs.push(args);});
       await failAgentJobDelivery(claimed,"payload failed");
+      await failAgentJobDelivery(claimed,"late replay");
       const run = await db.query.runs.findFirst({where:eq(s.runs.id,"run")});
       const job = await db.query.agentJobs.findFirst({where:eq(s.agentJobs.id,"job")});
       const workspace = await db.query.workspaces.findFirst({where:eq(s.workspaces.id,"ws")});

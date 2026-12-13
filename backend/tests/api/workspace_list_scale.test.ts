@@ -105,7 +105,11 @@ test.skipIf(process.env["WORKSPACE_SCALE"] !== "1")(
       if (phase !== "before") {
         expect(rowCount).toBe(50);
         expect(workspaceTimes).toHaveLength(1);
-        expect(bytes).toBeLessThan(1000000);
+        expect(bytes).toBeLessThan(70000);
+        if (process.env["TERRENCE_QUERY_COUNT"] === "1") {
+          expect(report.uiDatabaseQueries).toBeGreaterThan(0);
+          expect(report.uiDatabaseQueries).toBeLessThan(65);
+        }
       }
     } finally {
       browser?.close();

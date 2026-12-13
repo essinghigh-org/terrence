@@ -1,9 +1,46 @@
 import { describe, expect, it } from "bun:test";
-import { EXPLAIN_REDACTED_MARKER, redactKnownSecrets, sensitiveOutputSecrets } from "../../src/lib/explain-secrets";
+import * as fc from "fast-check";
+import {
+  EXPLAIN_REDACTED_MARKER,
+  createSecretRedactor,
+  redactKnownSecrets,
+  sensitiveOutputSecrets,
+} from "../../src/lib/explain-secrets";
 import { explainTimeoutMs, EXPLAIN_TIMEOUT_MS } from "../../src/lib/run-explanations";
 
 // Issue #687: value-based scrubbing for explainer prompts and completions.
 describe("redactKnownSecrets", () => {
+  // Regression: 297eb5f
+  it("never exposes a partial secret before the final delta, regardless of chunk boundaries", () => {
+    fc.assert(
+      fc.property(
+        fc.string({ unit: "binary", minLength: 8, maxLength: 36 }),
+        fc.array(fc.integer({ min: 1, max: 10 }), { minLength: 1, maxLength: 12 }),
+        (secret, widths) => {
+          const full = `prefix-${secret}-suffix`;
+          const scrub = createSecretRedactor([secret, full, full]);
+          const raw = `start ${full} & ${full} end`;
+          const expected = `start ${EXPLAIN_REDACTED_MARKER} & ${EXPLAIN_REDACTED_MARKER} end`;
+          let output = "";
+          let hits = 0;
+          let i = 0;
+          for (let offset = 0; offset < raw.length; ) {
+            const width = widths[i++ % widths.length] ?? 1;
+            const result = scrub(raw.slice(offset, offset + width));
+            output += result.text;
+            hits += result.hits;
+            expect(expected.startsWith(output)).toBe(true);
+            offset += width;
+          }
+          const last = scrub("", true);
+          expect(output + last.text).toBe(expected);
+          expect(hits + last.hits).toBe(2);
+        },
+      ),
+      { seed: 687, numRuns: 96, examples: [["11111111", [1]]] },
+    );
+  });
+
   it("replaces every occurrence longest-first without touching other text", () => {
     const secrets = ["alpha-secret-value", "secret-value"];
     const result = redactKnownSecrets("a alpha-secret-value and secret-value and alpha-secret-value end", secrets);

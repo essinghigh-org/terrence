@@ -1,4 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
+import * as fc from "fast-check";
 
 // 12.5 — log metadata must be nested under `meta` so it can never collide
 // with the reserved structured fields (timestamp/level/message).
@@ -82,6 +83,21 @@ describe("structured logger metadata nesting (12.5)", () => {
     });
   });
 
+  // Regression: 14f9119
+  it("redacts error names even at a cycle or depth cutoff", async () => {
+    const { serializeLogError } = await import("../../src/lib/log");
+    for (let depth = 0; depth <= 5; depth++) {
+      const inner = new Error("diagnostic");
+      inner.name = "token=never-display";
+      inner.cause = inner;
+      let outer = inner;
+      for (let i = 0; i < depth; i++) outer = new Error("wrapper", { cause: outer });
+      const json = JSON.stringify(serializeLogError(outer));
+      expect(json).not.toContain("never-display");
+      expect(json).toContain(depth > 2 ? "[Nested error omitted]" : "[Circular error cause]");
+    }
+  });
+
   it("omits meta when it is an empty object", async () => {
     const mod = await import("../../src/lib/log");
     const logSpy = spyOn(console, "log").mockImplementation(() => undefined);
@@ -131,21 +147,29 @@ describe("structured logger metadata nesting (12.5)", () => {
       errorSpy.mockRestore();
     }
   });
-  it("redacts escaped and incomplete quoted credentials", async () => {
+  // Regression: 14f9119 9952f23
+  it("redacts escaped and incomplete quoted credentials without losing neighboring fields", async () => {
     const { log } = await import("../../src/lib/log");
     const capture = spyOn(console, "error").mockImplementation(() => undefined);
     try {
-      for (const message of [
-        'password="quoted \\"value\\""; kept=yes',
-        "token='quoted \\'value\\''; kept=yes",
-        'password="unfinished value',
-        "token='unfinished value",
-      ]) {
-        log.error(message);
-        const line = capture.mock.calls.at(-1)?.[0] as string;
-        expect(line).not.toContain("value");
-        expect(JSON.parse(line).message).toContain("[REDACTED]");
-      }
+      fc.assert(
+        fc.property(
+          fc.constantFrom("password", "token", "api_key", "passphrase"),
+          fc.constantFrom("'", '"'),
+          fc.boolean(),
+          fc.string({ unit: "grapheme" }),
+          (key, quote, complete, raw) => {
+            const escaped = raw.replaceAll("\\", "\\\\").replaceAll(quote, "\\" + quote);
+            const suffix = complete ? "; kept=yes" : "";
+            const value = quote + "quoted " + escaped + "\\" + quote + "private-marker" + (complete ? quote : "\\");
+            log.error(key + "=" + value + suffix, { nested: [{ [key]: raw + "private-marker" }] });
+            const line = capture.mock.calls.at(-1)?.[0] as string;
+            expect(line).not.toContain("private-marker");
+            expect(JSON.parse(line).message).toBe(key + "=[REDACTED]" + suffix);
+          },
+        ),
+        { seed: 0x1011, numRuns: 180 },
+      );
     } finally {
       capture.mockRestore();
     }

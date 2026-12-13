@@ -4,7 +4,6 @@ import { createHash } from "node:crypto";
 import { desc, eq } from "drizzle-orm";
 import { db } from "../../src/db";
 import { auditLogs, runs, stateOutputIndex, stateVersions, workspaces } from "../../src/db/schema";
-import { stateOutputIndexRows } from "../../src/lib/state-output-index";
 import {
   cleanupSeed,
   expectSuccessResponse,
@@ -19,6 +18,15 @@ describe("state-version serial safety", () => {
   const workspaceId = `workspace-${seed.suffix}`;
   const runId = `run-${seed.suffix}`;
   const headers = jsonHeaders(seed.token);
+
+  const expectedIndex = (stateVersionId: string) => [
+    {
+      outputId: `wsout-${createHash("sha256").update(`${stateVersionId}\0restored`).digest("hex")}`,
+      stateVersionId,
+      workspaceId,
+      name: "restored",
+    },
+  ];
 
   const stateForSerial = (serial: number): string =>
     JSON.stringify({
@@ -144,9 +152,7 @@ describe("state-version serial safety", () => {
       const index = await db.query.stateOutputIndex.findMany({
         where: eq(stateOutputIndex.stateVersionId, resource.id),
       });
-      expect(index.map(({ createdAt: _, ...row }) => row)).toEqual(
-        stateOutputIndexRows(resource.id, workspaceId, null, downloadedText).map(({ createdAt: _, ...row }) => row),
-      );
+      expect(index.map(({ createdAt: _, ...row }) => row)).toEqual(expectedIndex(resource.id));
       const raw = JSON.parse(downloadedText);
       expect(raw.serial).toBe(resource.attributes.serial);
       expect(raw.serial).toBeGreaterThan(3);
@@ -208,9 +214,7 @@ describe("state-version serial safety", () => {
     expect(JSON.parse(committed!.stateSummary!)).toEqual(buildStateSummary(text));
     expect(committed!.uploadSha256).toBe(buildStateSummary(text).digest);
     const index = await db.query.stateOutputIndex.findMany({ where: eq(stateOutputIndex.stateVersionId, resource.id) });
-    expect(index.map(({ createdAt: _, ...row }) => row)).toEqual(
-      stateOutputIndexRows(resource.id, workspaceId, null, text).map(({ createdAt: _, ...row }) => row),
-    );
+    expect(index.map(({ createdAt: _, ...row }) => row)).toEqual(expectedIndex(resource.id));
     expect(JSON.parse(text).serial).toBe(7);
     expect(text).toContain('"large_number":9007199254740993');
   });

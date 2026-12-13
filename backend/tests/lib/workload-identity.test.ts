@@ -20,6 +20,7 @@ import { eq } from "drizzle-orm";
 import {
   issueModuleTestIdentityToken,
   issueWorkspaceIdentityToken,
+  pruneExpiredWorkloadIdentityTokens,
   revokeWorkloadIdentityTokens,
   rotateWorkloadIdentityKey,
   trimWorkloadIdentityKeys,
@@ -56,6 +57,39 @@ afterEach(async (): Promise<void> => {
 });
 
 describe("workload identity", () => {
+  // Regression: d411e86
+  test("keeps tokens through the 24-hour expiry boundary and cascades deletion of their owner", async () => {
+    const runId = `run-${crypto.randomUUID()}`;
+    await ensureTestRun(runId);
+    const cutoff = 1_700_000_000_000;
+    const rows = [-1, 0, 1].flatMap((offset) =>
+      [null, cutoff - 100].map((revokedAt) => ({
+        runId,
+        jti: crypto.randomUUID(),
+        keyId: "test-key",
+        audience: "test",
+        subject: runId,
+        issuedAt: cutoff - 1000,
+        expiresAt: cutoff + offset,
+        revokedAt,
+      })),
+    );
+    await db.insert(workloadIdentityTokens).values(rows);
+    const remaining = async () =>
+      (await db.query.workloadIdentityTokens.findMany({ where: eq(workloadIdentityTokens.runId, runId) }))
+        .map((row) => row.jti)
+        .sort();
+    await pruneExpiredWorkloadIdentityTokens(cutoff + 86_400_000);
+    expect(await remaining()).toEqual(
+      rows
+        .filter((row) => row.expiresAt >= cutoff)
+        .map((row) => row.jti)
+        .sort(),
+    );
+    await db.delete(runs).where(eq(runs.id, runId));
+    expect(await remaining()).toEqual([]);
+  });
+
   test("does not publish a generated key after its lease expires", async () => {
     // The production database wrapper supports awaited transactions on both
     // drivers; Drizzle's SQLite declaration still describes a sync callback.

@@ -110,13 +110,18 @@ describe("organization membership PATCH", () => {
     });
     expect(demoteOriginal.status).toBe(200);
 
-    // Only ONE active owner remains (the member); demoting them must be refused.
-    const demoteLast = await request(`/api/v2/organization-memberships/${memberMemId}`, "PATCH", memberToken, {
-      data: { type: "organization-memberships", attributes: { role: "member" } },
-    });
-    expect(demoteLast.status).toBe(422);
-    const errBody = (await demoteLast.json()) as { errors?: { detail?: string }[] };
-    expect(errBody.errors?.[0]?.detail).toContain("last active owner");
+    // Regression: ab80696
+    // Changing role, status, or both must leave an active owner.
+    for (const attributes of [{ role: "member" }, { status: "invited" }, { role: "member", status: "invited" }]) {
+      const denied = await request(`/api/v2/organization-memberships/${memberMemId}`, "PATCH", memberToken, {
+        data: { type: "organization-memberships", attributes },
+      });
+      expect(denied.status).toBe(422);
+      expect((await denied.json()).errors[0].detail).toContain("last active owner");
+      expect(
+        await db.query.organizationMemberships.findFirst({ where: eq(organizationMemberships.id, memberMemId) }),
+      ).toMatchObject({ role: "owner", status: "active" });
+    }
 
     // Restore the clean shape for later tests: promote the original owner
     // back FIRST (the current sole owner may do this), then step down. Order
@@ -162,13 +167,19 @@ describe("organization membership PATCH", () => {
     });
     expect(statusUpdate.status).toBe(200);
 
-    const promote = await request(`/api/v2/organization-memberships/${managerMemId}`, "PATCH", managerToken, {
-      data: { type: "organization-memberships", attributes: { role: "owner" } },
-    });
-    expect(promote.status).toBe(404);
-    const managerMembership = await db.query.organizationMemberships.findFirst({
-      where: eq(organizationMemberships.id, managerMemId),
-    });
-    expect(managerMembership?.role).toBe("member");
+    // Regression: 43b0367
+    for (const [target, role] of [
+      [managerMemId, "owner"],
+      [memberMemId, "owner"],
+      [ownerMemId, "member"],
+    ] as const) {
+      const where = eq(organizationMemberships.id, target);
+      const before = await db.query.organizationMemberships.findFirst({ where });
+      const denied = await request(`/api/v2/organization-memberships/${target}`, "PATCH", managerToken, {
+        data: { type: "organization-memberships", attributes: { role } },
+      });
+      expect(denied.status).toBe(404);
+      expect(await db.query.organizationMemberships.findFirst({ where })).toEqual(before);
+    }
   });
 });

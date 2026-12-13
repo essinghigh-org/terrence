@@ -131,6 +131,23 @@ describe("sensitive state output authorization (STATE-003)", () => {
     expect(m.get("secret_output")?.["value"]).toBe("super-secret");
   });
 
+  it("can redact sensitive values before sending the output list to a browser", async () => {
+    for (const path of [
+      `/api/v2/workspaces/${wsId}/current-state-version-outputs`,
+      `/api/v2/state-versions/${stateVersionId}/outputs`,
+      `/api/v2/state-versions/${stateVersionId}/state-version-outputs`,
+    ]) {
+      const response = await request(`${path}?redact=true`, userToken);
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect(text).not.toContain("super-secret");
+      const outputs = outputsById(JSON.parse(text));
+      expect(outputs.get("secret_output")).toMatchObject({ value: null, sensitive: true, type: "string" });
+      expect(outputs.get("plain_output")?.["value"]).toBe("visible");
+      expect((await request(`${path}?redact=true`, otherUserToken)).status).toBe(404);
+    }
+  });
+
   it("masks the sensitive output value on the ?include=outputs workspace path", async () => {
     const res = await request(`/api/v2/workspaces/${wsId}?include=outputs`, userToken);
     expect(res.status).toBe(200);

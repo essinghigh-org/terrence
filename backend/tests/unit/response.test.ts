@@ -1,8 +1,12 @@
 import { describe, expect, it } from "bun:test";
+import * as fc from "fast-check";
 import {
   applyResource,
+  orgMembershipResource,
   planResource,
+  projectTagBindingResource,
   stateVersionResource,
+  tokenResource,
   userResource,
   variableSetVariableResource,
   workspaceVariableResource,
@@ -100,6 +104,77 @@ describe("userResource", () => {
     const result = userResource({ id: "user-rel", username: "rel" });
     const rel = result.relationships["authentication-tokens"] as Record<string, unknown>;
     expect((rel["links"] as Record<string, string>)["related"]).toBe("/api/v2/users/user-rel/authentication-tokens");
+  });
+});
+
+describe("JSON:API resource identity", () => {
+  // Regression: 6d4a9d4
+  it("token links identify only the record and list reads never disclose its secret", () => {
+    fc.assert(
+      fc.property(fc.uuid(), fc.boolean(), (id, hasCreator) => {
+        const token = {
+          id,
+          userId: hasCreator ? "user-1" : null,
+          orgId: null,
+          teamId: null,
+          legacy: false,
+          description: null,
+          scopes: null,
+          tokenType: "",
+          createdAt: 0,
+          expiresAt: null,
+          lastUsedAt: null,
+          token: "stored-marker",
+          _rawToken: "issued-marker",
+        };
+        for (const issue of [false, true]) {
+          const result = tokenResource(token, issue);
+          expect(result).toMatchObject({
+            id,
+            type: "authentication-tokens",
+            links: { self: `/api/v2/authentication-tokens/${id}` },
+            attributes: { token: issue ? token._rawToken : null },
+          });
+          expect(JSON.stringify(result)).not.toContain(token.token);
+          if (!issue) expect(JSON.stringify(result)).not.toContain(token._rawToken);
+        }
+      }),
+      { seed: 0x490, numRuns: 24 },
+    );
+  });
+
+  // Regression: a9ec8da
+  it("membership usernames follow the joined user independently of email and team count", async () => {
+    const membership = { id: "m-1", userId: "user-1", orgId: "org-1", role: "member" };
+    await fc.assert(
+      fc.asyncProperty(
+        fc.string({ minLength: 1 }),
+        fc.array(fc.uuid()),
+        fc.boolean(),
+        async (username, teams, hasEmail) => {
+          const user = { id: membership.userId, username, email: hasEmail ? "owner@example.test" : null };
+          const resource = await orgMembershipResource(membership, user, teams);
+          expect(resource).toMatchObject({
+            attributes: { username, email: user.email },
+            relationships: { user: { data: { id: user.id, type: "users" } } },
+          });
+        },
+      ),
+      { seed: 0x93, numRuns: 16 },
+    );
+  });
+
+  // Regression: eb8c58a
+  it("direct and effective bindings differ only in type for the same project tag", () => {
+    fc.assert(
+      fc.property(fc.uuid(), fc.uuid(), fc.string(), fc.option(fc.string()), (id, projectId, key, value) => {
+        const tag = { id, projectId, key, value };
+        const direct = projectTagBindingResource(tag);
+        expect(direct).toMatchObject({ id, type: "tag-bindings", attributes: { key, value: value ?? "" } });
+        expect(projectTagBindingResource(tag, true)).toEqual({ ...direct, type: "effective-tag-bindings" });
+      }),
+      { seed: 0x493, numRuns: 48 },
+    );
   });
 });
 
@@ -231,37 +306,22 @@ describe("run phase resources", () => {
 });
 
 describe("variable resources", () => {
-  it("uses consistent self links for workspace and variable-set vars", () => {
-    const variableSetVariable = variableSetVariableResource({
-      id: "var-from-set",
-      variableSetId: "varset-1",
-      key: "REGION",
-      value: "us-east-1",
-      valueEncrypted: null,
-      sensitive: false,
-      hcl: false,
-      category: "terraform",
-      description: null,
-    });
-    const workspaceVariable = workspaceVariableResource({
-      id: "var-from-workspace",
-      workspaceId: "workspace-1",
-      key: "REGION",
-      value: "us-east-1",
-      valueEncrypted: null,
-      sensitive: false,
-      hcl: false,
-      category: "terraform",
-      description: null,
-    });
-
-    expect(variableSetVariable["type"]).toBe("vars");
-    expect(variableSetVariable["links"]).toEqual({
-      self: "/api/v2/varsets/varset-1/relationships/vars/var-from-set",
-    });
-    expect(workspaceVariable["type"]).toBe("vars");
-    expect(workspaceVariable["links"]).toEqual({
-      self: "/api/v2/workspaces/workspace-1/vars/var-from-workspace",
-    });
+  // Regression: 1d2eda8
+  it("binds each variable to its owning collection while preserving value masking", () => {
+    fc.assert(
+      fc.property(fc.uuid(), fc.uuid(), fc.boolean(), fc.string(), (id, owner, sensitive, value) => {
+        const fields = { id, key: "REGION", value, sensitive, hcl: false, category: "terraform", description: null };
+        const shared = { id, type: "vars", attributes: { value: sensitive ? null : value } };
+        expect(variableSetVariableResource({ ...fields, variableSetId: owner })).toMatchObject({
+          ...shared,
+          links: { self: `/api/v2/varsets/${owner}/relationships/vars/${id}` },
+        });
+        expect(workspaceVariableResource({ ...fields, workspaceId: owner, valueEncrypted: null })).toMatchObject({
+          ...shared,
+          links: { self: `/api/v2/workspaces/${owner}/vars/${id}` },
+        });
+      }),
+      { seed: 0x446, numRuns: 48 },
+    );
   });
 });

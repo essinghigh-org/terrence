@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import * as fc from "fast-check";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
@@ -43,35 +44,45 @@ afterAll(async () => {
 });
 
 describe("account login lockout", () => {
-  it("does not clear a lock that is set while password validation is in flight", async () => {
-    const now = Date.now();
-    await db
-      .update(users)
-      .set({
-        loginFailedAttempts: 5,
-        loginFailureWindowStartedAt: now - 1_000,
-        loginLockedUntil: now + 60_000,
-      })
-      .where(eq(users.id, guardedUserId));
-
-    expect(await clearLoginFailures(guardedUserId, now)).toBe(false);
-    const stillLocked = await db.query.users.findFirst({ where: eq(users.id, guardedUserId) });
-    expect(stillLocked).toMatchObject({
-      loginFailedAttempts: 5,
-      loginLockedUntil: now + 60_000,
-    });
-
-    await db
-      .update(users)
-      .set({ loginLockedUntil: now - 1 })
-      .where(eq(users.id, guardedUserId));
-    expect(await clearLoginFailures(guardedUserId, now)).toBe(true);
-    const cleared = await db.query.users.findFirst({ where: eq(users.id, guardedUserId) });
-    expect(cleared).toMatchObject({
-      loginFailedAttempts: 0,
-      loginFailureWindowStartedAt: null,
-      loginLockedUntil: null,
-    });
+  // Regression: 17d682e
+  it("preserves active locks through delayed failures and only clears them at expiry", async () => {
+    const now = 1_700_000_000_000;
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: LOGIN_FAILURE_WINDOW_MS }),
+        fc.nat(LOGIN_FAILURE_WINDOW_MS),
+        async (remaining, delay) => {
+          const loginLockedUntil = now + remaining;
+          await db
+            .update(users)
+            .set({
+              loginFailedAttempts: 5,
+              loginFailureWindowStartedAt: now - LOGIN_FAILURE_WINDOW_MS - delay,
+              loginLockedUntil,
+            })
+            .where(eq(users.id, guardedUserId));
+          expect(await clearLoginFailures(guardedUserId, now)).toBeFalse();
+          const read = () => db.query.users.findFirst({ where: eq(users.id, guardedUserId) });
+          expect(await read()).toMatchObject({ loginFailedAttempts: 5, loginLockedUntil });
+          expect((await recordFailedLogin(guardedUserId, now)).lockedUntil).toBe(loginLockedUntil);
+          expect((await read())?.loginLockedUntil).toBe(loginLockedUntil);
+          expect(await clearLoginFailures(guardedUserId, loginLockedUntil)).toBeTrue();
+          expect(await read()).toMatchObject({
+            loginFailedAttempts: 0,
+            loginFailureWindowStartedAt: null,
+            loginLockedUntil: null,
+          });
+        },
+      ),
+      {
+        seed: 0x17d682e,
+        numRuns: 16,
+        examples: [
+          [1, 0],
+          [60_000, 1],
+        ],
+      },
+    );
   });
 
   it("tracks failures per account across client IPs and blocks the valid password", async () => {
@@ -87,23 +98,5 @@ describe("account login lockout", () => {
 
     const blockedValidLogin = await app.handle(loginRequest(password, "203.0.113.99"));
     expect(blockedValidLogin.status).toBe(401);
-  });
-
-  it("preserves an active lock when a delayed failure arrives after the failure window", async () => {
-    const now = Date.now();
-    const lockedUntil = now + 60_000;
-    await db
-      .update(users)
-      .set({
-        loginFailedAttempts: 5,
-        loginFailureWindowStartedAt: now - LOGIN_FAILURE_WINDOW_MS - 1,
-        loginLockedUntil: lockedUntil,
-      })
-      .where(eq(users.id, guardedUserId));
-
-    const result = await recordFailedLogin(guardedUserId, now);
-    expect(result.lockedUntil).toBe(lockedUntil);
-    const stillLocked = await db.query.users.findFirst({ where: eq(users.id, guardedUserId) });
-    expect(stillLocked?.loginLockedUntil).toBe(lockedUntil);
   });
 });

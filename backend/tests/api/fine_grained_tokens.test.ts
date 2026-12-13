@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import { createServer } from "node:net";
 import { mkdtempSync, openSync } from "node:fs";
@@ -25,6 +25,7 @@ import {
   workspaceTags,
   configurationVersions,
 } from "../../src/db/schema";
+import { scopeWorkspaceIdsForOrg } from "../../src/lib/utils";
 import { MAX_TAG_RULE_DEPTH } from "../../src/lib/token-scopes";
 import { variableValueForRead } from "../../src/lib/variable-crypto";
 import { modernMcpInit } from "./mcp_test_helpers";
@@ -668,6 +669,19 @@ describe("fine-grained user tokens", () => {
       // workspaces:read alone does NOT unlock run reads (explicit grants only).
       const runViaWs = await request(`/api/v2/runs/${runId}`, { headers: headers(wsOnlySecret) });
       expect(runViaWs.status).toBe(404);
+      // A history page can issue signed URLs via plan and apply includes.
+      // The same run-read grant and workspace selector apply to every form.
+      for (const query of ["", "?include=plan", "?include=apply,workspace"]) {
+        const history = `/api/v2/workspaces/${s.wsA1}/runs${query}`;
+        const denied = await request(history, { headers: headers(wsOnlySecret) });
+        expect(denied.status).toBe(404);
+        const allowed = await request(history, { headers: headers(runOnlySecret) });
+        expect(allowed.status).toBe(200);
+        const document = (await allowed.json()) as { data: { id: string }[] };
+        expect(document.data.map((run): string => run.id)).toContain(runId);
+        const other = await request(`/api/v2/workspaces/${s.wsA2}/runs${query}`, { headers: headers(runOnlySecret) });
+        expect(other.status).toBe(404);
+      }
       // A token with both grants reads runs AND the workspace.
       const bothSecret = await mkToken(`fg-rb-${s.suffix}`, `fg-rb-secret-${s.suffix}`, {
         version: 1,
@@ -765,6 +779,44 @@ describe("fine-grained user tokens", () => {
       expect(parsed.map((o): string => o.id)).toEqual([s.orgId]);
     } finally {
       await db.delete(apiTokens).where(eq(apiTokens.id, created.id));
+      await db.delete(organizations).where(eq(organizations.id, foreignOrgId));
+    }
+  });
+
+  it("MCP workspace discovery intersects the requested organization, token selectors and search before pagination", async () => {
+    const foreignOrgId = `fg-foreign-${s.suffix}`;
+    await db.insert(organizations).values({ id: foreignOrgId, name: foreignOrgId });
+    try {
+      await db.insert(workspaces).values({ id: `foreign-${s.suffix}`, orgId: foreignOrgId, name: "ws-a1" });
+      for (const selection of [null, [s.wsA2], []]) {
+        const { id, secret } = await createScopedToken(s.userId, s.adminToken, {
+          scopes: { version: 1, orgs: [s.orgId], workspaces: selection, permissions: { "workspaces:read": true } },
+        });
+        const list = async (args: Readonly<Record<string, unknown>>): Promise<string[]> => {
+          const res = await request("/mcp", {
+            method: "POST",
+            headers: { ...headers(secret), "Content-Type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "get_workspace", arguments: { org: s.orgName, ...args } },
+            }),
+          });
+          expect(res.status).toBe(200);
+          const body = (await res.json()) as { result: { structuredContent: { id: string }[] } };
+          return body.result.structuredContent.map((workspace): string => workspace.id);
+        };
+        expect(await list({})).toEqual(selection ?? [s.wsA1, s.wsA2, s.wsA3, s.wsB1, s.tagWsId]);
+        const matching = selection ?? [s.wsA1, s.wsA2, s.wsA3];
+        for (let offset = 0; offset <= matching.length; offset += 1) {
+          expect(await list({ search: "ws-a", limit: 1, offset })).toEqual(matching.slice(offset, offset + 1));
+        }
+        expect(await list({ search: "%" })).toEqual([]);
+        await db.delete(apiTokens).where(eq(apiTokens.id, id));
+      }
+    } finally {
+      await db.delete(workspaces).where(eq(workspaces.orgId, foreignOrgId));
       await db.delete(organizations).where(eq(organizations.id, foreignOrgId));
     }
   });
@@ -1178,6 +1230,53 @@ describe("fine-grained tag expressions (AND/OR combinators)", () => {
 
   afterAll(async () => {
     await teardownOrgFixtures(s, { tags: true });
+  });
+
+  // Regression: 49432b0
+  it("preserves exact tag scope while bounding lookups at the workspace batch boundary", async () => {
+    const orgId = `chunk-${s.suffix}`;
+    await db.insert(organizations).values({ id: orgId, name: orgId });
+    const lookup = spyOn(db.query.workspaceTags, "findMany");
+    try {
+      const expected: string[] = [];
+      let size = 0;
+      for (const count of [499, 500, 501]) {
+        while (size < count) {
+          const batch = Array.from({ length: Math.min(count - size, 100) }, (_, index) => ({
+            id: `${orgId}-${index + size}`,
+            orgId,
+            name: `ws-${index + size}`,
+          }));
+          await db.insert(workspaces).values(batch);
+          const tags = batch.map(({ id }, index) => ({
+            id: crypto.randomUUID(),
+            workspaceId: id,
+            key: "env",
+            value: (size + index) % 2 === 0 ? "prod" : "dev",
+          }));
+          await db.insert(workspaceTags).values(tags);
+          expected.push(...tags.filter((tag) => tag.value === "prod").map((tag) => tag.workspaceId));
+          size += batch.length;
+        }
+        lookup.mockClear();
+        const ids = await scopeWorkspaceIdsForOrg(
+          {
+            version: 1,
+            orgs: [orgId],
+            projects: null,
+            workspaces: null,
+            permissions: {},
+            tags: { combinator: "OR", rules: [{ key: "env", value: "prod" }] },
+          },
+          orgId,
+        );
+        expect([...(ids ?? [])].sort()).toEqual(expected.sort());
+        expect(lookup).toHaveBeenCalledTimes(Math.ceil(count / 500));
+      }
+    } finally {
+      lookup.mockRestore();
+      await db.delete(organizations).where(eq(organizations.id, orgId));
+    }
   });
 
   it("matches workspaces with a nested (foo=bar AND baz=bing) OR xyz=abc expression", async () => {

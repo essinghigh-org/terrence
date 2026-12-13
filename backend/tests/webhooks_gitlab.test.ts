@@ -1,3 +1,4 @@
+import * as fc from "fast-check";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { eq } from "drizzle-orm";
 import { db } from "../src/db";
@@ -163,20 +164,40 @@ describe("GitLab merge-request file trigger filtering (kanban 1.6)", () => {
     expect(tarballFetches).toBe(1);
   });
 
-  it("combines paginated diffs and includes renamed/deleted paths", async () => {
-    mergeRequestDiffs = [{ old_path: "docs/readme.md", new_path: "docs/readme.md" }];
-    mergeRequestDiffPageTwo = [
-      { old_path: "src/old.tf", new_path: "src/new.tf", renamed_file: true },
-      { old_path: "src/removed.tf", new_path: "", deleted_file: true },
-    ];
+  // Regression: 7d77af8
+  it("matches either side of a rename or deletion on a later diff page", async () => {
     mergeRequestNextPage = "2";
-    const handled = await handleGitlabWebhook("Merge Request Hook", mrPayload());
-    expect(handled).toBe(true);
-    expect(await runCount()).toBe(1);
-    expect(mergeRequestUrls.filter((url): boolean => url.includes("/merge_requests/7/diffs"))).toEqual([
-      "https://gitlab.example.com/api/v4/projects/acme%2Finfra/merge_requests/7/diffs?per_page=100&page=1",
-      "https://gitlab.example.com/api/v4/projects/acme%2Finfra/merge_requests/7/diffs?per_page=100&page=2",
-    ]);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.stringMatching(/^[a-z]{1,10}$/),
+        fc.constantFrom("move-out", "move-in", "delete", "unrelated"),
+        async (name, kind) => {
+          mergeRequestUrls.length = 0;
+          const old_path = kind === "move-in" || kind === "unrelated" ? "docs/old.md" : `src/${name}.tf`;
+          const new_path = kind === "delete" ? "" : kind === "move-in" ? `src/${name}.tf` : "docs/new.md";
+          mergeRequestDiffPageTwo = [
+            { old_path, new_path, deleted_file: kind === "delete", renamed_file: kind !== "delete" },
+          ];
+          const before = await runCount();
+          expect(await handleGitlabWebhook("Merge Request Hook", mrPayload())).toBe(true);
+          expect(await runCount()).toBe(before + (kind === "unrelated" ? 0 : 1));
+          expect(mergeRequestUrls.filter((url): boolean => url.includes("/merge_requests/7/diffs"))).toEqual([
+            "https://gitlab.example.com/api/v4/projects/acme%2Finfra/merge_requests/7/diffs?per_page=100&page=1",
+            "https://gitlab.example.com/api/v4/projects/acme%2Finfra/merge_requests/7/diffs?per_page=100&page=2",
+          ]);
+        },
+      ),
+      {
+        seed: 197,
+        numRuns: 10,
+        examples: [
+          ["first", "move-out"],
+          ["second", "move-in"],
+          ["third", "delete"],
+          ["last", "unrelated"],
+        ],
+      },
+    );
   });
 
   it("fails open when GitLab reports an incomplete diff", async () => {

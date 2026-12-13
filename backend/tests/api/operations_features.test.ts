@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
+import * as fc from "fast-check";
 import { eq, inArray } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
@@ -11,7 +12,12 @@ import {
   normalizePlanExplainerBaseUrl,
   resolvePlanExplainerSettings,
 } from "../../src/lib/settings";
-import { inMaintenanceWindow, maintenanceWindowsBlockApply, type MaintenanceWindow } from "../../src/lib/operations";
+import {
+  inMaintenanceWindow,
+  maintenanceSchedule,
+  maintenanceWindowsBlockApply,
+  type MaintenanceWindow,
+} from "../../src/lib/operations";
 import { deletePlanJsonArtifact, writePlanJsonArtifact } from "../../src/lib/plan-json";
 import { resetModelCatalogCache, parseModelCatalog } from "../../src/lib/model-catalog";
 import { decryptSecret, isEncryptedSecret } from "../../src/lib/secrets";
@@ -223,6 +229,89 @@ describe("maintenance windows (21.6)", () => {
     expect(maintenanceWindowsBlockApply({ enabled: true, windows: [window] }, now)).toBe(false);
     const otherDay = { days: [0], "start-time": "09:00", "end-time": "17:00", timezone: "UTC" };
     expect(maintenanceWindowsBlockApply({ enabled: true, windows: [otherDay] }, now)).toBe(true);
+  });
+
+  it.each([
+    // The scan starts on the next whole UTC minute. A skipped interval
+    // can open at the transition, disappear for the week, or hit the bound.
+    ["America/New_York", "2026-03-08T06:59:43Z", "02:10", "03:01", "2026-03-08T07:00:00.000Z"],
+    ["America/New_York", "2026-03-08T06:59:43Z", "02:10", "03:00", "2026-03-15T06:10:00.000Z"],
+    ["America/New_York", "2026-03-03T06:59:43Z", "02:10", "03:00", null],
+    ["America/New_York", "2026-11-01T05:50:00Z", "01:15", "01:20", "2026-11-01T06:15:00.000Z"],
+    ["Australia/Lord_Howe", "2026-04-04T14:46:05Z", "01:35", "01:45", "2026-04-04T15:05:00.000Z"],
+    ["Asia/Kathmandu", "2026-08-08T18:14:59Z", "00:00", "00:00", "2026-08-08T18:15:00.000Z"],
+    ["Invalid/Timezone", "2026-08-08T23:59:59Z", "00:00", "00:01", "2026-08-09T00:00:00.000Z"],
+  ] as const)(
+    "previews %s from %s with a Sunday start at %s and end at %s",
+    (timezone, instant, start, end, expected) => {
+      const window = { days: [0], "start-time": start, "end-time": end, timezone };
+      const settings = { enabled: true, windows: [window] };
+      expect(maintenanceSchedule(settings, new Date(instant))).toEqual({
+        active: false,
+        nextEligibleAt: expected,
+        timezone,
+      });
+      if (expected !== null) expect(maintenanceWindowsBlockApply(settings, new Date(expected))).toBe(false);
+    },
+  );
+
+  it("previews the first minute accepted by the apply gate across competing windows", () => {
+    const clock = (date: Date): string => date.toISOString().slice(11, 16);
+    const minute = 60_000;
+    fc.assert(
+      fc.property(
+        fc.constantFrom("2026-03-08T07:00:00Z", "2026-11-01T06:00:00Z", "2026-12-13T00:00:00Z"),
+        fc.integer({ min: 1, max: 90 * minute }),
+        fc.integer({ min: 1, max: 90 }),
+        fc.integer({ min: 1, max: 180 }),
+        (boundary, beforeMs, delay, start) => {
+          const now = new Date(Date.parse(boundary) - beforeMs);
+          const opening = new Date(now.getTime() + delay * minute);
+          const localStart = new Date(start * minute);
+          const windows = [
+            {
+              days: [0, 6],
+              "start-time": clock(localStart),
+              "end-time": clock(new Date((start + 15) * minute)),
+              timezone: "America/New_York",
+            },
+            {
+              days: [opening.getUTCDay()],
+              "start-time": clock(opening),
+              "end-time": clock(new Date(opening.getTime() + minute)),
+              timezone: "UTC",
+            },
+          ];
+          const settings = { enabled: true, windows };
+          const preview = maintenanceSchedule(settings, now);
+          expect(preview.active).toBe(!maintenanceWindowsBlockApply(settings, now));
+          // The UTC window guarantees a match within 90 minutes. Probe the
+          // real gate at every earlier minute to catch any skipped opening.
+          let candidate = now;
+          while (candidate <= opening && maintenanceWindowsBlockApply(settings, candidate)) {
+            candidate = new Date((Math.floor(candidate.getTime() / minute) + 1) * minute);
+          }
+          expect(candidate.getTime()).toBeLessThanOrEqual(opening.getTime());
+          expect(preview.nextEligibleAt).toBe(candidate.toISOString());
+          expect(maintenanceSchedule({ enabled: true, windows: windows.reverse() }, now).nextEligibleAt).toBe(
+            preview.nextEligibleAt,
+          );
+        },
+      ),
+      { seed: 216 },
+    );
+  });
+
+  it("does not invent an opening from a disabled, empty or malformed schedule", () => {
+    const now = new Date("2026-08-11T12:00:00Z");
+    const valid = { days: [2], "start-time": "10:00", "end-time": "14:00" };
+    for (const settings of [
+      { enabled: false, windows: [valid] },
+      { enabled: true, windows: [] },
+      { enabled: true, windows: [null, {}, { ...valid, days: [7] }, { ...valid, "start-time": "24:00" }] },
+    ]) {
+      expect(maintenanceSchedule(settings, now)).toEqual({ active: false, nextEligibleAt: null, timezone: null });
+    }
   });
 
   it("rejects applies outside maintenance windows with 409", async () => {

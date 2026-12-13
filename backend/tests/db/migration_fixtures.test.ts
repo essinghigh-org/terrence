@@ -337,24 +337,27 @@ test("preserves quoted referenced identifiers in generated foreign-key DDL", () 
   );
 });
 
-test("preserves REFERENCES parent shorthand in generated foreign-key DDL", () => {
-  const table = parseCreateTableSql('CREATE TABLE "child" ("parent_id" INTEGER REFERENCES "parent")');
-  if (table === null) throw new Error("expected child table to parse");
-  expect(table.columns[0]?.references?.table).toBe("parent");
-  expect(table.columns[0]?.references?.columns).toEqual(["parent_id"]);
-  expect(table.columns[0]?.references?.refColumns).toEqual([]);
-  expect(generateForeignKeySql(table)).toContain(
-    'ALTER TABLE "child" ADD CONSTRAINT "fk_child_0" FOREIGN KEY ("parent_id") REFERENCES "parent" NOT VALID;',
-  );
-});
-
-test("preserves table-level REFERENCES parent shorthand in generated foreign-key DDL", () => {
-  const table = parseCreateTableSql(
-    'CREATE TABLE "child" ("parent_id" INTEGER, FOREIGN KEY ("parent_id") REFERENCES "parent")',
-  );
-  if (table === null) throw new Error("expected child table to parse");
-  expect(table.tableForeignKeys[0]?.refColumns).toEqual([]);
-  expect(generateForeignKeySql(table)).toContain(
-    'ALTER TABLE "child" ADD CONSTRAINT "fk_child_0" FOREIGN KEY ("parent_id") REFERENCES "parent" NOT VALID;',
-  );
+// Regression: c1fe195
+test("property: inline and table-level foreign keys preserve shorthand, quoted targets and actions", () => {
+  for (const [suffix, refColumns] of [
+    ["", []],
+    [' ("id")', ["id"]],
+    [' ("parent id")', ["parent id"]],
+    [' ("parent""id")', ['parent"id']],
+  ] as const) {
+    for (const actions of ["", " ON DELETE CASCADE", " ON UPDATE RESTRICT ON DELETE SET NULL"]) {
+      const reference = `REFERENCES "parent"${suffix}${actions}`;
+      for (const local of ['"parent_id" INTEGER', '"parent_id" INTEGER, FOREIGN KEY ("parent_id")']) {
+        const table = parseCreateTableSql(`CREATE TABLE "child" (${local} ${reference})`);
+        if (table === null) throw new Error("expected child table to parse");
+        const fk = table.columns[0]?.references ?? table.tableForeignKeys[0];
+        expect(fk?.table).toBe("parent");
+        expect(fk?.columns).toEqual(["parent_id"]);
+        expect(fk?.refColumns).toEqual([...refColumns]);
+        expect(generateForeignKeySql(table)).toContain(
+          `ALTER TABLE "child" ADD CONSTRAINT "fk_child_0" FOREIGN KEY ("parent_id") ${reference} NOT VALID;`,
+        );
+      }
+    }
+  }
 });

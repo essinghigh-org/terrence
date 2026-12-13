@@ -59,6 +59,97 @@ describe("project defaults and workspace inheritance", () => {
     await db.delete(users).where(eq(users.id, userId));
   });
 
+  it("round-trips go-tfe project settings and restores organization defaults when cleared", async () => {
+    const created = await request("POST", `/api/v2/organizations/${orgName}/projects`, {
+      data: { type: "projects", attributes: { name: "Managed settings" } },
+    });
+    expect(created.status).toBe(201);
+    const path = `/api/v2/projects/${(await created.json()).data.id}`;
+    const setMode = async (mode?: string) => {
+      const response = await request("PATCH", path, {
+        data: {
+          type: "projects",
+          attributes: {
+            "setting-overwrites": {
+              "default-execution-mode": mode !== undefined,
+              "default-agent-pool": mode !== undefined,
+            },
+            ...(mode === undefined
+              ? {}
+              : { "default-execution-mode": mode, "default-agent-pool-id": mode === "agent" ? poolId : "" }),
+          },
+        },
+      });
+      expect(response.status).toBe(200);
+      const { data } = await (await request("GET", path)).json();
+      expect(data.attributes["setting-overwrites"]).toMatchObject({
+        "default-execution-mode": mode !== undefined,
+        "default-agent-pool": mode !== undefined,
+        "execution-mode": mode !== undefined,
+      });
+      expect(data.attributes["default-execution-mode"]).toBe(mode ?? "local");
+      expect(data.relationships["default-agent-pool"].data).toEqual(
+        mode === "agent" ? { id: poolId, type: "agent-pools" } : null,
+      );
+    };
+    await setMode("remote");
+    await setMode("agent");
+    await setMode("local");
+    await setMode("agent");
+    await db.update(organizations).set({ defaultExecutionMode: "local" }).where(eq(organizations.id, orgId));
+    try {
+      await setMode();
+      await setMode("agent");
+      const clearedFromUi = await request("PATCH", path, {
+        data: {
+          type: "projects",
+          attributes: {
+            "default-execution-mode": "agent",
+            "setting-overwrites": { "execution-mode": false },
+          },
+        },
+      });
+      expect(clearedFromUi.status).toBe(200);
+      const cleared = (await clearedFromUi.json()).data;
+      expect(cleared.attributes["default-execution-mode"]).toBe("local");
+      expect(cleared.relationships["default-agent-pool"].data).toBeNull();
+    } finally {
+      await db.update(organizations).set({ defaultExecutionMode: "remote" }).where(eq(organizations.id, orgId));
+      await request("DELETE", path);
+    }
+  });
+
+  it("keeps a cleared agent pool inheriting through mode changes and pool rotation", async () => {
+    const extraPoolId = `apool-alt-${suffix}`;
+    await db
+      .insert(agentPools)
+      .values({ id: extraPoolId, orgId, name: "Second agent", organizationScoped: true, createdAt: Date.now() });
+    const createdProject = await request("POST", `/api/v2/organizations/${orgName}/projects`, {
+      data: { attributes: { name: "Rotating agents" } },
+    });
+    const id = (await createdProject.json()).data.id;
+    const createdWorkspace = await request("POST", `/api/v2/organizations/${orgName}/workspaces`, {
+      data: {
+        attributes: { name: "switching", "agent-pool-id": "" },
+        relationships: { project: { data: { type: "projects", id } } },
+      },
+    });
+    expect(createdWorkspace.status).toBe(201);
+    const workspacePath = `/api/v2/workspaces/${(await createdWorkspace.json()).data.id}`;
+    for (const pool of [poolId, extraPoolId, null, extraPoolId, poolId]) {
+      const mode = pool === null ? "local" : "agent";
+      const patch = await request("PATCH", `/api/v2/projects/${id}`, {
+        data: { attributes: { "default-execution-mode": mode, "default-agent-pool-id": pool ?? "" } },
+      });
+      expect(patch.status).toBe(200);
+      const { attributes } = (await (await request("GET", workspacePath)).json()).data;
+      expect(attributes["execution-mode"]).toBe(mode);
+      expect(attributes["agent-pool-id"]).toBe(pool);
+    }
+    await request("DELETE", workspacePath);
+    await request("DELETE", `/api/v2/projects/${id}`);
+  });
+
   it("validates project modes and preserves explicit workspace overrides", async () => {
     const listed = await request("GET", `/api/v2/organizations/${orgName}/projects`);
     expect(listed.status).toBe(200);
@@ -194,6 +285,14 @@ describe("project defaults and workspace inheritance", () => {
     expect(inheritedAfterMove.attributes["execution-mode"]).toBe("local");
     expect(inheritedAfterMove.attributes["auto-destroy-activity-duration"]).toBe("7d");
 
+    const bulk = await request("POST", `/api/v2/projects/${defaultProject.id}/relationships/workspaces`, {
+      data: [inheritedWorkspace, defaultedWorkspace].map(({ id }) => ({ type: "workspaces", id })),
+    });
+    expect(bulk.status).toBe(204);
+    const movedWithDefault = (await (await request("GET", `/api/v2/workspaces/${defaultedWorkspace.id}`)).json()).data;
+    expect(movedWithDefault.relationships.project.data.id).toBe(defaultProject.id);
+    expect(movedWithDefault.attributes["execution-mode"]).toBe("remote");
+    expect(movedWithDefault.attributes["auto-destroy-activity-duration"]).toBeNull();
     expect((await request("DELETE", `/api/v2/workspaces/${inheritedWorkspace.id}`)).status).toBe(204);
     expect((await request("DELETE", `/api/v2/workspaces/${defaultedWorkspace.id}`)).status).toBe(204);
     expect((await request("DELETE", `/api/v2/projects/${project.id}`)).status).toBe(204);

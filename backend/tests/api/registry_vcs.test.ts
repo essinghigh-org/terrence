@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import * as fc from "fast-check";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -359,6 +360,36 @@ describe("VCS-backed registry modules", () => {
     const duplicate = await request(`/api/v2/organizations/${orgName}/registry-modules/vcs`, "POST", payload);
     expect(duplicate.status).toBe(422);
     expect((await duplicate.json()).errors[0].detail).toContain("already exists");
+  });
+
+  // Regression: b9f4f8e
+  test("registration stays pending when no tag can publish the selected module", async () => {
+    const originalTags = tags;
+    let iteration = 0;
+    try {
+      await fc.assert(
+        fc.asyncProperty(fc.array(fc.nat(999), { maxLength: 8 }), async (versions) => {
+          tags = versions.flatMap((n) => [
+            { name: `other-v${n}.0.0`, commit: { sha: "unrelated" } },
+            { name: `networking-v${n}.0`, commit: { sha: "partial" } },
+          ]);
+          const response = await request(
+            `/api/v2/organizations/${orgName}/registry-modules/vcs`,
+            "POST",
+            vcsPayload(`pending-${++iteration}`, { "tag-prefix": "networking-" }),
+          );
+          expect(response.status).toBe(201);
+          const { data } = await response.json();
+          expect(data.attributes.status).toBe("pending");
+          expect(
+            await db.query.registryModuleVersions.findFirst({ where: eq(registryModuleVersions.moduleId, data.id) }),
+          ).toBeUndefined();
+        }),
+        { seed: 863, numRuns: 6, examples: [[[]], [[0, 1]]] },
+      );
+    } finally {
+      tags = originalTags;
+    }
   });
 
   test("registers an empty repo and ingests its first valid tag after content is fixed", async () => {
