@@ -23,6 +23,8 @@ function lifecycleEvidence(): LifecycleEvidence {
 }
 
 test("compatibility publication requires every pinned journey and verified digest", () => {
+  const later = "tfe_no_code_module";
+  const catalog = surface.resources.filter((resource) => resource.status === "covered" && resource.name !== later);
   const reports = (["terraform", "tofu"] as const).flatMap((engine) =>
     (["floor", "current"] as const).map((tier) => ({
       fixture: "backend/tests/e2e/provider_e2e.test.ts",
@@ -52,8 +54,16 @@ test("compatibility publication requires every pinned journey and verified diges
             "tfe_policy.policy",
             "tfe_notification_configuration.nc",
             "tfe_registry_module.regmod",
+            ...catalog.map(({ name }) => `${name}.fixture`),
           ],
           behaviors: ["create", "read", "two-unchanged-plans", "unchanged-apply", "destroy"],
+        },
+        { resources: [`${later}.ncm`], behaviors: ["create", "present-in-state", "destroy"] },
+        {
+          resources: surface.data_sources
+            .filter((item) => item.status === "covered")
+            .map(({ name }) => `data.${name}.fixture`),
+          behaviors: ["read", "present-in-state"],
         },
         {
           resources: ["terraform_data.probe"],
@@ -94,6 +104,17 @@ test("compatibility publication requires every pinned journey and verified diges
   }
 
   const first = reports[0]!;
+  // A data source and a resource can share a name. Losing either record in
+  // just one CLI profile must block publication, even if all named tests pass.
+  for (const name of [later, `data.${later}`, "tfe_provider_set"]) {
+    const claims = first.claims.map((claim) => ({
+      ...claim,
+      resources: claim.resources.filter((address) => !address.startsWith(`${name}.`)),
+    }));
+    expect(() => compatibilityPage([{ ...first, claims }, ...reports.slice(1)])).toThrow(
+      `Missing terraform floor provider evidence for ${name}`,
+    );
+  }
   const { fixtures } = first.lifecycle_contract;
   const workspace = fixtures[0]!;
   const rest = fixtures.slice(1);
