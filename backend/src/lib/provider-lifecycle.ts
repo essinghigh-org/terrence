@@ -55,7 +55,7 @@ export function normalizeProviderState(value: unknown, key?: string): unknown {
     return value.map((entry): unknown => normalizeProviderState(entry)).filter((entry): boolean => entry !== undefined);
   }
   if (value !== null && typeof value === "object") {
-    const normalized: Record<string, unknown> = {};
+    const normalized: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const [childKey, childValue] of Object.entries(value)) {
       const child = normalizeProviderState(childValue, childKey);
       if (child !== undefined) normalized[childKey] = child;
@@ -65,24 +65,30 @@ export function normalizeProviderState(value: unknown, key?: string): unknown {
   return value;
 }
 
-export function stableJson(value: unknown): string {
-  return JSON.stringify(value) ?? "null";
-}
-
 export function normalizedStateDigest(value: unknown): string {
   return createHash("sha256")
-    .update(stableJson(normalizeProviderState(value)))
+    .update(JSON.stringify(normalizeProviderState(value)) ?? "null")
     .digest("hex");
 }
 
-export function normalizedStatesEqual(left: unknown, right: unknown): boolean {
-  return stableJson(normalizeProviderState(left)) === stableJson(normalizeProviderState(right));
+function converged(fixture: LifecycleFixtureEvidence): boolean {
+  const state = fixture.normalized_state;
+  return (
+    state?.equivalent === true &&
+    typeof state.baseline_sha256 === "string" &&
+    /^[a-f0-9]{64}$/.test(state.baseline_sha256) &&
+    state.baseline_sha256 === state.restored_sha256
+  );
 }
 
 /** Return deterministic, human-readable gaps in a lifecycle evidence report. */
-export function lifecycleEvidenceGaps(contract: LifecycleContract, evidence: LifecycleEvidence): string[] {
-  const byId = new Map(evidence.fixtures.map((fixture): [string, LifecycleFixtureEvidence] => [fixture.id, fixture]));
+function lifecycleEvidenceGaps(contract: LifecycleContract, evidence: LifecycleEvidence): string[] {
+  const byId = new Map<string, LifecycleFixtureEvidence>();
   const gaps: string[] = [];
+  for (const actual of evidence.fixtures) {
+    if (byId.has(actual.id)) gaps.push(`${actual.id}: duplicate fixture evidence`);
+    byId.set(actual.id, actual);
+  }
   for (const fixture of contract.fixtures) {
     const actual = byId.get(fixture.id);
     if (actual === undefined) {
@@ -92,25 +98,15 @@ export function lifecycleEvidenceGaps(contract: LifecycleContract, evidence: Lif
     if (actual.status !== "passed") {
       gaps.push(`${fixture.id}: status=${actual.status}${actual.failure === undefined ? "" : ` (${actual.failure})`}`);
     }
-    const resources = new Set(actual.resources);
+    const types = new Set(actual.resources.map((address) => /^([^.]+)\.[^.]+$/.exec(address)?.[1]));
     for (const resource of fixture.resources) {
-      if (
-        ![...resources].some((candidate): boolean => candidate === resource || candidate.startsWith(`${resource}.`))
-      ) {
-        gaps.push(`${fixture.id}: missing resource ${resource}`);
-      }
+      if (!types.has(resource)) gaps.push(`${fixture.id}: missing resource ${resource}`);
     }
     const behaviors = new Set(actual.behaviors);
     for (const behavior of fixture.required_behaviors) {
       if (!behaviors.has(behavior)) gaps.push(`${fixture.id}: missing behavior ${behavior}`);
     }
-    if (
-      fixture.required_behaviors.includes("normalized-state-convergence") &&
-      (actual.normalized_state?.equivalent !== true ||
-        actual.normalized_state.baseline_sha256 === undefined ||
-        actual.normalized_state.restored_sha256 === undefined ||
-        actual.normalized_state.baseline_sha256 !== actual.normalized_state.restored_sha256)
-    ) {
+    if (fixture.required_behaviors.includes("normalized-state-convergence") && !converged(actual)) {
       gaps.push(`${fixture.id}: normalized state did not converge`);
     }
   }

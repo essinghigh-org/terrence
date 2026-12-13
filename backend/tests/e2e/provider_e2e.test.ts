@@ -24,7 +24,6 @@ import lifecycleContract from "../../src/data/provider_lifecycle_contract.json" 
 import {
   assertLifecycleEvidence,
   normalizedStateDigest,
-  normalizedStatesEqual,
   type LifecycleContract,
   type LifecycleFixtureEvidence,
 } from "../../src/lib/provider-lifecycle";
@@ -2002,7 +2001,7 @@ describe("tfe provider e2e", () => {
           // The first apply can leave computed collections unknown until the
           // provider has completed a read; comparing it to a later refreshed
           // state would report false lifecycle drift.
-          const baselineState = await normalizedCliState(bin, cfgDir, cliEnv, "baseline");
+          const baselineDigest = normalizedStateDigest(await normalizedCliState(bin, cfgDir, cliEnv, "baseline"));
           lifecycleStage = "family pagination and permission probes";
           const familyProbeFixtures = await runFamilyProbes(
             backend.port,
@@ -2030,11 +2029,8 @@ describe("tfe provider e2e", () => {
               "variable set description convergence",
             );
           }
-          const restoredState = await normalizedCliState(bin, cfgDir, cliEnv, "restored");
-          expect(
-            normalizedStatesEqual(baselineState, restoredState),
-            "normalized provider state drifted after optional value clear/restore",
-          ).toBe(true);
+          const restoredDigest = normalizedStateDigest(await normalizedCliState(bin, cfgDir, cliEnv, "restored"));
+          expect(restoredDigest, "provider state drifted after optional value clear/restore").toBe(baselineDigest);
 
           // Import into a minimal, separate state: no generated IDs or timestamps
           // in configuration, and never destroy the imported shared object here.
@@ -2114,9 +2110,11 @@ describe("tfe provider e2e", () => {
 
           const stateList = await cli(bin, ["state", "list"], cfgDir, cliEnv);
           cliOk(stateList, "state list");
-          for (const addr of EXPECTED_STATE_ADDRESSES) {
-            expect(stateList.out, `missing ${addr} in state`).toContain(addr);
-          }
+          const stateResources = stateList.out
+            .trim()
+            .split(/\r?\n/)
+            .filter((address) => address.startsWith("tfe_"));
+          expect(stateResources).toEqual(expect.arrayContaining(EXPECTED_STATE_ADDRESSES));
 
           // Every data source must resolve and produce its expected value.
           const outs = await cli(bin, ["output", "-json", "-no-color"], cfgDir, cliEnv);
@@ -2484,10 +2482,6 @@ data "tfe_no_code_module" "d_ncm" {
   source_path = "${cfgDir}"
 }
 `;
-          const slugAssert = (state2: string): void => {
-            expect(state2).toContain("data.tfe_slug.d_slug");
-          };
-
           // tfe_outputs reads the real run's state outputs (available only
           // after planAndApply committed a state version).
           await writeFile(
@@ -2515,32 +2509,6 @@ data "tfe_no_code_module" "d_ncm" {
           expect(o2["run_output_hostname"]!.value).toBe(`127.0.0.1:${proxy.port}`);
           expect(o2["ds_audit2"]?.value).toBe(true);
           expect(o2["ds_rgs2"]?.value).toBe(true);
-          {
-            // The SCIM group mapping / no-code module were created in the second apply.
-            const stateList2 = await cli(bin, ["state", "list"], cfgDir, cliEnv);
-            cliOk(stateList2, "state list #2");
-            expect(stateList2.out).toContain("tfe_scim_group_mapping.sgm");
-            expect(stateList2.out).toContain("data.tfe_scim_group.d_sgroup");
-            expect(stateList2.out).toContain("data.tfe_scim_token.d_stok");
-            if (noCodeTf !== "") {
-              expect(stateList2.out).toContain("tfe_no_code_module.ncm");
-              expect(stateList2.out).toContain("data.tfe_no_code_module.d_ncm");
-            }
-          }
-          // tfe_workspace_run should be present after the second apply.
-          {
-            const stateList3 = await cli(bin, ["state", "list"], cfgDir, cliEnv);
-            cliOk(stateList3, "state list #3");
-            expect(stateList3.out).toContain("tfe_workspace_run.ws_run");
-            slugAssert(stateList3.out);
-            expect(stateList3.out).toContain("tfe_organization_module_sharing.oms");
-            expect(stateList3.out).toContain("tfe_admin_organization_settings.aos");
-            expect(stateList3.out).toContain("data.tfe_github_app_installation.d_gh");
-            expect(stateList3.out).toContain("tfe_stack.stack");
-            expect(stateList3.out).toContain("tfe_stack_variable_set.stack_vs");
-            expect(stateList3.out).toContain("data.tfe_hyok_customer_key_version.d_hyok");
-            expect(stateList3.out).toContain("data.tfe_hyok_encrypted_data_key.d_hyok_dek");
-          }
           lifecycleStage = "Stack policy provider lifecycle and minimum-version gate";
           const stackState = await cli(bin, ["show", "-json"], cfgDir, cliEnv);
           cliOk(stackState, "read Stack fixture state");
@@ -2549,6 +2517,25 @@ data "tfe_no_code_module" "d_ncm" {
               values: { root_module: { resources: { address: string; values: { id: string } }[] } };
             }
           ).values.root_module.resources;
+          // Record the later apply separately. These resources were absent
+          // during the earlier two plans, so they cannot claim convergence.
+          const laterResources = [
+            "tfe_scim_group_mapping.sgm",
+            "tfe_workspace_run.ws_run",
+            "tfe_organization_module_sharing.oms",
+            "tfe_admin_organization_settings.aos",
+            "tfe_stack.stack",
+            "tfe_stack_variable_set.stack_vs",
+            ...(noCodeTf === "" ? [] : ["tfe_no_code_module.ncm"]),
+          ];
+          const addresses = stackResources.map((resource) => resource.address);
+          expect(addresses).toEqual(expect.arrayContaining(laterResources));
+          const dataAddresses = addresses.filter((address) => address.startsWith("data.tfe_"));
+          const dataTypes = new Set(dataAddresses.map((address) => address.split(".")[1]));
+          for (const source of providerSurface.data_sources) {
+            if (source.status !== "covered" || (source.name === "tfe_no_code_module" && noCodeTf === "")) continue;
+            expect(dataTypes.has(source.name), `missing data source ${source.name} in state`).toBe(true);
+          }
           const stack = stackResources.find((item) => item.address === "tfe_stack.stack");
           expect(stack).toBeDefined();
           const stackPolicyDirectory = mkdtempSync(join(workDir, "sp-"));
@@ -2612,10 +2599,6 @@ data "tfe_no_code_module" "d_ncm" {
                   : "experimental";
           const resultsDir = process.env["TERRENCE_E2E_RESULTS_DIR"] ?? workDir;
           await mkdir(resultsDir, { recursive: true });
-          const stateResources = stateList.out
-            .trim()
-            .split("\n")
-            .filter((address) => address !== "" && !address.startsWith("data."));
           const resourcesFor = (type: string): string[] =>
             stateResources.filter((address): boolean => address.startsWith(`${type}.`));
           const baseBehaviors = [
@@ -2640,9 +2623,9 @@ data "tfe_no_code_module" "d_ncm" {
               ...extra,
             ],
             normalized_state: {
-              baseline_sha256: normalizedStateDigest(baselineState),
-              restored_sha256: normalizedStateDigest(restoredState),
-              equivalent: normalizedStatesEqual(baselineState, restoredState),
+              baseline_sha256: baselineDigest,
+              restored_sha256: restoredDigest,
+              equivalent: baselineDigest === restoredDigest,
             },
           });
           const lifecycleEvidence = {
@@ -2695,6 +2678,8 @@ data "tfe_no_code_module" "d_ncm" {
                 sandbox: backend.securityProfile,
                 lifecycle_contract: lifecycleEvidence,
                 claims: [
+                  { resources: laterResources, behaviors: ["create", "present-in-state", "destroy"] },
+                  { resources: dataAddresses, behaviors: ["read", "present-in-state"] },
                   {
                     resources: stateResources,
                     behaviors: [

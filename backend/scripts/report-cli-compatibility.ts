@@ -7,6 +7,7 @@ import { assertLifecycleEvidence, type LifecycleContract, type LifecycleEvidence
 
 type Report = {
   fixture: string;
+  execution_mode: "real-cli";
   engine: "terraform" | "tofu";
   versions: { terraform_version: string; provider_selections: Record<string, string> };
   tier: string;
@@ -29,6 +30,7 @@ export function compatibilityPage(input: readonly unknown[]): string {
       report === null ||
       typeof report !== "object" ||
       report.fixture !== "backend/tests/e2e/provider_e2e.test.ts" ||
+      report.execution_mode !== "real-cli" ||
       !["terraform", "tofu"].includes(report.engine ?? "") ||
       typeof report.versions?.terraform_version !== "string" ||
       typeof report.binarySha256 !== "string" ||
