@@ -92,16 +92,28 @@ section+section{border-top:1px solid var(--rule)}
       <img src="../icons/maskable-512.png" width="96" height="96" alt="">
     </div>
   </section>
+  <section>
+    <h2>README banner</h2>
+    <p>Use the wide banner above a short description of the project. The lettering is built into both SVGs.</p>
+    <div class="links">
+      <a href="banner.svg" download>Light banner SVG</a>
+      <a href="banner-dark.svg" download>Dark banner SVG</a>
+    </div>
+    <picture>
+      <source media="(prefers-color-scheme:dark)" srcset="banner-dark.svg">
+      <img src="banner.svg" alt="Terrence" loading="lazy" class="preview" width="1280" height="352">
+    </picture>
+  </section>
   <section class="split">
     <div>
       <h2>Social preview</h2>
-      <p>Use the 1280 × 640 PNG to share Terrence with its original lettering. The SVG uses Fraunces and DM Sans.</p>
+      <p>Use the 1280 × 640 PNG on GitHub. The editable SVG uses DM Sans for the description.</p>
       <div class="links">
         <a href="github-social.png" download>Download PNG</a>
         <a href="github-social.svg" download>Download SVG</a>
       </div>
     </div>
-    <div><img src="github-social.png" loading="lazy" class="preview" width="1280" height="640" alt="Terrence. A home for your infrastructure. Run OpenTofu and Terraform on your own hardware."></div>
+    <div><img src="github-social.png" loading="lazy" class="preview" width="1280" height="640" alt="Terrence. Self-hosted Terraform and OpenTofu."></div>
   </section>
 </main>
 </body>

@@ -61,36 +61,97 @@ for (const [label, svg] of Object.entries({ wordmark, scene })) {
 }
 publish(fallback, html);
 
-const socialSvg = checkedSvg(
-  `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" fill="none">
-  <title>Terrence — A home for your infrastructure</title>
-  <desc>Run OpenTofu and Terraform on your own hardware. Review plans and keep state in one place.</desc>
-  <rect width="1280" height="640" fill="#FFF4E6"/>
-  <svg x="70" y="62" width="62" height="62">${mark}</svg>
-  <g font-family="Fraunces, Georgia, serif" font-weight="620" fill="#53291F">
-    <text x="148" y="109" font-size="46" letter-spacing="-2.76">Terrence</text>
-    <g font-size="78" letter-spacing="-4.68">
-      <text x="72" y="282">A home for your</text>
-      <text x="72" y="364">infrastructure</text>
-    </g>
+const bannerColors = {
+  light: {
+    paper: "#FFF4E6",
+    ink: "#53291F",
+    mark: "#EA472E",
+    sunrise: "#FF8549",
+    contours: ["#ED6027", "#D03B1E", "#853523"],
+  },
+  dark: {
+    paper: "#211816",
+    ink: "#FFF4E6",
+    mark: "#FF9B87",
+    sunrise: "#FF8E53",
+    contours: ["#FFAE73", "#FA633A", "#AC3926"],
+  },
+} as const;
+
+// Each line recedes at a slightly different rate, like the hills in scene.svg.
+// The top contour also clips the sun, leaving a sliver of sky along the ridge.
+function ridge(n: number): string {
+  return `M-20 ${269 + 14 * n}C143 ${224 + 13 * n} 260 ${244 + 12 * n} 380 ${264 + 13 * n}S623 ${304 + 13 * n} 710 ${234 + 12 * n}S888 ${145 + 13 * n} 1015 ${178 + 13 * n}S1190 ${188 + 11 * n} 1300 ${112 + 13 * n}`;
+}
+
+function bird(x: number, y: number, scale: number): string {
+  return `<path d="M-21 2Q-10 -6 0 4Q8 -6 21 -2" transform="translate(${x} ${y}) scale(${scale})"/>`;
+}
+
+const artwork = {
+  banner: {
+    height: 352,
+    radius: 22,
+    word: 'x="84" y="51" width="646" height="155"',
+    sun: 'cx="1023" cy="152" r="106"',
+    birds: bird(835, 94, 0.9) + bird(876, 69, 0.65) + bird(1165, 60, 0.75),
+    hills: "translate(0 0)",
+    caption: "",
+  },
+  social: {
+    height: 640,
+    radius: 0,
+    word: 'x="84" y="103" width="736" height="176"',
+    sun: 'cx="1045" cy="313" r="152"',
+    birds: bird(919, 101, 1.05) + bird(871, 141, 0.7) + bird(1166, 98, 0.85),
+    hills: "translate(0 105) scale(1 1.52)",
+    caption:
+      '<text x="90" y="329" fill="#EFCEB3" font-size="41.5" font-weight="500" font-family="DM Sans 9pt, DM Sans, sans-serif" letter-spacing="-.9">Self-hosted Terraform and OpenTofu</text>',
+  },
+} as const;
+
+function panorama(format: keyof typeof artwork, theme: keyof typeof bannerColors): string {
+  const { paper, ink, mark: accent, sunrise, contours } = bannerColors[theme];
+  const { height, radius, word, sun, birds, hills, caption } = artwork[format];
+  // Fix both inks to the artwork's background, regardless of the reader's theme.
+  const lettering = wordmark
+    .replace(/<style>.*?<\/style>\s*/s, "")
+    .replaceAll("#53291F", ink)
+    .replaceAll("#EA472E", accent)
+    .replace("<svg ", `<svg ${word} `);
+  const lines = Array.from({ length: 20 }, (_, i): string => {
+    const stroke = contours[Math.floor(i / 5)] ?? contours[2];
+    return `<path stroke="${stroke}" d="${ridge(i)}"/>`;
+  });
+  return checkedSvg(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="${height}" viewBox="0 0 1280 ${height}" fill="none">
+  <title>Terrence</title>
+  <defs>
+    <clipPath id="frame"><rect width="1280" height="${height}" rx="${radius}"/></clipPath>
+    <linearGradient id="light" x2="0" y2="1"><stop stop-color="${sunrise}"/><stop offset="1" stop-color="#EF4427"/></linearGradient>
+    <clipPath id="sky"><path d="${ridge(0)}V-80H-20Z" transform="${hills} translate(0 -6)"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1280" height="${height}" fill="${paper}"/>
+    <circle ${sun} fill="url(#light)" clip-path="url(#sky)"/>
+    ${lettering}${caption}
+    <g stroke="${ink}" stroke-width="3.8">${birds}</g>
+    <g stroke-width="5" transform="${hills}">${lines.join("\n")}</g>
   </g>
-  <g font-family="DM Sans 9pt, DM Sans, sans-serif" font-size="24" fill="#714236">
-    <text x="76" y="440">Run OpenTofu and Terraform on your own hardware.</text>
-    <text x="76" y="477">Review plans and keep state in one place.</text>
-  </g>
-  <svg x="684" y="100" width="544" height="408">${scene}</svg>
-</svg>`,
-  "GitHub social preview",
-);
+</svg>\n`,
+    `${theme} ${format}`,
+  );
+}
+
+publish(`${brand}/banner.svg`, panorama("banner", "light"));
+publish(`${brand}/banner-dark.svg`, panorama("banner", "dark"));
+const socialSvg = panorama("social", "dark");
 const socialSource = `${brand}/github-social.svg`;
 const socialPng = `${brand}/github-social.png`;
 publish(socialSource, socialSvg);
 // Pango needs the decompressed fonts. Isolate the font search path to avoid
 // accidentally rasterizing the card with the host's substitution fonts.
-const fonts = [
-  `${publicDir}/fonts/fraunces-latin.woff2`,
-  resolve(import.meta.dir, "../src/assets/dm-sans-latin.woff2"),
-];
+const fonts = [resolve(import.meta.dir, "../src/assets/dm-sans-latin.woff2")];
 if (!check) {
   const dir = mkdtempSync(resolve(tmpdir(), "terrence-card-"));
   try {

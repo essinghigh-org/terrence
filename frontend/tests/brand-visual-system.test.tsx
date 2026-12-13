@@ -82,6 +82,29 @@ test("the landscape stays aligned across themes and the 404 works without asset 
   );
 });
 
+test("the README and social card share the outlined wordmark and landscape at both aspect ratios", (): void => {
+  const paths = (doc: Document, selector: string): (string | null)[] =>
+    [...doc.querySelectorAll(selector)].map((node): string | null => node.getAttribute("d"));
+  const lettering = paths(svg("brand/wordmark.svg"), ".word path");
+  const light = svg("brand/banner.svg");
+  const dark = svg("brand/banner-dark.svg");
+  const social = svg("brand/github-social.svg");
+  const contours = paths(light, 'g[stroke-width="5"] path');
+  expect(contours.length).toBeGreaterThan(0);
+  for (const art of [light, dark, social]) {
+    expect(paths(art, ".word path")).toEqual(lettering);
+    expect(paths(art, 'g[stroke-width="5"] path')).toEqual(contours);
+    expect(art.querySelector("style")).toBeNull();
+    expect(art.querySelector("circle[clip-path]")?.getAttribute("clip-path")).toBe("url(#sky)");
+  }
+  for (const banner of [light, dark]) {
+    expect(banner.documentElement.getAttribute("viewBox")).toBe("0 0 1280 352");
+    expect(banner.querySelector("text")).toBeNull();
+  }
+  expect(social.documentElement.getAttribute("viewBox")).toBe("0 0 1280 640");
+  expect(social.querySelector("text")?.textContent).toContain("Terraform and OpenTofu");
+});
+
 test("each gallery download resolves to an actual asset", (): void => {
   const gallery = readFileSync(join(assets, "brand/index.html"), "utf8");
   const doc = new window.DOMParser().parseFromString(gallery, "text/html");
@@ -93,6 +116,8 @@ test("each gallery download resolves to an actual asset", (): void => {
     "wordmark.svg",
     "scene.svg",
     "scene-dark.svg",
+    "banner.svg",
+    "banner-dark.svg",
     "../favicon.svg",
     "github-social.png",
   ]) {

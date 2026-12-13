@@ -31,9 +31,11 @@ pyftsubset /tmp/fraunces-620.woff2 --unicodes=U+0020-007E --flavor=woff2 --layou
 
 ## Editing the artwork
 
-Edit [mark.svg](../../../public/brand/mark.svg), [scene.svg](../../../public/brand/scene.svg) and [favicon.svg](../../../public/favicon.svg) directly. The [README wordmark](../../../public/brand/wordmark.svg) contains the mark and outlined lettering, so update it alongside the logo.
+Edit [mark.svg](../../../public/brand/mark.svg), [scene.svg](../../../public/brand/scene.svg) and [favicon.svg](../../../public/favicon.svg) directly. The [wordmark](../../../public/brand/wordmark.svg) contains the mark and outlined lettering, so update it alongside the logo.
 
-Run the following commands from the repository root. The first generates the dark variants, gallery, social preview and standalone 404 page. The second refreshes the install icons from the four-wave mark. Rendering the PNGs requires `woff2_decompress`, `rsvg-convert`, ImageMagick and Fontconfig. The fonts ship with the project.
+The [README banner](../../../public/brand/banner.svg) and social preview share the wordmark and a panoramic landscape. Edit the contours in [brand-assets.tsx](../../../scripts/brand-assets.tsx). The banner leaves the description in Markdown so it stays readable on narrow screens. Social cards carry the description in the image.
+
+Run the following commands from the repository root. The first generates the dark variants, banners, social preview and standalone 404 page. The second refreshes the install icons from the four-wave mark. Rendering the PNGs requires `woff2_decompress`, `rsvg-convert`, ImageMagick and Fontconfig. The fonts ship with the project.
 
 ```sh
 bun run --cwd frontend scripts/brand-assets.tsx

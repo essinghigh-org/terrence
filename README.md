@@ -1,12 +1,8 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="frontend/public/brand/scene-dark.svg">
-    <img src="frontend/public/brand/scene.svg" width="288" height="216" alt="">
-  </picture>
-</p>
-
 <h1 align="center">
-  <img src="frontend/public/brand/wordmark.svg" width="256" alt="Terrence">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="frontend/public/brand/banner-dark.svg">
+    <img src="frontend/public/brand/banner.svg" width="100%" alt="Terrence">
+  </picture>
 </h1>
 
 <p align="center">
