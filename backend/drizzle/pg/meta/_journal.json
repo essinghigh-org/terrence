@@ -512,6 +512,13 @@
       "when": 1797133454543,
       "tag": "0072_variable_set_assignment_scope",
       "breakpoints": true
+    },
+    {
+      "idx": 73,
+      "version": "7",
+      "when": 1797137965958,
+      "tag": "0073_provider_workspace_settings",
+      "breakpoints": true
     }
   ]
 }

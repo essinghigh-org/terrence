@@ -501,6 +501,7 @@ export const workspaces = sqliteTable(
     }>(),
     queueAllRuns: integer("queue_all_runs", { mode: "boolean" }).default(true),
     speculativeEnabled: integer("speculative_enabled", { mode: "boolean" }).default(true),
+    structuredRunOutputEnabled: integer("structured_run_output_enabled", { mode: "boolean" }).notNull().default(true),
     allowDestroyPlan: integer("allow_destroy_plan", { mode: "boolean" }).default(true),
     globalRemoteState: integer("global_remote_state", { mode: "boolean" }).default(false),
     projectRemoteState: integer("project_remote_state", { mode: "boolean" }).default(false),
@@ -1861,10 +1862,8 @@ export const policySetWorkspaces = sqliteTable(
 
 export const policies = sqliteTable("policies", {
   id: text("id").primaryKey(),
-  // A policy belongs to an organization. It may be standalone (org-scoped,
-  // org_id set, policy_set_id null) or attached to a policy set (policy_set_id
-  // set, org_id also set for direct org lookups). the reference format lets policies exist in
-  // either form; go-tfe's Policies.Create posts to /organizations/:org/policies.
+  // The direct set reference owns versioned sources and preserves legacy
+  // memberships. Manually managed policies can belong to several sets.
   orgId: text("org_id").references(() => organizations.id, { onDelete: "cascade" }),
   policySetId: text("policy_set_id").references(() => policySets.id, { onDelete: "cascade" }),
   policySetVersionId: text("policy_set_version_id").references(() => policySetVersions.id, { onDelete: "set null" }),
@@ -1879,6 +1878,23 @@ export const policies = sqliteTable("policies", {
     .notNull()
     .$defaultFn(() => Date.now()),
 });
+
+export const policySetPolicies = sqliteTable(
+  "policy_set_policies",
+  {
+    id: text("id").primaryKey(),
+    policySetId: text("policy_set_id")
+      .notNull()
+      .references(() => policySets.id, { onDelete: "cascade" }),
+    policyId: text("policy_id")
+      .notNull()
+      .references(() => policies.id, { onDelete: "cascade" }),
+  },
+  (table) => [
+    uniqueIndex("policy_set_policies_idx").on(table.policySetId, table.policyId),
+    index("policy_set_policies_policy_idx").on(table.policyId, table.policySetId),
+  ],
+);
 
 export const policyChecks = sqliteTable(
   "policy_checks",
@@ -2131,11 +2147,46 @@ export const providerSets = sqliteTable(
     providerSource: text("provider_source").notNull(),
     configurationHcl: text("configuration_hcl"),
     global: integer("global", { mode: "boolean" }).default(false),
+    priority: integer("priority", { mode: "boolean" }).notNull().default(false),
     createdAt: integer("created_at")
       .notNull()
       .$defaultFn(() => Date.now()),
   },
   (table) => [uniqueIndex("provider_sets_org_name_idx").on(table.orgId, table.name)],
+);
+
+export const providerSetWorkspaces = sqliteTable(
+  "provider_set_workspaces",
+  {
+    id: text("id").primaryKey(),
+    providerSetId: text("provider_set_id")
+      .notNull()
+      .references(() => providerSets.id, { onDelete: "cascade" }),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+  },
+  (table) => [
+    uniqueIndex("provider_set_workspaces_idx").on(table.providerSetId, table.workspaceId),
+    index("provider_set_workspaces_workspace_idx").on(table.workspaceId),
+  ],
+);
+
+export const providerSetProjects = sqliteTable(
+  "provider_set_projects",
+  {
+    id: text("id").primaryKey(),
+    providerSetId: text("provider_set_id")
+      .notNull()
+      .references(() => providerSets.id, { onDelete: "cascade" }),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+  },
+  (table) => [
+    uniqueIndex("provider_set_projects_idx").on(table.providerSetId, table.projectId),
+    index("provider_set_projects_project_idx").on(table.projectId),
+  ],
 );
 
 export const registryProviderVersions = sqliteTable(
@@ -2603,6 +2654,8 @@ export const workspaceRunTasks = sqliteTable(
       .notNull()
       .references(() => runTasks.id, { onDelete: "cascade" }),
     stage: text("stage").notNull().default("post_plan"), // 'pre_plan', 'post_plan', 'pre_apply', 'post_apply'
+    // Single-stage and older bindings use stage. For multiple stages keep the first in stage.
+    stages: text("stages", { mode: "json" }).$type<string[]>(),
     enforcementLevel: text("enforcement_level").notNull().default("advisory"), // 'must_pass', 'advisory'
   },
   (table) => [uniqueIndex("workspace_run_tasks_idx").on(table.workspaceId, table.runTaskId)],

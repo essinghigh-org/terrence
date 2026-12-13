@@ -447,6 +447,11 @@ export const policySetParameters: typeof sqliteSchema.policySetParameters =
     ? sqliteSchema.policySetParameters
     : (pgTables[dbNameOf(sqliteSchema.policySetParameters)] as unknown as typeof sqliteSchema.policySetParameters);
 
+export const policySetPolicies: typeof sqliteSchema.policySetPolicies =
+  pgTables === null
+    ? sqliteSchema.policySetPolicies
+    : (pgTables[dbNameOf(sqliteSchema.policySetPolicies)] as unknown as typeof sqliteSchema.policySetPolicies);
+
 export const policySetProjectExclusions: typeof sqliteSchema.policySetProjectExclusions =
   pgTables === null
     ? sqliteSchema.policySetProjectExclusions
@@ -493,6 +498,16 @@ export const projects: typeof sqliteSchema.projects =
   pgTables === null
     ? sqliteSchema.projects
     : (pgTables[dbNameOf(sqliteSchema.projects)] as unknown as typeof sqliteSchema.projects);
+
+export const providerSetProjects: typeof sqliteSchema.providerSetProjects =
+  pgTables === null
+    ? sqliteSchema.providerSetProjects
+    : (pgTables[dbNameOf(sqliteSchema.providerSetProjects)] as unknown as typeof sqliteSchema.providerSetProjects);
+
+export const providerSetWorkspaces: typeof sqliteSchema.providerSetWorkspaces =
+  pgTables === null
+    ? sqliteSchema.providerSetWorkspaces
+    : (pgTables[dbNameOf(sqliteSchema.providerSetWorkspaces)] as unknown as typeof sqliteSchema.providerSetWorkspaces);
 
 export const providerSets: typeof sqliteSchema.providerSets =
   pgTables === null

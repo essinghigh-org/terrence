@@ -1591,6 +1591,24 @@ export const policySetParameters = pgTable("policy_set_parameters", {
 });
 pgSchema["policySetParameters"] = policySetParameters;
 
+export const policySetPolicies = pgTable(
+  "policy_set_policies",
+  {
+    id: text("id").notNull().primaryKey(),
+    policySetId: text("policy_set_id")
+      .notNull()
+      .references(() => pgSchema["policySets"]!["id"], { onDelete: "cascade" }),
+    policyId: text("policy_id")
+      .notNull()
+      .references(() => pgSchema["policies"]!["id"], { onDelete: "cascade" }),
+  },
+  (table) => [
+    uniqueIndex("policy_set_policies_idx").on(table["policySetId"], table["policyId"]),
+    index("policy_set_policies_policy_idx").on(table["policyId"], table["policySetId"]),
+  ],
+);
+pgSchema["policySetPolicies"] = policySetPolicies;
+
 export const policySetProjectExclusions = pgTable(
   "policy_set_project_exclusions",
   {
@@ -1757,6 +1775,42 @@ export const projects = pgTable(
 );
 pgSchema["projects"] = projects;
 
+export const providerSetProjects = pgTable(
+  "provider_set_projects",
+  {
+    id: text("id").notNull().primaryKey(),
+    providerSetId: text("provider_set_id")
+      .notNull()
+      .references(() => pgSchema["providerSets"]!["id"], { onDelete: "cascade" }),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => pgSchema["projects"]!["id"], { onDelete: "cascade" }),
+  },
+  (table) => [
+    uniqueIndex("provider_set_projects_idx").on(table["providerSetId"], table["projectId"]),
+    index("provider_set_projects_project_idx").on(table["projectId"]),
+  ],
+);
+pgSchema["providerSetProjects"] = providerSetProjects;
+
+export const providerSetWorkspaces = pgTable(
+  "provider_set_workspaces",
+  {
+    id: text("id").notNull().primaryKey(),
+    providerSetId: text("provider_set_id")
+      .notNull()
+      .references(() => pgSchema["providerSets"]!["id"], { onDelete: "cascade" }),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => pgSchema["workspaces"]!["id"], { onDelete: "cascade" }),
+  },
+  (table) => [
+    uniqueIndex("provider_set_workspaces_idx").on(table["providerSetId"], table["workspaceId"]),
+    index("provider_set_workspaces_workspace_idx").on(table["workspaceId"]),
+  ],
+);
+pgSchema["providerSetWorkspaces"] = providerSetWorkspaces;
+
 export const providerSets = pgTable(
   "provider_sets",
   {
@@ -1769,6 +1823,7 @@ export const providerSets = pgTable(
     providerSource: text("provider_source").notNull(),
     configurationHcl: text("configuration_hcl"),
     global: boolean("global").default(false),
+    priority: boolean("priority").notNull().default(false),
     createdAt: bigint("created_at", { mode: "number" })
       .notNull()
       .$defaultFn(() => sqliteSchema["providerSets"]["createdAt"].defaultFn!()),
@@ -2996,6 +3051,7 @@ export const workspaceRunTasks = pgTable(
       .notNull()
       .references(() => pgSchema["runTasks"]!["id"], { onDelete: "cascade" }),
     stage: text("stage").notNull().default("post_plan"),
+    stages: jsonb("stages"),
     enforcementLevel: text("enforcement_level").notNull().default("advisory"),
   },
   (table) => [uniqueIndex("workspace_run_tasks_idx").on(table["workspaceId"], table["runTaskId"])],
@@ -3093,6 +3149,7 @@ export const workspaces = pgTable(
     vcsRepo: jsonb("vcs_repo"),
     queueAllRuns: boolean("queue_all_runs").default(true),
     speculativeEnabled: boolean("speculative_enabled").default(true),
+    structuredRunOutputEnabled: boolean("structured_run_output_enabled").notNull().default(true),
     allowDestroyPlan: boolean("allow_destroy_plan").default(true),
     globalRemoteState: boolean("global_remote_state").default(false),
     projectRemoteState: boolean("project_remote_state").default(false),
