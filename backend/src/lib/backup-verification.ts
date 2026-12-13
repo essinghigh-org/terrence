@@ -687,9 +687,8 @@ async function verifyPostgresDatabase(
       ([name, count]): boolean => snapshot.tables[name] !== count,
     );
     const encryptedMismatch = encryptedCountMismatches(manifest, snapshot.encryptedRecords).length > 0;
-    const missing = snapshot.artifactPaths.filter(
-      (path): boolean => resolveArtifactPath(path, storagePath, manifest) === null,
-    ).length;
+    const hasArtifact = backupArtifactLookup(storagePath, manifest);
+    const missing = snapshot.artifactPaths.filter((path): boolean => !hasArtifact(path)).length;
     const checks: BackupCheck[] = [
       check("pass", "database-integrity", "Restored PostgreSQL database inspected in a read-only snapshot"),
       check(
@@ -1222,10 +1221,6 @@ function check(status: BackupCheck["status"], name: string, detail?: string): Ba
   return { name, status, ...(detail === undefined ? {} : { detail }) };
 }
 
-function recordManifestFiles(manifest: BackupManifest): Map<string, BackupFileDigest> {
-  return new Map(manifest.storage.files.map((file): [string, BackupFileDigest] => [file.path, file]));
-}
-
 function storageFileCandidates(storagePath: string, relativePath: string): readonly string[] {
   return [join(storagePath, relativePath), join(storagePath, relativePath.replaceAll("/", sep))];
 }
@@ -1259,30 +1254,24 @@ async function verifyStorageFiles(manifest: BackupManifest, storagePath: string)
   return check("pass", "storage-digests", `${manifest.storage.fileCount} stored file(s) verified`);
 }
 
-function pathSuffixCandidates(path: string): string[] {
-  const normalized = path.replaceAll("\\", "/").replace(/^\/+/, "");
-  const parts = normalized.split("/").filter((part): boolean => part !== "" && part !== ".");
-  return parts.map((_, index): string => parts.slice(index).join("/"));
-}
+const ARCHIVE_DIRECTORIES = new Set(["cv", "configuration_versions", "modules", "policy-set-versions"]);
 
-function resolveArtifactPath(path: string, storagePath: string, manifest: BackupManifest): string | null {
-  if (path === "" || path.includes("\u0000")) return null;
-  if (!isAbsolute(path)) return join(storagePath, path);
-  const files = recordManifestFiles(manifest);
-  for (const suffix of pathSuffixCandidates(path)) {
-    if (!files.has(suffix)) continue;
-    const candidate = join(storagePath, suffix);
-    if (existsSync(candidate)) return candidate;
-  }
-  const base = basename(path);
-  const matching = [...files.keys()].filter((file): boolean => basename(file) === base);
-  if (matching.length === 1) {
-    const matchingPath = matching[0];
-    if (matchingPath === undefined) return null;
-    const candidate = join(storagePath, matchingPath);
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
+function backupArtifactLookup(storagePath: string, manifest: BackupManifest): (path: string) => boolean {
+  const files = new Set(manifest.storage.files.map((file): string => file.path));
+  const storageRoots = new Set(["storage", basename(storagePath), basename(configuredStorageDir)]);
+  return (path): boolean => {
+    const parts = path
+      .replaceAll("\\", "/")
+      .split("/")
+      .filter((part): boolean => part !== "" && part !== ".");
+    if (parts.includes("..") || path.includes("\u0000")) return false;
+    // Uploads may store an absolute or relative STORAGE_DIR prefix. Rebase at
+    // the archive directory so a same-named file elsewhere cannot stand in.
+    const directory = parts.findLastIndex((part): boolean => ARCHIVE_DIRECTORIES.has(part));
+    const start = directory >= 0 ? directory : parts.findLastIndex((part): boolean => storageRoots.has(part)) + 1;
+    const file = parts.slice(start).join("/");
+    return files.has(file) && existsSync(join(storagePath, file));
+  };
 }
 
 async function verifyArtifactReferences(
@@ -1296,6 +1285,7 @@ async function verifyArtifactReferences(
     { table: "registry_module_versions", column: "archive_path" },
     { table: "module_test_configuration_versions", column: "archive_path" },
   ] as const;
+  const hasArtifact = backupArtifactLookup(storagePath, manifest);
   let checked = 0;
   let missing = 0;
   for (const reference of references) {
@@ -1310,7 +1300,7 @@ async function verifyArtifactReferences(
       .all() as readonly { path?: unknown }[];
     for (const row of rows) {
       checked += 1;
-      if (typeof row.path !== "string" || resolveArtifactPath(row.path, storagePath, manifest) === null) missing += 1;
+      if (typeof row.path !== "string" || !hasArtifact(row.path)) missing += 1;
     }
   }
   return missing === 0
