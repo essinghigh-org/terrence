@@ -169,6 +169,7 @@ afterAll(async () => {
 });
 
 describe("database migration wizard", () => {
+  // Regression: 8da70f7
   test.skipIf(!hasPostgres)(
     "resuming a multi-page copy preserves mixed-case keys, large integers and distinct SQL and JSON nulls",
     async () => {
@@ -342,6 +343,7 @@ describe("database migration wizard", () => {
     expect(body.data.wizard.phase).toBe("interrupted");
   }
 
+  // Regression: b3d4b32 fdf9061
   test.skipIf(!hasPostgres || isPostgres)(
     "resumes an interrupted copy, verifies the restored artifacts and boots the switched database",
     async () => {
