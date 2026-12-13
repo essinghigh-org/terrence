@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 
-import { AuthSessionManager, ProtectedRoute } from "../src/App";
+import { AuthSessionManager, ProtectedRoute } from "../src/Root";
 import { Toaster } from "../src/components/ui/toast";
 import { AUTH_EXPIRED_EVENT, expireAuthSession, getAuthToken, setAuthToken } from "../src/lib/api";
 import { loginPathWithReturnTo, resolveReturnTarget, ssoContinuationQuery } from "../src/lib/return-to";

@@ -13,7 +13,7 @@ import type * as StateHistoryModule from "./StateHistory";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useParams, Link, useLocation, useNavigate } from "react-router-dom";
 import { lazyView } from "../lib/lazy-view";
-import { RunDetail, RunList } from "../lib/workspace-views";
+import { RunList } from "../lib/workspace-views";
 import { Spinner } from "../components/ui/spinner";
 import { fetchApi, ApiError } from "../lib/api";
 import { fetchNavigationData } from "../lib/navigation-data";
@@ -105,7 +105,6 @@ const StateHistory = lazyView(async (): Promise<typeof StateHistoryModule> => im
 
 export type WorkspaceSection =
   | "overview"
-  | "run-detail"
   | "runs"
   | "states"
   | "variables"
@@ -953,7 +952,7 @@ function WorkspaceContent({
   onWorkspaceSaved,
   onDeleted,
 }: Readonly<{
-  section: Exclude<WorkspaceSection, "run-detail">;
+  section: WorkspaceSection;
   permissions: WorkspacePermissions;
   workspace: Workspace;
   orgName: string;
@@ -1082,21 +1081,6 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
     orgName: string;
     workspaceName: string;
   }>();
-  // A run page is a page in its own right: RunDetail already renders its own
-  // breadcrumb, heading and actions, so wrapping it in the workspace header
-  // just stacked two headers on top of each other. It also loads its own run
-  // data, so it must not wait for an unrelated workspace request.
-  if (section === "run-detail") {
-    return (
-      <PageShell variant="wide">
-        <LegacyUrlNotice />
-        <Suspense fallback={<Spinner aria-label="Loading run" />}>
-          <RunDetail />
-        </Suspense>
-      </PageShell>
-    );
-  }
-
   // A confirmation dialog or a partly edited form belongs to one workspace.
   // Reset it synchronously on navigation, before any new network request.
   return (
@@ -1116,7 +1100,7 @@ function WorkspacePage({
 }: Readonly<{
   orgName: string;
   workspaceName: string;
-  activeSection: Exclude<WorkspaceSection, "run-detail">;
+  activeSection: WorkspaceSection;
 }>): React.JSX.Element {
   const location = useLocation();
   const navigate = useNavigate();

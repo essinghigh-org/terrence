@@ -3,7 +3,9 @@ import { StrictMode } from "react";
 import { createBrowserRouter, RouterProvider } from "react-router-dom";
 import { createRoot } from "react-dom/client";
 import "./index.css";
-import App, { preloadInitialRoute } from "./App";
+import Root from "./Root";
+import { AuthenticatedApp } from "./lib/app-views";
+import { preloadView } from "./lib/lazy-view";
 import { applyTheme } from "./lib/theme";
 import { bootstrapAuth } from "./lib/api";
 
@@ -11,28 +13,23 @@ applyTheme();
 
 const rootElement = document.getElementById("root");
 if (rootElement !== null) {
-  // Bootstrap the access token from the HttpOnly refresh cookie before first
-  // render so ProtectedRoute sees an authenticated session on reload. A
-  // missing/expired session resolves fast (single 401); a hung refresh must
-  // not block first paint, so the attempt is bounded. The app renders on
-  // success AND failure alike (finally).
+  // Don't fetch the signed-in UI on expired sessions. Bound both the cookie
+  // refresh and route warmup so a slow request cannot prevent first render.
   let timeout: number | undefined;
   const bootstrap = Promise.race([
-    bootstrapAuth(),
-    new Promise<null>((resolve): void => {
-      timeout = window.setTimeout((): void => {
-        resolve(null);
-      }, 4000);
+    bootstrapAuth().then(async (token): Promise<void> => {
+      const { pathname } = window.location;
+      if (token !== null && (pathname === "/" || pathname === "/app" || pathname.startsWith("/app/"))) {
+        await preloadView(AuthenticatedApp);
+      }
+    }),
+    new Promise<void>((resolve): void => {
+      timeout = window.setTimeout(resolve, 4000);
     }),
   ]);
-  // Let the cookie queue start its request before competing for browser
-  // connection slots. Only code is warmed, never authenticated data.
-  queueMicrotask((): void => {
-    preloadInitialRoute(window.location.pathname);
-  });
   void bootstrap.finally((): void => {
     window.clearTimeout(timeout);
-    const router = createBrowserRouter([{ path: "*", element: <App /> }]);
+    const router = createBrowserRouter([{ path: "*", element: <Root /> }]);
     createRoot(rootElement).render(
       <StrictMode>
         <RouterProvider router={router} />

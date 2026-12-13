@@ -21,10 +21,10 @@ function requestFreshManifest(): void {
 type View = Exclude<ElementType, string>;
 const importers = new WeakMap<object, () => Promise<unknown>>();
 
-export function preloadView(view: unknown): void {
+export async function preloadView(view: unknown): Promise<void> {
   // Speculative imports alone must never trigger navigation on failure.
   if (isFunction(view))
-    void importers
+    await importers
       .get(view)?.()
       .catch((): void => undefined);
 }

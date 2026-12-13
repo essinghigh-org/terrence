@@ -1,8 +1,4 @@
-import { SitePresentationProvider } from "./components/SitePresentation";
-import { isValidElement, Suspense, useEffect, type JSX, type ReactNode } from "react";
-import { UnsavedChangesProvider } from "./lib/use-unsaved-changes";
-import { lazyView, preloadView } from "./lib/lazy-view";
-import { RunDetail, RunList } from "./lib/workspace-views";
+import { isValidElement, type JSX } from "react";
 import {
   createRoutesFromElements,
   matchRoutes,
@@ -10,32 +6,19 @@ import {
   useMatch,
   Route,
   Navigate,
-  useNavigate,
   useParams,
   useLocation,
 } from "react-router-dom";
-import { Login } from "./views/Login";
-import { Register } from "./views/Register";
-import { Spinner } from "./components/ui/spinner";
-import {
-  AUTH_CHANGED_EVENT,
-  AUTH_EXPIRED_EVENT,
-  consumeAuthExpiry,
-  expireAuthSession,
-  getAuthToken,
-  getAuthTokenExpiry,
-  isRefreshableSession,
-} from "./lib/api";
-import { loginPathWithReturnTo } from "./lib/return-to";
-import { useNavigationSession } from "./lib/navigation-data";
-import { markLegacyUrlRedirect } from "./components/LegacyUrlNotice";
-import { ErrorBoundary } from "./components/ErrorBoundary";
+import { Layout } from "./components/Layout";
+import { UnsavedChangesProvider } from "./lib/use-unsaved-changes";
 import { EventProvider } from "./lib/event-provider";
 import { DocsIndexProvider } from "./lib/docs-index";
-import { Toaster, toast } from "./components/ui/toast";
-import { useDisplayTimezone } from "./lib/useDisplayTimezone";
+import { markLegacyUrlRedirect } from "./components/LegacyUrlNotice";
+import { NotFound } from "./lib/app-views";
+import { RunList } from "./lib/workspace-views";
+import { lazyView, preloadView } from "./lib/lazy-view";
 
-const Layout = lazyView(() => import("./components/Layout"), "Layout");
+const RunPage = lazyView(() => import("./views/RunPage"), "RunPage");
 const Dashboard = lazyView(() => import("./views/Dashboard"), "Dashboard");
 const Workspaces = lazyView(() => import("./views/Workspaces"), "Workspaces");
 const WorkspaceDetail = lazyView(() => import("./views/WorkspaceDetail"), "WorkspaceDetail");
@@ -70,9 +53,8 @@ const AdminAppearance = lazyView(() => import("./views/AdminAppearance"), "Admin
 const AdminPlanExplainer = lazyView(() => import("./views/AdminPlanExplainer"), "AdminPlanExplainer");
 const AdminDatabaseMigration = lazyView(() => import("./views/AdminDatabaseMigration"), "AdminDatabaseMigration");
 const Docs = lazyView(() => import("./views/Docs"), "Docs");
-const NotFound = lazyView(() => import("./views/NotFound"), "NotFound");
 
-export function RegistrySettingsRedirect({ tab }: Readonly<{ tab: "modules" | "providers" }>): JSX.Element {
+function RegistrySettingsRedirect({ tab }: Readonly<{ tab: "modules" | "providers" }>): JSX.Element {
   return (
     <Navigate to={tab === "providers" ? "../../registry?tab=providers" : "../../registry"} relative="path" replace />
   );
@@ -106,113 +88,23 @@ function LegacyWorkspaceRedirect({
   return <Navigate replace to={`${path}${location.search}${location.hash}`} />;
 }
 
-function RouteFallback(): JSX.Element {
-  return (
-    <div className="flex justify-center py-24">
-      <Spinner className="size-6" />
-    </div>
-  );
-}
-
-export function ProtectedRoute({ children }: Readonly<{ readonly children?: ReactNode }>): JSX.Element {
-  // Unmount authenticated views as soon as logout clears the access token,
-  // before the server finishes revoking the refresh cookie.
-  useNavigationSession();
-  const token = getAuthToken();
-  const location = useLocation();
-  if (token === null || token === "") {
-    // Carry the intended destination through the sign-in round-trip so deep
-    // links (and redirects like email verification) survive authentication.
-    // Verification outcome flags ride along at the top level too, because
-    // Login reads its own query string, not the encoded returnTo.
-    const incoming = new URLSearchParams(location.search);
-    const extra: Record<string, string> = {};
-    for (const key of ["email-verified", "email-verification"]) {
-      const value = incoming.get(key);
-      if (value !== null) extra[key] = value;
-    }
-    return <Navigate replace to={loginPathWithReturnTo(location.pathname, location.search, location.hash, extra)} />;
-  }
-  return <>{children}</>;
-}
-
-export function AuthSessionManager(): null {
-  const navigate = useNavigate();
-  const location = useLocation();
-
-  useEffect((): (() => void) => {
-    let expiryTimer: number | undefined;
-
-    const notifyAndSignIn = (): void => {
-      if (consumeAuthExpiry()) {
-        toast.add({
-          title: "Session expired",
-          description: "Sign in again to continue.",
-          type: "warning",
-        });
-      }
-      // Preserve the expired-from destination (issue #738) so re-sign-in
-      // returns to the run, registry version or settings form in view.
-      // Only /app destinations are carried; the helper falls back to the
-      // plain login for anything else. Restoration is a GET navigation, so
-      // a prior write is never replayed.
-      void navigate(loginPathWithReturnTo(location.pathname, location.search, location.hash), { replace: true });
-    };
-
-    const scheduleExpiry = (): void => {
-      if (expiryTimer !== undefined) window.clearTimeout(expiryTimer);
-      if (isRefreshableSession()) return;
-      const expiresAt = getAuthTokenExpiry();
-      if (expiresAt === null) return;
-      const remaining = expiresAt - Date.now();
-      if (remaining <= 0) {
-        expireAuthSession();
-        return;
-      }
-      expiryTimer = window.setTimeout(scheduleExpiry, Math.min(remaining, 2_147_000_000));
-    };
-
-    window.addEventListener(AUTH_EXPIRED_EVENT, notifyAndSignIn);
-    window.addEventListener(AUTH_CHANGED_EVENT, scheduleExpiry);
-    scheduleExpiry();
-    if (consumeAuthExpiry()) {
-      toast.add({
-        title: "Session expired",
-        description: "Sign in again to continue.",
-        type: "warning",
-      });
-    }
-
-    return (): void => {
-      if (expiryTimer !== undefined) window.clearTimeout(expiryTimer);
-      window.removeEventListener(AUTH_EXPIRED_EVENT, notifyAndSignIn);
-      window.removeEventListener(AUTH_CHANGED_EVENT, scheduleExpiry);
-    };
-  }, [navigate, location]);
-
-  return null;
-}
-
 function AuthenticatedLayout(): JSX.Element {
   const readingDocs = useMatch("/app/docs/*") !== null;
   return (
-    <ProtectedRoute>
+    <UnsavedChangesProvider>
       <EventProvider>
         <DocsIndexProvider enabled={readingDocs}>
           <Layout />
         </DocsIndexProvider>
       </EventProvider>
-    </ProtectedRoute>
+    </UnsavedChangesProvider>
   );
 }
 
 function routeElements(): JSX.Element {
   return (
     <>
-      <Route path="/login" element={<Login />} />
-      <Route path="/register" element={<Register />} />
-      <Route path="/" element={<Navigate to="/app" replace />} />
-      <Route path="/app" element={<AuthenticatedLayout />} handle={Layout}>
+      <Route element={<AuthenticatedLayout />}>
         <Route index element={<Dashboard />} />
         <Route path="admin" element={<AdminDashboard section="security" />} />
         <Route path="admin/users" element={<AdminDashboard section="users" />} />
@@ -343,11 +235,7 @@ function routeElements(): JSX.Element {
           path=":orgName/workspaces/:workspaceName/settings/delete"
           element={<WorkspaceDetail section="destruction" />}
         />
-        <Route
-          path=":orgName/workspaces/:workspaceName/runs/:runId"
-          handle={RunDetail}
-          element={<WorkspaceDetail section="run-detail" />}
-        />
+        <Route path=":orgName/workspaces/:workspaceName/runs/:runId" element={<RunPage />} />
         {/* Terraform CLI / TFE remote-backend legacy URL aliases (no /workspaces/ segment).
             Redirect to canonical paths; canonical routes above take precedence. */}
         <Route path=":orgName/:workspaceName/runs/:runId" element={<LegacyWorkspaceRedirect destination="run" />} />
@@ -361,39 +249,15 @@ function routeElements(): JSX.Element {
 
 const routes = createRoutesFromElements(routeElements());
 
-/**
- * Use the router's ranking (including legacy aliases), never a second path
- * table. Handles name nested views that would otherwise start downloading
- * only once their parent chunk has mounted. No data is requested here.
- */
-export function preloadInitialRoute(pathname: string): void {
-  for (const { route } of matchRoutes(routes, pathname === "/" ? "/app" : pathname) ?? []) {
-    preloadView(route.handle);
-    if (isValidElement(route.element)) preloadView(route.element.type);
-  }
-}
-
-function AppRoutes(): JSX.Element | null {
+export function App(): JSX.Element | null {
   return useRoutes(routes);
 }
 
-function App(): JSX.Element {
-  useDisplayTimezone();
-
-  return (
-    <SitePresentationProvider>
-      <ErrorBoundary>
-        <UnsavedChangesProvider>
-          <AuthSessionManager />
-          <Suspense fallback={<RouteFallback />}>
-            <AppRoutes />
-            <Toaster />
-          </Suspense>
-        </UnsavedChangesProvider>
-      </ErrorBoundary>
-    </SitePresentationProvider>
-  );
+// Use the same ranking for warmup and rendering, including legacy links.
+// A run list is nested in WorkspaceDetail and can load in parallel with it.
+export async function preloadRoute(pathname: string): Promise<void> {
+  for (const { route } of matchRoutes(routes, pathname === "/" ? "/app" : pathname, "/app") ?? []) {
+    void preloadView(route.handle);
+    if (isValidElement(route.element)) await preloadView(route.element.type);
+  }
 }
-
-export { AppRoutes };
-export default App;
