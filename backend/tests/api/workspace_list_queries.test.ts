@@ -14,6 +14,7 @@ import {
   workspaceTags,
 } from "../../src/db/schema";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
+import { buildStateSummary } from "../../src/lib/state-summary";
 import { cleanupSeed, jsonHeaders, persistSeed, request, seedOrg } from "./compat_contract_helpers";
 
 test("workspace pages filter before slicing and aggregate only authorized organization rows", async () => {
@@ -245,13 +246,21 @@ test("workspace reads enforce token grants on run and output includes, filters, 
     await persistSeed(seed);
     await db.insert(workspaces).values({ id: ws, orgId: seed.orgId, name: "scoped" });
     await db.insert(runs).values({ id: `run-${ws}`, workspaceId: ws, status: "applied", createdAt: 1 });
+    const statePayload = JSON.stringify({
+      version: 4,
+      resources: [{ mode: "managed", instances: [{}] }],
+      outputs: { host: { value: "server", type: "string" } },
+    });
+    const summary = buildStateSummary(statePayload);
     await db.insert(stateVersions).values({
       id: `sv-${ws}`,
       workspaceId: ws,
       serial: 1,
       status: "finalized",
       createdAt: 1,
-      statePayload: JSON.stringify({ outputs: { host: { value: "server", type: "string" } } }),
+      statePayload,
+      stateSummary: JSON.stringify(summary),
+      uploadSha256: summary.digest,
     });
     for (const granted of [false, true]) {
       const token = crypto.randomUUID();
@@ -269,6 +278,7 @@ test("workspace reads enforce token grants on run and output includes, filters, 
         .where(eq(apiTokens.id, seed.tokenId));
       const page = await read(`${path}?include=current_run,workspace_summary`, token);
       expect(page.data.map((row: any) => row.id)).toEqual([ws]);
+      expect(page.data[0].attributes["resource-count"]).toBe(granted ? 1 : undefined);
       expect(page.included).toHaveLength(granted ? 1 : 0);
       expect(page.meta["workspace-summary"]["run-statuses"]).toEqual(granted ? { applied: 1 } : {});
       expect(page.data[0].relationships["current-run"]?.data?.id).toBe(granted ? `run-${ws}` : undefined);
@@ -276,6 +286,7 @@ test("workspace reads enforce token grants on run and output includes, filters, 
       expect(filtered.meta.pagination["total-count"]).toBe(granted ? 1 : 0);
       for (const detail of [`${path}/scoped`, `/api/v2/workspaces/${ws}`]) {
         const body = await read(`${detail}?include=current_run,outputs`, token);
+        expect(body.data.attributes["resource-count"]).toBe(granted ? 1 : undefined);
         expect(body.data.relationships["current-run"]?.data?.id).toBe(granted ? `run-${ws}` : undefined);
         expect(body.included?.[0]?.attributes.value).toBe(granted ? "server" : undefined);
       }

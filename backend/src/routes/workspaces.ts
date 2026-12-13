@@ -9,7 +9,6 @@ import {
   projects,
   workspaces,
   workspaceTags,
-  projectTags,
   workspaceVariables,
   runs,
   configurationVersions,
@@ -22,10 +21,12 @@ import {
   sshKeys,
   type users,
 } from "../db/schema";
-import { eq, and, asc, desc, count, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { eq, and, asc, desc, count, inArray, isNull, isNotNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import {
   workspaceResource,
+  workspaceLinks,
   workspaceListResource,
+  workspaceResourceCount,
   workspaceOutputResources,
   workspaceVariableResource,
   variableSetVariableResource,
@@ -93,6 +94,7 @@ import { scheduleExplorerInventory } from "../lib/explorer-inventory";
 import { isValidTagsRegex } from "../lib/vcs-repo";
 import { workspaceVariableSetPage } from "./varsets";
 import { effectiveWorkspaceVariables } from "../lib/effective-variables";
+import { effectiveWorkspaceTagFilters, loadWorkspaceTags } from "../lib/workspace-tags";
 
 type SetObj = Readonly<{ status?: number | string; headers: Readonly<Record<string, string | number>> }>;
 
@@ -113,6 +115,7 @@ type ParamCtx = Readonly<{
 
 type WsItem = DeepReadonly<typeof workspaces.$inferSelect>;
 type TagItem = DeepReadonly<typeof workspaceTags.$inferSelect>;
+type TagEntry = Pick<TagItem, "key" | "value">;
 type VarItem = DeepReadonly<typeof workspaceVariables.$inferSelect>;
 type WorkspaceVcsRepo = NonNullable<typeof workspaces.$inferSelect.vcsRepo>;
 type ResourceDetails = Readonly<{ module: string; provider: string; "provider-type": string; "updated-at": string }>;
@@ -351,18 +354,18 @@ function permissionsForWorkspace(
   };
 }
 
+function workspaceIncludes(params: URLSearchParams): string[] {
+  return params.getAll("include").flatMap((value) => value.split(",").map((name) => name.trim().replaceAll("-", "_")));
+}
+
 /** Audit finding 9: single-workspace GETs must honor include=current_run
  * like the list endpoint does. Bounded to one row (newest run for this
  * workspace); undefined when not requested so the relationship stays out. */
 async function currentRunForWorkspace(
   workspaceId: string,
-  include: string,
+  include: readonly string[],
 ): Promise<{ id: string } | null | undefined> {
-  const wantsCurrentRun = include
-    .split(",")
-    .map((value: string): string => value.trim())
-    .includes("current_run");
-  if (!wantsCurrentRun) return undefined;
+  if (!include.includes("current_run")) return undefined;
   const latest = await db.query.runs.findFirst({
     where: eq(runs.workspaceId, workspaceId),
     orderBy: [desc(runs.createdAt), asc(runs.id)],
@@ -377,14 +380,22 @@ async function workspaceDetail(
   actor: ActorScope,
   url: string,
 ): Promise<{ data: Record<string, unknown>; included?: Record<string, unknown>[] }> {
-  const include = new URL(url).searchParams.get("include") ?? "";
+  const params = new URL(url).searchParams;
+  const include = workspaceIncludes(params);
   const access = await resourcePermissions(ws, actor.actorId, actor.actorOrgId, actor.actorTeamId);
-  const currentRun = access.canReadRuns ? await currentRunForWorkspace(ws.id, include) : undefined;
+  const [currentRun, tags] = await Promise.all([
+    access.canReadRuns ? currentRunForWorkspace(ws.id, include) : undefined,
+    include.includes("effective_tag_bindings") ? loadWorkspaceTags([ws], true) : undefined,
+  ]);
   const data = await workspaceResource(ws, org?.defaultIacBinary, access, {
     orgName: org?.name ?? null,
+    ...tags?.byWorkspace.get(ws.id),
     ...(currentRun === undefined ? {} : { currentRun }),
   });
-  return maybeAttachOutputs(data, ws, include);
+  const result = await maybeAttachOutputs(data, ws, include);
+  if (!tags) return result;
+  const tagFields = listFieldset(params, "effective-tag-bindings");
+  return { data: result.data, included: [...(result.included ?? []), ...tags.included.map(tagFields)] };
 }
 
 function parseLockReason(body: unknown): Readonly<{ reason: string | null; error: string | null }> {
@@ -614,9 +625,8 @@ async function normalizeVcsRepo(
 async function maybeAttachOutputs(
   data: Record<string, unknown>,
   workspace: WsItem,
-  includeParam: string,
+  includes: readonly string[],
 ): Promise<{ data: Record<string, unknown>; included?: Record<string, unknown>[] }> {
-  const includes = includeParam.split(",").map((s): string => s.trim());
   if (!includes.includes("outputs")) return { data };
   const scopes = currentTokenScopes();
   if (scopes !== null && !scopeGrants(scopes, "state:read")) return { data };
@@ -664,6 +674,16 @@ function isRelationshipIdentifier(value: unknown, expectedType: string): value i
   );
 }
 
+function workspaceSshKeyId(body: unknown): string | null | undefined {
+  const data = body !== null && typeof body === "object" ? (body as Record<string, unknown>)["data"] : undefined;
+  if (data === null) return null;
+  if (isRelationshipIdentifier(data, "ssh-keys")) return data.id;
+  // go-tfe assigns and clears keys using a workspace document with attributes.id.
+  if (typeof data !== "object" || (data as Record<string, unknown>)["type"] !== "workspaces") return undefined;
+  const id = updateBodySections(body).attributes["id"];
+  return id === null || (typeof id === "string" && id !== "") ? id : undefined;
+}
+
 async function validatedRemoteStateConsumerIds(
   workspaceId: string,
   orgId: string,
@@ -693,22 +713,28 @@ function csvParam(searchParams: URLSearchParams, name: string): string[] {
   return [...new Set(searchParams.get(name)?.split(",").filter(Boolean) ?? [])];
 }
 
-function workspaceListOptions(
-  searchParams: URLSearchParams,
-):
-  | { order: SQL[]; locked: string | null; includeSummary: boolean; includeCurrentRun: boolean; namesOnly: boolean }
+function workspaceListOptions(searchParams: URLSearchParams):
+  | {
+      order: SQL[];
+      locked: string | null;
+      includeSummary: boolean;
+      includeCurrentRun: boolean;
+      includeEffectiveTags: boolean;
+      namesOnly: boolean;
+    }
   | { error: string } {
   const sort = searchParams.get("sort") ?? "name";
   const locked = searchParams.get("filter[locked]");
   if (!["name", "-name"].includes(sort) || (locked !== null && locked !== "true" && locked !== "false")) {
     return { error: "sort must be name or -name; filter[locked] must be true or false." };
   }
-  const include = (searchParams.get("include") ?? "").split(",").map((value) => value.trim());
+  const include = workspaceIncludes(searchParams);
   return {
     order: [sort === "-name" ? desc(workspaces.name) : asc(workspaces.name), asc(workspaces.id)],
     locked,
     includeSummary: include.includes("workspace_summary"),
     includeCurrentRun: include.includes("current_run"),
+    includeEffectiveTags: include.includes("effective_tag_bindings"),
     namesOnly: searchParams.get("fields[workspaces]") === "name" && !searchParams.has("include"),
   };
 }
@@ -719,6 +745,7 @@ async function workspaceNames(
   request: ParamCtx["request"],
   where: SQL | undefined,
   order: SQL[],
+  orgName: string,
 ): Promise<Record<string, unknown>> {
   const { number, size } = pageRequest(request);
   const [rows, counts] = await Promise.all([
@@ -736,7 +763,7 @@ async function workspaceNames(
       id,
       type: "workspaces",
       attributes: { name },
-      links: { self: `/api/v2/workspaces/${id}` },
+      links: workspaceLinks(id, name, orgName),
     })),
     ...pagination(request, number, size, counts[0]?.total ?? 0),
   };
@@ -775,21 +802,7 @@ function collectListTagFilters(searchParams: URLSearchParams): SQL[] {
   const projectIds = csvParam(searchParams, "filter[project][id]");
   if (projectIds.length > 0) found.push(inArray(workspaces.projectId, projectIds));
 
-  const tagged = new Map<number, { key?: string; value?: string }>();
-  for (const [name, value] of searchParams) {
-    const match = /^filter\[tagged\]\[(\d+)\]\[(key|value)\]$/.exec(name);
-    if (match === null) continue;
-    const index = Number(match[1]);
-    const field = match[2];
-    if (!Number.isSafeInteger(index) || (field !== "key" && field !== "value")) continue;
-    tagged.set(index, { ...tagged.get(index), [field]: value });
-  }
-  for (const { key, value } of tagged.values()) {
-    if (key === undefined || key === "" || value === undefined) continue;
-    found.push(sql`EXISTS (SELECT 1 FROM workspace_tags WHERE workspace_id = ${workspaces.id}
-      AND key = ${key} AND COALESCE(value, '') = ${value})`);
-  }
-  return found;
+  return [...found, ...effectiveWorkspaceTagFilters(searchParams)];
 }
 
 // A single tie-break rule for filtering, summary and inclusion. The ordered
@@ -807,6 +820,16 @@ function visibleRunStatus({ read, runRead }: WorkspacePermissionSets): SQL<strin
   return sql`CASE WHEN ${inArray(workspaces.id, [...runRead])} THEN ${latestRunField("status")} END`;
 }
 
+function visibleWorkspaceState(
+  params: URLSearchParams,
+  { stateRead }: WorkspacePermissionSets,
+): readonly string[] | boolean {
+  const fields = params.get("fields[workspaces]");
+  if (fields !== null && !fields.split(",").some((field) => field.trim() === "resource-count")) return false;
+  if (stateRead === null) return true;
+  return stateRead.size > 0 && [...stateRead];
+}
+
 function listFilters(params: URLSearchParams, locked: string | null, status: SQL<string | null>): SQL[] {
   const filters = [...collectListTextFilters(params), ...collectListTagFilters(params)];
   if (locked !== null) filters.push(eq(workspaces.locked, locked === "true"));
@@ -819,7 +842,7 @@ function listFilters(params: URLSearchParams, locked: string | null, status: SQL
 // select database columns, and unknown fields cannot expose storage details.
 function listFieldset(
   params: URLSearchParams,
-  type: "workspaces" | "runs",
+  type: "workspaces" | "runs" | "effective-tag-bindings" | "tags",
 ): (resource: Record<string, unknown>) => Record<string, unknown> {
   const raw = params.get(`fields[${type}]`);
   if (raw === null) return (resource) => resource;
@@ -853,44 +876,22 @@ function includedRun(run: LatestRunRow): Record<string, unknown> {
   };
 }
 
-async function loadWorkspaceListPageData(
-  ids: string[],
-  runWorkspaceIds: string[],
-): Promise<{
-  latestRunRows: LatestRunRow[];
-  tagNames: ReadonlyMap<string, readonly string[]>;
-}> {
-  const tagNames = new Map<string, string[]>();
-  if (ids.length === 0) return { latestRunRows: [], tagNames };
-  const [tags, latestRunRows] = await Promise.all([
-    db.query.workspaceTags.findMany({
-      where: inArray(workspaceTags.workspaceId, ids),
-      columns: { workspaceId: true, key: true },
-      orderBy: [asc(workspaceTags.key)],
-    }),
-    runWorkspaceIds.length > 0
-      ? db
-          .select({
-            id: runs.id,
-            workspaceId: runs.workspaceId,
-            status: runs.status,
-            message: runs.message,
-            isDestroy: runs.isDestroy,
-            createdAt: runs.createdAt,
-            autoApply: runs.autoApply,
-          })
-          .from(workspaces)
-          .innerJoin(runs, eq(runs.id, latestRunField("id")))
-          .where(inArray(workspaces.id, runWorkspaceIds))
-          .orderBy(asc(runs.workspaceId))
-      : [],
-  ]);
-  for (const tag of tags) {
-    const list = tagNames.get(tag.workspaceId) ?? [];
-    list.push(tag.key);
-    tagNames.set(tag.workspaceId, list);
-  }
-  return { latestRunRows, tagNames };
+async function loadCurrentRuns(runWorkspaceIds: string[]): Promise<LatestRunRow[]> {
+  if (runWorkspaceIds.length === 0) return [];
+  return db
+    .select({
+      id: runs.id,
+      workspaceId: runs.workspaceId,
+      status: runs.status,
+      message: runs.message,
+      isDestroy: runs.isDestroy,
+      createdAt: runs.createdAt,
+      autoApply: runs.autoApply,
+    })
+    .from(workspaces)
+    .innerJoin(runs, eq(runs.id, latestRunField("id")))
+    .where(inArray(workspaces.id, runWorkspaceIds))
+    .orderBy(asc(runs.workspaceId));
 }
 
 function summarizeWorkspaceList(
@@ -926,7 +927,7 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
       const searchParams = new URL(request.url).searchParams;
       const options = workspaceListOptions(searchParams);
       if ("error" in options) return failWorkspaceUpdate(set, 400, options.error);
-      const { order, includeSummary, includeCurrentRun } = options;
+      const { order, includeSummary, includeCurrentRun, includeEffectiveTags } = options;
       const permSets = await workspacePermissionSets(org.id, actor.actorId, actor.actorOrgId, actor.actorTeamId);
       const authorizedWhere = and(
         eq(workspaces.orgId, org.id),
@@ -935,10 +936,20 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
       const status = visibleRunStatus(permSets);
       const conditions = listFilters(searchParams, options.locked, status);
       const where = and(authorizedWhere, ...conditions);
-      if (options.namesOnly) return workspaceNames(request, where, order);
+      if (options.namesOnly) return workspaceNames(request, where, order, org.name);
       const { number, size } = pageRequest(request);
       const workspaceFields = listFieldset(searchParams, "workspaces");
       const runFields = listFieldset(searchParams, "runs");
+      const tagFields = listFieldset(searchParams, "effective-tag-bindings");
+      // Resolve the authorized page first. PostgreSQL can otherwise evaluate
+      // correlated state lookups for every row skipped by OFFSET.
+      const pageIds = db
+        .select({ id: workspaces.id })
+        .from(workspaces)
+        .where(where)
+        .orderBy(...order)
+        .limit(size)
+        .offset((number - 1) * size);
       const [wsList, countRows, summaryRows] = await Promise.all([
         db
           .select({
@@ -947,13 +958,12 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
               id: dataRetentionPolicies.id,
               deleteOlderThanNDays: dataRetentionPolicies.deleteOlderThanNDays,
             },
+            resourceCount: workspaceResourceCount(visibleWorkspaceState(searchParams, permSets)),
           })
           .from(workspaces)
           .leftJoin(dataRetentionPolicies, eq(workspaces.id, dataRetentionPolicies.workspaceId))
-          .where(where)
-          .orderBy(...order)
-          .limit(size)
-          .offset((number - 1) * size),
+          .where(inArray(workspaces.id, pageIds))
+          .orderBy(...order),
         // Without filters the authorized summary already contains the total.
         includeSummary && conditions.length === 0 ? [] : db.select({ total: count() }).from(workspaces).where(where),
         includeSummary
@@ -967,14 +977,17 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
       ]);
       const summary = summarizeWorkspaceList(summaryRows);
       const totalCount = countRows[0]?.total ?? summary.total;
-      const ids = wsList.map(({ workspace }) => workspace.id);
-      const runWorkspaceIds = includeCurrentRun ? ids.filter((id) => workspaceAllows(permSets.runRead, id)) : [];
-      const [canManageOrgRunTasks, { latestRunRows, tagNames }] = await Promise.all([
+      const rows = wsList.map(({ workspace }) => workspace);
+      const runWorkspaceIds = rows
+        .filter(({ id }) => includeCurrentRun && workspaceAllows(permSets.runRead, id))
+        .map(({ id }) => id);
+      const [canManageOrgRunTasks, latestRunRows, tags] = await Promise.all([
         checkOrganizationPermission(org.id, actor.actorId, actor.actorOrgId, actor.actorTeamId, "manage-run-tasks"),
-        loadWorkspaceListPageData(ids, runWorkspaceIds),
+        loadCurrentRuns(runWorkspaceIds),
+        loadWorkspaceTags(rows, includeEffectiveTags),
       ]);
       const currentRuns = new Map(latestRunRows.map((run) => [run.workspaceId, run] as const));
-      const data = wsList.map(({ workspace, retention }) =>
+      const data = wsList.map(({ workspace, retention, resourceCount }) =>
         workspaceFields(
           workspaceListResource(
             workspace,
@@ -982,8 +995,9 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
             permissionsForWorkspace(permSets, workspace.id, canManageOrgRunTasks),
             {
               orgName: org.name,
-              tagNames: tagNames.get(workspace.id) ?? [],
+              ...(tags.byWorkspace.get(workspace.id) ?? { tagNames: [] }),
               retention,
+              resourceCount,
               ...(includeCurrentRun && workspaceAllows(permSets.runRead, workspace.id)
                 ? { currentRun: currentRuns.get(workspace.id) ?? null }
                 : {}),
@@ -994,7 +1008,9 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
       const page = pagination(request, number, size, totalCount);
       return {
         data,
-        ...(includeCurrentRun ? { included: latestRunRows.map((run) => runFields(includedRun(run))) } : {}),
+        ...(includeCurrentRun || includeEffectiveTags
+          ? { included: [...latestRunRows.map((run) => runFields(includedRun(run))), ...tags.included.map(tagFields)] }
+          : {}),
         ...page,
         meta: { ...page.meta, ...(includeSummary ? { "workspace-summary": summary } : {}) },
       };
@@ -1024,7 +1040,7 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
       }
       const nameResult = await resolveCreateNameAndDup(parsed, org.id);
       if ("error" in nameResult) return failWorkspaceUpdate(set, nameResult.status, nameResult.error);
-      const workingDirAndTags = await resolveCreateWorkingDirAndTags(attributes, parsed.rels);
+      const workingDirAndTags = resolveCreateWorkingDirAndTags(parsed);
       if ("error" in workingDirAndTags) return failWorkspaceUpdate(set, 422, workingDirAndTags.error);
       const id = newResourceId("ws");
       const execution = await resolveCreateExecutionChain({
@@ -1036,14 +1052,8 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
         workspaceId: id,
       });
       if ("error" in execution) return failWorkspaceUpdate(set, 422, execution.error);
-      const durationError = validateCreateDuration(attributes);
-      if (durationError !== null) return failWorkspaceUpdate(set, 422, durationError);
-      // Boundary narrowing: validateCreatePreamble/validateCreateDuration
-      // already rejected non-string ownership and duration values.
-      const autoDestroyDuration = attributes["auto-destroy-activity-duration"] as string | null | undefined;
       const ownedById = attributes["owned-by-id"] as string | null | undefined;
       const contactEmail = attributes["contact-email"] as string | null | undefined;
-      const inheritsProjectAutoDestroy = autoDestroyDuration === undefined;
       const lockedTagKey = await findLockedInheritedTagKey(
         org.id,
         execution.project.id,
@@ -1061,8 +1071,6 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
         poolId: execution.poolId,
         settingOverwrites: execution.settingOverwrites,
         dir: workingDirAndTags.dir,
-        inheritsProjectAutoDestroy,
-        autoDestroyDuration,
         ownedById,
         contactEmail,
         terraformVersionHeader: request.headers.get("terraform-version"),
@@ -1407,7 +1415,7 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
       const tags = await db.query.workspaceTags.findMany({
-        where: eq(workspaceTags.workspaceId, workspaceId),
+        where: and(eq(workspaceTags.workspaceId, workspaceId), isNotNull(workspaceTags.value)),
         orderBy: [asc(workspaceTags.key)],
       });
       return { data: tags.map((t: TagItem): Record<string, unknown> => tagBindingResource(t)) };
@@ -1415,29 +1423,15 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
   )
   .get(
     "/api/v2/workspaces/:workspace_id/effective-tag-bindings",
-    async ({ params, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {
+    async ({ params, user, orgId, teamId, request, set }: ParamCtx): Promise<unknown> => {
       const workspaceId = params["workspace_id"] ?? "";
       const ws = await findAuthorizedWorkspace(workspaceId, user?.id, orgId ?? null, teamId ?? null);
       if (ws === undefined) {
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const [tags, inheritedTags] = await Promise.all([
-        db.query.workspaceTags.findMany({ where: eq(workspaceTags.workspaceId, workspaceId) }),
-        ws.projectId === null
-          ? Promise.resolve([])
-          : db.query.projectTags.findMany({ where: eq(projectTags.projectId, ws.projectId) }),
-      ]);
-      const effective = new Map<string, TagItem>();
-      for (const tag of inheritedTags) {
-        effective.set(tag.key, { id: tag.id, workspaceId, key: tag.key, value: tag.value });
-      }
-      for (const tag of tags) effective.set(tag.key, tag);
-      return {
-        data: [...effective.values()]
-          .sort((a: TagItem, b: TagItem): number => a.key.localeCompare(b.key))
-          .map((tag: TagItem): Record<string, unknown> => tagBindingResource(tag, true)),
-      };
+      const { included } = await loadWorkspaceTags([ws], true);
+      return { data: included.map(listFieldset(new URL(request.url).searchParams, "effective-tag-bindings")) };
     },
   )
   .patch(
@@ -1449,59 +1443,15 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
-      const data = payload["data"];
-      const tags = Array.isArray(data) ? data : data !== null && data !== undefined ? [data] : [];
-      const entries = tags
-        .map((t: unknown): { key: string; value: string } => {
-          const item = t !== null && typeof t === "object" ? (t as Record<string, unknown>) : {};
-          const attrs =
-            typeof item["attributes"] === "object" && item["attributes"] !== null
-              ? (item["attributes"] as Record<string, unknown>)
-              : {};
-          const key = typeof attrs["key"] === "string" ? attrs["key"] : "";
-          const value = typeof attrs["value"] === "string" ? attrs["value"] : "";
-          return { key, value };
-        })
-        .filter((e: Readonly<{ readonly key: string; readonly value: string }>): boolean => e.key !== "");
-      const lockedTagKey = await findLockedInheritedTagKey(
-        ws.orgId,
-        ws.projectId,
-        entries.map((entry): string => entry.key),
-      );
-      if (lockedTagKey !== undefined) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: `Tag key "${lockedTagKey}" cannot override its inherited project tag`,
-            },
-          ],
-        };
-      }
-      // Single upsert: insert new tag keys and update values for existing ones
-      // in one statement, replacing the per-entry INSERT/UPDATE loop.
-      await db
-        .insert(workspaceTags)
-        .values(
-          entries.map(
-            (entry: Readonly<{ readonly key: string; readonly value: string }>): typeof workspaceTags.$inferInsert => ({
-              id: crypto.randomUUID(),
-              workspaceId,
-              key: entry.key,
-              value: entry.value,
-            }),
-          ),
-        )
-        .onConflictDoUpdate({
-          target: [workspaceTags.workspaceId, workspaceTags.key],
-          set: { value: sql`excluded.value` },
-        });
-
+      const data = isRecord(body) ? body["data"] : undefined;
+      const entries = parseTagBindings(Array.isArray(data) ? data : [data]);
+      if (!entries?.length) return failWorkspaceUpdate(set, 422, "Invalid tag bindings");
+      const lockedTagKey = await findLockedInheritedTagKey(ws.orgId, ws.projectId, tagBindingKeys(entries));
+      if (lockedTagKey !== undefined)
+        return failWorkspaceUpdate(set, 422, `Tag key "${lockedTagKey}" cannot override its inherited project tag`);
+      await upsertWorkspaceBindings(db, workspaceId, entries);
       const updatedTags = await db.query.workspaceTags.findMany({
-        where: eq(workspaceTags.workspaceId, workspaceId),
+        where: and(eq(workspaceTags.workspaceId, workspaceId), isNotNull(workspaceTags.value)),
         orderBy: [asc(workspaceTags.key)],
       });
       return { data: updatedTags.map((t: TagItem): Record<string, unknown> => tagBindingResource(t)) };
@@ -1509,15 +1459,36 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
   )
   .get(
     "/api/v2/workspaces/:workspace_id/relationships/tags",
-    async ({ params, user, orgId: principalOrgId, teamId, set }: ParamCtx): Promise<unknown> => {
+    async ({ params, user, orgId: principalOrgId, teamId, request, set }: ParamCtx): Promise<unknown> => {
       const workspaceId = params["workspace_id"] ?? "";
       const ws = await findAuthorizedWorkspace(workspaceId, user?.id, principalOrgId ?? null, teamId ?? null);
       if (ws === undefined) {
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const tags = await db.query.workspaceTags.findMany({ where: eq(workspaceTags.workspaceId, workspaceId) });
-      return { data: tags.map((t: TagItem): Record<string, string> => ({ id: t.key, type: "tags" })) };
+      const search = new URL(request.url).searchParams;
+      const name = search.get("name")?.toLowerCase();
+      const { number, size } = pageRequest(request);
+      const where = and(
+        eq(workspaceTags.workspaceId, workspaceId),
+        isNull(workspaceTags.value),
+        name ? sql`lower(${workspaceTags.key}) LIKE ${`%${name.replace(/[!%_]/g, "!$&")}%`} ESCAPE '!'` : undefined,
+      );
+      const [tags, totals] = await Promise.all([
+        db.query.workspaceTags.findMany({
+          where,
+          columns: { key: true },
+          orderBy: [asc(workspaceTags.key)],
+          limit: size,
+          offset: (number - 1) * size,
+        }),
+        db.select({ total: count() }).from(workspaceTags).where(where),
+      ]);
+      const fields = listFieldset(search, "tags");
+      return {
+        data: tags.map(({ key }) => fields({ id: key, type: "tags", attributes: { name: key } })),
+        ...pagination(request, number, size, totals[0]?.total ?? 0),
+      };
     },
   )
   .post(
@@ -1534,6 +1505,7 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
       );
       if (ws === undefined) return failWorkspaceUpdate(set, 404);
       const entries = parseTagEntries(body);
+      if (!entries) return failWorkspaceUpdate(set, 422, "Invalid tags");
       const lockedRefusal = await rejectLockedInheritedTag(ws, entries, set);
       if (lockedRefusal !== null) return lockedRefusal;
       if (entries.size > 0) {
@@ -1570,21 +1542,12 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
-      const items = payload["data"];
-      if (Array.isArray(items)) {
-        const keys = items
-          .map((i: unknown): string =>
-            i !== null && typeof i === "object" && typeof (i as Record<string, unknown>)["id"] === "string"
-              ? ((i as Record<string, unknown>)["id"] as string)
-              : "",
-          )
-          .filter((s: string): boolean => s !== "");
-        if (keys.length > 0)
-          await db
-            .delete(workspaceTags)
-            .where(and(eq(workspaceTags.workspaceId, workspaceId), inArray(workspaceTags.key, keys)));
-      }
+      const entries = parseTagEntries(body);
+      if (!entries) return failWorkspaceUpdate(set, 422, "Invalid tags");
+      if (entries.size > 0)
+        await db
+          .delete(workspaceTags)
+          .where(and(eq(workspaceTags.workspaceId, workspaceId), inArray(workspaceTags.key, [...entries.keys()])));
       (set as { status: number }).status = 204;
       return new Response(null, { status: 204 });
     },
@@ -2332,36 +2295,17 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
-      const rawSshKeyData = payload["data"];
-      let sshKeyId: string | null = null;
-      if (rawSshKeyData !== null) {
-        if (!isRelationshipIdentifier(rawSshKeyData, "ssh-keys")) {
-          (set as { status: number }).status = 422;
-          return {
-            errors: [
-              {
-                status: "422",
-                title: "Unprocessable Entity",
-                detail: "SSH key must be a valid ssh-keys resource identifier",
-              },
-            ],
-          };
-        }
+      const sshKeyId = workspaceSshKeyId(body);
+      if (sshKeyId === undefined)
+        return failWorkspaceUpdate(set, 422, "SSH key must be a valid ssh-keys resource identifier");
+      if (sshKeyId !== null) {
         const sshKey = await db.query.sshKeys.findFirst({
-          where: and(eq(sshKeys.id, rawSshKeyData.id), eq(sshKeys.orgId, ws.orgId)),
+          where: and(eq(sshKeys.id, sshKeyId), eq(sshKeys.orgId, ws.orgId)),
+          columns: { id: true },
         });
-        if (sshKey === undefined) {
-          (set as { status: number }).status = 422;
-          return {
-            errors: [
-              { status: "422", title: "Unprocessable Entity", detail: "SSH key does not belong to the organization" },
-            ],
-          };
-        }
-        sshKeyId = rawSshKeyData.id;
+        if (sshKey === undefined) return failWorkspaceUpdate(set, 422, "SSH key does not belong to the organization");
       }
-      await db.update(workspaces).set({ sshKeyId }).where(eq(workspaces.id, workspaceId));
+      await db.update(workspaces).set({ sshKeyId, updatedAt: Date.now() }).where(eq(workspaces.id, workspaceId));
       return {
         data: {
           id: workspaceId,
@@ -2378,8 +2322,7 @@ function validateCreatePreamble(attributes: Readonly<Record<string, unknown>>): 
   if (globalRemoteState && projectRemoteState) {
     return "global-remote-state and project-remote-state cannot both be true";
   }
-  const hyokError = validateHyokField(attributes);
-  return hyokError ?? validateOwnershipFields(attributes);
+  return validateWorkspaceSettings(attributes) ?? validateOwnershipFields(attributes);
 }
 
 type ActorScope = Readonly<{
@@ -2396,7 +2339,7 @@ function actorScope(
   return { actorId: user?.id, actorOrgId: principalOrgId ?? null, actorTeamId: teamId ?? null };
 }
 
-function tagBindingKeys(bindings: readonly { key: string; value: string }[] | undefined): string[] {
+function tagBindingKeys(bindings: readonly TagEntry[] | undefined): string[] {
   return bindings?.map((binding): string => binding.key) ?? [];
 }
 
@@ -2444,10 +2387,10 @@ function validateCreateFieldTypes(
   return validateCreateVersionFields(attributes, executionMode);
 }
 
-async function resolveCreateWorkingDirAndTags(
-  attributes: Readonly<Record<string, unknown>>,
-  rels: Readonly<Record<string, unknown>>,
-): Promise<{ dir: string | null; tagBindings: { key: string; value: string }[] | undefined } | { error: string }> {
+function resolveCreateWorkingDirAndTags(
+  parsed: ParsedWorkspaceUpdate,
+): { dir: string | null; tagBindings: TagEntry[] | undefined } | { error: string } {
+  const { attributes, rels, tagBindings, tagBindingsData } = parsed;
   const workingDirectory = attributes["working-directory"];
   let dir: string | null = null;
   if (workingDirectory !== undefined && workingDirectory !== null && typeof workingDirectory === "string") {
@@ -2457,11 +2400,13 @@ async function resolveCreateWorkingDirAndTags(
       return { error: error instanceof Error ? error.message : "Invalid working directory" };
     }
   }
-  const rawTagBindings = rels["tag-bindings"] as Record<string, unknown> | undefined;
-  const tagBindingsData = rawTagBindings?.["data"];
-  const tagBindings = tagBindingsData === undefined ? undefined : parseTagBindings(tagBindingsData);
   if (tagBindingsData !== undefined && tagBindings === undefined) return { error: "Invalid tag bindings" };
-  return { dir, tagBindings };
+  if (rels["tags"] === undefined) return { dir, tagBindings };
+  const entries = parseTagEntries(rels["tags"]);
+  if (!entries) return { error: "Invalid tags" };
+  // A named tag can also be present in tag-bindings with an explicit value.
+  for (const { key, value } of tagBindings ?? []) entries.set(key, value);
+  return { dir, tagBindings: [...entries].map(([key, value]) => ({ key, value })) };
 }
 
 type CreateProjectReference =
@@ -2596,10 +2541,9 @@ async function resolveCreateExecutionChain(
   const project = args.project;
   const parsedOverwrites = parseSettingOverwrites(args.rawSettingOverwrites, undefined);
   if ("error" in parsedOverwrites) return { error: parsedOverwrites.error };
-  const suppliedOverwrites = args.rawSettingOverwrites as Record<string, unknown> | undefined;
-  const executionOverride = args.executionMode !== undefined || suppliedOverwrites?.["execution-mode"] === true;
-  const agentPoolOverride =
-    (suppliedOverwrites?.["agent-pool"] as boolean | undefined) ?? args.rawAgentPoolId !== undefined;
+  const suppliedOverwrites = args.rawSettingOverwrites as Record<string, boolean> | undefined;
+  const executionOverride = suppliedOverwrites?.["execution-mode"] ?? args.executionMode !== undefined;
+  const agentPoolOverride = suppliedOverwrites?.["agent-pool"] ?? typeof args.rawAgentPoolId === "string";
   const settingOverwrites = {
     ...parsedOverwrites.value,
     "execution-mode": executionOverride,
@@ -2622,24 +2566,12 @@ async function resolveCreateExecutionChain(
   if (execution.mode === "agent" && execution.poolId === null) {
     return { error: "An agent pool is required for agent execution mode" };
   }
-  if (execution.mode !== "agent" && typeof args.rawAgentPoolId === "string") {
+  if (execution.mode !== "agent" && agentPoolOverride && typeof args.rawAgentPoolId === "string") {
     return { error: "agent-pool-id is only valid for agent execution mode" };
   }
   const poolError = await checkAgentPoolAccess(execution.poolId, args.orgId, args.workspaceId, project.id);
   if (poolError !== null) return { error: poolError };
   return { project, mode: execution.mode, poolId: execution.poolId, settingOverwrites };
-}
-
-function validateCreateDuration(attributes: Readonly<Record<string, unknown>>): string | null {
-  const rawAutoDestroyActivityDuration = attributes["auto-destroy-activity-duration"];
-  if (
-    rawAutoDestroyActivityDuration !== undefined &&
-    rawAutoDestroyActivityDuration !== null &&
-    !isAutoDestroyDuration(rawAutoDestroyActivityDuration)
-  ) {
-    return "auto-destroy-activity-duration must be null or a duration such as 14d or 24h";
-  }
-  return null;
 }
 
 type WorkspaceCreateRowArgs = Readonly<{
@@ -2652,8 +2584,6 @@ type WorkspaceCreateRowArgs = Readonly<{
   poolId: string | null;
   settingOverwrites: Record<string, boolean>;
   dir: string | null;
-  inheritsProjectAutoDestroy: boolean;
-  autoDestroyDuration: string | null | undefined;
   ownedById: string | null | undefined;
   contactEmail: string | null | undefined;
   terraformVersionHeader: string | null;
@@ -2673,7 +2603,7 @@ function buildWorkspaceCreateRow(args: WorkspaceCreateRowArgs): typeof workspace
     description: typeof description === "string" ? description : null,
     projectId: args.project.id,
     hyokEnabled: attributes["hyok-enabled"] === true,
-    autoApply: booleanUpdateField(attributes["auto-apply"], false),
+    ...workspaceRunSettings(attributes),
     terraformVersion: typeof terraformVersion === "string" ? terraformVersion : "latest",
     workingDirectory: args.dir,
     sourceName: nullableStringUpdateField(attributes["source-name"], null),
@@ -2688,10 +2618,7 @@ function buildWorkspaceCreateRow(args: WorkspaceCreateRowArgs): typeof workspace
     vcsRepo: undefined,
     executionMode: args.mode,
     agentPoolId: args.poolId,
-    autoDestroyActivityDuration: args.inheritsProjectAutoDestroy
-      ? args.project.autoDestroyActivityDuration
-      : args.autoDestroyDuration,
-    inheritsProjectAutoDestroy: args.inheritsProjectAutoDestroy,
+    ...resolveAutoDestroyFields(attributes, args.project),
     settingOverwrites: args.settingOverwrites,
     ownedByType:
       ownedByType === undefined || ownedByType === null ? null : (ownedByType as "team" | "user" | "service"),
@@ -2708,7 +2635,7 @@ async function insertWorkspaceTx(
     vcsRepo: unknown;
     orgId: string;
     workspaceId: string;
-    tagBindings: { key: string; value: string }[] | undefined;
+    tagBindings: TagEntry[] | undefined;
   }>,
 ): Promise<string | null> {
   const database = tx as typeof db;
@@ -2899,8 +2826,9 @@ function resolveRetentionValues(
 
 function parseWorkspaceUpdateBody(body: unknown): ParsedWorkspaceUpdate {
   const { attributes, rels } = updateBodySections(body);
-  const rawTagBindings = rels["tag-bindings"] as Record<string, unknown> | undefined;
-  const tagBindingsData = rawTagBindings !== undefined ? rawTagBindings["data"] : undefined;
+  const rawTagBindings = rels["tag-bindings"];
+  const tagBindingsData =
+    rawTagBindings === undefined ? undefined : isRecord(rawTagBindings) ? (rawTagBindings["data"] ?? null) : null;
   const tagBindings = tagBindingsData === undefined ? undefined : parseTagBindings(tagBindingsData);
   const rawAgentPoolId = attributes["agent-pool-id"] === "" ? null : attributes["agent-pool-id"];
   let executionMode = attributes["execution-mode"];
@@ -2987,7 +2915,20 @@ function validateVersionAndBinaries(
   return null;
 }
 
+function validAutoDestroyAt(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const timestamp = /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+  if (!timestamp.test(value) || !Number.isFinite(Date.parse(value))) return false;
+  // Date.parse normalizes February 30 into March. A schedule must use a real calendar date.
+  const date = value.slice(0, 10);
+  return new Date(date).toISOString().startsWith(date);
+}
+
 function validateAutoDestroyFields(attributes: Readonly<Record<string, unknown>>): string | null {
+  const at = attributes["auto-destroy-at"];
+  if (at !== undefined && at !== null && !validAutoDestroyAt(at)) {
+    return "auto-destroy-at must be null or an RFC 3339 timestamp";
+  }
   const rawAutoDestroyActivityDuration = attributes["auto-destroy-activity-duration"];
   if (
     rawAutoDestroyActivityDuration !== undefined &&
@@ -3000,20 +2941,16 @@ function validateAutoDestroyFields(attributes: Readonly<Record<string, unknown>>
   if (rawInheritsProjectAutoDestroy !== undefined && typeof rawInheritsProjectAutoDestroy !== "boolean") {
     return "inherits-project-auto-destroy must be a boolean";
   }
-  if (rawAutoDestroyActivityDuration !== undefined && rawInheritsProjectAutoDestroy === true) {
+  if (typeof at === "string" && typeof rawAutoDestroyActivityDuration === "string") {
+    return "auto-destroy-at and auto-destroy-activity-duration cannot both be set";
+  }
+  if (
+    (typeof at === "string" || typeof rawAutoDestroyActivityDuration === "string") &&
+    rawInheritsProjectAutoDestroy === true
+  ) {
     return "An auto-destroy override cannot also inherit from the project";
   }
   return null;
-}
-
-function validateVersionExecutionAndDestroy(
-  attributes: Readonly<Record<string, unknown>>,
-  rawAgentPoolId: unknown,
-  executionMode: unknown,
-): string | null {
-  const binariesError = validateVersionAndBinaries(attributes, rawAgentPoolId, executionMode);
-  if (binariesError !== null) return binariesError;
-  return validateAutoDestroyFields(attributes);
 }
 
 function validateOwnershipFields(attributes: Readonly<Record<string, unknown>>): string | null {
@@ -3040,15 +2977,16 @@ function validateOwnershipFields(attributes: Readonly<Record<string, unknown>>):
   return null;
 }
 
-function validateHyokField(attributes: Readonly<Record<string, unknown>>): string | null {
-  const value = attributes["hyok-enabled"];
-  if (value !== undefined && typeof value !== "boolean") return "hyok-enabled must be a boolean";
-  return null;
+function validateWorkspaceSettings(attributes: Readonly<Record<string, unknown>>): string | null {
+  for (const key of ["hyok-enabled", "operations", ...Object.keys(workspaceBooleanSettings)]) {
+    if (attributes[key] !== undefined && typeof attributes[key] !== "boolean") return `${key} must be a boolean`;
+  }
+  return validateSourceFields(attributes) ?? validateAutoDestroyFields(attributes) ?? validateTriggerFields(attributes);
 }
 
 function validateWorkspaceUpdateScalars(args: WorkspaceUpdateScalars): string | null {
-  const hyokError = validateHyokField(args.attributes);
-  if (hyokError !== null) return hyokError;
+  const settingsError = validateWorkspaceSettings(args.attributes);
+  if (settingsError !== null) return settingsError;
   if (args.attributes["hyok-enabled"] === false && args.workspace.hyokEnabled)
     return "HYOK enablement cannot be disabled";
   const flagsError = validateRemoteStateFlags(args.attributes, args.workspace);
@@ -3058,9 +2996,7 @@ function validateWorkspaceUpdateScalars(args: WorkspaceUpdateScalars): string | 
   if (nameError !== null) return nameError;
   const descriptionError = validateDescriptionField(args.attributes);
   if (descriptionError !== null) return descriptionError;
-  const sourceError = validateSourceFields(args.attributes);
-  if (sourceError !== null) return sourceError;
-  const versionError = validateVersionExecutionAndDestroy(args.attributes, args.rawAgentPoolId, args.executionMode);
+  const versionError = validateVersionAndBinaries(args.attributes, args.rawAgentPoolId, args.executionMode);
   if (versionError !== null) return versionError;
   return validateOwnershipFields(args.attributes);
 }
@@ -3195,7 +3131,7 @@ function resolveEffectiveExecution(
         : args.project.defaultAgentPoolId
       : null;
   if (mode === "agent" && poolId === null) return { error: "An agent pool is required for agent execution mode" };
-  if (mode !== "agent" && typeof args.rawAgentPoolId === "string")
+  if (mode !== "agent" && args.overwritesAgentPool && typeof args.rawAgentPoolId === "string")
     return { error: "agent-pool-id is only valid for agent execution mode" };
   return { mode, poolId };
 }
@@ -3214,32 +3150,49 @@ async function checkAgentPoolAccess(
   return null;
 }
 
-type ResolvedAutoDestroy = Readonly<{
-  inherits: boolean;
-  duration: string | null | undefined;
-}>;
+type WorkspaceSchedule = Pick<
+  typeof workspaces.$inferSelect,
+  "autoDestroyAt" | "autoDestroyActivityDuration" | "inheritsProjectAutoDestroy"
+>;
 
 function resolveAutoDestroyFields(
-  rawDuration: string | null | undefined,
-  rawInherits: unknown,
-  workspace: DeepReadonly<typeof workspaces.$inferSelect>,
+  attributes: Readonly<Record<string, unknown>>,
   project: typeof projects.$inferSelect,
-): ResolvedAutoDestroy {
-  const inherits =
-    rawDuration !== undefined
-      ? false
-      : rawInherits === true
-        ? true
-        : rawInherits === false
-          ? false
-          : workspace.inheritsProjectAutoDestroy;
-  const duration =
-    rawDuration !== undefined
-      ? rawDuration
-      : inherits
-        ? project.autoDestroyActivityDuration
-        : workspace.autoDestroyActivityDuration;
-  return { inherits, duration };
+  workspace: Readonly<WorkspaceSchedule> = {
+    autoDestroyAt: null,
+    autoDestroyActivityDuration: null,
+    inheritsProjectAutoDestroy: true,
+  },
+): WorkspaceSchedule {
+  const at = attributes["auto-destroy-at"];
+  const duration = attributes["auto-destroy-activity-duration"];
+  const inherit = attributes["inherits-project-auto-destroy"];
+  // Only one schedule can be active. Setting a timestamp must suppress an
+  // inherited duration, even if the client omitted the duration field.
+  if (typeof at === "string") {
+    return { autoDestroyAt: at, autoDestroyActivityDuration: null, inheritsProjectAutoDestroy: false };
+  }
+  if (typeof duration === "string") {
+    return { autoDestroyAt: null, autoDestroyActivityDuration: duration, inheritsProjectAutoDestroy: false };
+  }
+  const autoDestroyAt = at === null ? null : workspace.autoDestroyAt;
+  const autoDestroyActivityDuration = duration === null ? null : workspace.autoDestroyActivityDuration;
+  // Deleting an override can return to an empty project default. Never
+  // enable a different active schedule implicitly when a user clears one.
+  const cleared = duration === null || (at === null && workspace.autoDestroyAt !== null);
+  const inheritsProjectAutoDestroy =
+    typeof inherit === "boolean"
+      ? inherit
+      : cleared
+        ? autoDestroyAt === null && autoDestroyActivityDuration === null && project.autoDestroyActivityDuration === null
+        : workspace.inheritsProjectAutoDestroy;
+  return {
+    autoDestroyAt: inheritsProjectAutoDestroy ? null : autoDestroyAt,
+    autoDestroyActivityDuration: inheritsProjectAutoDestroy
+      ? project.autoDestroyActivityDuration
+      : autoDestroyActivityDuration,
+    inheritsProjectAutoDestroy,
+  };
 }
 
 async function checkLockedInheritedTag(
@@ -3247,17 +3200,14 @@ async function checkLockedInheritedTag(
   newProjectId: string,
   tagBindings: readonly { key: string; value: string }[] | undefined,
 ): Promise<string | null> {
-  const overrideKeys =
-    tagBindings !== undefined
-      ? tagBindings.map((binding): string => binding.key)
-      : newProjectId !== workspace.projectId
-        ? (
-            await db.query.workspaceTags.findMany({
-              where: eq(workspaceTags.workspaceId, workspace.id),
-              columns: { key: true },
-            })
-          ).map((tag: Readonly<{ key: string }>): string => tag.key)
-        : [];
+  const overrideKeys = tagBindingKeys(tagBindings);
+  if (newProjectId !== workspace.projectId) {
+    const retained = await db.query.workspaceTags.findMany({
+      where: and(eq(workspaceTags.workspaceId, workspace.id), tagBindings ? isNull(workspaceTags.value) : undefined),
+      columns: { key: true },
+    });
+    overrideKeys.push(...retained.map(({ key }) => key));
+  }
   const lockedTagKey = await findLockedInheritedTagKey(workspace.orgId, newProjectId, overrideKeys);
   if (lockedTagKey !== undefined) return `Tag key "${lockedTagKey}" cannot override its inherited project tag`;
   return null;
@@ -3275,6 +3225,9 @@ function validateTriggerFields(attributes: Readonly<Record<string, unknown>>): s
   // Issue #628: fail at save on trigger entries that can never match
   // (non-strings, blanks) instead of silently matching nothing at webhook
   // time. Well-typed patterns stay accepted: preview them below.
+  for (const key of ["trigger-prefixes", "trigger-patterns"]) {
+    if (attributes[key] !== undefined && !Array.isArray(attributes[key])) return `${key} must be an array`;
+  }
   if (Array.isArray(attributes["trigger-prefixes"])) {
     const badPrefixes = invalidTriggerPrefixIndexes(attributes["trigger-prefixes"] as unknown[]);
     if (badPrefixes.length > 0) {
@@ -3296,20 +3249,42 @@ function validateTriggerFields(attributes: Readonly<Record<string, unknown>>): s
   return null;
 }
 
-function booleanUpdateField(value: unknown, fallback: boolean | null): boolean | null {
-  return typeof value === "boolean" ? value : fallback;
+const workspaceBooleanSettings = {
+  "allow-destroy-plan": "allowDestroyPlan",
+  "assessments-enabled": "assessmentsEnabled",
+  "auto-apply": "autoApply",
+  "auto-apply-run-trigger": "autoApplyRunTrigger",
+  "file-triggers-enabled": "fileTriggersEnabled",
+  "global-remote-state": "globalRemoteState",
+  "project-remote-state": "projectRemoteState",
+  "queue-all-runs": "queueAllRuns",
+  "speculative-enabled": "speculativeEnabled",
+  "structured-run-output-enabled": "structuredRunOutputEnabled",
+} as const;
+
+// Only persist supplied settings. Omitted fields retain their database defaults
+// on create and cannot undo concurrent edits on PATCH.
+function workspaceRunSettings(attributes: Readonly<Record<string, unknown>>): Partial<typeof workspaces.$inferInsert> {
+  const settings: Partial<typeof workspaces.$inferInsert> = {};
+  for (const [key, column] of Object.entries(workspaceBooleanSettings)) {
+    const value = attributes[key];
+    if (typeof value === "boolean") settings[column] = value;
+  }
+  if (settings.globalRemoteState === true) settings.projectRemoteState = false;
+  if (settings.projectRemoteState === true) settings.globalRemoteState = false;
+  // go-tfe switches trigger types by sending only the new list. The UI can
+  // explicitly supply both. With neither present, leave the selection alone.
+  if (attributes["trigger-prefixes"] !== undefined || attributes["trigger-patterns"] !== undefined) {
+    settings.triggerPrefixes = (attributes["trigger-prefixes"] as string[] | undefined) ?? [];
+    settings.triggerPatterns = (attributes["trigger-patterns"] as string[] | undefined) ?? [];
+  }
+  return settings;
 }
 
 function nullableStringUpdateField(value: unknown, fallback: string | null): string | null {
   if (typeof value === "string") return value;
   if (value === null) return null;
   return fallback;
-}
-
-function stringArrayUpdateField(value: unknown, fallback: readonly string[] | null): string[] | null {
-  if (Array.isArray(value)) return value as string[];
-  if (fallback === null) return null;
-  return [...fallback];
 }
 
 type WorkspaceUpdateRowArgs = Readonly<{
@@ -3319,7 +3294,7 @@ type WorkspaceUpdateRowArgs = Readonly<{
   executionMode: string;
   agentPoolId: string | null;
   newProjectId: string;
-  autoDestroy: ResolvedAutoDestroy;
+  autoDestroy: Partial<WorkspaceSchedule>;
   workspaceSettingOverwrites: Record<string, boolean>;
   normalizedWorkingDirectory: string | null;
 }>;
@@ -3332,24 +3307,12 @@ function buildWorkspaceUpdateRow(args: WorkspaceUpdateRowArgs): Partial<typeof w
     projectId: args.newProjectId,
     // Never copy a stale false flag into an unrelated concurrent update.
     ...(attributes["hyok-enabled"] === true ? { hyokEnabled: true } : {}),
-    autoApply: booleanUpdateField(attributes["auto-apply"], workspace.autoApply),
-    autoApplyRunTrigger: booleanUpdateField(attributes["auto-apply-run-trigger"], workspace.autoApplyRunTrigger),
-    fileTriggersEnabled: booleanUpdateField(attributes["file-triggers-enabled"], workspace.fileTriggersEnabled),
-    triggerPrefixes: stringArrayUpdateField(attributes["trigger-prefixes"], workspace.triggerPrefixes),
-    triggerPatterns: stringArrayUpdateField(attributes["trigger-patterns"], workspace.triggerPatterns),
+    ...workspaceRunSettings(attributes),
     vcsRepo: workspace.vcsRepo,
-    queueAllRuns: booleanUpdateField(attributes["queue-all-runs"], workspace.queueAllRuns),
-    speculativeEnabled: booleanUpdateField(attributes["speculative-enabled"], workspace.speculativeEnabled),
-    allowDestroyPlan: booleanUpdateField(attributes["allow-destroy-plan"], workspace.allowDestroyPlan),
-    globalRemoteState: booleanUpdateField(attributes["global-remote-state"], workspace.globalRemoteState),
-    projectRemoteState: booleanUpdateField(attributes["project-remote-state"], workspace.projectRemoteState),
     executionMode: args.executionMode,
     agentPoolId: args.agentPoolId,
-    assessmentsEnabled: booleanUpdateField(attributes["assessments-enabled"], workspace.assessmentsEnabled),
-    autoDestroyAt:
-      typeof attributes["auto-destroy-at"] === "string" ? attributes["auto-destroy-at"] : workspace.autoDestroyAt,
-    autoDestroyActivityDuration: args.autoDestroy.duration,
-    inheritsProjectAutoDestroy: args.autoDestroy.inherits,
+    ...args.autoDestroy,
+    updatedAt: Date.now(),
     settingOverwrites: args.workspaceSettingOverwrites,
     terraformVersion:
       typeof attributes["terraform-version"] === "string"
@@ -3392,22 +3355,44 @@ async function applyWorkspaceUpdateTx(tx: unknown, args: WorkspaceUpdateTxArgs):
     .returning({ id: workspaces.id });
   if (changed.length === 0) return "HYOK enablement cannot be disabled";
   if (args.tagBindings !== undefined) {
-    await database.delete(workspaceTags).where(eq(workspaceTags.workspaceId, args.workspaceId));
-    if (args.tagBindings.length > 0) {
-      await database.insert(workspaceTags).values(
-        args.tagBindings.map(
-          (
-            b: Readonly<{ key: string; value: string }>,
-          ): { id: string; workspaceId: string; key: string; value: string } => ({
-            id: crypto.randomUUID(),
-            workspaceId: args.workspaceId,
-            ...b,
-          }),
-        ),
-      );
-    }
+    await replaceWorkspaceBindings(database, args.workspaceId, args.tagBindings);
   }
   return null;
+}
+
+async function replaceWorkspaceBindings(
+  database: typeof db,
+  workspaceId: string,
+  bindings: readonly { key: string; value: string }[],
+): Promise<void> {
+  // go-tfe replaces the key/value map independently of named tags, including
+  // when DeleteAllTagBindings explicitly sends an empty array.
+  const keys = tagBindingKeys(bindings);
+  await database
+    .delete(workspaceTags)
+    .where(
+      and(
+        eq(workspaceTags.workspaceId, workspaceId),
+        isNotNull(workspaceTags.value),
+        keys.length ? notInArray(workspaceTags.key, keys) : undefined,
+      ),
+    );
+  await upsertWorkspaceBindings(database, workspaceId, bindings);
+}
+
+async function upsertWorkspaceBindings(
+  database: typeof db,
+  workspaceId: string,
+  bindings: readonly { key: string; value: string }[],
+): Promise<void> {
+  if (bindings.length === 0) return;
+  await database
+    .insert(workspaceTags)
+    .values(bindings.map((binding) => ({ id: crypto.randomUUID(), workspaceId, ...binding })))
+    .onConflictDoUpdate({
+      target: [workspaceTags.workspaceId, workspaceTags.key],
+      set: { value: sql`excluded.value` },
+    });
 }
 
 async function persistWorkspaceUpdate(
@@ -3427,8 +3412,10 @@ function applyExecutionOverwrites(
   rawAgentPoolId: unknown,
   suppliedOverwrites: Record<string, unknown> | undefined,
 ): void {
-  if (executionMode !== undefined) overwrites["execution-mode"] = true;
-  if (rawAgentPoolId !== undefined && suppliedOverwrites?.["agent-pool"] === undefined) overwrites["agent-pool"] = true;
+  if (executionMode !== undefined && suppliedOverwrites?.["execution-mode"] === undefined)
+    overwrites["execution-mode"] = true;
+  if (rawAgentPoolId !== undefined && suppliedOverwrites?.["agent-pool"] === undefined)
+    overwrites["agent-pool"] = rawAgentPoolId !== null;
 }
 
 function workspaceOrgOption(orgName: string | null | undefined): Readonly<{ orgName: string | null }> {
@@ -3437,33 +3424,22 @@ function workspaceOrgOption(orgName: string | null | undefined): Readonly<{ orgN
   return { orgName: orgName ?? null };
 }
 
-function tagEntryFromItem(item: unknown): Readonly<{ key: string; value: string }> | null {
-  if (item === null || typeof item !== "object") return null;
-  const itemObj = item as Record<string, unknown>;
-  const attrs =
-    typeof itemObj["attributes"] === "object" && itemObj["attributes"] !== null
-      ? (itemObj["attributes"] as Record<string, unknown>)
-      : {};
-  const keyVal = attrs["key"] ?? itemObj["id"];
-  const key = typeof keyVal === "string" ? keyVal : "";
-  if (key === "") return null;
-  return { key, value: typeof attrs["value"] === "string" ? attrs["value"] : "" };
-}
-
-function parseTagEntries(body: unknown): Map<string, string> {
-  const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
-  const items = payload["data"];
-  const entries = new Map<string, string>();
-  for (const item of Array.isArray(items) ? items : []) {
-    const entry = tagEntryFromItem(item);
-    if (entry !== null) entries.set(entry.key, entry.value);
+function parseTagEntries(body: unknown): Map<string, string | null> | undefined {
+  if (!isRecord(body) || !Array.isArray(body["data"])) return undefined;
+  const entries = new Map<string, string | null>();
+  for (const item of body["data"]) {
+    if (!isRecord(item) || (item["type"] !== undefined && item["type"] !== "tags")) return undefined;
+    const attrs = isRecord(item["attributes"]) ? item["attributes"] : {};
+    const key = attrs["name"] ?? attrs["key"] ?? item["id"];
+    if (typeof key !== "string" || !key.trim()) return undefined;
+    entries.set(key.trim(), typeof attrs["value"] === "string" ? attrs["value"] : null);
   }
   return entries;
 }
 
 async function rejectLockedInheritedTag(
   ws: WsItem,
-  entries: ReadonlyMap<string, string>,
+  entries: ReadonlyMap<string, string | null>,
   set: SetObj,
 ): Promise<WorkspaceUpdateFailure | null> {
   const lockedTagKey = await findLockedInheritedTagKey(ws.orgId, ws.projectId, [...entries.keys()]);
@@ -3587,7 +3563,7 @@ async function persistHyokOnlyUpdate(
   // Write only its column so a concurrent settings PATCH keeps its values.
   const [saved] = await db
     .update(workspaces)
-    .set({ hyokEnabled })
+    .set({ hyokEnabled, updatedAt: Date.now() })
     .where(and(eq(workspaces.id, workspaceId), hyokEnabled ? undefined : eq(workspaces.hyokEnabled, false)))
     .returning();
   return saved === undefined ? { error: "HYOK enablement cannot be disabled" } : { saved };
@@ -3673,11 +3649,8 @@ async function updateWorkspaceResponse(
     ...parsedOverwrites.value,
   };
   applyExecutionOverwrites(workspaceSettingOverwrites, parsed.executionMode, parsed.rawAgentPoolId, suppliedOverwrites);
-  // Boundary narrowing: validateWorkspaceUpdateScalars already rejected a
-  // non-string agent-pool-id and a malformed auto-destroy duration, so the
-  // unknown payload values are safe to treat with their validated types here.
+  // validateWorkspaceUpdateScalars already rejected a non-string agent-pool-id.
   const agentPoolId = parsed.rawAgentPoolId as string | null | undefined;
-  const autoDestroyDuration = attributes["auto-destroy-activity-duration"] as string | null | undefined;
   const effective = resolveEffectiveExecution({
     executionMode: parsed.executionMode,
     rawAgentPoolId: agentPoolId,
@@ -3691,19 +3664,15 @@ async function updateWorkspaceResponse(
   const effectiveAgentPoolId = effective.poolId;
   const poolError = await checkAgentPoolAccess(effectiveAgentPoolId, workspace.orgId, workspace.id, newProjectId);
   if (poolError !== null) return failWorkspaceUpdate(set, 422, poolError);
-  const autoDestroy = resolveAutoDestroyFields(
-    autoDestroyDuration,
-    attributes["inherits-project-auto-destroy"],
-    workspace,
-    project.project,
+  const scheduleChanged = ["auto-destroy-at", "auto-destroy-activity-duration", "inherits-project-auto-destroy"].some(
+    (key) => attributes[key] !== undefined,
   );
+  const autoDestroy =
+    scheduleChanged || newProjectId !== workspace.projectId
+      ? resolveAutoDestroyFields(attributes, project.project, workspace)
+      : {};
   const lockedError = await checkLockedInheritedTag(workspace, newProjectId, parsed.tagBindings);
   if (lockedError !== null) return failWorkspaceUpdate(set, 422, lockedError);
-  // Issue #628: fail at save on trigger entries that can never match
-  // (non-strings, blanks) instead of silently matching nothing at webhook
-  // time. Well-typed patterns stay accepted: preview them below.
-  const triggerError = validateTriggerFields(attributes);
-  if (triggerError !== null) return failWorkspaceUpdate(set, 422, triggerError);
   const updated = buildWorkspaceUpdateRow({
     attributes,
     workspace,

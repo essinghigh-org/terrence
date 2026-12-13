@@ -142,9 +142,11 @@ describe("project defaults and workspace inheritance", () => {
         data: { attributes: { "default-execution-mode": mode, "default-agent-pool-id": pool ?? "" } },
       });
       expect(patch.status).toBe(200);
-      const { attributes } = (await (await request("GET", workspacePath)).json()).data;
+      const { attributes, relationships } = (await (await request("GET", workspacePath)).json()).data;
       expect(attributes["execution-mode"]).toBe(mode);
       expect(attributes["agent-pool-id"]).toBe(pool);
+      expect(attributes["setting-overwrites"]).toMatchObject({ "execution-mode": false, "agent-pool": false });
+      expect(relationships["agent-pool"].data).toEqual(pool === null ? null : { type: "agent-pools", id: pool });
     }
     await request("DELETE", workspacePath);
     await request("DELETE", `/api/v2/projects/${id}`);

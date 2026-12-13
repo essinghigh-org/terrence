@@ -117,6 +117,29 @@ describe("run include workspace sideload (audit finding 8)", () => {
     }
   });
 
+  it("honors disabled structured output on run detail and both run collections", async () => {
+    await db.update(workspaces).set({ structuredRunOutputEnabled: false }).where(eq(workspaces.id, workspaceId));
+    try {
+      const detail = await request(`/api/v2/runs/${runId}`);
+      expect((await detail.json()).data.attributes["structured-run-output-enabled"]).toBe(false);
+      for (const path of [
+        `/api/v2/runs/${runId}`,
+        `/api/v2/organizations/${orgName}/runs`,
+        `/api/v2/workspaces/${workspaceId}/runs`,
+      ]) {
+        const response = await request(`${path}?include=workspace`);
+        expect(response.status).toBe(200);
+        const document = (await response.json()) as {
+          included: { id: string; attributes: Record<string, unknown> }[];
+        };
+        const workspace = document.included.find((resource) => resource.id === workspaceId);
+        expect(workspace?.attributes["structured-run-output-enabled"]).toBe(false);
+      }
+    } finally {
+      await db.update(workspaces).set({ structuredRunOutputEnabled: true }).where(eq(workspaces.id, workspaceId));
+    }
+  });
+
   it("reuses linkage rows for includes without adding SQL round trips", async () => {
     const previous = process.env["TERRENCE_QUERY_COUNT"];
     process.env["TERRENCE_QUERY_COUNT"] = "1";

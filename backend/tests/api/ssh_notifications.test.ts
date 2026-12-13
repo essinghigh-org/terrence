@@ -100,6 +100,21 @@ describe("SSH Keys & Notification Configurations API contract", () => {
     const unassignBody = await unassignRes.json();
     expect(unassignBody.data.relationships["ssh-key"].data).toBeNull();
 
+    // go-tfe sends a workspace with attributes.id for both operations.
+    const patchKey = (attributes: Readonly<Record<string, unknown>>) =>
+      request(`/api/v2/workspaces/${workspaceId}/relationships/ssh-key`, "PATCH", {
+        data: { type: "workspaces", attributes },
+      });
+    expect((await patchKey({ id: sshKeyId })).status).toBe(200);
+    for (const invalid of [{}, { id: "" }, { id: 123 }, { id: "sshkey-missing" }]) {
+      expect((await patchKey(invalid)).status).toBe(422);
+    }
+    const currentKey = async () =>
+      (await (await request(`/api/v2/workspaces/${workspaceId}`)).json()).data.relationships["ssh-key"].data;
+    expect(await currentKey()).toEqual({ id: sshKeyId, type: "ssh-keys" });
+    expect((await patchKey({ id: null })).status).toBe(200);
+    expect(await currentKey()).toBeNull();
+
     // 5. Delete SSH Key
     const deleteKeyRes = await request(`/api/v2/ssh-keys/${sshKeyId}`, "DELETE");
     expect(deleteKeyRes.status).toBe(204);

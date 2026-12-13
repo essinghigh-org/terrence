@@ -2134,11 +2134,12 @@ export function parseTagBindings(data: unknown): { key: string; value: string }[
   if (!Array.isArray(data)) return undefined;
   const bindings = new Map<string, { key: string; value: string }>();
   for (const item of data) {
-    const i = item as Record<string, unknown> | null;
-    if (i === null) return undefined;
+    if (item === null || typeof item !== "object") return undefined;
+    const i = item as Record<string, unknown>;
     const attrs = i["attributes"] as Record<string, unknown> | undefined;
-    const key = attrs?.["key"] as string | undefined;
-    const value = typeof attrs?.["value"] === "string" ? attrs["value"] : "";
+    const key = attrs?.["key"];
+    // go-tfe omits empty binding values. A null database value denotes a named tag.
+    const value = attrs?.["value"] === undefined ? "" : attrs["value"];
     if (i["type"] !== "tag-bindings" || typeof key !== "string" || key.trim() === "" || typeof value !== "string") {
       return undefined;
     }

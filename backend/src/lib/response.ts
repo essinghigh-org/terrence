@@ -1,10 +1,9 @@
 import { outputResourceId } from "./state-output-index";
 import { readStateSummary, type StateSummary } from "./state-summary";
 import { createHash } from "node:crypto";
-import { db } from "../db";
+import { db, isPostgres } from "../db";
 import { AvatarService } from "./avatars";
 import type {
-  workspaces,
   stateVersions,
   apiTokens,
   variableSets,
@@ -15,6 +14,7 @@ import type {
 } from "../db/schema";
 import {
   organizations,
+  workspaces,
   workspaceTags,
   variableSetWorkspaces,
   variableSetProjects,
@@ -23,7 +23,7 @@ import {
   organizationDataRetentionPolicies,
   dataRetentionPolicies,
 } from "../db/schema";
-import { eq, asc, inArray } from "drizzle-orm";
+import { eq, asc, inArray, sql, type SQL } from "drizzle-orm";
 import { issueRunLogCapability, signedApiURL, type RunLogCapability } from "./capabilities";
 import type { AuthorizedRunCapability, AuthorizedStateAccess } from "./authorized-resources";
 import type { DeepReadonly } from "./types";
@@ -268,6 +268,24 @@ export function organizationResource(org: OrganizationParam, retention: Retentio
 
 type WorkspaceParam = DeepReadonly<typeof workspaces.$inferSelect>;
 
+// Project the current summary and its digest in a single indexed lookup per
+// returned workspace. Never fetch state payloads or join the state history.
+export function workspaceResourceCount(visible: boolean | readonly string[]): SQL<number | null> {
+  if (visible === false) return sql`NULL`;
+  const allowed = visible === true ? sql`` : sql`AND ${inArray(workspaces.id, [...visible])}`;
+  const pair = isPostgres
+    ? sql`json_build_array(sv.state_summary, sv.upload_sha256)::text`
+    : sql`json_array(sv.state_summary, sv.upload_sha256)`;
+  return sql`COALESCE((SELECT ${pair} FROM state_versions sv WHERE sv.workspace_id = ${workspaces.id}
+    AND sv.status = 'finalized' AND sv.intermediate = false ${allowed}
+    ORDER BY sv.serial DESC LIMIT 1), '[]')`.mapWith((value: string) => {
+    if (value === "[]") return 0;
+    const [raw, digest] = JSON.parse(value) as [string | null, string | null];
+    const summary = readStateSummary(raw, digest);
+    return summary?.status === "ready" ? summary.managedCount : null;
+  });
+}
+
 export type WorkspaceResourcePermissions = Readonly<{
   canAdmin: boolean;
   canApply: boolean;
@@ -283,6 +301,9 @@ export type WorkspaceResourcePermissions = Readonly<{
 type WorkspaceResourceOptions = Readonly<{
   /** Preloaded org name; skips the per-workspace organizations lookup. */
   readonly orgName?: string | null;
+  /** The effective tag loader already has the direct names for this workspace. */
+  readonly tagNames?: readonly string[];
+  readonly effectiveTagIds?: readonly string[];
   /**
    * Latest run for this workspace (10.4). `undefined` omits the
    * current-run relationship entirely; `null` emits `{ data: null }`
@@ -322,6 +343,7 @@ function buildWorkspaceCoreAttributes(workspace: WorkspaceParam): Record<string,
     "source-url": workspace.sourceUrl,
     "execution-mode": workspace.executionMode,
     "created-at": new Date(workspace.createdAt).toISOString(),
+    "updated-at": new Date(workspace.updatedAt ?? workspace.createdAt).toISOString(),
     source: workspace.source ?? "tfe-api",
   };
 }
@@ -340,8 +362,8 @@ function buildWorkspaceFlagAttributes(workspace: WorkspaceParam): Record<string,
     "global-remote-state": workspace.globalRemoteState === true,
     "project-remote-state": workspace.projectRemoteState === true,
     "assessments-enabled": workspace.assessmentsEnabled === true,
-    operations: true,
-    "structured-run-output-enabled": true,
+    operations: workspace.executionMode !== "local",
+    "structured-run-output-enabled": workspace.structuredRunOutputEnabled,
   };
 }
 
@@ -350,16 +372,19 @@ function buildWorkspaceAttributes(
   permissions: WorkspaceResourcePermissions,
   tagNames: readonly string[],
   iacBinary: string,
+  resourceCount: number | null,
 ): Record<string, unknown> {
   return {
     actions: { "is-destroyable": permissions.canPlan },
     ...buildWorkspaceCoreAttributes(workspace),
     ...buildWorkspaceFlagAttributes(workspace),
+    ...(permissions.canReadStateVersions ? { "resource-count": resourceCount } : {}),
     "agent-pool-id": workspace.agentPoolId ?? null,
     "auto-destroy-at": workspace.autoDestroyAt ?? null,
     "auto-destroy-activity-duration": workspace.autoDestroyActivityDuration ?? null,
     "inherits-project-auto-destroy": workspace.inheritsProjectAutoDestroy,
-    "setting-overwrites": workspace.settingOverwrites ?? { "execution-mode": false, "agent-pool": false },
+    // The provider dereferences both flags even for older or partially reset rows.
+    "setting-overwrites": { "execution-mode": false, "agent-pool": false, ...workspace.settingOverwrites },
     "tag-names": tagNames,
     "iac-binary": iacBinary,
     locked: workspace.locked === true,
@@ -390,6 +415,9 @@ function buildWorkspaceRelationships(
     project: {
       data: workspace.projectId !== null ? { id: workspace.projectId, type: "projects" } : null,
     },
+    "agent-pool": {
+      data: workspace.agentPoolId === null ? null : { id: workspace.agentPoolId, type: "agent-pools" },
+    },
     "ssh-key": {
       data: workspace.sshKeyId !== null ? { id: workspace.sshKeyId, type: "ssh-keys" } : null,
     },
@@ -397,6 +425,9 @@ function buildWorkspaceRelationships(
       links: { related: `/api/v2/workspaces/${workspace.id}/tag-bindings` },
     },
     "effective-tag-bindings": {
+      ...(options.effectiveTagIds === undefined
+        ? {}
+        : { data: options.effectiveTagIds.map((id) => ({ id, type: "effective-tag-bindings" })) }),
       links: { related: `/api/v2/workspaces/${workspace.id}/effective-tag-bindings` },
     },
     "remote-state-consumers": {
@@ -417,30 +448,53 @@ function buildWorkspaceRelationships(
   return base;
 }
 
+/** Named tags have a null value. Keep the original key list for workspaces
+ * using only bindings, which the workspace picker and tag editor display. */
+export function workspaceTagNames(tags: readonly Readonly<{ key: string; value: string | null }>[]): string[] {
+  const named = tags.filter(({ value }) => value === null);
+  return (named.length ? named : tags).map(({ key }) => key);
+}
+
 export async function workspaceResource(
   workspace: WorkspaceParam,
   defaultIacBinary: string | null | undefined,
   permissions: WorkspaceResourcePermissions,
   options: WorkspaceResourceOptions = {},
 ): Promise<Record<string, unknown>> {
-  const [tags, orgName, retention] = await Promise.all([
-    db.query.workspaceTags.findMany({
-      where: eq(workspaceTags.workspaceId, workspace.id),
-      orderBy: [asc(workspaceTags.key)],
-      columns: { key: true },
-    }),
+  const [tagNames, orgName, [metadata]] = await Promise.all([
+    options.tagNames ??
+      db.query.workspaceTags
+        .findMany({
+          where: eq(workspaceTags.workspaceId, workspace.id),
+          orderBy: [asc(workspaceTags.key)],
+          columns: { key: true, value: true },
+        })
+        .then(workspaceTagNames),
     options.orgName ?? organizationName(workspace.orgId),
-    db.query.dataRetentionPolicies.findFirst({
-      where: eq(dataRetentionPolicies.workspaceId, workspace.id),
-      columns: { id: true, deleteOlderThanNDays: true },
-    }),
+    db
+      .select({
+        retention: { id: dataRetentionPolicies.id, deleteOlderThanNDays: dataRetentionPolicies.deleteOlderThanNDays },
+        resourceCount: workspaceResourceCount(permissions.canReadStateVersions),
+      })
+      .from(workspaces)
+      .leftJoin(dataRetentionPolicies, eq(workspaces.id, dataRetentionPolicies.workspaceId))
+      .where(eq(workspaces.id, workspace.id))
+      .limit(1),
   ]);
   return workspaceListResource(workspace, defaultIacBinary, permissions, {
     ...options,
     orgName,
-    tagNames: tags.map((tag) => tag.key),
-    retention: retention ?? null,
+    tagNames,
+    retention: metadata?.retention ?? null,
+    resourceCount: metadata?.resourceCount ?? null,
   });
+}
+
+export function workspaceLinks(id: string, name: string, orgName: string): Record<string, string> {
+  return {
+    self: `/api/v2/workspaces/${id}`,
+    "self-html": `/app/${encodeURIComponent(orgName)}/workspaces/${encodeURIComponent(name)}`,
+  };
 }
 
 /** Keep list serialization synchronous: all relationships must be loaded with the page. */
@@ -448,16 +502,17 @@ export function workspaceListResource(
   workspace: WorkspaceParam,
   defaultIacBinary: string | null | undefined,
   permissions: WorkspaceResourcePermissions,
-  options: WorkspaceResourceOptions & Readonly<{ tagNames: readonly string[]; retention: Retention }>,
+  options: WorkspaceResourceOptions &
+    Readonly<{ tagNames: readonly string[]; retention: Retention; resourceCount: number | null }>,
 ): Record<string, unknown> {
   const relationships = buildWorkspaceRelationships(workspace, options.orgName, options.retention, options);
   const iacBinary = workspace.iacBinary ?? defaultIacBinary ?? "terraform";
   return {
     id: workspace.id,
     type: "workspaces",
-    attributes: buildWorkspaceAttributes(workspace, permissions, options.tagNames, iacBinary),
+    attributes: buildWorkspaceAttributes(workspace, permissions, options.tagNames, iacBinary, options.resourceCount),
     relationships,
-    links: { self: `/api/v2/workspaces/${workspace.id}` },
+    links: workspaceLinks(workspace.id, workspace.name, options.orgName ?? workspace.orgId),
   };
 }
 
@@ -515,11 +570,18 @@ export async function projectResource(
 
 type TagParam = DeepReadonly<typeof workspaceTags.$inferSelect>;
 
-export function tagBindingResource(tag: TagParam, effective = false): Record<string, unknown> {
+export function tagBindingResource(tag: TagParam | ProjectTagParam, effective = false): Record<string, unknown> {
   return {
     id: tag.id,
     type: effective ? "effective-tag-bindings" : "tag-bindings",
     attributes: { key: tag.key, value: tag.value ?? "" },
+    // go-tfe v1 reads a link, while v2 reads the project relationship.
+    ...(effective && "projectId" in tag
+      ? {
+          links: { "inherited-from": `/api/v2/projects/${tag.projectId}` },
+          relationships: { "inherited-from": { data: { id: tag.projectId, type: "projects" } } },
+        }
+      : {}),
   };
 }
 

@@ -304,22 +304,23 @@ function requestedRunIncludes(request: ParamCtx["request"]): ReadonlySet<string>
   );
 }
 
-type RunWorkspace = Readonly<Pick<typeof workspaces.$inferSelect, "id" | "orgId" | "projectId" | "name" | "locked">>;
+type RunWorkspace = Readonly<
+  Pick<typeof workspaces.$inferSelect, "id" | "orgId" | "projectId" | "name" | "locked" | "structuredRunOutputEnabled">
+>;
 
 function includedWorkspaceResource(workspace: RunWorkspace): Record<string, unknown> {
   // Terraform's cloud backend only needs these fields while decoding a run
   // for `terraform show`: the workspace name for the header and its lock state
   // for the footer. Do not invent permission values or expose unrelated data
   // merely because the client requested the standard workspace relation.
-  // Audit finding 8: structured-run-output-enabled must match the full
-  // resource (always true) or the CLI never renders structured plan output.
+  // The CLI also uses the workspace's structured output preference to render the plan.
   return {
     id: workspace.id,
     type: "workspaces",
     attributes: {
       name: workspace.name,
       locked: workspace.locked === true,
-      "structured-run-output-enabled": true,
+      "structured-run-output-enabled": workspace.structuredRunOutputEnabled,
     },
     links: { self: `/api/v2/workspaces/${workspace.id}` },
   };
@@ -576,7 +577,7 @@ async function workspacesForRuns(runList: readonly RunItem[], known?: RunWorkspa
   if (ids.length === 1 && known !== undefined && ids[0] === known.id) return [known];
   const rows = await db.query.workspaces.findMany({
     where: inArray(workspaces.id, ids),
-    columns: { id: true, orgId: true, projectId: true, name: true, locked: true },
+    columns: { id: true, orgId: true, projectId: true, name: true, locked: true, structuredRunOutputEnabled: true },
   });
   // Keep first-seen run order in the JSON:API includes.
   const byId = new Map(rows.map((workspace) => [workspace.id, workspace]));
@@ -2980,6 +2981,7 @@ export const runRoutes = new Elysia({ name: "runs" })
       linkage.get(authorized.run.id),
     );
     const detailAttributes = data["attributes"] as Record<string, unknown>;
+    detailAttributes["structured-run-output-enabled"] = authorized.workspace.structuredRunOutputEnabled;
     // Mirror lockedWorkspaceDetail: an absent or empty reason reads as
     // manually locked rather than leaking a bare empty string.
     Object.assign(
