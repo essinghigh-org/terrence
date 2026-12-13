@@ -494,13 +494,35 @@ test("implements the documented admin SCIM lifecycle and linked-team restriction
     "scim-group-name": `Engineering ${suffix}`,
     "scim-sync-paused": false,
   });
-  expect(
-    (
-      await request("PATCH", `/api/v2/teams/${teamId}`, ownerToken, {
-        data: { type: "teams", attributes: { name: "blocked" } },
-      })
-    ).status,
-  ).toBe(422);
+  // Regression: 3134834
+  // Keep the mapping intact while toggling enforcement. The settings DELETE
+  // endpoint also removes all mappings, which would hide a stale-link bug.
+  const teamFields = () =>
+    db.query.teams.findFirst({ where: eq(teams.id, teamId), columns: { name: true, description: true } });
+  const original = await teamFields();
+  if (!original) throw new Error("missing mapped team");
+  try {
+    for (const enforced of [true, false]) {
+      await db.update(scimSettings).set({ enabled: enforced }).where(eq(scimSettings.id, "scim"));
+      for (const rename of [false, true]) {
+        const before = await teamFields();
+        const name = rename ? `renamed-${suffix}` : original.name;
+        const description = `SCIM ${enforced}, rename ${rename}`;
+        const response = await request("PATCH", `/api/v2/teams/${teamId}`, ownerToken, {
+          data: { type: "teams", attributes: { name, description } },
+        });
+        const blocked = enforced && rename;
+        expect(response.status).toBe(blocked ? 422 : 200);
+        expect(await teamFields()).toEqual(blocked ? before : { name, description });
+        expect(
+          await db.query.teamScimGroupMappings.findFirst({ where: eq(teamScimGroupMappings.teamId, teamId) }),
+        ).toEqual(mapping);
+      }
+    }
+  } finally {
+    await db.update(scimSettings).set({ enabled: true }).where(eq(scimSettings.id, "scim"));
+    await db.update(teams).set(original).where(eq(teams.id, teamId));
+  }
   const ignoredSsoChange = await request("PATCH", `/api/v2/teams/${teamId}`, ownerToken, {
     data: { type: "teams", attributes: { "sso-team-id": "ignored", visibility: "secret" } },
   });

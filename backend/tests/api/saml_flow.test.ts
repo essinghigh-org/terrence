@@ -67,12 +67,10 @@ describe("SAML SSO flow", () => {
     return pair?.slice(prefix.length) ?? "";
   };
 
-  const validAcs = async (
-    options: SamlResponseOptions = {},
+  const beginSamlLogin = async (
     relayState?: string,
     authHeaders: Record<string, string> = {},
-    acsHeaders: Record<string, string> = authHeaders,
-  ): Promise<Response> => {
+  ): Promise<{ requestId: string; state: string }> => {
     const auth = await app.handle(
       new Request(
         `https://terrence.test/users/saml/auth${relayState === undefined ? "" : `?RelayState=${encodeURIComponent(relayState)}`}`,
@@ -86,6 +84,16 @@ describe("SAML SSO flow", () => {
     if (state === "") throw new Error("SAML auth response has no state cookie");
     const requestId = /\bID="([^"]+)"/.exec(inflateAndDecode(location.searchParams.get("SAMLRequest") ?? ""))?.[1];
     if (requestId === undefined) throw new Error("SAML AuthnRequest has no ID");
+    return { requestId, state };
+  };
+
+  const validAcs = async (
+    options: SamlResponseOptions = {},
+    relayState?: string,
+    authHeaders: Record<string, string> = {},
+    acsHeaders: Record<string, string> = authHeaders,
+  ): Promise<Response> => {
+    const { requestId, state } = await beginSamlLogin(relayState, authHeaders);
     const response = buildSignedSamlResponse({ ...options, inResponseTo: requestId });
     return app.handle(samlAcsRequest(response, relayState, { ...acsHeaders, Cookie: `terrence_saml_state=${state}` }));
   };
@@ -259,17 +267,8 @@ describe("SAML SSO flow", () => {
   });
 
   test("rejects an assertion delivered to a browser that did not start the flow", async () => {
-    const firstAuth = await app.handle(new Request("https://terrence.test/users/saml/auth"));
-    const firstLocation = new URL(firstAuth.headers.get("Location") ?? "");
-    const firstState = cookieValue(firstAuth, "terrence_saml_state");
-    const firstRequestId = /\bID="([^"]+)"/.exec(
-      inflateAndDecode(firstLocation.searchParams.get("SAMLRequest") ?? ""),
-    )?.[1];
-    const secondAuth = await app.handle(new Request("https://terrence.test/users/saml/auth"));
-    const secondState = cookieValue(secondAuth, "terrence_saml_state");
-    if (firstState === "" || secondState === "" || firstRequestId === undefined) {
-      throw new Error("SAML flow did not return both state cookies and a request ID");
-    }
+    const { requestId: firstRequestId, state: firstState } = await beginSamlLogin();
+    const { state: secondState } = await beginSamlLogin();
     const username = `csrf-${suffix}`;
     const assertion = buildSignedSamlResponse({
       username,
@@ -350,13 +349,33 @@ describe("SAML SSO flow", () => {
     expect(session.data.attributes.token).toMatch(/^user-/);
   });
 
+  // Regression: 9d95ef0
+  test("rejects malformed SAML XML without issuing a session or consuming the login", async () => {
+    const { requestId, state } = await beginSamlLogin();
+    const username = `xml-${suffix}`;
+    const signed = buildSignedSamlResponse({ username, email: `${username}@example.com`, inResponseTo: requestId });
+    const xml = Buffer.from(signed, "base64").toString("utf8").trimEnd();
+    const submit = (value: string) =>
+      app.handle(samlAcsRequest(value, undefined, { Cookie: `terrence_saml_state=${state}` }));
+    const rejectXml = async (broken: string) => {
+      const response = await submit(Buffer.from(broken).toString("base64"));
+      expect(response.status).toBe(400);
+      expect(await response.text()).toContain("could not be parsed");
+      expect(cookieValue(response, "terrence_refresh")).toBe("");
+      expect(await db.query.users.findFirst({ where: eq(users.username, username) })).toBeUndefined();
+    };
+    await rejectXml(xml.replaceAll("samlp:Response", "samlp:LogoutResponse"));
+    await fc.assert(
+      fc.asyncProperty(fc.integer({ min: 1, max: xml.length - 1 }), async (end) => rejectXml(xml.slice(0, end))),
+      { seed: 0x9d95ef0, numRuns: 8, examples: [[1], [xml.length - 1]] },
+    );
+    const valid = await submit(signed);
+    expect(valid.status).toBe(200);
+    expect(cookieValue(valid, "terrence_refresh")).not.toBe("");
+  });
+
   test("rejects a replayed assertion", async () => {
-    const auth = await app.handle(new Request("https://terrence.test/users/saml/auth"));
-    const location = new URL(auth.headers.get("Location") ?? "");
-    const state = cookieValue(auth, "terrence_saml_state");
-    if (state === "") throw new Error("SAML auth response has no state cookie");
-    const requestId = /\bID="([^"]+)"/.exec(inflateAndDecode(location.searchParams.get("SAMLRequest") ?? ""))?.[1];
-    if (requestId === undefined) throw new Error("SAML AuthnRequest has no ID");
+    const { requestId, state } = await beginSamlLogin();
     const assertionId = `_replay_${suffix}`;
     const assertion = buildSignedSamlResponse({
       username: `replay-${suffix}`,
@@ -366,12 +385,7 @@ describe("SAML SSO flow", () => {
     });
     const first = await app.handle(samlAcsRequest(assertion, undefined, { Cookie: `terrence_saml_state=${state}` }));
     expect(first.status).toBe(200);
-    const secondAuth = await app.handle(new Request("https://terrence.test/users/saml/auth"));
-    const secondState = cookieValue(secondAuth, "terrence_saml_state");
-    const secondRequestId = /\bID="([^"]+)"/.exec(
-      inflateAndDecode(new URL(secondAuth.headers.get("Location") ?? "").searchParams.get("SAMLRequest") ?? ""),
-    )?.[1];
-    if (secondState === "" || secondRequestId === undefined) throw new Error("SAML AuthnRequest has no second state");
+    const { requestId: secondRequestId, state: secondState } = await beginSamlLogin();
     const replayAssertion = buildSignedSamlResponse({
       username: `replay-${suffix}`,
       email: `replay-${suffix}@example.com`,
