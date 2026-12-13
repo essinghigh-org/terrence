@@ -38,7 +38,7 @@
     "test:profile:sandbox": "bun run backend/scripts/test-profile.ts sandbox",
     "test:profile:browser": "bun run backend/scripts/test-profile.ts browser",
     "test": "bun run test:backend && bun run test:frontend",
-    "test:changed": "bun test --changed=master --max-concurrency=1 --no-orphans",
+    "test:changed": "bun test --cwd backend --changed=master --max-concurrency=1 --no-orphans && bun test --cwd frontend --changed=master --max-concurrency=1 --no-orphans",
     "format": "biome format --write .",
     "format:check": "biome format .",
     "lint": "eslint .",

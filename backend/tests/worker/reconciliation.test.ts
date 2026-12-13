@@ -6,8 +6,7 @@ import { reconcileInterruptedLocalRuns } from "../../src/worker";
 
 // Startup-reconciliation suite (scratch review: local runs orphaned by a
 // restart keep transient statuses and block their workspace queue forever).
-// Each test FILE gets its own temp DB (tests/setup.ts), so seeding here is
-// isolated from the API suites.
+// Unique IDs keep these rows separate from other suites in the same process.
 const suffix = crypto.randomUUID().replace(/-/g, "").slice(0, 10);
 const orgId = `org-recon-${suffix}`;
 const localWsId = `ws-recon-local-${suffix}`;

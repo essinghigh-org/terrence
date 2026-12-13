@@ -33,11 +33,9 @@ ln -sf ../../scripts/pre-commit .git/hooks/pre-commit
 
 - All code changes must maintain or improve test coverage.
 - For deterministic local reproduction, see [named test profiles](backend/docs/testing-profiles.md).
-- Run **all tests** before opening a PR:
-  ```bash
-  cd backend && bun test
-  cd frontend && bun test
-  ```
+- Run `bun run test` at the repository root before opening a PR. Use `bun run test:changed` to run affected tests against `master` with each workspace's own setup.
+- For a focused backend run, use `(cd backend && bun test tests/unit/env-docs.test.ts)`. The backend preload replaces inherited SQLite and storage paths with temporary ones. A PostgreSQL `DATABASE_URL` selects a disposable database on that server and requires permission to create and drop databases.
+- Direct root invocations such as `bun test backend/tests/db/domain-invariants.test.ts` also isolate storage. Run backend and frontend tests separately to select the intended database and load the matching fixtures.
 - Write tests alongside new features.
 - Existing test patterns:
   - **Backend**: Elysia route tests using `bun:test` with `app.handle()`
