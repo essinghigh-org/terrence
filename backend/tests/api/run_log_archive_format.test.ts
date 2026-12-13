@@ -154,6 +154,7 @@ test("indexed archives select chunks, preserve byte windows and publish atomical
   }
 });
 
+// Regression: 67b62fa
 test("distinguishes missing legacy logs from damaged or misplaced backups", async () => {
   const runId = `run-${crypto.randomUUID()}`;
   const path = runLogArchivePath(runId);

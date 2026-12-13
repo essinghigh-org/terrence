@@ -1063,7 +1063,7 @@ async function resolveRunConfigurationVersion(
     // runs that have one).
     const latest = await db.query.configurationVersions.findFirst({
       where: and(eq(configurationVersions.workspaceId, workspaceId), eq(configurationVersions.status, "uploaded")),
-      orderBy: [desc(configurationVersions.createdAt)],
+      orderBy: [desc(configurationVersions.createdAt), desc(configurationVersions.id)],
     });
     if (latest !== undefined) {
       resolvedCvId = latest.id;

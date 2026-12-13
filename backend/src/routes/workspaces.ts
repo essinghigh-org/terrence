@@ -1655,7 +1655,7 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
       }
       const latestCv = await db.query.configurationVersions.findFirst({
         where: and(eq(configurationVersions.workspaceId, workspaceId), eq(configurationVersions.status, "uploaded")),
-        orderBy: [desc(configurationVersions.createdAt)],
+        orderBy: [desc(configurationVersions.createdAt), desc(configurationVersions.id)],
         columns: { id: true, archivePath: true },
       });
       const cvArchivePath = latestCv?.archivePath;
@@ -2922,7 +2922,7 @@ async function resolveUpdateWorkingDirectory(
   if (workingDirectory === undefined || dir === null) return { dir };
   const latestCv = await db.query.configurationVersions.findFirst({
     where: and(eq(configurationVersions.workspaceId, workspace.id), eq(configurationVersions.status, "uploaded")),
-    orderBy: [desc(configurationVersions.createdAt)],
+    orderBy: [desc(configurationVersions.createdAt), desc(configurationVersions.id)],
     columns: { archivePath: true },
   });
   const cvArchivePath = latestCv?.archivePath;

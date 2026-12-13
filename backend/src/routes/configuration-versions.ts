@@ -2,7 +2,7 @@ import { newResourceId } from "../lib/resource-id";
 import { Elysia } from "elysia";
 import { db } from "../db";
 import { configurationVersions, runs, type users } from "../db/schema";
-import { eq, count, desc, and, inArray, notInArray, isNull, lt, or } from "drizzle-orm";
+import { eq, count, desc, and, notInArray, isNull, lt, or } from "drizzle-orm";
 import {
   apiURL,
   signedApiURL,
@@ -15,6 +15,7 @@ import {
 } from "../lib/utils";
 import { join } from "path";
 import { mkdir, rm, rename } from "fs/promises";
+import { softDeleteConfigurations, purgeConfigurations } from "../lib/retention-gc";
 import { authPlugin } from "../auth";
 import { assertArchiveExpandedSize } from "../lib/archive";
 import { persistUploadBody } from "../lib/upload-body";
@@ -454,7 +455,7 @@ export const configurationVersionRoutes = new Elysia({ name: "configurationVersi
       const [cvs, countRows] = await Promise.all([
         db.query.configurationVersions.findMany({
           where,
-          orderBy: [desc(configurationVersions.createdAt)],
+          orderBy: [desc(configurationVersions.createdAt), desc(configurationVersions.id)],
           limit: size,
           offset: (number - 1) * size,
         }),
@@ -678,29 +679,10 @@ export const configurationVersionRoutes = new Elysia({ name: "configurationVersi
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const current = await db.query.configurationVersions.findFirst({
-        where: and(
-          eq(configurationVersions.workspaceId, cv.workspaceId),
-          inArray(configurationVersions.status, ["uploaded", "archived"]),
-        ),
-        orderBy: [desc(configurationVersions.createdAt)],
-        columns: { id: true },
-      });
-      const activeRun = await db.query.runs.findFirst({
-        where: and(eq(runs.configurationVersionId, cv.id), notInArray(runs.status, FINAL_RUN_STATUSES)),
-        columns: { id: true },
-      });
-      if (!["uploaded", "archived"].includes(cv.status) || current?.id === cv.id || activeRun !== undefined) {
+      if ((await softDeleteConfigurations(cv.workspaceId, { id: cv.id })) === 0) {
         (set as { status: number }).status = 400;
         return { errors: [{ status: "400", title: "Bad Request" }] };
       }
-      await db
-        .update(configurationVersions)
-        .set({
-          status: "backing_data_soft_deleted",
-          softDeletedAt: Date.now(),
-        })
-        .where(eq(configurationVersions.id, cv.id));
       return {};
     },
   )
@@ -726,10 +708,21 @@ export const configurationVersionRoutes = new Elysia({ name: "configurationVersi
         (set as { status: number }).status = 400;
         return { errors: [{ status: "400", title: "Bad Request" }] };
       }
-      await db
+      const restored = await db
         .update(configurationVersions)
         .set({ status: "uploaded", softDeletedAt: null })
-        .where(eq(configurationVersions.id, cv.id));
+        .where(
+          and(
+            eq(configurationVersions.id, cv.id),
+            eq(configurationVersions.status, "backing_data_soft_deleted"),
+            eq(configurationVersions.archivePath, cv.archivePath),
+          ),
+        )
+        .returning({ id: configurationVersions.id });
+      if (restored.length === 0) {
+        (set as { status: number }).status = 409;
+        return { errors: [{ status: "409", title: "Conflict" }] };
+      }
       return {};
     },
   )
@@ -747,18 +740,13 @@ export const configurationVersionRoutes = new Elysia({ name: "configurationVersi
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      if (cv.status !== "backing_data_soft_deleted") {
+      if (
+        cv.status !== "backing_data_soft_deleted" ||
+        (await purgeConfigurations(cv.workspaceId, { id: cv.id })).permanentlyDeleted === 0
+      ) {
         (set as { status: number }).status = 400;
         return { errors: [{ status: "400", title: "Bad Request" }] };
       }
-      if (cv.archivePath !== null) await rm(cv.archivePath, { force: true });
-      await db
-        .update(configurationVersions)
-        .set({
-          archivePath: null,
-          status: "backing_data_permanently_deleted",
-        })
-        .where(eq(configurationVersions.id, cv.id));
       return {};
     },
   )

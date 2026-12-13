@@ -4,5 +4,5 @@ export {
   deleteOrganization,
   safeDeleteWorkspace,
   promoteIntermediateStateVersion,
-  applyDataRetentionGarbageCollection,
 } from "./utils";
+export { applyDataRetentionGarbageCollection } from "./retention-gc";

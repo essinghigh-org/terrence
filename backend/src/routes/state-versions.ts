@@ -2967,10 +2967,15 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
         return { errors: [{ status: "400", title: "Bad Request" }] };
       }
       const softDeletedAt = Date.now();
-      await db
+      const changed = await db
         .update(stateVersions)
         .set({ status: "backing_data_soft_deleted", softDeletedAt })
-        .where(eq(stateVersions.id, sv.id));
+        .where(and(eq(stateVersions.id, sv.id), eq(stateVersions.status, "finalized")))
+        .returning({ id: stateVersions.id });
+      if (changed.length === 0) {
+        (set as { status: number }).status = 409;
+        return { errors: [{ status: "409", title: "Conflict" }] };
+      }
       return {
         data: stateVersionResource(
           { ...sv, status: "backing_data_soft_deleted", softDeletedAt },
@@ -3000,10 +3005,15 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
         (set as { status: number }).status = 400;
         return { errors: [{ status: "400", title: "Bad Request" }] };
       }
-      await db
+      const changed = await db
         .update(stateVersions)
         .set({ status: "finalized", softDeletedAt: null })
-        .where(eq(stateVersions.id, sv.id));
+        .where(and(eq(stateVersions.id, sv.id), eq(stateVersions.status, "backing_data_soft_deleted")))
+        .returning({ id: stateVersions.id });
+      if (changed.length === 0) {
+        (set as { status: number }).status = 409;
+        return { errors: [{ status: "409", title: "Conflict" }] };
+      }
       scheduleExplorerInventory(sv.workspaceId);
       return {
         data: stateVersionResource(

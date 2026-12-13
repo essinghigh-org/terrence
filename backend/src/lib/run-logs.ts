@@ -109,7 +109,12 @@ async function snapshotLogSizes(
       .orderBy(desc(logs.createdAt), desc(logs.id))
       .limit(MAX_RUN_LOGS_PER_RUN)
   ).reverse();
-  if (totalCount < sizes.length) throw new Error("Run logs changed during archival; live logs retained");
+  // Another sweep can publish and remove all live rows between reads.
+  // Never replace that archive with an empty or partially read window.
+  if (sizes.length === 0) return { totalCount: 0, sizes: [] };
+  if (sizes.length !== Math.min(totalCount, MAX_RUN_LOGS_PER_RUN)) {
+    throw new Error("Run logs changed during archival; live logs retained");
+  }
   if (
     sizes.some((row): boolean => row.length > MAX_ROW_BYTES) ||
     sizes.reduce((total, row): number => total + row.length, 0) > MAX_ARCHIVE_BYTES
@@ -197,6 +202,7 @@ export async function archiveRunLogs(runId: string): Promise<boolean> {
         .orderBy(desc(logs.createdAt), desc(logs.id))
         .limit(MAX_RUN_LOGS_PER_RUN)
     ).reverse();
+    if (!allRows.length) return false;
     verifyArchivedRows(allRows, sizes);
     let temporary: string | null = null;
     try {

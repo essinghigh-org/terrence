@@ -24,11 +24,13 @@ Deferred uploads (create a pending version, then `PUT .../upload`) are claimed p
 
 ## Retention
 
-Workspaces inherit the organization’s policy until you save an override under **Data retention**. Saving starts cleanup immediately. The current state remains available. An older state can expire when it exceeds **either** the version count or the age limit. The age limit also applies to completed runs, their logs and unused configuration archives.
+Workspaces inherit the organization’s policy until you save an override under **Data retention**. Saving starts cleanup immediately. Terrence keeps the current state and any newer intermediate snapshot awaiting unlock. An older state can expire when it exceeds **either** the version count or the age limit. The age limit also applies to completed runs, their logs and unused configuration archives.
 
-For example, a count of 10 and an age of 30 days keeps at most 10 versions. A week with 15 applies can expire versions that are still less than 30 days old. Set the count to zero to keep all versions from the last 30 days.
+For example, with a count of 10 and an age of 30 days, versions outside the ten most recent can expire regardless of age. A week with 15 applies can expire versions that are still less than 30 days old. Set the count to zero to keep all versions from the last 30 days.
 
 Set both limits to zero to keep history without a limit in this workspace. Remove the override to use the organization’s policy on future cleanups. Neither change restores previously removed history.
+
+Cleanup keeps the newest configuration, the last uploaded configuration available for a manual run, and configurations still in use. Canceled runs keep their logs while a worker lease or agent job remains active. You can restore soft-deleted state and configuration versions during the grace period if the backing data is still present. Cleanup retries failed configuration file removals even if you remove the policy.
 
 For API clients, send a policy to `POST /api/v2/workspaces/:id/relationships/data-retention-policy` or the equivalent relationship on `/api/v2/organizations/:name`. Omitted limits remain unchanged. Set `state-versions-count` to zero or null to clear the count. For the age rule, send `data-retention-policy-delete-olders` with a positive integer `delete-older-than-n-days`, or `data-retention-policy-dont-deletes` to turn it off. A new policy returns 201 and an update returns 200 with the same ID.
 

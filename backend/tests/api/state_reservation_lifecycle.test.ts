@@ -140,7 +140,12 @@ describe("state upload reservation lifecycle", () => {
       }
     };
     await expectHistory([legacyId]);
-    expect((await request(`/api/v2/state-versions/${reserved.id}`, { headers })).status).toBe(200);
+    const pending = await expectSuccessResponse(
+      await request(`/api/v2/state-versions/${reserved.id}`, { headers }),
+      200,
+      "state-versions",
+    );
+    expect(pending.attributes).toMatchObject({ md5: null, size: null });
     expect((await put(reserved.id, stateForSerial(2))).status).toBe(200);
     await expectHistory([reserved.id, legacyId]);
   });

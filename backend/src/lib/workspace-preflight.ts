@@ -194,7 +194,7 @@ async function loadSnapshot(workspace: WorkspaceRow, now: number): Promise<Snaps
     db.query.organizations.findFirst({ where: eq(organizations.id, workspace.orgId) }),
     db.query.configurationVersions.findFirst({
       where: and(eq(configurationVersions.workspaceId, workspace.id), eq(configurationVersions.status, "uploaded")),
-      orderBy: [desc(configurationVersions.createdAt)],
+      orderBy: [desc(configurationVersions.createdAt), desc(configurationVersions.id)],
     }),
     effectiveWorkspaceVariables(workspace.id, workspace.orgId, workspace.projectId),
     vcsConfiguration(workspace),
