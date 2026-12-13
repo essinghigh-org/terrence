@@ -6,64 +6,20 @@
 // The exported file is verified directly with bun:sqlite (row counts,
 // integrity check, foreign_key_check, sample values).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { inArray } from "drizzle-orm";
 import { app } from "../../src/app";
-import { db } from "../../src/db";
-import { apiTokens, users } from "../../src/db/schema";
 import { storageDir } from "../../src/db/driver";
 import { defaultOutputName, sanitizeOutputName } from "../../src/lib/db-export";
-import { makeTestDbName } from "../setup";
-const isPostgresEnv =
-  process.env["PG_TEST_ADMIN_URL"] !== undefined ||
-  process.env["PG_ADMIN_URL"] !== undefined ||
-  (process.env["DATABASE_URL"]?.startsWith("postgres") ?? false);
-
-process.env["TERRENCE_DISABLE_RESTART"] ??= "1";
-
-const PG_ADMIN_URL =
-  process.env["PG_TEST_ADMIN_URL"] ??
-  process.env["PG_ADMIN_URL"] ??
-  (process.env["DATABASE_URL"]?.startsWith("postgres") === true ? process.env["DATABASE_URL"] : undefined) ??
-  "postgres://terrence:terrence@127.0.0.1:5432/terrence_test";
-
-let adminToken = "";
-let adminId = "";
-let adminTokenId = "";
-let sourceDbName = "";
+import { databaseAdmin, hasPostgres, temporaryPostgres } from "../db/database-admin";
+import { bootDatabase } from "../db/migration-prefix";
+const { adminRequest } = databaseAdmin();
+const orgId = `exp-org-${crypto.randomUUID()}`;
+const workspaceId = `ws-exp-${crypto.randomUUID()}`;
+const runId = `run-${crypto.randomUUID()}`;
 let sourceUrl = "";
-let orgId = "";
-let workspaceId = "";
-let runId = "";
-
-async function seedAdmin(): Promise<void> {
-  adminId = `exp-admin-${crypto.randomUUID()}`;
-  adminToken = `exp-token-${crypto.randomUUID()}`;
-  adminTokenId = `exp-token-id-${crypto.randomUUID()}`;
-  await db.insert(users).values({ id: adminId, username: adminId, passwordHash: "unused", isSiteAdmin: true });
-  await db.insert(apiTokens).values({
-    id: adminTokenId,
-    token: createHash("sha256").update(adminToken).digest("hex"),
-    userId: adminId,
-    description: "db export test token",
-    createdAt: Date.now(),
-  });
-}
-
-function adminRequest(path: string, method = "GET", body?: unknown): Request {
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${adminToken}`,
-    "Content-Type": "application/vnd.api+json",
-  };
-  return new Request(`http://localhost${path}`, {
-    method,
-    headers,
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-}
+let source: Awaited<ReturnType<typeof temporaryPostgres>> | undefined;
 
 async function startExport(body: unknown): Promise<{ id: string }> {
   const response = await app.handle(adminRequest("/api/v2/admin/db-export", "POST", body));
@@ -106,138 +62,75 @@ const output = `export-${crypto.randomUUID()}.db`;
 const forcedOutput = `forced-${crypto.randomUUID()}.db`;
 const exportPath = (name: string) => join(storageDir, "exports", name);
 
-beforeAll(async (): Promise<void> => {
-  await seedAdmin();
-
-  if (!isPostgresEnv) return;
+beforeAll(async () => {
+  if (!hasPostgres) return;
+  source = await temporaryPostgres();
+  sourceUrl = source.url;
+  bootDatabase(sourceUrl, storageDir);
+  const client = new Bun.SQL(sourceUrl);
   try {
-    // Fresh PostgreSQL source database with the real migration set applied.
-    const { SQL } = await import("bun");
-    sourceDbName = makeTestDbName("terrence_export");
-    const admin = new SQL(PG_ADMIN_URL);
-    try {
-      await admin.unsafe(`CREATE DATABASE "${sourceDbName}"`);
-    } finally {
-      await admin.close();
-    }
-    const source = new URL(PG_ADMIN_URL);
-    source.pathname = `/${sourceDbName}`;
-    sourceUrl = source.toString();
-
-    const client = new SQL(sourceUrl);
-    try {
-      const { migrate } = await import("drizzle-orm/bun-sql/migrator");
-      const { drizzle: pgDrizzle } = await import("drizzle-orm/bun-sql");
-      const pgSchema = await import("../../src/db/schema-pg");
-      const pgDb = pgDrizzle({ client, schema: pgSchema });
-      await migrate(pgDb, { migrationsFolder: join(import.meta.dir, "../../drizzle/pg") });
-      await client.unsafe(`
-        CREATE TABLE IF NOT EXISTS locks (
-          name TEXT PRIMARY KEY NOT NULL,
-          owner TEXT NOT NULL,
-          expires_at BIGINT NOT NULL
-        )
-      `);
-      await client.unsafe("CREATE INDEX IF NOT EXISTS locks_expires_idx ON locks (expires_at)");
-      await client.unsafe(`
-        CREATE TABLE IF NOT EXISTS oauth_handshake_states (
-          id TEXT PRIMARY KEY NOT NULL,
-          expires_at BIGINT NOT NULL,
-          payload TEXT NOT NULL
-        )
-      `);
-      await client.unsafe(
-        "CREATE INDEX IF NOT EXISTS oauth_handshake_states_expires_idx ON oauth_handshake_states (expires_at)",
-      );
-      await client.unsafe(`
-        CREATE TABLE IF NOT EXISTS registry_sync_leases (
-          key TEXT PRIMARY KEY NOT NULL,
-          owner TEXT NOT NULL,
-          expires_at BIGINT NOT NULL
-        )
-      `);
-      await client.unsafe(
-        "CREATE INDEX IF NOT EXISTS registry_sync_leases_expires_idx ON registry_sync_leases (expires_at)",
-      );
-
-      orgId = `exp-org-${crypto.randomUUID()}`;
-      workspaceId = `ws-exp-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-      runId = `run-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-      await pgDb.insert(pgSchema.users).values({
-        id: `exp-user-${crypto.randomUUID()}`,
-        username: "export-source-user",
-        passwordHash: "unused",
-        isSiteAdmin: true,
-      });
-      await pgDb.insert(pgSchema.organizations).values({
-        id: orgId,
-        name: `export-${orgId.slice(-8)}`,
-        assessmentsEnforced: false,
-        globalModuleSharing: false,
-        globalProviderSharing: false,
-        accessBetaTools: false,
-        samlEnabled: false,
-        allowForceDeleteWorkspaces: false,
-        stacksEnabled: false,
-        showPreReleases: false,
-        aggregatedCommitStatusEnabled: false,
-        sendPassingStatusesForUntriggeredSpeculativePlans: false,
-        defaultIacBinary: "tofu",
-        defaultTerraformVersion: "latest",
-        defaultExecutionMode: "remote",
-      });
-      await pgDb.insert(pgSchema.workspaces).values({
-        id: workspaceId,
-        name: "export-workspace",
-        orgId,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      });
-      // Seed through SQL so the driver cannot round numeric literals first.
-      await client`UPDATE workspaces SET updated_at = 9223372036854775807,
+    const { drizzle: pgDrizzle } = await import("drizzle-orm/bun-sql");
+    const pgSchema = await import("../../src/db/schema-pg");
+    const pgDb = pgDrizzle({ client, schema: pgSchema });
+    await pgDb.insert(pgSchema.users).values({
+      id: `exp-user-${crypto.randomUUID()}`,
+      username: "export-source-user",
+      passwordHash: "unused",
+      isSiteAdmin: true,
+    });
+    await pgDb.insert(pgSchema.organizations).values({
+      id: orgId,
+      name: `export-${orgId.slice(-8)}`,
+      assessmentsEnforced: false,
+      globalModuleSharing: false,
+      globalProviderSharing: false,
+      accessBetaTools: false,
+      samlEnabled: false,
+      allowForceDeleteWorkspaces: false,
+      stacksEnabled: false,
+      showPreReleases: false,
+      aggregatedCommitStatusEnabled: false,
+      sendPassingStatusesForUntriggeredSpeculativePlans: false,
+      defaultIacBinary: "tofu",
+      defaultTerraformVersion: "latest",
+      defaultExecutionMode: "remote",
+    });
+    await pgDb.insert(pgSchema.workspaces).values({
+      id: workspaceId,
+      name: "export-workspace",
+      orgId,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    // Seed through SQL so the driver cannot round numeric literals first.
+    await client`UPDATE workspaces SET updated_at = 9223372036854775807,
         vcs_repo = '{"revision":9007199254740993,"enabled":false}' WHERE id = ${workspaceId}`;
-      await pgDb.insert(pgSchema.runs).values({
-        id: runId,
-        workspaceId,
-        status: "applied",
-        isDestroy: false,
-        autoApply: true,
-        planOnly: false,
-        refresh: true,
-        refreshOnly: false,
-        debuggingMode: false,
-        allowEmptyApply: true,
-        savePlan: true,
-        allowConfigGeneration: true,
-        createdAt: Date.now(),
-      });
-    } finally {
-      await client.close();
-    }
-  } catch (error: unknown) {
-    throw new Error("Required PostgreSQL migration fixture failed to initialize", { cause: error });
+    await pgDb.insert(pgSchema.runs).values({
+      id: runId,
+      workspaceId,
+      status: "applied",
+      isDestroy: false,
+      autoApply: true,
+      planOnly: false,
+      refresh: true,
+      refreshOnly: false,
+      debuggingMode: false,
+      allowEmptyApply: true,
+      savePlan: true,
+      allowConfigGeneration: true,
+      createdAt: Date.now(),
+    });
+  } finally {
+    await client.close();
   }
 });
 
 afterAll(async (): Promise<void> => {
   for (const name of [output, forcedOutput]) rmSync(exportPath(name), { force: true });
-  await db.delete(apiTokens).where(inArray(apiTokens.id, [adminTokenId]));
-  await db.delete(users).where(inArray(users.id, [adminId]));
-  if (sourceUrl !== "") {
-    const { SQL } = await import("bun");
-    const cleanup = new SQL(PG_ADMIN_URL);
-    try {
-      await cleanup`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ${sourceDbName} AND pid <> pg_backend_pid()`;
-      await cleanup.unsafe(`DROP DATABASE IF EXISTS "${sourceDbName}"`);
-    } catch {
-      // Best-effort cleanup.
-    } finally {
-      await cleanup.close();
-    }
-  }
+  await source?.drop();
 });
 
-describe.skipIf(!isPostgresEnv)("Postgres -> SQLite database export", (): void => {
+describe.skipIf(!hasPostgres)("Postgres -> SQLite database export", (): void => {
   test("test-connection accepts a seeded Terrence database", async (): Promise<void> => {
     const response = await app.handle(
       adminRequest("/api/v2/admin/db-export/test-connection", "POST", {
@@ -250,35 +143,18 @@ describe.skipIf(!isPostgresEnv)("Postgres -> SQLite database export", (): void =
   });
 
   test("test-connection rejects a database without the Terrence schema", async (): Promise<void> => {
-    const { SQL } = await import("bun");
-    const emptyName = makeTestDbName("terrence_empty");
-    const admin = new SQL(PG_ADMIN_URL);
-    try {
-      await admin.unsafe(`CREATE DATABASE "${emptyName}"`);
-    } finally {
-      await admin.close();
-    }
-    const url = new URL(PG_ADMIN_URL);
-    url.pathname = `/${emptyName}`;
+    const empty = await temporaryPostgres();
     try {
       const response = await app.handle(
         adminRequest("/api/v2/admin/db-export/test-connection", "POST", {
-          data: { attributes: { "postgres-url": url.toString() } },
+          data: { attributes: { "postgres-url": empty.url } },
         }),
       );
       expect(response.status).toBe(422);
       const body = (await response.json()) as { errors: { title: string }[] };
       expect(body.errors[0]?.title).toBe("Incompatible database");
     } finally {
-      const cleanup = new SQL(PG_ADMIN_URL);
-      try {
-        await cleanup.unsafe(
-          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${emptyName}' AND pid <> pg_backend_pid()`,
-        );
-        await cleanup.unsafe(`DROP DATABASE IF EXISTS "${emptyName}"`);
-      } finally {
-        await cleanup.close();
-      }
+      await empty.drop();
     }
   }, 30_000);
 

@@ -85,14 +85,14 @@ process.env["TERRENCE_BINARY_CACHE_DIR"] ??= join(import.meta.dir, "..", "storag
 
 // The incoming PostgreSQL URL is the administrative connection. Migrate
 // only the disposable database and drop it after the shared suite.
-export async function createTestPostgresDatabase(template?: string) {
-  if (!testDbUrl.startsWith("postgres")) throw new Error("PostgreSQL is not configured");
+export async function createTestPostgresDatabase(template?: string, adminUrl = testDbUrl) {
+  if (!adminUrl.startsWith("postgres")) throw new Error("PostgreSQL is not configured");
   if (template !== undefined && !/^terrence_test_[0-9a-f]{12}$/.test(template))
     throw new Error("Invalid test template");
   const name = makeTestDbName("terrence_test");
-  const url = new URL(testDbUrl);
+  const url = new URL(adminUrl);
   url.pathname = "/" + name;
-  const admin = new Bun.SQL(testDbUrl);
+  const admin = new Bun.SQL(adminUrl);
   try {
     const source = template === undefined ? "" : ` TEMPLATE "${template}"`;
     await admin.unsafe(`CREATE DATABASE "${name}"` + source);
@@ -103,7 +103,7 @@ export async function createTestPostgresDatabase(template?: string) {
     name,
     url: url.href,
     async drop(): Promise<void> {
-      const cleanup = new Bun.SQL(testDbUrl);
+      const cleanup = new Bun.SQL(adminUrl);
       try {
         await cleanup.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
       } finally {

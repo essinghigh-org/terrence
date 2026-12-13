@@ -14,7 +14,7 @@ export async function stageMigrationPrefix(source: string, target: string, count
 }
 
 /** Upgrade through the same bootstrap that runs before Terrence accepts traffic. */
-export function bootDatabase(databaseUrl: string, storage: string): void {
+export function bootDatabase(databaseUrl: string | undefined, storage: string): void {
   const startup = Bun.spawnSync(
     [
       process.execPath,
@@ -24,6 +24,7 @@ export function bootDatabase(databaseUrl: string, storage: string): void {
     import { applyPgMigrations, closeDatabase, db, isPostgres } from "./src/db/index.ts";
     import { sql } from "drizzle-orm";
     try {
+      if (process.env.DATABASE_URL === undefined && !isPostgres) throw Error("Restart ignored the PostgreSQL boot configuration");
       if (isPostgres) await applyPgMigrations();
       else {
         const [fk] = await db.all(sql.raw("PRAGMA foreign_keys"));
@@ -37,7 +38,11 @@ export function bootDatabase(databaseUrl: string, storage: string): void {
     ],
     {
       cwd: join(import.meta.dir, "../.."),
-      env: { NODE_ENV: "test", DATABASE_URL: databaseUrl, STORAGE_DIR: storage },
+      env: {
+        NODE_ENV: "test",
+        STORAGE_DIR: storage,
+        ...(databaseUrl === undefined ? {} : { DATABASE_URL: databaseUrl }),
+      },
       timeout: 45_000,
     },
   );
