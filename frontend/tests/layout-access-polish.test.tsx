@@ -66,7 +66,11 @@ test("shows identity, organization switching, and site administration when autho
   await waitFor((): void => {
     expect(view.getByText("Organization content")).toBeTruthy();
   });
-  fireEvent.click(view.getByRole("button", { name: "Account menu" }));
+  expect(view.getByRole("link", { name: "Terrence home" }).getAttribute("href")).toBe("/app");
+  expect(view.getByRole("button", { name: "Search or jump to…" }).getAttribute("aria-keyshortcuts")).toContain(
+    "Control+k",
+  );
+  fireEvent.click(await view.findByRole("button", { name: "Account menu for alice" }));
   await waitFor((): void => {
     expect(view.getByText("alice")).toBeTruthy();
     expect(view.getByText("Site administration")).toBeTruthy();

@@ -341,7 +341,7 @@ const ExecutionSettingsSection = memo(function ExecutionSettingsSection({
       description="Choose where runs happen and which engine processes the configuration."
     >
       <FieldGroup>
-        <div className={cn("grid gap-4", mode === "agent" && "@md/field-group:grid-cols-2")}>
+        <div className={cn("grid gap-4", mode === "agent" && "@lg/field-group:grid-cols-2")}>
           <Field data-disabled={!canUpdate} className="min-w-0">
             <FieldLabel htmlFor="workspace-execution-mode">Execution mode</FieldLabel>
             <Select

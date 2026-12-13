@@ -141,7 +141,7 @@ function VcsSourceFields({
           disabled={loading || connections.status === "loading"}
         >
           <SelectItem value="">
-            {connections.status === "loading" ? "Loading registered connections…" : "Select a registered connection"}
+            {connections.status === "loading" ? "Loading connections…" : "Select a connection"}
           </SelectItem>
           {connections.items.map(
             (connection: VcsConnection): React.JSX.Element => (
@@ -225,7 +225,7 @@ function WorkspaceSourceField({
       <div className="relative min-w-0">
         <SourceIcon
           aria-hidden="true"
-          className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"
+          className="pointer-events-none absolute top-1/2 left-3 z-10 size-4 -translate-y-1/2 text-muted-foreground"
         />
         <Select
           id="source-type"
@@ -333,9 +333,9 @@ function ExecutionModeFields({
       </label>
       <Select id="exec-mode" name="execution-mode" value={executionMode} onValueChange={onExecutionModeChange}>
         <SelectItem value="inherit">Use project default</SelectItem>
-        <SelectItem value="remote">Terrence server (Remote)</SelectItem>
+        <SelectItem value="remote">Remote (Terrence)</SelectItem>
         <SelectItem value="agent">Agent pool</SelectItem>
-        <SelectItem value="local">Your computer (Local)</SelectItem>
+        <SelectItem value="local">Local machine</SelectItem>
       </Select>
       {executionMode === "agent" && (
         <p className="text-xs text-muted-foreground">Runs wait for an agent pool to pick them up.</p>

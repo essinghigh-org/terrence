@@ -541,7 +541,7 @@ function PaletteBody(props: PaletteProps): JSX.Element {
               ? "No results. Try a workspace name or a command."
               : null}
       </div>
-      <div className="hidden items-center gap-4 border-t bg-muted/40 px-4 py-2.5 text-xs text-muted-foreground sm:flex [&_kbd]:mr-1 [&_kbd]:rounded [&_kbd]:border [&_kbd]:bg-card [&_kbd]:px-1.5 [&_kbd]:py-0.5 [&_kbd]:font-sans">
+      <div className="hidden items-center gap-4 border-t bg-muted/40 px-4 py-2.5 text-xs text-muted-foreground sm:flex [&_kbd]:mr-1 [&_kbd]:rounded [&_kbd]:border [&_kbd]:bg-card [&_kbd]:px-1.5 [&_kbd]:py-0.5">
         <span>
           <kbd>↑ ↓</kbd> Navigate
         </span>

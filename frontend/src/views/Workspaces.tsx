@@ -25,7 +25,6 @@ import { useSyncedSearchParam } from "@/hooks/useSyncedSearchParam";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { CreateWorkspaceModal } from "@/components/CreateWorkspaceModal";
 import { EmptyState } from "@/components/EmptyState";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -60,6 +59,7 @@ import { getPinnedWorkspaces, setWorkspacePinned, subscribeWorkspaceShortcuts } 
 import { deleteView, getSavedViews, saveView, type SavedView } from "@/lib/saved-views";
 import { cn, formatDateTime, formatRelativeTime } from "@/lib/utils";
 import { PageHeader, PageShell } from "@/components/PageHeader";
+import { WorkspaceTags } from "@/components/WorkspaceTags";
 import { WorkspaceRepositoryLink } from "@/components/WorkspaceRepositoryLink";
 
 type Project = Readonly<{ id: string; attributes: Readonly<{ name: string }> }>;
@@ -268,7 +268,10 @@ function WorkspaceRunCells({
   );
 }
 
-function WorkspaceTagsCell({ tags }: Readonly<{ tags: readonly string[] }>): React.JSX.Element {
+function WorkspaceTagsCell({
+  tags,
+  workspace,
+}: Readonly<{ tags: readonly string[]; workspace: string }>): React.JSX.Element {
   return (
     <TableCell
       className={cn(
@@ -276,16 +279,11 @@ function WorkspaceTagsCell({ tags }: Readonly<{ tags: readonly string[] }>): Rea
         tags.length === 0 && "@max-4xl:hidden",
       )}
     >
-      <div className="flex flex-wrap gap-1">
-        {tags.map(
-          (tag): React.JSX.Element => (
-            <Badge key={tag} variant="secondary" title={tag}>
-              <span className="truncate">{tag}</span>
-            </Badge>
-          ),
-        )}
-        {tags.length === 0 && <span className="text-muted-foreground">—</span>}
-      </div>
+      {tags.length === 0 ? (
+        <span className="text-muted-foreground">—</span>
+      ) : (
+        <WorkspaceTags workspace={workspace} tags={tags} />
+      )}
     </TableCell>
   );
 }
@@ -347,7 +345,7 @@ function WorkspaceMetadataCells({
           </div>
         </TableCell>
       )}
-      {visibleColumns.includes("tags") && <WorkspaceTagsCell tags={tags} />}
+      {visibleColumns.includes("tags") && <WorkspaceTagsCell workspace={workspace.attributes.name} tags={tags} />}
     </>
   );
 }
@@ -374,9 +372,9 @@ const WorkspaceRow = memo(function WorkspaceRow({
   const canTag = permissions?.["can-update"] === true;
 
   return (
-    <TableRow className="group/row gap-x-5 @max-4xl:grid @max-4xl:grid-cols-[minmax(0,1fr)_auto] @xl:@max-4xl:grid-cols-[minmax(0,1fr)_minmax(0,.85fr)_auto] @max-4xl:items-center @max-4xl:px-4 @max-4xl:[&>td]:min-w-0 @max-4xl:[&>td]:px-0 @max-4xl:[&>td]:py-0.5">
-      <TableCell className="row-start-1 col-start-1 @4xl:sticky @4xl:left-0 @4xl:z-10 @4xl:bg-card @4xl:group-hover/row:bg-muted">
-        <div className="flex items-center gap-2">
+    <TableRow className="gap-x-5 focus-within:bg-accent/45 has-aria-expanded:bg-accent/45 @max-4xl:grid @max-4xl:grid-cols-[minmax(0,1fr)_auto] @xl:@max-4xl:grid-cols-[minmax(0,1fr)_minmax(0,.85fr)_auto] @max-4xl:items-center @max-4xl:px-4 @max-4xl:[&>td]:min-w-0 @max-4xl:[&>td]:px-0 @max-4xl:[&>td]:py-0.5">
+      <TableCell className="row-start-1 col-start-1">
+        <div className="flex items-center gap-2 @4xl:min-h-9">
           <Button
             variant="ghost"
             size="icon-sm"
@@ -605,7 +603,7 @@ function WorkspaceFilterBar({
           type="search"
           autoComplete="off"
           aria-label="Search workspaces"
-          placeholder="Find a name or tag"
+          placeholder="Name or tag"
           className="pl-9"
           value={search}
           onInput={(event: React.SyntheticEvent<HTMLInputElement>): void => {
@@ -650,7 +648,7 @@ function WorkspaceFilterBar({
             <option value="completed">Completed</option>
           </Select>
         </div>
-        <div className="@max-sm:col-span-full @4xl:w-36">
+        <div className="@max-sm:col-span-full @4xl:w-40">
           <Select
             id="workspace-project-filter"
             name="project"
@@ -668,7 +666,12 @@ function WorkspaceFilterBar({
             )}
           </Select>
         </div>
-        <Select aria-label="Workspace sort order" value={sort} onValueChange={onSortChange} className="@4xl:w-28">
+        <Select
+          aria-label="Workspace sort order"
+          value={sort}
+          onValueChange={onSortChange}
+          wrapperClassName="@4xl:w-32"
+        >
           <option value="name">Name A–Z</option>
           <option value="-name">Name Z–A</option>
         </Select>
@@ -790,7 +793,7 @@ function WorkspaceTable({
       >
         <TableHeader className="bg-muted @max-4xl:sr-only">
           <TableRow>
-            <TableHead className="sticky left-0 z-10 bg-muted">Workspace</TableHead>
+            <TableHead>Workspace</TableHead>
             {columns.map(
               ({ id, label, width }): React.JSX.Element => (
                 <TableHead key={id} className={width}>

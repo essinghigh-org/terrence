@@ -358,7 +358,7 @@ function RegistryToolbar({
           <>
             <Select
               aria-label="Filter by provider"
-              className="h-10 bg-card @3xl:w-40"
+              wrapperClassName="@3xl:w-40"
               value={providerFilter}
               onValueChange={(value): void => {
                 onBrowseParam("provider", value);
@@ -375,7 +375,7 @@ function RegistryToolbar({
             </Select>
             <Select
               aria-label="Filter by publishing type"
-              className="h-10 bg-card @3xl:w-40"
+              wrapperClassName="@3xl:w-40"
               value={publishingFilter}
               onValueChange={(value): void => {
                 onBrowseParam("publishing", value);
@@ -389,7 +389,7 @@ function RegistryToolbar({
         )}
         <Select
           aria-label={activeTab === "modules" ? "Sort registry" : "Sort providers"}
-          className={cn("h-10 bg-card", activeTab === "modules" && "col-span-2 @lg:col-span-1 @3xl:w-44")}
+          wrapperClassName={cn(activeTab === "modules" && "col-span-2 @lg:col-span-1 @3xl:w-44")}
           value={activeTab === "providers" && sort === "provider" ? "name" : sort}
           onValueChange={(value): void => {
             onBrowseParam("sort", value === "updated" ? "" : value);

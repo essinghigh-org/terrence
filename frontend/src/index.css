@@ -116,6 +116,13 @@
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
+  /* Key hints sit beside UI labels. Use the same type metrics, including in
+     the sidebar and command palette. Reserve monospace for code and data. */
+  kbd {
+    font: inherit;
+    font-weight: 500;
+    line-height: 1rem;
+  }
   ::selection {
     @apply bg-primary/20;
   }

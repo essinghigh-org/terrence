@@ -1620,7 +1620,7 @@ function TeamMembers({
           <Select
             id={`team-${team.id}-member`}
             aria-label={`Add a member to ${teamName(team)}`}
-            className="min-w-0 max-w-sm flex-1 basis-44"
+            wrapperClassName="max-w-sm flex-1 basis-44"
             value={selected}
             disabled={saving || choices.length === 0}
             onValueChange={setSelected}

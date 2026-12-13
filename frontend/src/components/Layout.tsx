@@ -1,7 +1,7 @@
 import { SiteBanner, SiteFooter, useSitePresentation } from "./SitePresentation";
 import { RunSandboxGate } from "./RunSandboxGate";
 import { TerrenceLogo } from "./brand/Terrence";
-import { Suspense, useCallback, useEffect, useRef, useState, type JSX, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type JSX, type ReactNode } from "react";
 import { Link, matchPath, type NavigateFunction, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
@@ -197,7 +197,7 @@ function resolveRoutePresence(
 function resolveOrgPath(orgName: string | undefined, hasOrg: boolean): { orgPath: string; currentOrgName: string } {
   return {
     orgPath: hasOrg && orgName !== undefined ? `/app/${encodeURIComponent(orgName)}` : "/app",
-    currentOrgName: orgName ?? "Choose an organization",
+    currentOrgName: orgName ?? "Organizations",
   };
 }
 
@@ -718,6 +718,7 @@ function OrgSwitcher({
     return (
       <Link
         to="/app"
+        aria-label="Choose from all organizations"
         className={cn(
           buttonVariants({ variant: "ghost" }),
           "min-w-0 max-w-36 shrink px-1.5 font-semibold sm:max-w-64 sm:px-3",
@@ -1348,7 +1349,7 @@ function BrandNavigation({
     >
       <Link
         to="/app"
-        aria-label={directory ? "Organizations" : "Home"}
+        aria-label={directory ? "Terrence organizations" : "Terrence home"}
         className={cn(
           "rounded-lg",
           sidebarCollapsed &&
@@ -1400,7 +1401,6 @@ function HeaderActions({
     <div className="flex shrink-0 items-center gap-0.5 sm:gap-2">
       <Button
         variant="ghost"
-        aria-label="Search commands and resources"
         aria-keyshortcuts="Meta+k Control+k"
         className="size-10 gap-2 px-0 font-normal text-muted-foreground sm:h-9 sm:w-60 sm:justify-start sm:border-border sm:bg-background sm:px-3 lg:w-72"
         onPointerEnter={(): void => {
@@ -1412,8 +1412,8 @@ function HeaderActions({
         onClick={onSearch}
       >
         <Search />
-        <span className="hidden min-w-0 truncate sm:block">Search or jump to…</span>
-        <kbd className="ml-auto hidden shrink-0 rounded border bg-card px-1.5 py-0.5 text-2xs font-medium sm:block">
+        <span className="sr-only sm:not-sr-only sm:min-w-0 sm:truncate">Search or jump to…</span>
+        <kbd aria-hidden="true" className="ml-auto hidden shrink-0 rounded border bg-card px-1.5 py-0.5 sm:block">
           {navigator.userAgent.includes("Macintosh") ? "⌘ K" : "Ctrl K"}
         </kbd>
       </Button>
@@ -1464,8 +1464,9 @@ function HeaderActions({
 
       {/* User Account Menu */}
       <DropdownMenu>
-        <DropdownMenuTrigger render={<Button variant="ghost" className="gap-1.5 px-1" aria-label="Account menu" />}>
-          <Avatar>
+        <DropdownMenuTrigger render={<Button variant="ghost" className="gap-1.5 px-1" />}>
+          <span className="sr-only">{accountName === "" ? "Account menu" : `Account menu for ${accountName}`}</span>
+          <Avatar aria-hidden="true">
             {avatarUrl !== "" && presentation["gravatar-enabled"] !== false ? (
               <AvatarImage src={avatarUrl} alt={accountName} className="rounded-full object-cover" />
             ) : (
@@ -1560,7 +1561,7 @@ function DesktopSidebar({
           <Keyboard className="size-[1.1rem]" />
           <span className={sidebarCollapsed ? "lg:sr-only" : undefined}>Keyboard shortcuts</span>
           {singleKeyShortcutsEnabled && !sidebarCollapsed && (
-            <kbd className="ml-auto rounded border px-1.5 text-xs">?</kbd>
+            <kbd className="ml-auto rounded border bg-card px-1.5 py-0.5">?</kbd>
           )}
         </Button>
       </div>
@@ -1595,7 +1596,8 @@ function SessionLayout({ children }: LayoutProps): JSX.Element {
     applyTheme();
   }, []);
 
-  useEffect((): void => {
+  // Reset before a cached view scrolls to a fragment in its effect.
+  useLayoutEffect((): void => {
     const main = document.getElementById("main-content");
     if (main instanceof HTMLElement) main.scrollTop = 0;
   }, [location.pathname]);

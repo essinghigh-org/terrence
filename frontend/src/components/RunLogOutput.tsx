@@ -14,6 +14,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { appendedLogLines, logMatchOffsets, truncateLogForDisplay } from "@/lib/log-display";
 import { safeHttpUrl } from "@/lib/safe-url";
 import { copyTextToClipboard } from "../lib/utils";
+import { Select } from "./ui/select";
 import { Button, buttonVariants } from "./ui/button";
 
 type LogPhase = "plan" | "apply";
@@ -37,18 +38,19 @@ function FollowControls({
   return (
     <>
       {onPhaseChange !== undefined && (
-        <select
+        <Select
           aria-label="Log phase"
           value={phase}
           onChange={(event): void => {
             const next = event.currentTarget.value;
             if (next === "plan" || next === "apply") onPhaseChange(next);
           }}
-          className="h-8 rounded-md border border-input bg-card px-2 font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          wrapperClassName="w-auto"
+          className="h-8 py-1 font-medium"
         >
           <option value="plan">Plan</option>
           <option value="apply">Apply</option>
-        </select>
+        </Select>
       )}
       <Button
         size="sm"

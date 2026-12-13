@@ -481,7 +481,7 @@ test("hides the site administration sidebar from non-admin users", async (): Pro
   });
   expect(view.queryByRole("link", { name: "Authentication" })).toBeNull();
   expect(view.queryByRole("link", { name: "Site overview" })).toBeNull();
-  expect(view.getByRole("link", { name: "Organizations" }).getAttribute("href")).toBe("/app");
+  expect(view.getByRole("link", { name: "Terrence organizations" }).getAttribute("href")).toBe("/app");
 });
 
 test("shows the security overview from existing admin controls", async (): Promise<void> => {

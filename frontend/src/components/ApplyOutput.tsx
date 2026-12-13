@@ -344,16 +344,6 @@ function ExecutionBadge({ execution }: Readonly<{ execution: ResourceExecutionPr
     );
   }
 
-  if (isInProgress(state)) {
-    return (
-      <Badge variant="info" className="gap-1.5 font-medium">
-        <Spinner className="size-3" />
-        <span className="capitalize">{state}…</span>
-        {elapsed !== undefined && <span className="font-mono text-2xs">[{elapsed}]</span>}
-      </Badge>
-    );
-  }
-
   if (state === "failed") {
     return (
       <Badge variant="destructive" className="gap-1">
@@ -363,11 +353,15 @@ function ExecutionBadge({ execution }: Readonly<{ execution: ResourceExecutionPr
     );
   }
 
+  const active = isInProgress(state);
+  const Icon = active ? Spinner : CheckCircle2;
   return (
-    <Badge variant="success" className="gap-1 font-medium">
-      <CheckCircle2 className="size-3" />
-      <span className="capitalize">{state}</span>
-      {elapsed !== undefined && <span className="font-mono text-2xs">({elapsed})</span>}
+    <Badge variant={active ? "info" : "success"} className="gap-1 font-medium">
+      <Icon className="size-3 shrink-0" />
+      <span className="truncate tabular-nums">
+        <span className="capitalize">{active ? `${state}…` : state}</span>
+        {elapsed !== undefined && (active ? ` [${elapsed}]` : ` (${elapsed})`)}
+      </span>
     </Badge>
   );
 }

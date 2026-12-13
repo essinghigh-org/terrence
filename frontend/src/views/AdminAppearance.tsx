@@ -3,6 +3,7 @@ import { fetchApi } from "../lib/api";
 import { useUnsavedChangesWarning } from "../lib/use-unsaved-changes";
 import { PageHeader, PageShell, SettingsSection } from "../components/PageHeader";
 import { Button } from "../components/ui/button";
+import { Select } from "../components/ui/select";
 import { Input } from "../components/ui/input";
 import { ConfirmDialog } from "../components/ui/confirm-dialog";
 import { SiteBanner, PRESENTATION_CHANGED_EVENT, type Announcement } from "../components/SitePresentation";
@@ -159,8 +160,7 @@ function BannerEditor({
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="block space-y-1">
             Style
-            <select
-              className="w-full rounded-md border bg-background p-2"
+            <Select
               value={draft.attributes.style}
               disabled={busy}
               onChange={(event): void => {
@@ -170,12 +170,11 @@ function BannerEditor({
               <option value="info">Information</option>
               <option value="warning">Warning</option>
               <option value="critical">Critical</option>
-            </select>
+            </Select>
           </label>
           <label className="block space-y-1">
             Audience
-            <select
-              className="w-full rounded-md border bg-background p-2"
+            <Select
               value={draft.attributes.audience}
               disabled={busy}
               onChange={(event): void => {
@@ -184,7 +183,7 @@ function BannerEditor({
             >
               <option value="authenticated_only">Signed-in users</option>
               <option value="all_users">Everyone, including sign-in pages</option>
-            </select>
+            </Select>
           </label>
         </div>
         <label className="flex items-center gap-2">

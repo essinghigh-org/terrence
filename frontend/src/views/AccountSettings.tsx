@@ -391,7 +391,7 @@ function AppearanceCard({ account }: Readonly<{ account: Account }>): JSX.Elemen
                   setDisplayTimezone(value === "utc" ? "utc" : "local");
                 }}
               >
-                <option value="local">Browser local timezone</option>
+                <option value="local">Browser timezone</option>
                 <option value="utc">UTC</option>
               </Select>
             </div>

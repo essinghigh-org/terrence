@@ -219,7 +219,7 @@ function VersionInfoCard({
         <div>
           <p className="text-xs text-muted-foreground">Version</p>
           <Select
-            className="mt-1"
+            wrapperClassName="mt-1"
             aria-label="Select module version"
             disabled={versions.length === 0}
             value={selectedVersion?.version ?? ""}

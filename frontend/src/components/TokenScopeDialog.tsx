@@ -922,7 +922,8 @@ export function TokenScopeDialog({
             )}
             <Select
               aria-label="Combine with"
-              className="h-7 font-mono font-semibold w-auto text-xs"
+              wrapperClassName="w-auto"
+              className="h-7 py-1 font-semibold text-xs sm:text-xs"
               value={node.combinator}
               onChange={(e): void => {
                 setCombinator(path, e.target.value as "AND" | "OR");

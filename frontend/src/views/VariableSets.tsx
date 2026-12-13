@@ -19,7 +19,7 @@ import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectItem } from "@/components/ui/select";
 import { fetchAllApiPages, fetchApi } from "@/lib/api";
 import { PageHeader, PageShell } from "@/components/PageHeader";
 
@@ -144,6 +144,7 @@ function VariableFormFields({
           <FieldLabel htmlFor="variable-category">Category</FieldLabel>
           {/* SAFETY: the select options are generated from the same union; the change event carries one of them. */}
           <Select
+            id="variable-category"
             name="variable-category"
             value={category}
             onValueChange={(val: string): void => {
@@ -151,13 +152,8 @@ function VariableFormFields({
               onCategoryChange(val as VariableCategory);
             }}
           >
-            <SelectTrigger id="variable-category" className="w-full">
-              <SelectValue placeholder="Select category" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="terraform">Terraform</SelectItem>
-              <SelectItem value="env">Environment</SelectItem>
-            </SelectContent>
+            <SelectItem value="terraform">Terraform</SelectItem>
+            <SelectItem value="env">Environment</SelectItem>
           </Select>
         </Field>
         <Field>
