@@ -5,7 +5,7 @@ import {
   readVersionedJson,
   versionedJson,
 } from "./db-json";
-import { decryptSecretSync, encryptSecret, isEncryptedSecret } from "./secrets";
+import { decryptSecretSync, encryptSecret, isEncryptedSecret, openSecretSync } from "./secrets";
 import { join } from "node:path";
 
 /**
@@ -603,6 +603,24 @@ export function tokenExpiry(value: unknown): number | null {
 }
 
 type StateDocument = Readonly<{ text: string; parsed: Readonly<Record<string, unknown>> | null }>;
+type StateSource = Readonly<{ workspaceId: string; id: string }>;
+
+// A state detail read usually precedes a download of the very same document.
+// Keep only fixed-size fingerprints of authenticated, directly encoded JSON.
+// No state, resource values or compressed bytes are retained.
+const directStateDownloads = new Set<string>();
+const MAX_DIRECT_STATE_DOWNLOADS = 512;
+
+function openState(state: string, source?: StateSource) {
+  const { text, authentication } = openSecretSync(state, stateStorageDir());
+  const fingerprint =
+    source !== undefined && authentication !== null && text.length >= 4096
+      ? new Bun.CryptoHasher("sha256")
+          .update(JSON.stringify([source.workspaceId, source.id, authentication]))
+          .digest("hex")
+      : null;
+  return { text, encrypted: authentication !== null, fingerprint };
+}
 
 function jsonDocument(text: string): StateDocument {
   const parsed: unknown = JSON.parse(text);
@@ -611,12 +629,26 @@ function jsonDocument(text: string): StateDocument {
 
 /** Read the exact bytes and the parsed object together. Do not normalize the
  * text by re-serializing it: checksums, whitespace and wide numbers matter. */
-export function readStateDocument(state: string | null): StateDocument {
+export function readStateDocument(state: string | null, source?: StateSource): StateDocument {
   if (state === null) return { text: "", parsed: {} };
-  const encrypted = isEncryptedSecret(state);
-  const plaintext = encrypted ? decryptStatePayload(state) : state;
+  return parseOpenedState(openState(state, source));
+}
+
+function parseOpenedState({
+  text: plaintext,
+  encrypted,
+  fingerprint,
+}: Readonly<ReturnType<typeof openState>>): StateDocument {
   try {
-    return jsonDocument(plaintext);
+    const document = jsonDocument(plaintext);
+    if (fingerprint !== null && document.parsed !== null && !isEncryptedStateEnvelope(document.parsed)) {
+      directStateDownloads.add(fingerprint);
+      if (directStateDownloads.size > MAX_DIRECT_STATE_DOWNLOADS) {
+        const oldest = directStateDownloads.values().next().value;
+        if (oldest !== undefined) directStateDownloads.delete(oldest);
+      }
+    }
+    return document;
   } catch (error) {
     try {
       return jsonDocument(Buffer.from(plaintext, "base64").toString("utf8"));
@@ -625,6 +657,15 @@ export function readStateDocument(state: string | null): StateDocument {
       return { text: plaintext, parsed: null };
     }
   }
+}
+
+/** Always authenticate the current ciphertext before using prior validation.
+ * Legacy base64, plaintext and opaque documents keep their original decoder. */
+export function readStateDownload(state: string, source: StateSource, requireStructured: boolean): string | null {
+  const opened = openState(state, source);
+  if (opened.fingerprint !== null && directStateDownloads.has(opened.fingerprint)) return opened.text;
+  const document = parseOpenedState(opened);
+  return requireStructured && isEncryptedStateEnvelope(document.parsed) ? null : document.text;
 }
 
 export function decodeStatePayload(state: unknown): string {

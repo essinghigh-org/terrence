@@ -355,7 +355,15 @@ export async function decryptSecret(value: string): Promise<string> {
  * with a message naming the missing file.
  */
 export function decryptSecretSync(value: string, storageDir: string): string {
-  if (!isEncryptedSecret(value)) return value;
+  return openSecretSync(value, storageDir).text;
+}
+
+type OpenedSecret = Readonly<{ text: string; authentication: string | null }>;
+
+/** The nonce and tag identify an encrypted document only after successful
+ * authentication. Never let a caller use an unverified envelope header. */
+export function openSecretSync(value: string, storageDir: string): OpenedSecret {
+  if (!isEncryptedSecret(value)) return { text: value, authentication: null };
 
   const [, , ivEncoded, tagEncoded, ciphertextEncoded] = value.split(":");
   if (ivEncoded === undefined || tagEncoded === undefined || ciphertextEncoded === undefined) {
@@ -367,10 +375,15 @@ export function decryptSecretSync(value: string, storageDir: string): string {
   const ciphertext = Buffer.from(ciphertextEncoded, "base64");
 
   // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- node:crypto CipherKey requires a mutable Buffer
-  const decrypt = (key: Buffer): string => {
+  const decrypt = (key: Buffer): OpenedSecret => {
     const decipher = createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    const plaintext = decipher.update(ciphertext);
+    const tail = decipher.final();
+    return {
+      text: (tail.length === 0 ? plaintext : Buffer.concat([plaintext, tail])).toString("utf8"),
+      authentication: `${iv.toString("base64")}:${tag.toString("base64")}`,
+    };
   };
 
   const resolvedDir = resolve(storageDir);

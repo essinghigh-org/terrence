@@ -35,8 +35,7 @@ import {
   encryptStateFields,
   encryptStatePayload,
   isClientEncryptedState,
-  isEncryptedStateEnvelope,
-  readStateDocument,
+  readStateDownload,
   parseTerraformStatePayload,
   statePayloadError,
   statePayloadWithSerial,
@@ -2319,16 +2318,19 @@ async function stateDownload(payload: string, request: Request, set: SetObj): Pr
   if (encoding === null) return new Response(null, { status: 406 });
   if (encoding === "identity" || (payload.length < 4096 && preferredEncoding(accept, false) === "identity"))
     return payload;
-  const encoded = await compressState(payload, { level: 1 });
+  const encoded = await compressState(Buffer.from(payload), { level: 1 });
   return new Response(encoded, { headers: { "Content-Encoding": "gzip" } });
 }
 
-function jsonDownloadPayload(raw: string | null, json: string): string | null {
-  if (raw === json) {
-    const { text, parsed } = readStateDocument(json);
-    return isEncryptedStateEnvelope(parsed) ? null : text;
-  }
-  return isClientEncryptedState(raw) ? null : decodeStatePayload(json);
+function downloadPayload(
+  source: Readonly<{ id: string; workspaceId: string; statePayload: string | null }>,
+  stored: string,
+  json: boolean,
+): string | null {
+  if (!json || source.statePayload === stored) return readStateDownload(stored, source, json);
+  // A separate JSON representation must still respect the original state's
+  // client-side encryption, even when that JSON has been downloaded before.
+  return isClientEncryptedState(source.statePayload) ? null : readStateDownload(stored, source, false);
 }
 
 async function downloadWorkspace(workspaceId: string, path: string, { request, user, orgId, teamId, run }: ParamCtx) {
@@ -2341,21 +2343,43 @@ async function downloadWorkspace(workspaceId: string, path: string, { request, u
     : undefined;
 }
 
+// Writers often use the same sealed bytes for both representations. Keep
+// both columns readable for older servers but transfer only one copy from
+// the database. The presence bit distinguishes equal JSON from absent JSON.
+const bytewise = isPostgres ? sql`collate "C"` : sql`collate binary`;
+const downloadJsonColumns = {
+  hasJsonState,
+  distinctJson: sql<string | null>`nullif(${stateVersions.jsonState} ${bytewise}, ${stateVersions.statePayload})`,
+};
+
+async function loadDownloadVersion(id: string, json: boolean) {
+  const [version] = await db
+    .select({
+      id: stateVersions.id,
+      workspaceId: stateVersions.workspaceId,
+      serial: stateVersions.serial,
+      status: stateVersions.status,
+      statePayload: stateVersions.statePayload,
+      ...(json ? downloadJsonColumns : {}),
+    })
+    .from(stateVersions)
+    .where(eq(stateVersions.id, id))
+    .limit(1);
+  return version;
+}
+
 async function downloadStateVersion(ctx: ParamCtx, endpoint: "download" | "json-download"): Promise<unknown> {
   const { params, user, request, set } = ctx;
   const stateVersionId = params["state_version_id"] ?? "";
   const json = endpoint === "json-download";
-  const sv = await db.query.stateVersions.findFirst({
-    columns: { workspaceId: true, serial: true, status: true, statePayload: true, jsonState: json },
-    where: eq(stateVersions.id, stateVersionId),
-  });
+  const sv = await loadDownloadVersion(stateVersionId, json);
   if (sv === undefined) {
     (set as { status: number }).status = 404;
     return { errors: [{ status: "404", title: "Not Found" }] };
   }
   const path = `/api/v2/state-versions/${stateVersionId}/${endpoint}`;
   const ws = await downloadWorkspace(sv.workspaceId, path, ctx);
-  const stored = json ? "jsonState" in sv && sv.jsonState : sv.statePayload;
+  const stored = json ? sv.hasJsonState && (sv.distinctJson ?? sv.statePayload) : sv.statePayload;
   if (
     ws === undefined ||
     typeof stored !== "string" ||
@@ -2365,7 +2389,7 @@ async function downloadStateVersion(ctx: ParamCtx, endpoint: "download" | "json-
     (set as { status: number }).status = 404;
     return { errors: [{ status: "404", title: "Not Found" }] };
   }
-  const payload = json ? jsonDownloadPayload(sv.statePayload, stored) : decodeStatePayload(stored);
+  const payload = downloadPayload(sv, stored, json);
   if (payload === null) {
     (set as { status: number }).status = 422;
     return {

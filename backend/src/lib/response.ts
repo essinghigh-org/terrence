@@ -1538,7 +1538,7 @@ export function stateVersionResource(
   run?: Readonly<{ status: string; message: string | null }> | null,
   authorization?: AuthorizedStateAccess,
 ): Record<string, unknown> {
-  const { text: payload, parsed } = readStateDocument(state.statePayload);
+  const { text: payload, parsed } = readStateDocument(state.statePayload, state);
   const encrypted = isEncryptedStateEnvelope(parsed);
   const resources = encrypted ? [] : extractStateResources(parsed);
   const aggregates = buildStateAggregates(resources);

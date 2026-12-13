@@ -150,6 +150,38 @@ of 1.64 ms per request. The database after checkpoint went from 80,080,896
 to 76,369,920 bytes. Peak process RSS including setup went from 460,612 to
 342,968 KiB. PostgreSQL has separate functional tests and query plans.
 
+### Repeated state downloads (2026-12-13)
+
+From `backend`, run `bun run bench/state.bench.ts --transfers` for 20 versions
+with 128 subnets and 4,096 interfaces each. Use `--large` for two versions with
+1,024 subnets and 32,768 interfaces each. Copy the same script to `9d2aa83`
+for the baseline. Each fixture stores identical encrypted raw and JSON state.
+The first warmup checks the downloaded document against the original SHA-256.
+
+These are median times in milliseconds across five alternating pairs on a
+shared host with Bun 1.4.5 pinned to four cores. Each operation had three
+warmups and 21 timed samples using real handlers and temporary SQLite files.
+The last row includes decoding the current-version response and following its
+signed URL without a bearer token. Network latency is excluded.
+
+| Operation | 1.39 MB wall | 1.39 MB CPU | 11.24 MB wall | 11.24 MB CPU |
+|---|---:|---:|---:|---:|
+| Raw state | 4.74 → 2.50 | 5.49 → 3.47 | 31.92 → 16.07 | 33.45 → 17.18 |
+| Raw state with gzip | 5.68 → 3.67 | 6.46 → 4.21 | 40.59 → 24.51 | 41.76 → 24.97 |
+| JSON state with gzip | 6.14 → 4.64 | 6.79 → 5.33 | 48.48 → 32.26 | 50.95 → 33.24 |
+| Current version and signed gzip download | 20.28 → 17.24 | 21.47 → 19.22 | 165.06 → 144.09 | 170.57 → 155.49 |
+
+Raw gzip responses stayed at 69,045 and 549,771 bytes. Median process peak RSS
+including setup rose from 321,900 to 339,712 KiB on the smaller workload and
+from 799,172 to 820,732 KiB on the larger one.
+
+Each download still checks access, authenticates the current ciphertext and
+records an audit event. The process remembers up to 512 fingerprints tying
+successful JSON validation to a workspace, version, nonce and authentication
+tag. It retains no state bytes in that cache. The first read still parses
+the document. Legacy plaintext, base64 and opaque states keep their existing
+decoding rules.
+
 ## Results (2026-08-15)
 
 ### DB queries (60k runs, 200 workspaces) — the headline win
