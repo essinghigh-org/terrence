@@ -16,6 +16,8 @@ benches boot their own temp database.
 | `http-routes.bench.ts` | Real end-to-end HTTP: boot the app against a temp DB, time authed/unauth requests |
 | `openapi.bench.ts` | First request, repeat download and conditional revalidation of the API document. |
 | `run-history.bench.ts` | Authenticated run history with 10,000 additional runs, configuration versions, variables and policy diagnostics. Reports SQLite allocation, SQL count, response bytes and CPU time. |
+| `run-logs.bench.ts` | Live and archived log slices, authenticated reads and polls after new output arrives. |
+| `worker-poll.bench.ts` | Work selection with empty queues, future jobs, exited agents and locked workspaces. |
 | `state.bench.ts` | Encrypted state writes, authenticated history, downloads, resources, dependency graph, outputs and MCP reads. |
 | `varsets.bench.ts` | Authenticated workspace variable set refresh with 100 sets and 1,600 variables. |
 | `frontend/bench/frontend.bench.ts` | cn() patterns |
@@ -23,7 +25,7 @@ benches boot their own temp database.
 | `frontend/bench/run-output.bench.ts` | Render and filter large plan and apply results in jsdom |
 | `maintenance.bench.ts` | Compute scheduled maintenance windows |
 | `scim-groups.bench.ts` | Change group membership through authenticated SCIM requests |
-| `variables.bench.ts` | Read workspace variables through the API |
+| `variables.bench.ts` | Prepare plan inputs and resolve workspace variables with overlapping sets. |
 | `migration-digest.bench.ts` | Verify the SQLite source digest for a 128 MiB table of run-sized text values. |
 
 ## Additional request workloads (2026-12-13)
@@ -106,9 +108,9 @@ the fonts and form, then open it again in the same profile. Count static
 HTTP responses including headers and 304s, excluding API requests.
 
 In a loopback replay with Chromium 159, the initial visit transferred
-about 269 KB, down from 853 KB. The warm visit transferred 1,338 bytes,
+about 246 KB, down from 853 KB. The warm visit transferred 1,339 bytes,
 down from 2,808. The two fonts total 48 KB on first load. Keeping
-gzip copies beside the assets adds about 692 KB on disk. Bundle hashes
+gzip copies beside the assets adds about 698 KB on disk. Bundle hashes
 and exact totals vary by build.
 
 ## Workspace variable sets (2026-12-13)
@@ -155,6 +157,54 @@ including the run ID tie-breaker. The fixture used about 824 KiB more
 SQLite space (+4%, excluding WAL). Response sizes stayed the same.
 These numbers describe this workload on a shared host. PostgreSQL has
 the same index and API contract tests, but these timings cover SQLite only.
+
+## Worker polls and run logs (2026-12-13)
+
+Run these commands from `backend`. To reproduce the comparison, copy the
+two scripts into the same directory at `e684499`. That revision already
+includes the earlier query and agent upload changes.
+
+```sh
+bun --no-env-file bench/worker-poll.bench.ts
+bun --no-env-file bench/run-logs.bench.ts
+bun --no-env-file bench/run-logs.bench.ts --agent-chunks
+```
+
+The tables show medians across five paired trials, alternating which
+revision ran first. Each script used a temporary SQLite database on a
+shared host with Bun 1.4.5. The fixtures used synthetic inputs, disabled
+background workers and no external network.
+
+| Work selection | Before | After |
+|---|---:|---:|
+| Empty queue, three durable claims plus run and schedule checks | 721 µs | 33 µs |
+| Process CPU per empty cycle | 844 µs | 54 µs |
+| Claim with 10,000 jobs due in the future | 122 µs | 4 µs |
+| Check for stale work with 1,000 exited agents | 1,416 µs | 43 µs |
+| Check 50 pending runs on a locked workspace | 3,267 µs | 164 µs |
+
+The empty cycle used 2,500 timed iterations per trial. These figures
+measure the poll functions directly. The check interval and lease
+deadlines are unchanged. Whole-server CPU savings depend on how often the
+queues are empty.
+
+| Log read | Before | After |
+|---|---:|---:|
+| Live, authenticated 4 KiB request, 10,000 × 2 KiB rows | 45.208 ms | 0.897 ms |
+| Live, authenticated 4 KiB request, 1,000 × 64 KiB chunks | 78.600 ms | 0.917 ms |
+| Live, internal 4 KiB read on those agent chunks | 75.331 ms | 0.050 ms |
+| Append one 64 KiB chunk and read the new output | 77.536 ms | 8.693 ms |
+| Archive, first internal read, 10,000 rows | 4.016 ms | 4.913 ms |
+| Archive, warm authenticated 4 KiB request, 10,000 rows | 2.332 ms | 0.972 ms |
+| Archive, warm authenticated 20-row page, 64 KiB chunks | 5.537 ms | 5.581 ms |
+
+Each warm measurement used 20 timed samples per trial, moving the
+requested window between reads. Authenticated measurements include
+request handling and reading the body in process. They exclude network
+transit and browser rendering. Reusing offsets speeds up repeated reads
+of an unchanged log. The first archive read pays for building the index.
+The live optimization applies to SQLite logs of at most 16,384 rows.
+PostgreSQL uses its existing live query.
 
 ## Encrypted state (2026-12-13)
 
