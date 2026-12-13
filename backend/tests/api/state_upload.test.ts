@@ -30,11 +30,31 @@ describe("Terraform/OpenTofu state import", () => {
     await cleanupSeed(seed);
   });
 
-  it("accepts a structurally valid partial state and preserves it", async () => {
+  const versionsPath = `/api/v2/workspaces/${workspaceId}/state-versions`;
+  const upload = (body: string) => request(`${versionsPath}/upload`, { method: "POST", headers, body });
+  const pendingVersion = async (serial: number) => {
+    const response = await request(versionsPath, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ data: { type: "state-versions", attributes: { serial } } }),
+    });
+    expect(response.status).toBe(201);
+    return (await response.json()).data.id as string;
+  };
+  const complete = (id: string, serial: number, lineage: string) =>
+    request(`/api/v2/state-versions/${id}/upload`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ version: 4, serial, lineage, resources: [] }),
+    });
+
+  // Regression: d503fef
+  it("preserves an imported state through invalid replacements and permits a retry with the original lineage", async () => {
+    const original = "migration-lineage";
     const state = JSON.stringify({
       version: 4,
       serial: 1,
-      lineage: "migration-lineage",
+      lineage: original,
       resources: [
         {
           mode: "managed",
@@ -45,115 +65,42 @@ describe("Terraform/OpenTofu state import", () => {
         },
       ],
     });
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/workspaces/${workspaceId}/state-versions/upload`, {
-        method: "POST",
-        headers,
-        body: state,
-      }),
-      201,
-      "state-versions",
-    );
-    expect(resource.attributes["serial"]).toBe(1);
-    expect(resource.attributes["state-version"]).toBe(4);
-    expect(resource.attributes["lineage"]).toBe("migration-lineage");
+    const resource = await expectSuccessResponse(await upload(state), 201, "state-versions");
+    expect(resource.attributes).toMatchObject({ serial: 1, "state-version": 4, lineage: original });
 
-    const downloaded = await request(`/api/v2/state-versions/${resource.id}/download`, { headers });
-    expect(downloaded.status).toBe(200);
-    expect(await downloaded.text()).toBe(state);
-  });
-
-  it("rejects JSON that is not a Terraform/OpenTofu state shape", async () => {
-    for (const state of [
-      { version: 4, serial: 1, lineage: "lineage", resources: [{}] },
-      { version: 4, serial: 1, lineage: "lineage", resources: "not-an-array" },
-      { version: 3, serial: 1, lineage: "lineage", resources: [] },
-    ]) {
+    // Each attempted replacement otherwise has the right serial and lineage.
+    for (const change of [{ resources: [{}] }, { resources: "not-an-array" }, { version: 3, resources: [] }]) {
       await expectErrorResponse(
-        await request(`/api/v2/workspaces/${workspaceId}/state-versions/upload`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(state),
-        }),
+        await upload(JSON.stringify({ version: 4, serial: 2, lineage: original, ...change })),
         400,
       );
     }
     expect(
       await db.select({ id: stateVersions.id }).from(stateVersions).where(eq(stateVersions.workspaceId, workspaceId)),
-    ).toHaveLength(1);
-  });
+    ).toEqual([{ id: resource.id }]);
+    const downloaded = await request(`/api/v2/state-versions/${resource.id}/download`, { headers });
+    expect(downloaded.status).toBe(200);
+    expect(await downloaded.text()).toBe(state);
 
-  // Regression: d503fef
-  it("keeps a pending upload retryable across every single-character lineage mismatch", async () => {
-    const pendingState = await request(`/api/v2/workspaces/${workspaceId}/state-versions`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        data: {
-          type: "state-versions",
-          attributes: { serial: 2 },
-        },
-      }),
-    });
-    expect(pendingState.status).toBe(201);
-    const pendingResource = (await pendingState.json()).data as { id: string };
-
-    const original = "migration-lineage";
+    const pendingId = await pendingVersion(2);
     for (let i = 0; i < original.length; i++) {
       const lineage = original.slice(0, i) + "X" + original.slice(i + 1);
-      const rejected = await request(`/api/v2/state-versions/${pendingResource.id}/upload`, {
-        method: "PUT",
-        headers,
-        body: JSON.stringify({ version: 4, serial: 2, lineage, resources: [] }),
-      });
+      const rejected = await complete(pendingId, 2, lineage);
       expect(rejected.status).toBe(422);
-      const row = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, pendingResource.id) });
+      const row = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, pendingId) });
       expect(row?.status).toBe("pending");
     }
+    expect((await complete(pendingId, 2, original)).status).toBe(200);
 
-    const matchingState = JSON.stringify({ version: 4, serial: 2, lineage: original, resources: [] });
-    const accepted = await request(`/api/v2/state-versions/${pendingResource.id}/upload`, {
-      method: "PUT",
-      headers,
-      body: matchingState,
-    });
-    expect(accepted.status).toBe(200);
-
-    const malformedPending = await request(`/api/v2/workspaces/${workspaceId}/state-versions`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        data: {
-          type: "state-versions",
-          attributes: { serial: 3 },
-        },
-      }),
-    });
-    expect(malformedPending.status).toBe(201);
-    const malformedPendingResource = (await malformedPending.json()).data as { id: string };
-    await db
-      .update(stateVersions)
-      .set({ statePayload: "not-a-json-state" })
-      .where(eq(stateVersions.id, pendingResource.id));
-
-    const malformedRejected = await request(`/api/v2/state-versions/${malformedPendingResource.id}/upload`, {
-      method: "PUT",
-      headers,
-      body: JSON.stringify({ version: 4, serial: 3, lineage: "migration-lineage", resources: [] }),
-    });
-    expect(malformedRejected.status).toBe(422);
-    expect(
-      (await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, malformedPendingResource.id) }))?.status,
-    ).toBe("pending");
-
-    const deleted = await request(`/api/v2/state-versions/${malformedPendingResource.id}`, {
-      method: "DELETE",
-      headers,
-    });
+    // An unreadable predecessor must not silently start a new lineage.
+    const nextId = await pendingVersion(3);
+    await db.update(stateVersions).set({ statePayload: "not-a-json-state" }).where(eq(stateVersions.id, pendingId));
+    expect((await complete(nextId, 3, original)).status).toBe(422);
+    const readNext = () => db.query.stateVersions.findFirst({ where: eq(stateVersions.id, nextId) });
+    expect((await readNext())?.status).toBe("pending");
+    const deleted = await request(`/api/v2/state-versions/${nextId}`, { method: "DELETE", headers });
     expect(deleted.status).toBe(204);
     expect(await deleted.text()).toBe("");
-    expect(
-      await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, malformedPendingResource.id) }),
-    ).toBeUndefined();
+    expect(await readNext()).toBeUndefined();
   });
 });

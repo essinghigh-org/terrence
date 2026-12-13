@@ -25,7 +25,6 @@ describe("team workspace permission validation", () => {
   const userId = `user-team-workspace-permissions-${suffix}`;
   const token = `token-team-workspace-permissions-${suffix}`;
   const adminMembershipId = `tm-team-workspace-admin-${suffix}`;
-  let createdRelationshipId: string | undefined;
 
   const request = (path: string, method: string, body?: unknown): Promise<Response> =>
     app.handle(
@@ -117,8 +116,7 @@ describe("team workspace permission validation", () => {
       // Regression: 691973a
       for (const permission of ["read", "run-read", "variables-read", "state-read", "state-outputs"] as const) {
         const ids = await workspaceIdsForPermission(orgId, userId, null, null, permission);
-        expect(ids).toContain(workspaceId);
-        expect(ids).not.toContain(otherWorkspaceId);
+        expect(ids).toEqual([workspaceId]);
       }
       await db.insert(apiTokens).values({
         id: scopeId,
@@ -127,13 +125,16 @@ describe("team workspace permission validation", () => {
         scopes: JSON.stringify({ version: 1, orgs: [orgId], permissions: { "variables:read": true } }),
         expiresAt: Date.now() + 60_000,
       });
-      const response = await app.handle(
-        new Request("http://terrence.test/api/v2/vars", { headers: { Authorization: `Bearer ${scopeToken}` } }),
-      );
-      expect(response.status).toBe(200);
-      const document = (await response.json()) as { data: { id: string }[] };
-      expect(document.data.map((resource): string => resource.id)).toContain(`${scopeId}-local`);
-      expect(document.data.map((resource): string => resource.id)).not.toContain(`${scopeId}-other`);
+      const variableIds = async (credential: string) => {
+        const response = await app.handle(
+          new Request("http://terrence.test/api/v2/vars", { headers: { Authorization: `Bearer ${credential}` } }),
+        );
+        expect(response.status).toBe(200);
+        const document = (await response.json()) as { data: { id: string }[] };
+        return document.data.map((resource) => resource.id).sort();
+      };
+      expect(await variableIds(token)).toEqual([`${scopeId}-local`, `${scopeId}-other`]);
+      expect(await variableIds(scopeToken)).toEqual([`${scopeId}-local`]);
     } finally {
       await db.delete(apiTokens).where(eq(apiTokens.id, scopeId));
       await db.delete(workspaceVariables).where(eq(workspaceVariables.id, `${scopeId}-local`));
@@ -186,7 +187,7 @@ describe("team workspace permission validation", () => {
     );
     expect(allowedCreate.status).toBe(201);
     const allowedDocument = (await allowedCreate.json()) as { data: { id: string } };
-    createdRelationshipId = allowedDocument.data.id;
+    const createdRelationshipId = allowedDocument.data.id;
 
     for (const attributes of [{ permissions: override }, override]) {
       const deniedPatch = await request(`/api/v2/team-workspaces/${createdRelationshipId}`, "PATCH", {
@@ -205,18 +206,23 @@ describe("team workspace permission validation", () => {
       .update(teams)
       .set({ organizationAccess: { "manage-policy-overrides": true } })
       .where(eq(teams.id, adminTeamId));
-    const allowedPatch = await request(`/api/v2/team-workspaces/${createdRelationshipId}`, "PATCH", {
-      data: {
-        type: "team-workspaces",
-        attributes: { permissions: { runs: "read", "policy-overrides": true } },
-      },
-    });
-    expect(allowedPatch.status).toBe(200);
-    expect(
-      (await db.query.teamWorkspaces.findFirst({ where: eq(teamWorkspaces.id, createdRelationshipId) }))?.permissions,
-    ).toEqual({
-      runs: "read",
-      "policy-overrides": true,
-    });
+    try {
+      const allowedPatch = await request(`/api/v2/team-workspaces/${createdRelationshipId}`, "PATCH", {
+        data: {
+          type: "team-workspaces",
+          attributes: { permissions: { runs: "read", "policy-overrides": true } },
+        },
+      });
+      expect(allowedPatch.status).toBe(200);
+      expect(
+        (await db.query.teamWorkspaces.findFirst({ where: eq(teamWorkspaces.id, createdRelationshipId) }))?.permissions,
+      ).toEqual({
+        runs: "read",
+        "policy-overrides": true,
+      });
+    } finally {
+      // This organization grant also confers read access to every workspace.
+      await db.update(teams).set({ organizationAccess: {} }).where(eq(teams.id, adminTeamId));
+    }
   });
 });

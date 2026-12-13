@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { createHash } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
@@ -54,13 +53,11 @@ describe("Admin Operations API contract", () => {
       { id: isolatedOrgId, name: isolatedOrgName, defaultIacBinary: "tofu", defaultTerraformVersion: "1.9.0" },
     ]);
     await db.insert(organizationMemberships).values([{ id: crypto.randomUUID(), userId, orgId, role: "owner" }]);
-    // Token stored as hash
-    const tokenHash = createHash("sha256").update(token).digest("hex");
     await db.insert(apiTokens).values([
-      { id: crypto.randomUUID(), token: tokenHash, userId },
+      { id: crypto.randomUUID(), token: hashAuthenticationToken(token), userId },
       {
         id: crypto.randomUUID(),
-        token: createHash("sha256").update(unscopedAdminToken).digest("hex"),
+        token: hashAuthenticationToken(unscopedAdminToken),
         userId: unscopedAdminId,
       },
     ]);
@@ -87,23 +84,11 @@ describe("Admin Operations API contract", () => {
   });
 
   afterAll(async () => {
-    await db.delete(runs).where(eq(runs.workspaceId, workspaceId));
-    await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
-    await db.delete(runs).where(eq(runs.workspaceId, isolatedWorkspaceId));
-    await db.delete(workspaces).where(eq(workspaces.id, isolatedWorkspaceId));
-    const tokenHash = createHash("sha256").update(token).digest("hex");
-    await db.delete(apiTokens).where(eq(apiTokens.token, tokenHash));
-    await db
-      .delete(apiTokens)
-      .where(eq(apiTokens.token, createHash("sha256").update(unscopedAdminToken).digest("hex")));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, orgId));
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(organizations).where(eq(organizations.id, isolatedOrgId));
-    await db.delete(users).where(eq(users.username, userId));
-    await db.delete(users).where(eq(users.username, unscopedAdminId));
+    await db.delete(organizations).where(inArray(organizations.id, [orgId, isolatedOrgId]));
+    await db.delete(users).where(inArray(users.id, [userId, unscopedAdminId]));
   });
 
-  it("lists site admin resources and active runs", async () => {
+  it("lets site admins inspect active runs and remove workspaces and organizations without membership", async () => {
     const budgets = await request("/api/v2/admin/resource-budgets");
     expect(budgets.status).toBe(200);
     const budgetsBody = (await budgets.json()) as {
@@ -113,41 +98,33 @@ describe("Admin Operations API contract", () => {
     expect(typeof budgetsBody.data.attributes.snapshot.queued).toBe("number");
     expect(JSON.stringify(budgetsBody)).not.toContain(orgId);
 
-    const getUsersRes = await request("/api/v2/admin/users");
-    expect(getUsersRes.status).toBe(200);
-    const getUsersBody = await getUsersRes.json();
-    expect(getUsersBody.data.some((u: any) => u.id === userId)).toBeTrue();
+    const listAdmin = async (path: string) => {
+      const response = await request(`/api/v2/admin/${path}`);
+      expect(response.status, path).toBe(200);
+      return (await response.json()).data as { id: string; attributes: Record<string, unknown> }[];
+    };
+    expect(await listAdmin(`users?q=${userId}`)).toContainEqual(expect.objectContaining({ id: userId }));
+    const user = await request(`/api/v2/admin/users/${userId}`);
+    expect(user.status).toBe(200);
+    expect((await user.json()).data.attributes.username).toBe(userId);
 
-    const getUserRes = await request(`/api/v2/admin/users/${userId}`);
-    expect(getUserRes.status).toBe(200);
-    const getUserBody = await getUserRes.json();
-    expect(getUserBody.data.attributes.username).toBe(userId);
+    // go-tfe identifies an AdminOrganization by its name.
+    const orgs = await listAdmin("organizations");
+    expect(orgs.find((org) => org.id === orgName)?.attributes["default-iac-binary"]).toBe("terraform");
+    expect(orgs.find((org) => org.id === isolatedOrgName)?.attributes).toMatchObject({
+      "default-iac-binary": "tofu",
+      "default-terraform-version": "1.9.0",
+    });
 
-    // The organization name is go-tfe’s AdminOrganization primary field.
-    const getOrgsRes = await request("/api/v2/admin/organizations");
-    expect(getOrgsRes.status).toBe(200);
-    const getOrgsBody = await getOrgsRes.json();
-    const orgRow = getOrgsBody.data.find((o: any) => o.id === orgName);
-    expect(orgRow?.attributes?.["default-iac-binary"]).toBe("terraform");
-    const isolatedRow = getOrgsBody.data.find((o: any) => o.id === isolatedOrgName);
-    expect(isolatedRow?.attributes?.["default-iac-binary"]).toBe("tofu");
-
-    expect(isolatedRow?.attributes?.["default-terraform-version"]).toBe("1.9.0");
-
-    const getWsRes = await request("/api/v2/admin/workspaces");
-    expect(getWsRes.status).toBe(200);
-    const getWsBody = await getWsRes.json();
-    expect(getWsBody.data.some((w: any) => w.id === workspaceId)).toBeTrue();
-
-    expect(getWsBody.data.find((w: { id: string }) => w.id === isolatedWorkspaceId)?.attributes).toMatchObject({
+    const listedWorkspaces = await listAdmin("workspaces");
+    expect(listedWorkspaces.map((workspace) => workspace.id)).toContain(workspaceId);
+    expect(listedWorkspaces.find((workspace) => workspace.id === isolatedWorkspaceId)?.attributes).toMatchObject({
       "organization-name": isolatedOrgName,
       "auto-apply": true,
     });
 
-    const getRunsRes = await request("/api/v2/admin/runs");
-    expect(getRunsRes.status).toBe(200);
-    const getRunsBody = await getRunsRes.json();
-    const activeRun = getRunsBody.data.find((run: Readonly<{ id: string }>): boolean => run.id === activeRunId);
+    const activeRuns = await listAdmin("runs");
+    const activeRun = activeRuns.find((run) => run.id === activeRunId);
     expect(activeRun?.attributes).toMatchObject({
       status: "planning",
       message: "Admin-visible active run",
@@ -156,7 +133,22 @@ describe("Admin Operations API contract", () => {
         "is-force-cancelable": true,
       },
     });
-    expect(getRunsBody.data.some((run: Readonly<{ id: string }>): boolean => run.id === finishedRunId)).toBeFalse();
+    expect(activeRuns.map((run) => run.id)).not.toContain(finishedRunId);
+
+    // Use a second site admin who belongs to neither organization.
+    const asAdmin = (path: string, method = "GET") => request(`/api/v2/${path}`, method, undefined, unscopedAdminToken);
+    const list = await asAdmin(`organizations?q[name]=${isolatedOrgName}`);
+    expect(list.status).toBe(200);
+    expect((await list.json()).data).toContainEqual(expect.objectContaining({ id: isolatedOrgName }));
+    const orgPath = `organizations/${isolatedOrgName}`;
+    expect((await asAdmin(orgPath)).status).toBe(200);
+    expect((await asAdmin(`${orgPath}/workspaces/isolated-ws-${suffix}`, "DELETE")).status).toBe(204);
+    expect((await asAdmin(orgPath, "DELETE")).status).toBe(204);
+
+    expect((await asAdmin(`admin/workspaces/${workspaceId}`, "DELETE")).status).toBe(204);
+    expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).toHaveLength(0);
+    expect((await asAdmin(`admin/organizations/${orgName}`, "DELETE")).status).toBe(204);
+    expect((await asAdmin(`admin/organizations/${orgName}`)).status).toBe(404);
   });
 
   it("shows new tool versions in the correct catalog and persists deprecation and deletion", async () => {
@@ -529,57 +521,5 @@ describe("Admin Operations API contract", () => {
           .where(eq(adminSettings.id, "smtp"));
       invalidateSettingsCache();
     }
-  });
-
-  it("gives a site admin full access without an organization membership", async () => {
-    const list = await request(
-      `/api/v2/organizations?q[name]=${encodeURIComponent(isolatedOrgName)}`,
-      "GET",
-      undefined,
-      unscopedAdminToken,
-    );
-    expect(list.status).toBe(200);
-    expect(
-      (await list.json()).data.some((organization: { id: string }) => organization.id === isolatedOrgName),
-    ).toBeTrue();
-
-    const show = await request(`/api/v2/organizations/${isolatedOrgName}`, "GET", undefined, unscopedAdminToken);
-    expect(show.status).toBe(200);
-
-    const deleteWorkspace = await request(
-      `/api/v2/organizations/${isolatedOrgName}/workspaces/isolated-ws-${suffix}`,
-      "DELETE",
-      undefined,
-      unscopedAdminToken,
-    );
-    expect(deleteWorkspace.status).toBe(204);
-
-    const deleteOrganization = await request(
-      `/api/v2/organizations/${isolatedOrgName}`,
-      "DELETE",
-      undefined,
-      unscopedAdminToken,
-    );
-    expect(deleteOrganization.status).toBe(204);
-
-    const deleteAdminWorkspace = await request(
-      `/api/v2/admin/workspaces/${workspaceId}`,
-      "DELETE",
-      undefined,
-      unscopedAdminToken,
-    );
-    expect(deleteAdminWorkspace.status).toBe(204);
-    expect(await db.query.runs.findFirst({ where: eq(runs.id, activeRunId) })).toBeUndefined();
-
-    const deleteAdminOrganization = await request(
-      `/api/v2/admin/organizations/${orgName}`,
-      "DELETE",
-      undefined,
-      unscopedAdminToken,
-    );
-    expect(deleteAdminOrganization.status).toBe(204);
-    expect((await request(`/api/v2/admin/organizations/${orgName}`, "GET", undefined, unscopedAdminToken)).status).toBe(
-      404,
-    );
   });
 });

@@ -2,61 +2,49 @@ import {
   captureWorkspacePolicyEvaluation,
   completeWorkspacePolicyEvaluation,
 } from "../../src/lib/workspace-policy-gate";
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import {
+  type OrgSeed,
+  cleanupSeed,
+  jsonHeaders,
+  persistSeed,
+  request as send,
+  seedOrg,
+} from "./compat_contract_helpers";
 import { eq } from "drizzle-orm";
-import { app } from "../../src/app";
 import { db } from "../../src/db";
 import {
-  apiTokens,
   oauthClients,
   oauthTokens,
-  organizationMemberships,
   organizations,
   policies,
   policyChecks,
   policySets,
   policySetPolicies,
   runs,
-  users,
   workspaces,
 } from "../../src/db/schema";
 
 describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
+  let seed: OrgSeed;
+  let orgId: string;
+  let orgName: string;
   const suffix = crypto.randomUUID();
-  const userId = `user-${suffix}`;
-  const orgId = `org-${suffix}`;
-  const orgName = `vcspol-org-${suffix}`;
-  const token = `user-token-${suffix}`;
   const workspaceId = `ws-pol-${suffix}`;
+  const request = (path: string, method = "GET", body?: unknown) =>
+    send(path, {
+      method,
+      headers: jsonHeaders(seed.token),
+      body: body === undefined ? null : JSON.stringify(body),
+    });
 
-  const request = (path: string, method = "GET", body?: unknown, auth = token) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${auth}`,
-          ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-        },
-        body: body === undefined ? null : JSON.stringify(body),
-      }),
-    );
-
-  beforeAll(async () => {
-    await db.insert(users).values([{ id: userId, username: userId, passwordHash: "unused" }]);
-    await db.insert(organizations).values([{ id: orgId, name: orgName }]);
-    await db.insert(organizationMemberships).values([{ id: crypto.randomUUID(), userId, orgId, role: "owner" }]);
-    await db.insert(apiTokens).values([{ id: crypto.randomUUID(), token: hashAuthenticationToken(token), userId }]);
-    await db.insert(workspaces).values([{ id: workspaceId, name: `ws-${suffix}`, orgId }]);
+  beforeEach(async () => {
+    seed = seedOrg("vcspol");
+    ({ orgId, orgName } = seed);
+    await persistSeed(seed);
+    await db.insert(workspaces).values({ id: workspaceId, name: `ws-${suffix}`, orgId });
   });
-
-  afterAll(async () => {
-    await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
-    await db.delete(apiTokens).where(eq(apiTokens.token, token));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, orgId));
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(users).where(eq(users.username, userId));
-  });
+  afterEach(() => cleanupSeed(seed));
 
   it("creates, lists, updates, and deletes VCS OAuth Clients and Tokens", async () => {
     // 1. Create OAuth client
@@ -79,7 +67,14 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
     const listOcRes = await request(`/api/v2/organizations/${orgName}/oauth-clients`);
     expect(listOcRes.status).toBe(200);
     const listOcBody = await listOcRes.json();
-    expect(listOcBody.data.some((oc: any) => oc.id === ocId)).toBeTrue();
+    expect(listOcBody.data).toMatchObject([{ id: ocId, attributes: { name: "GitHub Enterprise" } }]);
+    const updated = await request(`/api/v2/oauth-clients/${ocId}`, "PATCH", {
+      data: { attributes: { name: "Renamed GitHub" } },
+    });
+    expect(updated.status).toBe(200);
+    const shown = await request(`/api/v2/oauth-clients/${ocId}`);
+    expect(shown.status).toBe(200);
+    expect((await shown.json()).data).toMatchObject({ id: ocId, attributes: { name: "Renamed GitHub" } });
 
     // 3. Insert OAuth token in DB & list via API
     const otId = `ot-${crypto.randomUUID()}`;
@@ -94,7 +89,8 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
     const listOtRes = await request(`/api/v2/oauth-clients/${ocId}/oauth-tokens`);
     expect(listOtRes.status).toBe(200);
     const listOtBody = await listOtRes.json();
-    expect(listOtBody.data.some((ot: any) => ot.id === otId)).toBeTrue();
+    expect(listOtBody.data).toMatchObject([{ id: otId }]);
+    expect(JSON.stringify(listOtBody)).not.toContain("ghp_secret_token_12345");
 
     // 4. Delete OAuth token and OAuth client
     const deleteOtRes = await request(`/api/v2/oauth-tokens/${otId}`, "DELETE");
@@ -102,6 +98,7 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
 
     const deleteOcRes = await request(`/api/v2/oauth-clients/${ocId}`, "DELETE");
     expect(deleteOcRes.status).toBe(204);
+    expect((await request(`/api/v2/oauth-clients/${ocId}`)).status).toBe(404);
   });
 
   it("refuses to delete an OAuth client referenced by a workspace", async () => {
@@ -172,11 +169,12 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
     const storedClientWorkspace = await db.query.workspaces.findFirst({
       where: eq(workspaces.name, clientWorkspaceName),
     });
-    expect(storedClient === undefined && storedClientWorkspace !== undefined).toBe(false);
     if (storedClient === undefined) {
+      expect(storedClientWorkspace).toBeUndefined();
       expect(clientReference.status).toBe(422);
       expect(clientDeletion.status).toBe(204);
     } else {
+      expect(storedClientWorkspace?.vcsRepo).toMatchObject({ oauthTokenId: clientTokenId });
       expect(clientReference.status).toBe(201);
       expect(clientDeletion.status).toBe(409);
     }
@@ -213,11 +211,12 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
     const storedTokenWorkspace = await db.query.workspaces.findFirst({
       where: eq(workspaces.name, tokenWorkspaceName),
     });
-    expect(storedToken === undefined && storedTokenWorkspace !== undefined).toBe(false);
     if (storedToken === undefined) {
+      expect(storedTokenWorkspace).toBeUndefined();
       expect(tokenReference.status).toBe(422);
       expect(tokenDeletion.status).toBe(204);
     } else {
+      expect(storedTokenWorkspace?.vcsRepo).toMatchObject({ oauthTokenId: tokenId });
       expect(tokenReference.status).toBe(201);
       expect(tokenDeletion.status).toBe(409);
     }
@@ -265,6 +264,7 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
           data: refs,
         });
         expect(attached.status).toBe(422);
+        expect(await linkedSets(sentinelId)).toEqual([]);
         const before = await db.query.policySets.findMany({ where: eq(policySets.orgId, orgId) });
         const created = await request(`/api/v2/organizations/${orgName}/policy-sets`, "POST", {
           data: {
@@ -331,7 +331,7 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
       expect(created.status).toBe(201);
       const createdId = (await created.json()).data.id;
       expect(await linkedSets(opaId)).toEqual([createdId]);
-      await request(`/api/v2/policy-sets/${createdId}`, "DELETE");
+      expect((await request(`/api/v2/policy-sets/${createdId}`, "DELETE")).status).toBe(204);
     } finally {
       await db.delete(policies).where(eq(policies.id, sentinelId));
       await db.delete(policies).where(eq(policies.id, opaId));
@@ -358,12 +358,14 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
       });
       expect(updated.status).toBe(200);
       const read = await request(`/api/v2/policy-sets/${id}`);
+      expect(read.status).toBe(200);
       expect((await read.json()).data.attributes).toMatchObject({
         kind: "tfpolicy",
         "policy-tool-version": "managed",
         description: "Updated",
       });
       const listed = await request(`/api/v2/organizations/${orgName}/policy-sets?filter[kind]=tfpolicy`);
+      expect(listed.status).toBe(200);
       expect((await listed.json()).data.map((item: { id: string }) => item.id)).toContain(id);
       for (const attribute of ["agent-enabled", "overridable"]) {
         const invalid = await request(`/api/v2/policy-sets/${id}`, "PATCH", {
@@ -537,7 +539,7 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
       const qFiltered = await request(`/api/v2/organizations/${orgName}/policies?q=opa`);
       expect(qFiltered.status).toBe(200);
       const qIds = (await qFiltered.json()).data.map((p: any) => p.id) as string[];
-      expect(qIds).toContain(opaId);
+      expect(qIds).toEqual([opaId]);
 
       // A kind with no matches returns an empty list.
       const empty = await request(`/api/v2/organizations/${orgName}/policies?filter[kind]=opa&q=does-not-exist`);
@@ -573,10 +575,8 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
     }
   });
 
-  it("validates engine-specific enforcement and explicit malformed policy inputs on every write route", async () => {
-    for (const kind of ["opa", "sentinel"]) {
-      // Stay within the production 60 requests/second API limiter.
-      await Bun.sleep(1100);
+  for (const kind of ["opa", "sentinel"]) {
+    it(`validates ${kind} enforcement and malformed policy inputs on every write route`, async () => {
       const setId = `set-validation-${kind}-${suffix}`;
       const policyId = `policy-validation-${kind}-${suffix}`;
       const level = kind === "opa" ? "mandatory" : "hard-mandatory";
@@ -619,6 +619,6 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
         await db.delete(policies).where(eq(policies.id, policyId));
         await db.delete(policySets).where(eq(policySets.id, setId));
       }
-    }
-  });
+    });
+  }
 });

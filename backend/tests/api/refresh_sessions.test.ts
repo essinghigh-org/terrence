@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { eq, inArray } from "drizzle-orm";
 import * as fc from "fast-check";
 import { app } from "../../src/app";
@@ -72,6 +72,8 @@ describe("browser refresh sessions", () => {
       }),
     );
 
+  const accountIds = [userId, otherUserId, stagedMfaUserId, stagedPasswordUserId];
+
   beforeAll(async () => {
     const passwordHash = await Bun.password.hash(password, { algorithm: "bcrypt", cost: 10 });
     await db.insert(users).values([
@@ -83,8 +85,14 @@ describe("browser refresh sessions", () => {
     await db.insert(user2FA).values({ userId: stagedMfaUserId, secret: stagedMfaSecret, enabled: true });
   });
 
+  afterEach(async () => {
+    // A successful two-tab refresh leaves a live family until explicitly revoked.
+    await db.delete(refreshSessions).where(inArray(refreshSessions.userId, accountIds));
+    await db.delete(apiTokens).where(inArray(apiTokens.userId, accountIds));
+  });
+
   afterAll(async () => {
-    await db.delete(users).where(inArray(users.id, [userId, otherUserId, stagedMfaUserId, stagedPasswordUserId]));
+    await db.delete(users).where(inArray(users.id, accountIds));
   });
 
   for (const mfa of [false, true]) {
@@ -459,7 +467,6 @@ describe("browser refresh sessions", () => {
     expect(listDocument.data.map((session): string => session.id).sort()).toEqual(
       [firstSession.familyId, secondSession.familyId].sort(),
     );
-    expect(listDocument.data).not.toContainEqual(expect.objectContaining({ id: otherSession.familyId }));
     expect(listDocument.data.find((session): boolean => session.id === firstSession.familyId)).toMatchObject({
       type: "browser-sessions",
       attributes: {
@@ -491,7 +498,9 @@ describe("browser refresh sessions", () => {
       ]);
     }
     const serialized = JSON.stringify(listDocument);
-    for (const stored of await db.query.refreshSessions.findMany()) {
+    for (const stored of await db.query.refreshSessions.findMany({
+      where: inArray(refreshSessions.userId, [userId, otherUserId]),
+    })) {
       expect(serialized).not.toContain(stored.tokenHash);
       expect(serialized).not.toContain(stored.accessTokenId);
       expect(serialized).not.toContain(stored.id);
@@ -500,7 +509,7 @@ describe("browser refresh sessions", () => {
     const nullDescriptionTokenId = `null-description-${suffix}`;
     await db.insert(apiTokens).values({
       id: nullDescriptionTokenId,
-      token: `unused-${suffix}`,
+      token: hashAuthenticationToken(`unused-${suffix}`),
       userId,
       description: null,
     });
@@ -513,13 +522,10 @@ describe("browser refresh sessions", () => {
       data: { id: string; attributes: { description: string | null } }[];
       meta: { pagination: { "total-count": number } };
     };
-    expect(personalTokensDocument.data.map((token): string => token.id)).toContain(nullDescriptionTokenId);
-    expect(personalTokensDocument.data.map((token): string => token.id)).not.toContain(secondDocument.data.id);
-    expect(personalTokensDocument.data.map((token): string => token.id)).not.toContain(rotatedDocument.data.id);
-    expect(personalTokensDocument.data.map((token) => token.attributes.description)).not.toContain(
-      "Browser session access token",
-    );
-    expect(personalTokensDocument.meta.pagination["total-count"]).toBe(personalTokensDocument.data.length);
+    expect(personalTokensDocument.data).toMatchObject([
+      { id: nullDescriptionTokenId, attributes: { description: null } },
+    ]);
+    expect(personalTokensDocument.meta.pagination["total-count"]).toBe(1);
 
     const crossUserRevoke = await authenticatedRequest(
       `/api/v2/account/sessions/${otherSession.familyId}`,
