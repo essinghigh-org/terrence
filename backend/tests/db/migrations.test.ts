@@ -1,3 +1,4 @@
+import { bootDatabase } from "./migration-prefix";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
@@ -36,7 +37,7 @@ test("reboot preserves imported run IDs, log references and plan filenames acros
     } finally {
       writer.close();
     }
-    boot(database, directory);
+    bootDatabase(`file:${database}`, directory);
     const reader = new Database(database, { readonly: true });
     try {
       const links = reader.query(
@@ -52,33 +53,11 @@ test("reboot preserves imported run IDs, log references and plan filenames acros
   }
 }, 60_000);
 
-function boot(database: string, directory: string): void {
-  const result = Bun.spawnSync(
-    [
-      process.execPath,
-      "--no-env-file",
-      "-e",
-      `
-      const { db } = await import("./src/db/index.ts");
-      const { sql } = await import("drizzle-orm");
-      const [pragma] = await db.all(sql.raw("PRAGMA foreign_keys"));
-      if (pragma.foreign_keys !== 1) throw Error("Foreign keys disabled after startup");
-    `,
-    ],
-    {
-      cwd: join(import.meta.dir, "../.."),
-      env: { NODE_ENV: "test", DATABASE_URL: `file:${database}`, STORAGE_DIR: directory },
-      timeout: 45_000,
-    },
-  );
-  expect(result.exitCode, result.stderr.toString()).toBe(0);
-}
-
 test("startup applies the full SQLite journal and repairs a legacy installation while retaining its last recorded release", async () => {
   const dir = await mkdtemp(join(tmpdir(), "terrence-legacy-migration-"));
   const path = join(dir, "terrence.db");
   try {
-    boot(path, dir);
+    bootDatabase(`file:${path}`, dir);
     const raw = new Database(path);
     try {
       expect(raw.query("SELECT count(*) FROM __drizzle_migrations").values()).toEqual([
@@ -87,6 +66,7 @@ test("startup applies the full SQLite journal and repairs a legacy installation 
       expect(raw.query("SELECT name FROM sqlite_master WHERE name='query_runs'").all()).toEqual([]);
       // A fabricated timestamp ahead of the current release prevents Drizzle
       // replay. The startup guards must repair both missing objects anyway.
+      raw.run("INSERT INTO organizations (id, name, require_hard_isolation) VALUES ('org-1', 'home', 1)");
       raw.run("DROP TABLE run_explanations");
       raw.run("ALTER TABLE runs DROP COLUMN scheduled_at");
       raw.run("DELETE FROM __drizzle_migrations");
@@ -94,14 +74,17 @@ test("startup applies the full SQLite journal and repairs a legacy installation 
     } finally {
       raw.close();
     }
-    boot(path, dir);
+    bootDatabase(`file:${path}`, dir);
+    bootDatabase(`file:${path}`, dir);
     const reader = new Database(path, { readonly: true });
     try {
+      expect(reader.query("SELECT require_hard_isolation FROM organizations").values()).toEqual([[1]]);
       expect(reader.query("SELECT scheduled_at FROM runs LIMIT 1").all()).toEqual([]);
       expect(reader.query("SELECT run_id FROM run_explanations LIMIT 1").all()).toEqual([]);
-      expect(
-        reader.query("SELECT hash, created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1").values(),
-      ).toEqual([["legacy", 2000000000000]]);
+      expect(reader.query("SELECT 1 FROM sqlite_master WHERE name='run_explanations_run_kind_idx'").get()).toBeTruthy();
+      expect(reader.query("SELECT hash, created_at FROM __drizzle_migrations").values()).toEqual([
+        ["legacy", 2000000000000],
+      ]);
     } finally {
       reader.close();
     }

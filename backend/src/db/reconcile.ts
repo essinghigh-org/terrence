@@ -21,9 +21,8 @@ import { parseCreateTableSql } from "../lib/migration/ddl";
  * objects are skipped, genuinely missing statements still execute, and each
  * reconciled entry is stamped so drizzle never replays it again.
  *
- * This module is intentionally side-effect free (pure reads + explicit writes
- * through the adapter) so both driver boot paths and the test suite can drive
- * it without importing the database module itself.
+ * The shared planner is pure apart from reading the release bundle. The two
+ * drivers apply its results inside their respective startup transactions.
  */
 
 export type MigrationJournalEntry = { readonly idx: number; readonly tag: string; readonly when: number };
@@ -51,7 +50,7 @@ export function readBundledMigrationJournalRows(folder: string): MigrationJourna
   });
 }
 
-const ADD_COLUMN_RE = /ALTER TABLE [`"`]?([\w-]+)[`"`]?\s+ADD\s+(?:COLUMN\s+)?[`"`]?([\w-]+)[`"`]?/i;
+const ADD_COLUMN_RE = /ALTER TABLE [`"`]?([\w-]+)[`"`]?\s+ADD\s+(?!CONSTRAINT\b)(?:COLUMN\s+)?[`"`]?([\w-]+)[`"`]?/i;
 const DROP_TABLE_RE = /^DROP TABLE\s+(?:IF EXISTS\s+)?[`"`]?([\w-]+)[`"`]?/i;
 const CREATE_INDEX_RE =
   /^CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?[`"`]?([\w-]+)[`"`]?\s+ON\s+[`"`]?([\w-]+)[`"`]?/i;
@@ -167,7 +166,7 @@ export type SparseJournalPlanEntry = {
  * await) can drive it directly.
  *
  * Only migrations drizzle would REPLAY are planned (newer than the newest
- * journal row, or recorded under a different hash):
+ * journal row, with a hash that has not already been applied):
  *   - every object/column already present  -> all statements marked skip;
  *     executing nothing, the caller just stamps the journal row,
  *   - partially present                    -> existing-object statements are
@@ -234,18 +233,11 @@ export function sparseJournalReconcilePlan(
   facts: SparseJournalFacts,
 ): readonly SparseJournalPlanEntry[] {
   if (entries.length === 0 || facts.appliedRows.length === 0) return [];
-  const newestAppliedAt = Math.max(
-    ...facts.appliedRows.map((row: { readonly createdAt: number }): number => row.createdAt),
-  );
-  const appliedHashes = new Set(facts.appliedRows.map((row: { readonly hash: string }): string => row.hash));
-  const bundledMaxWhen = entries.reduce((max, entry): number => (entry.when > max ? entry.when : max), 0);
-  // A journal whose newest row is NEWER than every bundled migration is
-  // corrupted/forward-dated (the 2026-08-23 prod incident reproduced by the
-  // migration tests). Drizzle would treat all bundled migrations as already
-  // applied and replay nothing, so the timestamp guard below cannot fire.
-  // Treat the journal as unreliable and reconcile EVERY bundled entry; the
-  // per-statement `skip` checks still protect objects that already exist.
-  const journalForwardDated = newestAppliedAt > bundledMaxWhen;
+  const newestAppliedAt = facts.appliedRows.reduce((latest, row): number => Math.max(latest, row.createdAt), 0);
+  // An older controller can encounter a newer journal during a rolling
+  // upgrade. Replaying historical table copies would discard newer fields.
+  if (entries.every((entry): boolean => entry.when <= newestAppliedAt)) return [];
+  const appliedHashes = new Set(facts.appliedRows.map((row): string => row.hash));
   const plan: SparseJournalPlanEntry[] = [];
 
   const bundled = entries.map(
@@ -280,7 +272,7 @@ export function sparseJournalReconcilePlan(
   for (const { entry, hash, statements } of bundled) {
     // Only entries drizzle would REPLAY can need reconciling; entries whose
     // exact hash is already recorded are applied regardless of timestamp order.
-    if (!journalForwardDated && (entry.when <= newestAppliedAt || appliedHashes.has(hash))) continue;
+    if (entry.when <= newestAppliedAt || appliedHashes.has(hash)) continue;
 
     const planned = statements.map((sql): PlannedMigrationStatement => {
       const statement = planOneStatement(sql, { ...facts, ...projected });
@@ -300,51 +292,49 @@ export function sparseJournalReconcilePlan(
   return plan;
 }
 
-export type SparseJournalAdapter = {
-  /** Folder holding meta/_journal.json plus the tagged .sql files. */
-  readonly bundledFolder: string;
-  appliedRows(): Promise<readonly { hash: string; createdAt: number }[]>;
-  existingTables(): Promise<readonly string[]>;
-  existingIndexes(): Promise<readonly string[]>;
-  existingColumns(): Promise<readonly { table: string; column: string }[]>;
-  /** Execute one migration statement that the plan did not mark as skip. */
-  runStatement(sql: string): Promise<void>;
-  /** Insert a journal row exactly as drizzle's migrator would have. */
-  markApplied(hash: string, createdAt: number): Promise<void>;
-};
-
 /**
- * Async wrapper used by the postgres boot path (applyPgMigrations), where every
- * metadata read is awaited. Executes planned statements and stamps their rows.
- * The sqlite boot path drives sparseJournalReconcilePlan() directly.
+ * Reconcile only the unrecorded suffix, on the connection holding the
+ * migration lock. The caller commits the repair and its journal together.
  */
-export async function reconcileSparseMigrationJournal(
-  // Same rule limitation as sparseJournalReconcilePlan above.
-  // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types
-  adapter: SparseJournalAdapter,
+export async function reconcilePostgres(
+  pg: Readonly<Pick<Bun.TransactionSQL, "unsafe">>,
+  bundledFolder: string,
 ): Promise<number> {
-  const [entries, appliedRows, tables, indexes, columnPairs] = await Promise.all([
-    Promise.resolve(readBundledMigrationJournal(adapter.bundledFolder)),
-    adapter.appliedRows(),
-    adapter.existingTables(),
-    adapter.existingIndexes(),
-    adapter.existingColumns(),
-  ]);
-  const plan = sparseJournalReconcilePlan(adapter.bundledFolder, entries, {
-    appliedRows,
-    tables: new Set(tables),
-    indexes: new Set(indexes),
-    columns: new Set(
-      columnPairs.map(
-        (pair: { readonly table: string; readonly column: string }): string => `${pair.table}.${pair.column}`,
-      ),
+  const entries = readBundledMigrationJournal(bundledFolder);
+  const applied = await pg.unsafe<{ hash: string; stamp: string | number }[]>(
+    "SELECT hash, created_at AS stamp FROM drizzle.__drizzle_migrations ORDER BY created_at DESC",
+  );
+  const latest = applied[0];
+  if (latest === undefined || Number(latest.stamp) >= (entries.at(-1)?.when ?? 0)) return 0;
+  const names = async (query: string): Promise<Set<string>> =>
+    new Set((await pg.unsafe<{ name: string }[]>(query)).map((row): string => row.name));
+  const plan = sparseJournalReconcilePlan(bundledFolder, entries, {
+    appliedRows: applied.map(({ hash, stamp }): MigrationJournalRow => ({ hash, createdAt: Number(stamp) })),
+    tables: await names("SELECT table_name AS name FROM information_schema.tables WHERE table_schema=current_schema()"),
+    indexes: await names("SELECT indexname AS name FROM pg_indexes WHERE schemaname=current_schema()"),
+    columns: await names(
+      "SELECT table_name || '.' || column_name AS name FROM information_schema.columns WHERE table_schema=current_schema()",
     ),
   });
   for (const entry of plan) {
     for (const statement of entry.statements) {
-      if (!statement.skip) await adapter.runStatement(statement.sql);
+      if (statement.skip) continue;
+      // A prior interrupted upgrade may already have added or dropped this
+      // constraint. Use PostgreSQL's name type for truncated identifiers.
+      const constraint = /^ALTER TABLE "([^"]+)" (ADD|DROP) CONSTRAINT "([^"]+)"/i.exec(statement.sql);
+      if (constraint !== null) {
+        const found = await pg.unsafe<unknown[]>(
+          "SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass($1) AND conname = $2::name",
+          [constraint[1], constraint[3]],
+        );
+        if ((found.length !== 0) === (constraint[2] === "ADD")) continue;
+      }
+      await pg.unsafe(statement.sql);
     }
-    await adapter.markApplied(entry.hash, entry.when);
+    await pg.unsafe("INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES($1, $2)", [
+      entry.hash,
+      entry.when,
+    ]);
   }
   return plan.length;
 }

@@ -1,4 +1,4 @@
-import { stageMigrationPrefix } from "./migration-prefix";
+import { bootDatabase, stageMigrationPrefix } from "./migration-prefix";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { drizzle } from "drizzle-orm/bun-sqlite";
@@ -26,10 +26,12 @@ test("startup preserves sibling triggers across generated SQLite table rebuilds 
     const fixture = new Database(path);
     try {
       migrate(drizzle(fixture), { migrationsFolder: root });
-      fixture.run("INSERT INTO organizations (id, name) VALUES ('org-1', 'before')");
-      for (const table of rebuilt) {
-        fixture.run(`CREATE TRIGGER check_${table} AFTER UPDATE ON organizations BEGIN SELECT 1 FROM ${table}; END`);
-      }
+      fixture.transaction(() => {
+        fixture.run("INSERT INTO organizations (id, name) VALUES ('org-1', 'before')");
+        for (const table of rebuilt) {
+          fixture.run(`CREATE TRIGGER check_${table} AFTER UPDATE ON organizations BEGIN SELECT 1 FROM ${table}; END`);
+        }
+      })();
       // Control case on a copy. The rename collides with the sibling trigger
       // between dropping the original table and installing its replacement.
       const control = Database.deserialize(fixture.serialize());
@@ -45,32 +47,13 @@ test("startup preserves sibling triggers across generated SQLite table rebuilds 
       fixture.close();
     }
 
-    // Boot the real migrator twice so the second run also checks idempotence.
-    const script = `
-      const { db } = await import("./src/db/index.ts");
-      const { sql } = await import("drizzle-orm");
-      await db.run(sql.raw("UPDATE organizations SET name = 'after' WHERE id = 'org-1'"));
-      console.log(JSON.stringify([
-        ...await db.all(sql.raw("PRAGMA foreign_keys")),
-        ...await db.all(sql.raw("PRAGMA legacy_alter_table")),
-        ...await db.all(sql.raw("PRAGMA foreign_key_check"))
-      ]));
-    `;
-    for (let boot = 0; boot < 2; ++boot) {
-      const result = Bun.spawnSync([Bun.which("bun")!, "--no-env-file", "-e", script], {
-        cwd: backend,
-        env: { NODE_ENV: "test", DATABASE_URL: `file:${path}`, STORAGE_DIR: root },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      expect(result.exitCode, result.stderr.toString()).toBe(0);
-      expect(JSON.parse(result.stdout.toString().trim().split("\n").at(-1)!)).toEqual([
-        { foreign_keys: 1 },
-        { legacy_alter_table: 0 },
-      ]);
-    }
-    const db = new Database(path, { readonly: true });
+    bootDatabase("file:" + path, root);
+    bootDatabase("file:" + path, root);
+    const db = new Database(path);
     try {
+      // Updating the trigger owner forces SQLite to resolve all sibling tables.
+      db.run("UPDATE organizations SET name='after' WHERE id='org-1'");
+      expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
       expect(db.query("SELECT name FROM organizations WHERE id = 'org-1'").get()).toEqual({ name: "after" });
       expect(db.query("SELECT count(*) AS n FROM __drizzle_migrations").get()).toEqual({ n: journal.entries.length });
       const triggers = db.query("SELECT name FROM sqlite_master WHERE type='trigger'").all();
@@ -81,4 +64,4 @@ test("startup preserves sibling triggers across generated SQLite table rebuilds 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-});
+}, 60_000);

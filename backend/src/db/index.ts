@@ -8,7 +8,7 @@ import {
 } from "drizzle-orm/bun-sqlite";
 import type { SQLiteSession, SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { migrate as sqliteMigrate } from "drizzle-orm/bun-sqlite/migrator";
-import { reconcileSparseMigrationJournal, sparseJournalReconcilePlan, readBundledMigrationJournal } from "./reconcile";
+import { reconcilePostgres, sparseJournalReconcilePlan, readBundledMigrationJournal } from "./reconcile";
 import { SQL as BunSQL } from "bun";
 import { drizzle as pgDrizzle } from "drizzle-orm/bun-sql";
 import { sql, type SQL } from "drizzle-orm";
@@ -429,78 +429,104 @@ if (!isPostgres) {
   // otherwise fail on that duplicate before reconciliation gets a chance to
   // classify it. Fresh databases have no applied rows, so reconciliation is
   // inert and Drizzle remains the canonical bootstrap path.
-  const reconcileSqliteMigrationJournal = (): void => {
-    try {
-      const bundledFolder = join(import.meta.dir, "../../drizzle");
-      const entries = readBundledMigrationJournal(bundledFolder);
-      const appliedRows = (
-        client.query("SELECT hash, created_at FROM __drizzle_migrations").all() as {
-          hash: string;
-          // eslint-disable-next-line @typescript-eslint/naming-convention -- SQL row fields keep their wire names.
-          created_at: number;
-        }[]
-      ).map((row): { readonly hash: string; readonly createdAt: number } => ({
-        hash: row.hash,
-        createdAt: row.created_at,
-      }));
-      const tables = new Set(
-        (client.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map(
-          (row): string => row.name,
-        ),
-      );
-      const indexes = new Set(
-        (client.query("SELECT name FROM sqlite_master WHERE type = 'index'").all() as { name: string }[]).map(
-          (row): string => row.name,
-        ),
-      );
-      const columns = new Set(
-        (
-          client
-            .query(
-              "SELECT m.name AS tbl_name, p.name AS name FROM sqlite_master AS m, pragma_table_info(m.name) AS p WHERE m.type = 'table'",
-            )
-            // eslint-disable-next-line @typescript-eslint/naming-convention -- SQL row fields keep their wire names.
-            .all() as { tbl_name: string; name: string }[]
-        ).map((row): string => `${row.tbl_name}.${row.name}`),
-      );
-      const plan = sparseJournalReconcilePlan(bundledFolder, entries, { appliedRows, tables, indexes, columns });
-      for (const entry of plan) {
-        for (const statement of entry.statements) {
-          if (!statement.skip) client.run(statement.sql);
-        }
-        client.run("INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)", [entry.hash, entry.when]);
-      }
-      if (plan.length > 0)
-        console.warn(
-          `[terrence] sparse migration journal reconciled (sqlite): reconciled ${plan.length} migration(s) before drizzle`,
-        );
-    } catch (err) {
-      // Reconciliation is a best-effort repair. Surface failures, then let
-      // the canonical migrator report any genuinely unapplied migration.
-      console.error("[terrence] sqlite journal reconciliation failed:", err);
+  const bundledFolder = join(import.meta.dir, "../../drizzle");
+  const addStateAuthor = (): void => {
+    client.run("ALTER TABLE state_versions ADD COLUMN created_by TEXT REFERENCES users(id) ON DELETE SET NULL");
+  };
+  const repairLegacySqliteJournal = (): void => {
+    // Legacy squashed databases could be stamped ahead of the release.
+    // Use only their two additive fixes. Never restamp the journal or
+    // replay the old DROP/RENAME migrations over an unfamiliar schema.
+    if (client.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_explanations'").get() === null) {
+      client.run(readFileSync(join(bundledFolder, "0001_repair_run_explanations.sql"), "utf8"));
+    }
+    if (client.query("SELECT 1 FROM pragma_table_info('runs') WHERE name='scheduled_at'").get() === null) {
+      client.run(readFileSync(join(bundledFolder, "0002_add_runs_scheduled_at.sql"), "utf8"));
     }
   };
-
-  client.run("PRAGMA foreign_keys = OFF;");
-  client.run("PRAGMA legacy_alter_table = ON;");
-  try {
-    client.run(`CREATE TABLE IF NOT EXISTS __drizzle_migrations (
-      id SERIAL PRIMARY KEY,
-      hash text NOT NULL,
-      created_at numeric
-    )`);
-    const workspaceVariablesTable = client
-      .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_variables'")
-      .get();
-    if (workspaceVariablesTable !== null && workspaceVariablesTable !== undefined) {
+  const reconcileSqliteMigrationJournal = client.transaction((): number => {
+    if (
+      client.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'").get() === null
+    ) {
+      return 0;
+    }
+    const appliedRows = (
+      client.query("SELECT hash, created_at FROM __drizzle_migrations").all() as {
+        hash: string;
+        // eslint-disable-next-line @typescript-eslint/naming-convention -- SQL row fields keep their wire names.
+        created_at: number;
+      }[]
+    ).map((row): { readonly hash: string; readonly createdAt: number } => ({
+      hash: row.hash,
+      createdAt: row.created_at,
+    }));
+    if (appliedRows.length === 0) return 0;
+    const entries = readBundledMigrationJournal(bundledFolder);
+    const newest = appliedRows.reduce((latest, row): number => Math.max(latest, row.createdAt), 0);
+    const bundled = entries.at(-1)?.when ?? 0;
+    if (newest > bundled) {
+      repairLegacySqliteJournal();
+      return 0;
+    }
+    if (newest === bundled) return 0;
+    const tables = new Set(
+      (client.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map(
+        (row): string => row.name,
+      ),
+    );
+    const indexes = new Set(
+      (client.query("SELECT name FROM sqlite_master WHERE type = 'index'").all() as { name: string }[]).map(
+        (row): string => row.name,
+      ),
+    );
+    const columns = new Set(
+      (
+        client
+          .query(
+            "SELECT m.name AS tbl_name, p.name AS name FROM sqlite_master AS m, pragma_table_info(m.name) AS p WHERE m.type = 'table'",
+          )
+          // eslint-disable-next-line @typescript-eslint/naming-convention -- SQL row fields keep their wire names.
+          .all() as { tbl_name: string; name: string }[]
+      ).map((row): string => `${row.tbl_name}.${row.name}`),
+    );
+    // Migration 0051 copied a column that was only present on some earlier
+    // installations. SQLite can interpret its quoted name as literal text.
+    if (tables.has("state_versions")) {
+      if (!columns.has("state_versions.created_by")) {
+        addStateAuthor();
+        columns.add("state_versions.created_by");
+      } else {
+        // Repair only invalid references produced by that copy. A real
+        // account with this ID must keep its attribution.
+        client.run(`UPDATE state_versions SET created_by = NULL WHERE created_by = 'created_by'
+          AND NOT EXISTS (SELECT 1 FROM users WHERE id = 'created_by')`);
+      }
+    }
+    if (tables.has("workspace_variables") && !indexes.has("workspace_variables_workspace_key_idx")) {
       client.run(`
         DELETE FROM workspace_variables WHERE rowid NOT IN (
           SELECT MIN(rowid) FROM workspace_variables GROUP BY workspace_id, category, key
         )
       `);
     }
-    reconcileSqliteMigrationJournal();
-    sqliteMigrate(db, { migrationsFolder: join(import.meta.dir, "../../drizzle") });
+    const plan = sparseJournalReconcilePlan(bundledFolder, entries, { appliedRows, tables, indexes, columns });
+    for (const entry of plan) {
+      for (const statement of entry.statements) {
+        if (!statement.skip) client.run(statement.sql);
+      }
+      client.run("INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)", [entry.hash, entry.when]);
+    }
+    return plan.length;
+  });
+
+  client.run("PRAGMA foreign_keys = OFF;");
+  client.run("PRAGMA legacy_alter_table = ON;");
+  try {
+    // The data repair, all table copies and their journal rows must become
+    // durable together. A failed repair aborts startup and may be retried.
+    const stamped = reconcileSqliteMigrationJournal.immediate();
+    if (stamped > 0) console.warn(`[terrence] Reconciled ${stamped} pending SQLite migrations.`);
+    sqliteMigrate(db, { migrationsFolder: bundledFolder });
   } finally {
     client.run("PRAGMA legacy_alter_table = OFF;");
     client.run("PRAGMA foreign_keys = ON;");
@@ -513,7 +539,7 @@ if (!isPostgres) {
     (client.query("PRAGMA table_info(state_versions)").all() as { name: string }[]).map((row): string => row.name),
   );
   if (!stateVersionColumns.has("created_by")) {
-    client.run("ALTER TABLE state_versions ADD COLUMN created_by TEXT REFERENCES users(id) ON DELETE SET NULL");
+    addStateAuthor();
   }
   // Deferred-upload artifact identity (issues #690/#703) is additive. The
   // generated migration covers fresh databases, while this idempotent repair
@@ -624,10 +650,6 @@ if (!isPostgres) {
       SELECT RAISE(ABORT, 'sso_provider and sso_subject must be set together');
     END
   `);
-
-  // The migration-table bootstrap above means fresh databases are also safe;
-  // the pre-migration reconciler has already handled any sparse/forward-dated
-  // journal entries before Drizzle inspected them.
 }
 
 /**
@@ -870,7 +892,10 @@ export function databaseSchemaVersion(): string | null {
  */
 const PG_MIGRATION_ADVISORY_LOCK_ID = 0x54455252454e4345n; // "TERRENCE"
 
-async function withPgMigrationAdvisoryLock(operation: () => Promise<void>): Promise<void> {
+// eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- Drizzle requires the callable SQL client. Readonly drops its call signature.
+type PgMigration = (session: Bun.ReservedSQL) => Promise<void>;
+
+async function withPgMigrationAdvisoryLock(operation: PgMigration): Promise<void> {
   const reserved = await requirePgClient().reserve();
   let locked = false;
   let previousLockTimeout: string | undefined;
@@ -901,7 +926,7 @@ async function withPgMigrationAdvisoryLock(operation: () => Promise<void>): Prom
       }
       await Bun.sleep(500);
     }
-    await operation();
+    await operation(reserved);
   } finally {
     if (locked) {
       await reserved
@@ -926,15 +951,15 @@ let pgMigrationsPromise: Promise<void> | null = null;
 export async function applyPgMigrations(): Promise<void> {
   if (!isPostgres) return Promise.resolve();
   if (pgMigrationsPromise !== null) return pgMigrationsPromise;
-  pgMigrationsPromise = withPgMigrationAdvisoryLock(async (): Promise<void> => {
-    const instance = pgDb;
-    if (instance === null) throw new Error("postgres backend not initialized");
-    const pg = requirePgClient();
-    const durableJobsTable = await pg.unsafe<{ exists: boolean }[]>(
-      "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'durable_jobs') AS exists",
-    );
-    if (durableJobsTable[0]?.exists === true) {
-      await pg.unsafe(`
+  pgMigrationsPromise = withPgMigrationAdvisoryLock(async (pg): Promise<void> => {
+    const { migrate } = await import("drizzle-orm/bun-sql/migrator");
+    const bundledFolder = join(import.meta.dir, "../../drizzle/pg");
+    const stampedPg = await pg.begin(async (transaction): Promise<number> => {
+      const durableJobsTable = await transaction.unsafe<{ exists: boolean }[]>(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'durable_jobs') AS exists",
+      );
+      if (durableJobsTable[0]?.exists === true) {
+        await transaction.unsafe(`
         WITH ranked AS (
           SELECT id, row_number() OVER (
             PARTITION BY kind, dedupe_key
@@ -949,24 +974,23 @@ export async function applyPgMigrations(): Promise<void> {
         FROM ranked
         WHERE durable_jobs.id = ranked.id AND ranked.row_rank > 1
       `);
-    }
-    const { migrate } = await import("drizzle-orm/bun-sql/migrator");
-    // Reconcile a sparse journal before migrating (2026-08-23 prod incident,
-    // sqlite parity): stamp journal rows for migrations whose objects already
-    // exist outside the journal, so the migrator never replays them.
-    // Fresh databases have no journal yet — mirror the migrator's own
-    // bootstrap DDL (schema + table) so the reads below always succeed.
-    await pg.unsafe('CREATE SCHEMA IF NOT EXISTS "drizzle"');
-    await pg.unsafe(`CREATE TABLE IF NOT EXISTS "drizzle"."__drizzle_migrations" (
+      }
+      // Reconcile a sparse journal before migrating (2026-08-23 prod incident,
+      // sqlite parity): stamp journal rows for migrations whose objects already
+      // exist outside the journal, so the migrator never replays them.
+      // Fresh databases have no journal yet — mirror the migrator's own
+      // bootstrap DDL (schema + table) so the reads below always succeed.
+      await transaction.unsafe('CREATE SCHEMA IF NOT EXISTS "drizzle"');
+      await transaction.unsafe(`CREATE TABLE IF NOT EXISTS "drizzle"."__drizzle_migrations" (
       id SERIAL PRIMARY KEY,
       hash text NOT NULL,
       created_at bigint
     )`);
-    const workspaceVariablesTable = await pg.unsafe<{ exists: boolean }[]>(
-      "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'workspace_variables') AS exists",
-    );
-    if (workspaceVariablesTable[0]?.exists === true) {
-      await pg.unsafe(`
+      const workspaceVariablesTable = await transaction.unsafe<{ exists: boolean }[]>(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'workspace_variables') AS exists",
+      );
+      if (workspaceVariablesTable[0]?.exists === true) {
+        await transaction.unsafe(`
         DELETE FROM workspace_variables AS duplicate
         USING workspace_variables AS keeper
         WHERE duplicate.workspace_id = keeper.workspace_id
@@ -974,73 +998,14 @@ export async function applyPgMigrations(): Promise<void> {
           AND duplicate.key = keeper.key
           AND keeper.id < duplicate.id
       `);
-    }
-    // SQL result rows carry snake_case columns verbatim; quote the property
-    // names so they satisfy the camelCase naming rule without renaming.
-    const stampedPg = await reconcileSparseMigrationJournal({
-      bundledFolder: join(import.meta.dir, "../../drizzle/pg"),
-      appliedRows: async (): Promise<readonly { readonly hash: string; readonly createdAt: number }[]> =>
-        (
-          await pg.unsafe<
-            {
-              hash: string;
-              // eslint-disable-next-line @typescript-eslint/naming-convention -- SQL row fields keep their wire names.
-              created_at: string | number;
-            }[]
-          >("SELECT hash, created_at FROM drizzle.__drizzle_migrations")
-        ).map(({ hash, created_at: createdAt }): { readonly hash: string; readonly createdAt: number } => ({
-          hash,
-          createdAt: Number(createdAt),
-        })),
-      existingTables: async (): Promise<readonly string[]> =>
-        (
-          await pg.unsafe<
-            {
-              // eslint-disable-next-line @typescript-eslint/naming-convention -- SQL row fields keep their wire names.
-              table_name: string;
-            }[]
-          >("SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()")
-        ).map(({ table_name: tableName }): string => tableName),
-      existingIndexes: async (): Promise<readonly string[]> =>
-        (
-          await pg.unsafe<{ indexname: string }[]>(
-            "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()",
-          )
-        ).map(({ indexname }): string => indexname),
-      existingColumns: async (): Promise<readonly { readonly table: string; readonly column: string }[]> =>
-        (
-          await pg.unsafe<
-            {
-              // eslint-disable-next-line @typescript-eslint/naming-convention -- SQL row fields keep their wire names.
-              table_name: string;
-              // eslint-disable-next-line @typescript-eslint/naming-convention -- SQL row fields keep their wire names.
-              column_name: string;
-            }[]
-          >("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema()")
-        ).map(
-          ({
-            table_name: tableName,
-            column_name: columnName,
-          }): { readonly table: string; readonly column: string } => ({
-            table: tableName,
-            column: columnName,
-          }),
-        ),
-      runStatement: async (sql: string): Promise<void> => {
-        await pg.unsafe(sql);
-      },
-      markApplied: async (hash: string, createdAt: number): Promise<void> => {
-        await pg.unsafe('INSERT INTO "drizzle"."__drizzle_migrations" ("hash", "created_at") VALUES($1, $2)', [
-          hash,
-          createdAt,
-        ]);
-      },
+      }
+      return reconcilePostgres(transaction, bundledFolder);
     });
     if (stampedPg > 0)
       console.warn(
         `[terrence] sparse migration journal reconciled (pg): reconciled ${stampedPg} migration(s) outside the migrator`,
       );
-    await migrate(instance, { migrationsFolder: join(import.meta.dir, "../../drizzle/pg") });
+    await migrate(pgDrizzle({ client: pg }), { migrationsFolder: bundledFolder });
     // Keep the external-identity pairing invariant on PostgreSQL too. The
     // function is replaceable and the trigger is recreated so older installs
     // converge without a trigger migration.

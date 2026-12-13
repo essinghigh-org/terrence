@@ -1,4 +1,4 @@
-import { stageMigrationPrefix } from "./migration-prefix";
+import { bootDatabase, stageMigrationPrefix } from "./migration-prefix";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
@@ -6,7 +6,6 @@ import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import { mkdtemp, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
-import { pathToFileURL } from "url";
 import {
   sparseJournalReconcilePlan,
   readBundledMigrationJournal,
@@ -38,149 +37,148 @@ test("builds migration journal rows from the selected dialect bundle", () => {
   expect(postgresRows.at(-1)?.hash).not.toBe(sqliteRows.at(-1)?.hash);
 });
 
-/** Build a database whose journal stops at `maxIdx` using a truncated bundle copy. */
-async function buildSparseDatabase(dir: string, maxIdx: number): Promise<string> {
-  const dbPath = join(dir, "terrence.db");
-  const oldFolder = join(dir, "drizzle-old");
-  await stageMigrationPrefix(DRIZZLE_DIR, oldFolder, maxIdx + 1);
-  const raw = new Database(dbPath);
-  migrate(drizzle(raw), { migrationsFolder: oldFolder });
-  raw.close();
-  return dbPath;
-}
+const journal = readBundledMigrationJournalRows(DRIZZLE_DIR);
+const bootstrap = (file: string) => {
+  bootDatabase("file:" + file, file + "-storage");
+};
 
-for (const previousMigration of [20, 21, 47, 48]) {
-  test(`upgrading from migration ${previousMigration} retains organization and Stack uniqueness`, async () => {
-    const dir = await mkdtemp(join(tmpdir(), "terrence-sparse-rebuild-"));
-    try {
-      const dbPath = await buildSparseDatabase(dir, previousMigration);
-      const script = `
-        await import(${JSON.stringify(pathToFileURL(join(import.meta.dir, "../../src/db/index.ts")).href)});
-        const { Database } = await import("bun:sqlite");
-        const raw = new Database(${JSON.stringify(dbPath)});
-        raw.run("INSERT INTO organizations (id, name) VALUES ('fixture-first', 'unique-fixture')");
-        let duplicateRejected = false;
-        try { raw.run("INSERT INTO organizations (id, name) VALUES ('fixture-second', 'unique-fixture')"); }
-        catch { duplicateRejected = true; }
-        raw.query("EXPLAIN INSERT INTO stack_agent_jobs (id, step_id, phase) VALUES ('job', 'step', 'plan') ON CONFLICT (step_id, phase) DO NOTHING").all();
-        raw.query("EXPLAIN INSERT INTO stack_state_locks (id, stack_id, deployment, updated_at) VALUES ('lock', 'stack', 'deployment', 1) ON CONFLICT (stack_id, deployment) DO NOTHING").all();
-        console.log(JSON.stringify({
-          duplicateRejected,
-          indexes: raw.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('organizations_name_unique', 'stack_agent_jobs_step_phase_idx', 'stack_agent_jobs_pool_status_created_idx', 'stack_agent_jobs_run_status_idx', 'stack_state_locks_stack_deployment_idx', 'stack_state_locks_run_idx') ORDER BY name").all().map(row => row.name),
-        }));
-        raw.close();
-      `;
-      const child = Bun.spawn([Bun.which("bun")!, "-e", script], {
-        cwd: join(import.meta.dir, "../.."),
-        env: { ...Bun.env, DATABASE_URL: `file:${dbPath}`, STORAGE_DIR: join(dir, "storage") },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [exitCode, stdout, stderr] = await Promise.all([
-        child.exited,
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-      ]);
-      expect(exitCode, stderr).toBe(0);
-      const result = JSON.parse(stdout.trim().split("\n").pop()!) as { duplicateRejected: boolean; indexes: string[] };
-      expect(result.duplicateRejected).toBe(true);
-      expect(result.indexes).toEqual([
-        "organizations_name_unique",
-        "stack_agent_jobs_pool_status_created_idx",
-        "stack_agent_jobs_run_status_idx",
-        "stack_agent_jobs_step_phase_idx",
-        "stack_state_locks_run_idx",
-        "stack_state_locks_stack_deployment_idx",
-      ]);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }, 60_000);
-}
-
-test("boots cleanly on the 2026-08-23 prod shape: journal at 0025 plus seven out-of-journal columns", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "terrence-sparse-prod-"));
+async function upgradeFixture(index: number, check: (database: Database, file: string) => void): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), "terrence-upgrade-"));
   try {
-    const dbPath = await buildSparseDatabase(dir, 25);
-    // Out-of-journal columns exactly as probed on prod before the fix.
-    const seed = new Database(dbPath);
-    seed.run("ALTER TABLE api_tokens ADD COLUMN legacy integer NOT NULL DEFAULT 0");
-    seed.run("ALTER TABLE configuration_versions ADD COLUMN upload_claim_expires_at integer");
-    seed.run("ALTER TABLE refresh_sessions ADD COLUMN successor_hash text");
-    seed.run("ALTER TABLE refresh_sessions ADD COLUMN rotated_at_ms integer");
-    seed.run("ALTER TABLE user_2fa ADD COLUMN secret_encrypted text");
-    seed.run("ALTER TABLE workspace_variables ADD COLUMN value_encrypted text");
-    seed.run("ALTER TABLE variable_set_variables ADD COLUMN value_encrypted text");
-    seed.close();
-
-    const script = `
-      await import(${JSON.stringify(pathToFileURL(join(import.meta.dir, "../../src/db/index.ts")).href)});
-      const { Database } = await import("bun:sqlite");
-      const raw = new Database(${JSON.stringify(dbPath)});
-      console.log(JSON.stringify({
-        journalCount: (raw.query("SELECT COUNT(*) c FROM __drizzle_migrations").get()).c,
-        identityLinks: !!raw.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='identity_links'").get(),
-        registryComponents: !!raw.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_components'").get(),
-        stateOutputIndex: !!raw.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_output_index'").get(),
-        queryRuns: !!raw.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='query_runs'").get(),
-        rateLimitBuckets: !!raw.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rate_limit_buckets'").get(),
-        actionInvocations: !!raw.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_invocations'").get(),
-        notificationDeliveryState: !!raw.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notification_delivery_state'").get(),
-        organizationInvitations: !!raw.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='organization_invitations'").get(),
-        legacyColumns: (raw.query("SELECT COUNT(*) c FROM pragma_table_info('api_tokens') WHERE name='legacy'").get()).c,
-        isProvisional: !!(raw.query("SELECT 1 FROM pragma_table_info('users') WHERE name='is_provisional'").get()),
-      }));
-    `;
-    const process = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: { ...Bun.env, DATABASE_URL: `file:${dbPath}`, STORAGE_DIR: join(dir, "storage") },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      process.exited,
-      new Response(process.stdout).text(),
-      new Response(process.stderr).text(),
-    ]);
-    if (exitCode !== 0) console.error(stderr);
-    expect(exitCode).toBe(0);
-
-    const result = JSON.parse(stdout.trim().split("\n").pop()!);
-    // Journal completes to the bundled history; nothing replays on later boots.
-    expect(result.journalCount).toBe(readBundledMigrationJournal(DRIZZLE_DIR).length);
-    // Every post-0025 table HEAD needs now exists.
-    const expectedTables = {
-      identity_links: "identityLinks",
-      organization_invitations: "organizationInvitations",
-      notification_delivery_state: "notificationDeliveryState",
-      rate_limit_buckets: "rateLimitBuckets",
-      registry_components: "registryComponents",
-      action_invocations: "actionInvocations",
-      state_output_index: "stateOutputIndex",
-    } as const;
-    for (const [table, key] of Object.entries(expectedTables)) {
-      expect(result[key as keyof typeof result], `${table} must exist after boot`).toBe(true);
+    await stageMigrationPrefix(DRIZZLE_DIR, dir, index + 1);
+    const path = join(dir, "fixture.db");
+    const database = new Database(path);
+    try {
+      migrate(drizzle(database), { migrationsFolder: dir });
+      check(database, path);
+      expect(
+        database.query("SELECT hash,created_at AS createdAt FROM __drizzle_migrations ORDER BY created_at").all(),
+      ).toEqual(journal);
+      expect(database.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      database.close();
     }
-    expect(result.queryRuns, "the removed query_runs table must not survive migration").toBe(false);
-    // The collision column was repaired once, not duplicated.
-    expect(result.legacyColumns).toBe(1);
-    expect(result.isProvisional).toBe(true);
-
-    // Re-boot is a no-op: journal stable, process exits cleanly.
-    const reboot = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: { ...Bun.env, DATABASE_URL: `file:${dbPath}`, STORAGE_DIR: join(dir, "storage") },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [rebootCode, rebootStdout] = await Promise.all([reboot.exited, new Response(reboot.stdout).text()]);
-    expect(rebootCode).toBe(0);
-    expect(JSON.parse(rebootStdout.trim().split("\n").pop()!).journalCount).toBe(
-      readBundledMigrationJournal(DRIZZLE_DIR).length,
-    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+for (const boundary of [20, 21, 47, 48]) {
+  test(`upgrading from migration ${boundary} retains organization and Stack uniqueness`, async () => {
+    await upgradeFixture(boundary, (db, path) => {
+      bootstrap(path);
+      db.run("INSERT INTO organizations (id, name) VALUES ('org-a', 'home')");
+      expect(() => db.run("INSERT INTO organizations (id, name) VALUES ('org-b', 'home')")).toThrow(/UNIQUE/);
+      // EXPLAIN requires a valid conflict target without creating jobs.
+      db.query(
+        "EXPLAIN INSERT INTO stack_agent_jobs (id,step_id,phase) VALUES ('job','step','plan') ON CONFLICT (step_id,phase) DO NOTHING",
+      ).all();
+      db.query(
+        "EXPLAIN INSERT INTO stack_state_locks (id,stack_id,deployment,updated_at) VALUES ('lock','stack','lab',1) ON CONFLICT (stack_id,deployment) DO NOTHING",
+      ).all();
+      expect(db.query("SELECT name FROM sqlite_master WHERE type='index'").values().flat()).toEqual(
+        expect.arrayContaining([
+          "stack_agent_jobs_pool_status_created_idx",
+          "stack_agent_jobs_run_status_idx",
+          "stack_state_locks_run_idx",
+        ]),
+      );
+    });
+  }, 60_000);
+}
+
+test("a journal stopped at 0025 keeps the seven production hotfix columns and installs the remaining schema once", async () => {
+  await upgradeFixture(25, (db, path) => {
+    db.transaction(() => {
+      db.run("ALTER TABLE api_tokens ADD COLUMN legacy integer NOT NULL DEFAULT 0");
+      db.run("ALTER TABLE configuration_versions ADD COLUMN upload_claim_expires_at integer");
+      db.run("ALTER TABLE refresh_sessions ADD COLUMN successor_hash text");
+      db.run("ALTER TABLE refresh_sessions ADD COLUMN rotated_at_ms integer");
+      db.run("ALTER TABLE user_2fa ADD COLUMN secret_encrypted text");
+      db.run("ALTER TABLE workspace_variables ADD COLUMN value_encrypted text");
+      db.run("ALTER TABLE variable_set_variables ADD COLUMN value_encrypted text");
+    })();
+    bootstrap(path);
+    bootstrap(path);
+    const tables = db.query("SELECT name FROM sqlite_master WHERE type='table'").values().flat();
+    expect(tables).toEqual(
+      expect.arrayContaining([
+        "identity_links",
+        "organization_invitations",
+        "notification_delivery_state",
+        "rate_limit_buckets",
+        "registry_components",
+        "action_invocations",
+        "state_output_index",
+      ]),
+    );
+    expect(tables).not.toContain("query_runs");
+    expect(db.query("SELECT legacy FROM api_tokens LIMIT 1").values()).toEqual([]);
+    expect(db.query("SELECT is_provisional FROM users LIMIT 1").values()).toEqual([]);
+  });
+}, 60_000);
+
+test("interruption cannot commit a data repair or advance the journal before a successful retry", async () => {
+  await upgradeFixture(40, (db, path) => {
+    db.run("INSERT INTO organizations (id,name) VALUES ('org','home')");
+    db.run("INSERT INTO workspaces (id,name,org_id,created_at) VALUES ('ws','lab','org',1)");
+    db.run("CREATE INDEX agents_last_ping_at_status_idx ON agents (last_ping_at, status)");
+    db.run(
+      "INSERT INTO workspace_variables (id,workspace_id,key,value,category) VALUES ('keep','ws','DUP','first','terraform'), ('drop','ws','DUP','second','terraform')",
+    );
+    const variables = db.query("SELECT id,value FROM workspace_variables ORDER BY rowid");
+    // Reject a journal write only after the upgrade has deduplicated variables
+    // and rebuilt dependent tables, without relying on process-kill timing.
+    db.run(`CREATE TRIGGER interrupt BEFORE INSERT ON __drizzle_migrations WHEN NEW.created_at = ${journal[48]!.createdAt}
+      BEGIN SELECT RAISE(ABORT,'interrupted upgrade'); END`);
+    expect(() => {
+      bootstrap(path);
+    }).toThrow(/interrupted upgrade/);
+    expect(variables.values()).toEqual([
+      ["keep", "first"],
+      ["drop", "second"],
+    ]);
+    expect(db.query("SELECT count(*) FROM __drizzle_migrations").values()).toEqual([[41]]);
+    expect(db.query("SELECT name FROM sqlite_master WHERE name='query_runs'").get()).toBeTruthy();
+    db.run("DROP TRIGGER interrupt");
+    bootstrap(path);
+    expect(variables.values()).toEqual([["keep", "first"]]);
+    expect(() =>
+      db.run(
+        "INSERT INTO workspace_variables (id,workspace_id,key,value,category) VALUES ('retry','ws','DUP','third','terraform')",
+      ),
+    ).toThrow(/UNIQUE/);
+  });
+}, 60_000);
+
+test("boot repairs invalid state attribution and finishes the stranded 0062 columns after 0053", async () => {
+  await upgradeFixture(53, (db, path) => {
+    db.run("INSERT INTO organizations (id,name) VALUES ('org','home')");
+    db.run("INSERT INTO workspaces (id,name,org_id,created_at) VALUES ('ws','lab','org',1)");
+    db.run("INSERT INTO users (id,username,password_hash) VALUES ('owner','user','hash')");
+    db.run(
+      "INSERT INTO state_versions (id,workspace_id,serial,created_by,created_at) VALUES ('s1','ws',1,'created_by',1),('s2','ws',2,'owner',2)",
+    );
+    // The September incident also left part of 0062 past a gap at 0053.
+    db.run("ALTER TABLE agents ADD COLUMN protocol_version text DEFAULT '1' NOT NULL");
+    db.run("ALTER TABLE agents ADD COLUMN capabilities text NOT NULL DEFAULT '[]'");
+    bootstrap(path);
+    bootstrap(path);
+    expect(db.query("SELECT created_by FROM state_versions ORDER BY serial").values()).toEqual([[null], ["owner"]]);
+    expect(db.query("SELECT artifact_formats FROM agents").all()).toEqual([]);
+    expect(db.query("SELECT agent_protocol_version FROM runs").all()).toEqual([]);
+    expect(db.query("SELECT fencing_token FROM stack_agent_jobs").all()).toEqual([]);
+    expect(db.query("SELECT 1 FROM outbox_events").all()).toEqual([]);
+  });
+}, 60_000);
+
+test("an out-of-journal retirement still allows the following agent migrations", async () => {
+  await upgradeFixture(41, (db, path) => {
+    db.run("DROP TABLE query_runs");
+    bootstrap(path);
+    expect(db.query("SELECT name FROM sqlite_master WHERE name='query_runs'").get()).toBeNull();
+    expect(db.query("SELECT fencing_token FROM agent_jobs").all()).toEqual([]);
+  });
 }, 60_000);
 
 // Regression: efeb8c4 4b0dc47 463ef60
@@ -247,289 +245,3 @@ test("property: rebuilding a table always recreates its unique indexes, even acr
     }
   }
 });
-
-test("plan classifier: skips existing objects and runs missing ones", () => {
-  const entries = readBundledMigrationJournal(DRIZZLE_DIR);
-  const entry26 = entries.find((entry) => entry.idx === 26)!;
-  const entry27 = entries.find((entry) => entry.idx === 27)!;
-  const entry28 = entries.find((entry) => entry.idx === 28)!;
-
-  // Facts matching the live prod state at the time of the incident: 0025
-  // journaled, api_tokens.legacy already created by an earlier boot guard,
-  // everything else from 0026 onward missing.
-  const facts = {
-    appliedRows: [{ hash: "legacy-row", createdAt: entry25When(entries) }],
-    tables: new Set(["api_tokens", "users"]),
-    indexes: new Set<string>(),
-    columns: new Set(["api_tokens.legacy"]),
-  };
-
-  const plan = sparseJournalReconcilePlan(DRIZZLE_DIR, [entry26, entry27, entry28], facts);
-  // 0026 is partially present -> planned with statement-level repair.
-  const plan26 = plan.find((entry) => entry.tag === entry26.tag);
-  expect(plan26, "journal entry 0026 must be planned").toBeDefined();
-  expect(plan26?.statements[0]).toEqual({ sql: expect.stringContaining("ADD `legacy`"), skip: true });
-  expect(plan26?.statements.find((statement) => statement.sql.includes("is_provisional"))?.skip).toBe(false);
-  expect(plan26?.statements.every((statement) => statement.sql.length > 0)).toBe(true);
-  // 0027 creates identity_links which is missing -> planned with every
-  // statement running: stamps must advance contiguously through the whole
-  // replayable window, because drizzle replays everything newer than the
-  // journal max anyway. Stopping at the first fully-absent entry strands
-  // later partial entries past an unstamped gap (2026-09-06 prod incident:
-  // 0062's pre-existing columns crashed drizzle's replay).
-  const plan27 = plan.find((entry) => entry.tag === entry27.tag);
-  expect(plan27, "journal entry 0027 must be planned").toBeDefined();
-  expect(plan27?.statements.length).toBeGreaterThan(0);
-  expect(plan27?.statements.every((statement) => !statement.skip)).toBe(true);
-  const plan28 = plan.find((entry) => entry.tag === entry28.tag);
-  expect(plan28, "journal entry 0028 must be planned").toBeDefined();
-  expect(plan28?.statements.every((statement) => !statement.skip)).toBe(true);
-
-  // Fully-present migration -> planned with every statement skipped (stamp-only).
-  // Columns mirror exactly what 0026/0027 create, so every statement classifies
-  // as already-present.
-  const fullFacts = {
-    appliedRows: [{ hash: "legacy-row", createdAt: entry25When(entries) }],
-    tables: new Set([
-      "api_tokens",
-      "users",
-      "configuration_versions",
-      "refresh_sessions",
-      "user_2fa",
-      "workspace_variables",
-      "variable_set_variables",
-      "identity_links",
-      "organization_invitations",
-    ]),
-    indexes: new Set([
-      "identity_links_provider_external_idx",
-      "identity_links_user_idx",
-      "organization_invitations_token_hash_unique",
-      "organization_invitations_org_idx",
-      "organization_invitations_email_normalized_idx",
-      "organization_invitations_org_email_pending_idx",
-    ]),
-    columns: new Set([
-      "api_tokens.legacy",
-      "configuration_versions.upload_claim_expires_at",
-      "refresh_sessions.successor_hash",
-      "refresh_sessions.rotated_at_ms",
-      "user_2fa.secret_encrypted",
-      "users.is_provisional",
-      "users.deleted_at",
-      "users.deleted_email_hash",
-      "variable_set_variables.value_encrypted",
-      "workspace_variables.value_encrypted",
-    ]),
-  };
-  const planFull = sparseJournalReconcilePlan(DRIZZLE_DIR, [entry26, entry27], fullFacts);
-  expect(planFull.find((entry) => entry.tag === entry26.tag)?.statements.every((statement) => statement.skip)).toBe(
-    true,
-  );
-  expect(planFull.find((entry) => entry.tag === entry27.tag)?.statements.every((statement) => statement.skip)).toBe(
-    true,
-  );
-});
-
-function entry25When(entries: ReturnType<typeof readBundledMigrationJournal>): number {
-  return entries.find((entry) => entry.idx === 25)!.when;
-}
-
-test("boots when a migration index already exists outside the journal", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "terrence-sparse-index-"));
-  try {
-    const dbPath = await buildSparseDatabase(dir, 40);
-    const seed = new Database(dbPath);
-    seed.run("CREATE INDEX agents_last_ping_at_status_idx ON agents (last_ping_at, status)");
-    seed.close();
-
-    const script = `
-      await import(${JSON.stringify(pathToFileURL(join(import.meta.dir, "../../src/db/index.ts")).href)});
-      const { Database } = await import("bun:sqlite");
-      const raw = new Database(${JSON.stringify(dbPath)});
-      console.log(JSON.stringify({
-        journalCount: (raw.query("SELECT COUNT(*) c FROM __drizzle_migrations").get()).c,
-        indexCount: (raw.query("SELECT COUNT(*) c FROM sqlite_master WHERE type = 'index' AND name = 'agents_last_ping_at_status_idx'").get()).c,
-      }));
-      raw.close();
-    `;
-    const process = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: { ...Bun.env, DATABASE_URL: `file:${dbPath}`, STORAGE_DIR: join(dir, "storage") },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      process.exited,
-      new Response(process.stdout).text(),
-      new Response(process.stderr).text(),
-    ]);
-    if (exitCode !== 0) console.error(stderr);
-    expect(exitCode).toBe(0);
-    const result = JSON.parse(stdout.trim().split("\n").pop()!);
-    expect(result.journalCount).toBe(readBundledMigrationJournal(DRIZZLE_DIR).length);
-    expect(result.indexCount).toBe(1);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-}, 60_000);
-
-test("deduplicates workspace variables before enforcing the composite key", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "terrence-sparse-variable-index-"));
-  try {
-    const dbPath = await buildSparseDatabase(dir, 40);
-    const seed = new Database(dbPath);
-    seed.run("INSERT INTO workspace_variables (id, workspace_id, key, value, category) VALUES (?, ?, ?, ?, ?)", [
-      "variable-keep",
-      "workspace-duplicate",
-      "DUPLICATE",
-      "first",
-      "terraform",
-    ]);
-    seed.run("INSERT INTO workspace_variables (id, workspace_id, key, value, category) VALUES (?, ?, ?, ?, ?)", [
-      "variable-drop",
-      "workspace-duplicate",
-      "DUPLICATE",
-      "second",
-      "terraform",
-    ]);
-    seed.close();
-
-    const script = `
-      await import(${JSON.stringify(pathToFileURL(join(import.meta.dir, "../../src/db/index.ts")).href)});
-      const { Database } = await import("bun:sqlite");
-      const raw = new Database(${JSON.stringify(dbPath)});
-      console.log(JSON.stringify({
-        rows: raw.query("SELECT id, value FROM workspace_variables WHERE workspace_id = 'workspace-duplicate'").all(),
-        indexCount: (raw.query("SELECT COUNT(*) c FROM sqlite_master WHERE type = 'index' AND name = 'workspace_variables_workspace_key_idx'").get()).c,
-      }));
-      raw.close();
-    `;
-    const process = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: { ...Bun.env, DATABASE_URL: `file:${dbPath}`, STORAGE_DIR: join(dir, "storage") },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      process.exited,
-      new Response(process.stdout).text(),
-      new Response(process.stderr).text(),
-    ]);
-    if (exitCode !== 0) console.error(stderr);
-    expect(exitCode).toBe(0);
-    const result = JSON.parse(stdout.trim().split("\n").pop()!) as {
-      rows: { id: string; value: string }[];
-      indexCount: number;
-    };
-    expect(result.rows).toEqual([{ id: "variable-keep", value: "first" }]);
-    expect(result.indexCount).toBe(1);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-}, 60_000);
-
-test("reconciles a retired table that was already removed before boot", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "terrence-sparse-retired-"));
-  try {
-    const dbPath = await buildSparseDatabase(dir, 41);
-    const seed = new Database(dbPath);
-    seed.run("DROP TABLE query_runs");
-    seed.close();
-
-    const script = `
-      await import(${JSON.stringify(pathToFileURL(join(import.meta.dir, "../../src/db/index.ts")).href)});
-      const { Database } = await import("bun:sqlite");
-      const raw = new Database(${JSON.stringify(dbPath)});
-      console.log(JSON.stringify({
-        journalCount: (raw.query("SELECT COUNT(*) c FROM __drizzle_migrations").get()).c,
-        queryRuns: !!raw.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'query_runs'").get(),
-        fencingToken: !!raw.query("SELECT 1 FROM pragma_table_info('agent_jobs') WHERE name = 'fencing_token'").get(),
-      }));
-      raw.close();
-    `;
-    const process = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: { ...Bun.env, DATABASE_URL: `file:${dbPath}`, STORAGE_DIR: join(dir, "storage") },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      process.exited,
-      new Response(process.stdout).text(),
-      new Response(process.stderr).text(),
-    ]);
-    if (exitCode !== 0) console.error(stderr);
-    expect(exitCode).toBe(0);
-    const result = JSON.parse(stdout.trim().split("\n").pop()!);
-    expect(result.journalCount).toBe(readBundledMigrationJournal(DRIZZLE_DIR).length);
-    expect(result.queryRuns).toBe(false);
-    expect(result.fencingToken).toBe(true);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-}, 60_000);
-
-test("boots past a partially applied migration stranded past fully-absent ones (2026-09-06 prod incident)", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "terrence-sparse-stranded-"));
-  try {
-    // Prod journal stopped at 0053 while agents already carried 0062's
-    // first two columns outside the journal. The reconciler used to stop
-    // scanning at the first fully-absent entry (0054), so drizzle
-    // replayed 0062 natively and aborted on
-    // `duplicate column name: protocol_version`, crash-looping every boot.
-    const dbPath = await buildSparseDatabase(dir, 53);
-    const seed = new Database(dbPath);
-    seed.run("ALTER TABLE agents ADD COLUMN protocol_version text DEFAULT '1' NOT NULL");
-    seed.run("ALTER TABLE agents ADD COLUMN capabilities text NOT NULL DEFAULT '[]'");
-    seed.close();
-
-    const script = `
-      await import(${JSON.stringify(pathToFileURL(join(import.meta.dir, "../../src/db/index.ts")).href)});
-      const { Database } = await import("bun:sqlite");
-      const raw = new Database(${JSON.stringify(dbPath)});
-      console.log(JSON.stringify({
-        journalCount: (raw.query("SELECT COUNT(*) c FROM __drizzle_migrations").get()).c,
-        artifactFormats: !!raw.query("SELECT 1 FROM pragma_table_info('agents') WHERE name='artifact_formats'").get(),
-        agentProtocolVersion: !!raw.query("SELECT 1 FROM pragma_table_info('runs') WHERE name='agent_protocol_version'").get(),
-        fencingToken: !!raw.query("SELECT 1 FROM pragma_table_info('stack_agent_jobs') WHERE name='fencing_token'").get(),
-        outboxEvents: !!raw.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox_events'").get(),
-      }));
-      raw.close();
-    `;
-    const process = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: { ...Bun.env, DATABASE_URL: `file:${dbPath}`, STORAGE_DIR: join(dir, "storage") },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      process.exited,
-      new Response(process.stdout).text(),
-      new Response(process.stderr).text(),
-    ]);
-    if (exitCode !== 0) console.error(stderr);
-    expect(exitCode).toBe(0);
-    const result = JSON.parse(stdout.trim().split("\n").pop()!);
-    expect(result.journalCount).toBe(readBundledMigrationJournal(DRIZZLE_DIR).length);
-    expect(result.artifactFormats, "0062 remainder must apply").toBe(true);
-    expect(result.agentProtocolVersion, "0062 remainder must apply").toBe(true);
-    expect(result.fencingToken, "0062 remainder must apply").toBe(true);
-    expect(result.outboxEvents, "0063 must apply").toBe(true);
-
-    // Re-boot is a no-op: journal stable, process exits cleanly.
-    const reboot = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: { ...Bun.env, DATABASE_URL: `file:${dbPath}`, STORAGE_DIR: join(dir, "storage") },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [rebootCode, rebootStdout] = await Promise.all([reboot.exited, new Response(reboot.stdout).text()]);
-    expect(rebootCode).toBe(0);
-    expect(JSON.parse(rebootStdout.trim().split("\n").pop()!).journalCount).toBe(
-      readBundledMigrationJournal(DRIZZLE_DIR).length,
-    );
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-}, 120_000);

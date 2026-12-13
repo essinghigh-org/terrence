@@ -12,3 +12,34 @@ export async function stageMigrationPrefix(source: string, target: string, count
   await writeFile(join(target, "meta/_journal.json"), JSON.stringify({ ...journal, entries }));
   await Promise.all(entries.map(({ tag }) => copyFile(join(source, tag + ".sql"), join(target, tag + ".sql"))));
 }
+
+/** Upgrade through the same bootstrap that runs before Terrence accepts traffic. */
+export function bootDatabase(databaseUrl: string, storage: string): void {
+  const startup = Bun.spawnSync(
+    [
+      process.execPath,
+      "--no-env-file",
+      "-e",
+      `
+    import { applyPgMigrations, closeDatabase, db, isPostgres } from "./src/db/index.ts";
+    import { sql } from "drizzle-orm";
+    try {
+      if (isPostgres) await applyPgMigrations();
+      else {
+        const [fk] = await db.all(sql.raw("PRAGMA foreign_keys"));
+        const [legacy] = await db.all(sql.raw("PRAGMA legacy_alter_table"));
+        if (fk.foreign_keys !== 1 || legacy.legacy_alter_table !== 0) throw Error("Missing integrity checks");
+      }
+    } finally {
+      await closeDatabase();
+    }
+  `,
+    ],
+    {
+      cwd: join(import.meta.dir, "../.."),
+      env: { NODE_ENV: "test", DATABASE_URL: databaseUrl, STORAGE_DIR: storage },
+      timeout: 45_000,
+    },
+  );
+  if (startup.exitCode !== 0) throw new Error(startup.stderr.toString() || "Database startup failed");
+}
