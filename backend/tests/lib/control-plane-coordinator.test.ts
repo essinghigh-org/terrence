@@ -10,6 +10,7 @@ import {
   controlPlaneCoordinatorElectionInFlight,
   controlPlaneCoordinatorState,
   controlPlaneCoordinatorSuspended,
+  isControlPlaneCoordinatorLeader,
   releaseControlPlaneLease,
   resignControlPlaneLease,
   resumeControlPlaneCoordinator,
@@ -354,7 +355,7 @@ describe("coordinator resignation", () => {
       onLeadershipLost: handleControlPlaneLeadershipLost,
     });
     await resignControlPlaneLease();
-    await claimControlPlaneLease(identityB, 60_000, 15_000);
+    await claimControlPlaneLease(identityB);
 
     await runControlPlaneCoordinatorTickForTests();
     // Operations surfaces must keep reporting an accurate coordinator during a
@@ -374,15 +375,18 @@ describe("coordinator resignation", () => {
     await resignControlPlaneLease();
     expect(controlPlaneCoordinatorSuspended()).toBe(true);
 
-    resumeControlPlaneCoordinator();
+    await resumeControlPlaneCoordinator();
     expect(controlPlaneCoordinatorSuspended()).toBe(false);
-    await runControlPlaneCoordinatorTickForTests();
-    expect(controlPlaneCoordinatorState().role).toBe("leader");
+    expect(controlPlaneCoordinatorState()).toMatchObject({ role: "leader", fencingEpoch: 2 });
+    // A slow startup from the first term cannot start the scheduler in the second.
+    expect(isControlPlaneCoordinatorLeader(1)).toBe(false);
+    expect(isControlPlaneCoordinatorLeader(2)).toBe(true);
   });
 
   test("resignation is a no-op when this node does not own the lease", async () => {
     process.env["TERRENCE_HA_ENABLED"] = "true";
-    await claimControlPlaneLease(identityB, 70_000, 15_000);
+    const owner = await claimControlPlaneLease(identityB);
+    expect(owner.acquired).toBe(true);
     expect(await resignControlPlaneLease()).toBe(false);
 
     const lease = await db.query.controlPlaneLeases.findFirst({
@@ -391,7 +395,7 @@ describe("coordinator resignation", () => {
     // A node that never held the lease must not be able to expire someone
     // else's ownership by resigning.
     expect(lease).toMatchObject({ ownerNodeId: "node-b", fencingEpoch: 1 });
-    expect(lease?.expiresAt).toBe(85_000);
+    expect(lease?.expiresAt).toBe(owner.expiresAt);
   });
 
   test("a drain suspension requested before election startup is preserved", async () => {
@@ -415,73 +419,58 @@ describe("coordinator resignation", () => {
     ).toBeUndefined();
   });
 
-  postgresTest("an election completing after drain suspension releases ownership before the tick settles", async () => {
-    process.env["TERRENCE_HA_ENABLED"] = "true";
-    process.env["TERRENCE_DISABLE_WORKER"] = "false";
-    process.env["TERRENCE_NODE_ID"] = "node-a";
+  for (const action of ["shutdown", "drain"] as const) {
+    postgresTest(`an election in progress releases its claim during ${action}`, async () => {
+      process.env["TERRENCE_HA_ENABLED"] = "true";
+      process.env["TERRENCE_DISABLE_WORKER"] = "false";
+      process.env["TERRENCE_NODE_ID"] = "node-a";
 
-    // Start suspended so initial coordinator startup only observes the lease.
-    expect(await resignControlPlaneLease()).toBe(false);
-    await startControlPlaneCoordinator({
-      onLeadershipAcquired: (): void => undefined,
-      onLeadershipLost: handleControlPlaneLeadershipLost,
-    });
-    await db.insert(controlPlaneLeases).values({
-      name: CONTROL_PLANE_LEASE_NAME,
-      ownerNodeId: "node-b",
-      ownerInstanceId: "instance-b",
-      fencingEpoch: 1,
-      expiresAt: 0,
-      heartbeatAt: 0,
-    });
-
-    let releaseRow!: () => void;
-    const holdRow = new Promise<void>((resolve): void => {
-      releaseRow = resolve;
-    });
-    let markLocked!: () => void;
-    const locked = new Promise<void>((resolve): void => {
-      markLocked = resolve;
-    });
-    const blocker = db.transaction(async (tx): Promise<void> => {
-      await tx
-        .update(controlPlaneLeases)
-        .set({ heartbeatAt: 1 })
-        .where(eq(controlPlaneLeases.name, CONTROL_PLANE_LEASE_NAME));
-      markLocked();
-      await holdRow;
-    });
-    await locked;
-
-    try {
-      resumeControlPlaneCoordinator();
-      const electionDeadline = Date.now() + 2_000;
-      while (!controlPlaneCoordinatorElectionInFlight()) {
-        if (Date.now() >= electionDeadline) throw new Error("coordinator election did not enter the in-flight state");
-        await Bun.sleep(10);
-      }
-
-      const resignation = resignControlPlaneLease();
-      expect(controlPlaneCoordinatorSuspended()).toBe(true);
-      expect(controlPlaneCoordinatorElectionInFlight()).toBe(true);
-
-      releaseRow();
-      await blocker;
-      await resignation;
-      const settleDeadline = Date.now() + 2_000;
-      while (controlPlaneCoordinatorElectionInFlight()) {
-        if (Date.now() >= settleDeadline) throw new Error("coordinator election did not settle after suspension");
-        await Bun.sleep(10);
-      }
-
-      expect(controlPlaneCoordinatorState().role).not.toBe("leader");
-      const lease = await db.query.controlPlaneLeases.findFirst({
-        where: eq(controlPlaneLeases.name, CONTROL_PLANE_LEASE_NAME),
+      // Start suspended so initial coordinator startup only observes the lease.
+      expect(await resignControlPlaneLease()).toBe(false);
+      await startControlPlaneCoordinator({
+        onLeadershipAcquired: (): void => undefined,
+        onLeadershipLost: handleControlPlaneLeadershipLost,
       });
-      expect(lease?.expiresAt).toBe(0);
-    } finally {
-      releaseRow();
-      await blocker.catch((): void => undefined);
-    }
-  });
+      await db.insert(controlPlaneLeases).values({
+        name: CONTROL_PLANE_LEASE_NAME,
+        ownerNodeId: "node-b",
+        ownerInstanceId: "instance-b",
+        fencingEpoch: 1,
+        expiresAt: 0,
+        heartbeatAt: 0,
+      });
+
+      const holdRow = Promise.withResolvers<undefined>();
+      const locked = Promise.withResolvers<undefined>();
+      const blocker = db.transaction(async (tx): Promise<void> => {
+        await tx
+          .update(controlPlaneLeases)
+          .set({ heartbeatAt: 1 })
+          .where(eq(controlPlaneLeases.name, CONTROL_PLANE_LEASE_NAME));
+        locked.resolve(undefined);
+        await holdRow.promise;
+      });
+      await Promise.race([locked.promise, blocker]);
+
+      try {
+        const election = resumeControlPlaneCoordinator();
+        expect(controlPlaneCoordinatorElectionInFlight()).toBe(true);
+        const stopping = action === "shutdown" ? stopControlPlaneCoordinator() : resignControlPlaneLease();
+        holdRow.resolve(undefined);
+        await stopping;
+        if (action === "shutdown") expect(controlPlaneCoordinatorElectionInFlight()).toBe(false);
+        else expect(controlPlaneCoordinatorSuspended()).toBe(true);
+        await election;
+        expect(controlPlaneCoordinatorState().role).not.toBe("leader");
+        const lease = await db.query.controlPlaneLeases.findFirst({
+          where: eq(controlPlaneLeases.name, CONTROL_PLANE_LEASE_NAME),
+        });
+        // The election had to finish its claim, then give it up.
+        expect(lease).toMatchObject({ ownerNodeId: "node-a", fencingEpoch: 2, expiresAt: 0 });
+      } finally {
+        holdRow.resolve(undefined);
+        await blocker;
+      }
+    });
+  }
 });

@@ -170,9 +170,9 @@ if (haEnabled()) {
     onLeadershipAcquired: async (fencingEpoch): Promise<void> => {
       console.log(`[terrence] Coordinator activation started (epoch ${fencingEpoch})`);
       await reconcileInterruptedWork("Coordinator");
-      if (!isControlPlaneCoordinatorLeader()) return;
+      if (!isControlPlaneCoordinatorLeader(fencingEpoch)) return;
       await sweepSharedUploadTemps("Coordinator");
-      if (!isControlPlaneCoordinatorLeader()) return;
+      if (!isControlPlaneCoordinatorLeader(fencingEpoch)) return;
       startCoordinatorWorkerQueue();
       console.log(`[terrence] Coordinator scheduler active (epoch ${fencingEpoch})`);
     },

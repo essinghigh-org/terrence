@@ -6021,8 +6021,7 @@ function assessmentCoordinatorEpoch(): number | null {
 function assertAssessmentCoordinatorOwnership(): void {
   const expectedEpoch = assessmentCoordinatorEpoch();
   if (!haEnabled() || expectedEpoch === null) return;
-  const current = controlPlaneCoordinatorState();
-  if (!isControlPlaneCoordinatorLeader() || current.fencingEpoch !== expectedEpoch) {
+  if (!isControlPlaneCoordinatorLeader(expectedEpoch)) {
     throw new AssessmentCoordinatorLeaseLostError();
   }
 }

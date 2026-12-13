@@ -187,7 +187,9 @@ let leadershipWatchdogTimer: ReturnType<typeof setTimeout> | undefined;
 let leadershipValidUntil = 0;
 let coordinatorStarted = false;
 let leadershipGeneration = 0;
-let coordinatorElectionInFlight = 0;
+let activeTick: Promise<void> | undefined;
+let tickRequested = false;
+let electionInFlight = false;
 
 type CoordinatorCallbacks = Readonly<{
   onLeadershipAcquired: (fencingEpoch: number) => void | Promise<void>;
@@ -203,12 +205,16 @@ export function controlPlaneCoordinatorState(): CoordinatorState {
   return { ...coordinatorState };
 }
 
-export function isControlPlaneCoordinatorLeader(): boolean {
-  return coordinatorState.role === "leader" && performance.now() < leadershipValidUntil;
+export function isControlPlaneCoordinatorLeader(expectedEpoch?: number): boolean {
+  return (
+    coordinatorState.role === "leader" &&
+    (expectedEpoch === undefined || coordinatorState.fencingEpoch === expectedEpoch) &&
+    performance.now() < leadershipValidUntil
+  );
 }
 
 export function controlPlaneCoordinatorElectionInFlight(): boolean {
-  return coordinatorElectionInFlight > 0;
+  return electionInFlight;
 }
 
 function clearLeadershipWatchdog(): void {
@@ -301,30 +307,26 @@ async function observeCoordinatorTick(): Promise<void> {
       nodeId: controlPlaneNodeId(),
       error: String(error),
     });
-  } finally {
-    scheduleCoordinatorTick();
   }
 }
 
-async function releaseClaimIfCoordinatorInactive(
+async function releaseInactiveClaim(
   identity: LeaseIdentity,
   lease: ControlPlaneLeaseSnapshot,
   phase: "claim" | "confirmation",
-): Promise<boolean> {
-  if (coordinatorStarted && !coordinatorSuspended) return false;
+): Promise<void> {
   if (lease.acquired) {
     await releaseControlPlaneLease(identity, lease.fencingEpoch).catch((error: unknown): void => {
       log.warn(`Unable to release coordinator lease after ${phase} during suspension`, { error: String(error) });
     });
   }
-  return true;
 }
 
 async function applyAcquiredCoordinatorLease(identity: LeaseIdentity, lease: ControlPlaneLeaseSnapshot): Promise<void> {
   const confirmationStartedAt = performance.now();
   const databaseNow = await databaseCurrentTimeMs();
   const remainingMs = conservativeLeaseRemainingMs(lease.expiresAt, databaseNow, confirmationStartedAt);
-  if (await releaseClaimIfCoordinatorInactive(identity, lease, "confirmation")) return;
+  if (!coordinatorStarted || coordinatorSuspended) return releaseInactiveClaim(identity, lease, "confirmation");
 
   if (remainingMs <= 0) {
     if (coordinatorState.role === "leader") await loseLeadership();
@@ -382,8 +384,7 @@ async function applyFollowerCoordinatorLease(identity: LeaseIdentity, lease: Con
   };
 }
 
-async function coordinatorTick(): Promise<void> {
-  if (!coordinatorStarted) return;
+async function runCoordinatorTick(): Promise<void> {
   if (coordinatorSuspended) {
     await observeCoordinatorTick();
     return;
@@ -392,10 +393,13 @@ async function coordinatorTick(): Promise<void> {
     nodeId: controlPlaneNodeId(),
     instanceId: controlPlaneInstanceId,
   };
-  coordinatorElectionInFlight += 1;
+  electionInFlight = true;
   try {
     const lease = await claimControlPlaneLease(identity);
-    if (await releaseClaimIfCoordinatorInactive(identity, lease, "claim")) return;
+    if (!coordinatorStarted || coordinatorSuspended) {
+      await releaseInactiveClaim(identity, lease, "claim");
+      return;
+    }
     if (lease.acquired) await applyAcquiredCoordinatorLease(identity, lease);
     else await applyFollowerCoordinatorLease(identity, lease);
   } catch (error: unknown) {
@@ -412,17 +416,39 @@ async function coordinatorTick(): Promise<void> {
       });
     }
   } finally {
-    coordinatorElectionInFlight = Math.max(0, coordinatorElectionInFlight - 1);
+    electionInFlight = false;
+  }
+}
+
+// A wake-up (resume or resignation) can arrive while the database is still
+// deciding a previous claim. Keep one election and at most one pending wake-up,
+// so a slower reply can never replace a newer epoch or arm a second timer.
+async function drainCoordinatorTicks(): Promise<void> {
+  try {
+    do {
+      tickRequested = false;
+      await runCoordinatorTick();
+    } while (coordinatorStarted && tickRequested);
+  } finally {
+    activeTick = undefined;
     scheduleCoordinatorTick();
   }
 }
 
-/** Test-only deterministic renewal tick without leaving two renewal timers armed. */
-export async function runControlPlaneCoordinatorTickForTests(): Promise<void> {
+async function coordinatorTick(): Promise<void> {
+  if (!coordinatorStarted) return;
+  if (activeTick !== undefined) {
+    tickRequested = true;
+    return activeTick;
+  }
   if (coordinatorTimer !== undefined) clearTimeout(coordinatorTimer);
   coordinatorTimer = undefined;
-  await coordinatorTick();
+  activeTick = drainCoordinatorTicks();
+  return activeTick;
 }
+
+/** Deterministic renewal without waiting for the timer. */
+export const runControlPlaneCoordinatorTickForTests = coordinatorTick;
 
 export function controlPlaneCoordinatorSuspended(): boolean {
   return coordinatorSuspended;
@@ -471,21 +497,16 @@ export async function resignControlPlaneLease(): Promise<boolean> {
 }
 
 /** Return a resigned node to the election (drain cancelation, uncordon). */
-export function resumeControlPlaneCoordinator(): void {
+export async function resumeControlPlaneCoordinator(): Promise<void> {
   if (!coordinatorSuspended) return;
   coordinatorSuspended = false;
-  if (!coordinatorStarted) return;
-  if (coordinatorTimer !== undefined) clearTimeout(coordinatorTimer);
-  coordinatorTimer = undefined;
-  void coordinatorTick();
+  return coordinatorTick();
 }
 
 function handleResignationEvent(payload: Readonly<Record<string, unknown>>): void {
   if (!coordinatorStarted || coordinatorSuspended) return;
   if (payload["instanceId"] === controlPlaneInstanceId) return;
   if (coordinatorState.role === "leader") return;
-  if (coordinatorTimer !== undefined) clearTimeout(coordinatorTimer);
-  coordinatorTimer = undefined;
   void coordinatorTick();
 }
 
@@ -527,7 +548,7 @@ export async function stopControlPlaneCoordinator(): Promise<void> {
   resignationSubscription?.();
   resignationSubscription = undefined;
   coordinatorSuspended = false;
-  if (!coordinatorStarted) return;
+  if (!coordinatorStarted) return activeTick;
   coordinatorStarted = false;
   if (coordinatorTimer !== undefined) clearTimeout(coordinatorTimer);
   coordinatorTimer = undefined;
@@ -535,6 +556,9 @@ export async function stopControlPlaneCoordinator(): Promise<void> {
   const fencingEpoch = coordinatorState.fencingEpoch;
   if (wasLeader) await loseLeadership();
   else clearLeadershipWatchdog();
+  // An already issued database claim may still succeed. Let it expire its
+  // fenced lease before shutdown closes the pool.
+  await activeTick;
   if (fencingEpoch !== null) {
     await releaseControlPlaneLease(
       { nodeId: controlPlaneNodeId(), instanceId: controlPlaneInstanceId },
