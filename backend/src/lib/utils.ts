@@ -1581,20 +1581,62 @@ export async function checkWorkspacePermission(
   return ids === null || ids.includes(workspace.id);
 }
 
-/** Run-principal scopes (the reference format run-token model). A run token can read registry
- * modules produced by ITS OWN organization, and nothing else. */
 export type RunPrincipal = Readonly<{
   runId: string;
   workspaceId: string;
   organizationId: string;
 }>;
 
-export function checkRunRegistryRead(run: RunPrincipal | null | undefined, producerOrgId: string): boolean {
-  return run !== null && run !== undefined && run.organizationId === producerOrgId;
-}
-
 export function checkRunStateAccess(run: RunPrincipal | null | undefined, workspaceId: string): boolean {
   return run !== null && run !== undefined && run.workspaceId === workspaceId;
+}
+
+function registryConsumers(userId: string | undefined, orgId: string | null, teamId: string | null) {
+  if (orgId !== null) return db.select({ id: organizations.id }).from(organizations).where(eq(organizations.id, orgId));
+  if (teamId !== null) return db.select({ id: teams.orgId }).from(teams).where(eq(teams.id, teamId));
+  if (userId === undefined) return null;
+  return db
+    .select({ id: organizationMemberships.orgId })
+    .from(organizationMemberships)
+    .where(and(eq(organizationMemberships.userId, userId), eq(organizationMemberships.status, "active")));
+}
+
+/** Apply to organizations before limiting registry results. Instance-wide
+ * sharing still requires a consumer with an active organization. */
+export function registryProducerAccess(
+  userId: string | undefined,
+  kind: "modules" | "providers",
+  tokenOrgId: string | null = null,
+  tokenTeamId: string | null = null,
+): SQL | undefined {
+  const scopes = currentTokenScopes();
+  if (scopes !== null && !scopeGrants(scopes, "registry:read")) return sql`false`;
+  const consumers = registryConsumers(userId, tokenOrgId, tokenTeamId);
+  if (consumers === null) return sql`false`;
+  const scoped = scopes === null ? undefined : inArray(organizations.id, scopes.orgs);
+  const isAdmin = userId === undefined ? false : currentSiteAdmin(userId);
+  if (isAdmin === true) return scoped;
+  const partners = db
+    .select({ id: registryPartnerships.producerOrgId })
+    .from(registryPartnerships)
+    .where(and(inArray(registryPartnerships.consumerOrgId, consumers), eq(registryPartnerships[kind], true)));
+  const global = kind === "modules" ? organizations.globalModuleSharing : organizations.globalProviderSharing;
+  return and(
+    scoped,
+    or(
+      isAdmin === undefined && userId !== undefined
+        ? exists(
+            db
+              .select({ id: users.id })
+              .from(users)
+              .where(and(eq(users.id, userId), eq(users.isSiteAdmin, true))),
+          )
+        : undefined,
+      inArray(organizations.id, consumers),
+      inArray(organizations.id, partners),
+      and(eq(global, true), exists(consumers)),
+    ),
+  );
 }
 
 export async function checkRegistryReadPermission(
@@ -1603,38 +1645,11 @@ export async function checkRegistryReadPermission(
   kind: "modules" | "providers",
   tokenOrgId: string | null = null,
 ): Promise<boolean> {
-  const scopes = currentTokenScopes();
-  if (scopes !== null) {
-    // Fine-grained token: registry reads need the registry:read grant AND an
-    // org inside the scope (partnership reads from orgs outside the scope
-    // are not reachable with a scoped token).
-    if (!scopeCoversOrg(scopes, producerOrgId)) return false;
-    if (!scopeGrants(scopes, "registry:read")) return false;
-  }
-  if (await checkOrgPermission(userId, producerOrgId, "member", tokenOrgId)) return true;
-  const producer = await db.query.organizations.findFirst({ where: eq(organizations.id, producerOrgId) });
-  if (producer?.[kind === "modules" ? "globalModuleSharing" : "globalProviderSharing"] === true) return true;
-
-  const consumerOrgIds =
-    tokenOrgId === null
-      ? userId === undefined
-        ? []
-        : (
-            await db.query.organizationMemberships.findMany({
-              where: eq(organizationMemberships.userId, userId),
-            })
-          ).map((membership): string => membership.orgId)
-      : [tokenOrgId];
-  if (consumerOrgIds.length === 0) return false;
-
-  const partnership = await db.query.registryPartnerships.findFirst({
-    where: and(
-      eq(registryPartnerships.producerOrgId, producerOrgId),
-      inArray(registryPartnerships.consumerOrgId, consumerOrgIds),
-      eq(kind === "modules" ? registryPartnerships.modules : registryPartnerships.providers, true),
-    ),
-  });
-  return partnership !== undefined;
+  const matches = await db
+    .select({ id: organizations.id })
+    .from(organizations)
+    .where(and(eq(organizations.id, producerOrgId), registryProducerAccess(userId, kind, tokenOrgId)));
+  return matches.length > 0;
 }
 
 type VariableSetPermission = "read-varsets" | "manage-varsets";

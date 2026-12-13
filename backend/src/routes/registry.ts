@@ -33,7 +33,7 @@ import {
   checkOrganizationPermission,
   checkOrgPermission,
   checkRegistryReadPermission,
-  checkRunRegistryRead,
+  registryProducerAccess,
   pageRequest,
   pagination,
   type DeepReadonly,
@@ -118,30 +118,199 @@ function registryInvalid(set: SetObj, detail: string): { errors: { status: strin
   return { errors: [{ status: "422", title: "Unprocessable Entity", detail }] };
 }
 
-/** Resolve a registry module by its namespace/name/provider triple and verify
- * the caller may read it, so protocol endpoints share one lookup+guard path. */
-async function findRegistryModule(
-  namespace: string,
-  name: string,
-  provider: string,
-  userId: string | undefined,
-  tokenOrgId: string | null | undefined,
-  run: { runId: string; workspaceId: string; organizationId: string } | null | undefined,
-): Promise<ModItem | undefined> {
-  const mod = await db.query.registryModules.findFirst({
-    where: and(
-      eq(registryModules.namespace, namespace),
-      eq(registryModules.name, name),
-      eq(registryModules.provider, provider),
-    ),
-  });
-  if (mod === undefined) return undefined;
-  if (
-    !checkRunRegistryRead(run, mod.orgId) &&
-    !(await checkRegistryReadPermission(userId, mod.orgId, "modules", tokenOrgId))
-  )
-    return undefined;
+// Only install endpoints can use a run's organization. It never becomes a
+// management credential for the producer or the consumer.
+function registryAccess({ user, orgId, teamId, run }: ParamCtx, kind: "modules" | "providers") {
+  const column = kind === "modules" ? registryModules.orgId : registryProviders.orgId;
+  return inArray(
+    column,
+    db
+      .select({ id: organizations.id })
+      .from(organizations)
+      .where(registryProducerAccess(user?.id, kind, run?.organizationId ?? orgId, teamId)),
+  );
+}
+
+function moduleAddress(params: ParamCtx["params"]) {
+  return and(
+    eq(registryModules.namespace, params["namespace"] ?? ""),
+    eq(registryModules.name, params["name"] ?? ""),
+    eq(registryModules.provider, params["provider"] ?? ""),
+  );
+}
+
+function publishedVersion() {
+  return and(
+    eq(registryModuleVersions.status, "ok"),
+    or(eq(registryModuleVersions.isRevoked, false), isNull(registryModuleVersions.isRevoked)),
+  );
+}
+
+async function findRegistryModule(context: ParamCtx) {
+  const [mod] = await db
+    .select({ id: registryModules.id })
+    .from(registryModules)
+    .where(and(moduleAddress(context.params), registryAccess(context, "modules")));
   return mod;
+}
+
+function moduleArchivePath(params: ParamCtx["params"]): string {
+  return `/api/registry/v1/modules/${params["namespace"]}/${params["name"]}/${params["provider"]}/${params["version"]}/archive.tar.gz`;
+}
+
+async function publishedArchive(context: ParamCtx, signed = false) {
+  const { params } = context;
+  const [row] = await db
+    .select({ archivePath: registryModuleVersions.archivePath })
+    .from(registryModules)
+    .innerJoin(registryModuleVersions, eq(registryModuleVersions.moduleId, registryModules.id))
+    .where(
+      and(
+        moduleAddress(params),
+        eq(registryModuleVersions.version, params["version"] ?? ""),
+        publishedVersion(),
+        signed ? undefined : registryAccess(context, "modules"),
+      ),
+    );
+  if (row?.archivePath == null) return undefined;
+  const file = Bun.file(row.archivePath);
+  return (await file.exists()) ? file : undefined;
+}
+
+async function findRegistryProvider(context: ParamCtx) {
+  const { params } = context;
+  const [provider] = await db
+    .select()
+    .from(registryProviders)
+    .where(
+      and(
+        eq(registryProviders.namespace, params["namespace"] ?? ""),
+        eq(registryProviders.type, params["type"] ?? ""),
+        registryAccess(context, "providers"),
+      ),
+    );
+  return provider;
+}
+
+async function protocolModules(context: ParamCtx) {
+  const namespace = context.params?.["namespace"];
+  const name = context.params?.["name"];
+  const term = (context.query?.["q"] ?? "").trim();
+  const search =
+    namespace === undefined && term !== ""
+      ? or(
+          caseInsensitiveLike(registryModules.name, `%${term}%`),
+          caseInsensitiveLike(registryModules.namespace, `%${term}%`),
+          caseInsensitiveLike(registryModules.provider, `%${term}%`),
+        )
+      : undefined;
+  const query = db
+    .select({
+      id: registryModules.id,
+      namespace: registryModules.namespace,
+      name: registryModules.name,
+      provider: registryModules.provider,
+    })
+    .from(registryModules)
+    .where(
+      and(
+        registryAccess(context, "modules"),
+        namespace === undefined ? undefined : eq(registryModules.namespace, namespace),
+        name === undefined ? undefined : eq(registryModules.name, name),
+        search,
+      ),
+    )
+    .orderBy(asc(registryModules.namespace), asc(registryModules.name), asc(registryModules.provider));
+  const rows = await (namespace === undefined ? query.limit(50) : query);
+  if (name !== undefined && !rows.length) return registryNotFound(context.set);
+  // The list of providers for a single module doesn't include versions.
+  const releases = name === undefined ? await availableReleases(rows.map((m) => m.id)) : undefined;
+  return {
+    modules: rows.map((m) => {
+      const versions = (releases?.get(m.id) ?? []).map(({ version }) => ({ version }));
+      return {
+        id: `${m.namespace}/${m.name}/${m.provider}`,
+        owner: m.namespace,
+        namespace: m.namespace,
+        name: m.name,
+        provider: m.provider,
+        ...(name === undefined ? { version: versions[0]?.version ?? null } : {}),
+        versions,
+      };
+    }),
+  };
+}
+
+async function protocolProviders(context: ParamCtx) {
+  const search = (context.query?.["q"] ?? "").trim();
+  const providers = await db
+    .select({ id: registryProviders.id, namespace: registryProviders.namespace, type: registryProviders.type })
+    .from(registryProviders)
+    .where(
+      and(
+        registryAccess(context, "providers"),
+        search === ""
+          ? undefined
+          : or(
+              caseInsensitiveLike(registryProviders.namespace, `%${search}%`),
+              caseInsensitiveLike(registryProviders.type, `%${search}%`),
+            ),
+      ),
+    )
+    .orderBy(asc(registryProviders.namespace), asc(registryProviders.type))
+    .limit(50);
+  if (providers.length === 0) return { versions: [] };
+  const versions = await db
+    .select({
+      providerId: registryProviderVersions.providerId,
+      version: registryProviderVersions.version,
+      protocols: registryProviderVersions.protocols,
+    })
+    .from(registryProviderVersions)
+    .where(
+      inArray(
+        registryProviderVersions.providerId,
+        providers.map((p) => p.id),
+      ),
+    );
+  const releases = Map.groupBy(versions, (row) => row.providerId);
+  return {
+    versions: providers.map((p) => ({
+      id: `${p.namespace}/${p.type}`,
+      namespace: p.namespace,
+      versions: sortModuleVersionsDescending(releases.get(p.id) ?? []).map((v) => ({
+        version: v.version,
+        protocols: v.protocols ?? ["5.0"],
+        platforms: [],
+      })),
+    })),
+  };
+}
+
+async function providerPlatforms(context: ParamCtx) {
+  const prov = await findRegistryProvider(context);
+  if (prov === undefined) return { versions: [] };
+  const rows = await db
+    .select({
+      version: registryProviderVersions.version,
+      protocols: registryProviderVersions.protocols,
+      os: registryProviderPlatforms.os,
+      arch: registryProviderPlatforms.arch,
+    })
+    .from(registryProviderVersions)
+    .leftJoin(registryProviderPlatforms, eq(registryProviderPlatforms.versionId, registryProviderVersions.id))
+    .where(eq(registryProviderVersions.providerId, prov.id))
+    .orderBy(asc(registryProviderPlatforms.os), asc(registryProviderPlatforms.arch));
+  const releases = Map.groupBy(rows, (row) => row.version);
+  return {
+    versions: sortModuleVersionsDescending(
+      [...releases].map(([version, platforms]) => ({
+        version,
+        protocols: platforms[0]?.protocols ?? ["5.0"],
+        platforms: platforms.flatMap(({ os, arch }) => (os === null || arch === null ? [] : [{ os, arch }])),
+      })),
+    ),
+  };
 }
 
 type ParamCtx = Readonly<{
@@ -414,21 +583,35 @@ async function moduleTestTarget(
   return version === undefined ? undefined : { mod, version };
 }
 
-async function availableModuleVersions(moduleId: string): Promise<ModVerItem[]> {
-  const versions = await db.query.registryModuleVersions.findMany({
-    where: eq(registryModuleVersions.moduleId, moduleId),
-    orderBy: [desc(registryModuleVersions.createdAt)],
-  });
-  const available = await Promise.all(
-    versions.map(
-      async (version): Promise<boolean> =>
-        version.status === "ok" &&
-        version.isRevoked !== true &&
-        version.archivePath !== null &&
-        (await Bun.file(version.archivePath).exists()),
-    ),
-  );
-  return sortModuleVersionsDescending(versions.filter((_, index): boolean => available[index] === true));
+type Release = Pick<ModVerItem, "id" | "moduleId" | "version" | "status" | "isRevoked" | "archivePath">;
+
+// Namespace listings can span many modules. Keep bind lists and concurrent
+// filesystem checks bounded, and leave READMEs and other metadata in the DB.
+async function availableReleases(moduleIds: readonly string[]): Promise<Map<string, Release[]>> {
+  const releases = new Map<string, Release[]>();
+  const { id, moduleId, version, status, isRevoked, archivePath } = registryModuleVersions;
+  for (let i = 0; i < moduleIds.length; i += 500) {
+    const rows = await db
+      .select({ id, moduleId, version, status, isRevoked, archivePath })
+      .from(registryModuleVersions)
+      .where(and(inArray(moduleId, moduleIds.slice(i, i + 500)), publishedVersion()));
+    for (let j = 0; j < rows.length; j += 128) {
+      await Promise.all(
+        rows.slice(j, j + 128).map(async (row) => {
+          if (row.archivePath === null || !(await Bun.file(row.archivePath).exists())) return;
+          const list = releases.get(row.moduleId) ?? [];
+          list.push(row);
+          releases.set(row.moduleId, list);
+        }),
+      );
+    }
+  }
+  for (const [key, list] of releases) releases.set(key, sortModuleVersionsDescending(list));
+  return releases;
+}
+
+async function availableModuleVersions(moduleId: string): Promise<Release[]> {
+  return (await availableReleases([moduleId])).get(moduleId) ?? [];
 }
 
 async function deleteRegistryModuleAndArchives(moduleId: string): Promise<void> {
@@ -1452,7 +1635,7 @@ function noCodeResource(
   noCode: NoCodeItem,
   org: Pick<OrgItem, "name">,
   mod: ModItem,
-  version: ModVerItem,
+  version: Pick<ModVerItem, "version">,
   options: readonly Pick<NoCodeVariableOptionItem, "id">[],
 ): Record<string, unknown> {
   return {
@@ -1975,7 +2158,7 @@ async function noCodeVersion(
   moduleId: string,
   pin: string | undefined,
   previous?: NoCodeDetails,
-): Promise<ModVerItem | undefined> {
+): Promise<Release | undefined> {
   // A partial edit keeps the selected version, even after a newer release.
   if (pin === undefined && previous?.mod.id === moduleId) return previous.version;
   if (pin === undefined) return (await availableModuleVersions(moduleId))[0];
@@ -2235,7 +2418,7 @@ async function resolveNoCodeDetailsForWrite(
 
 type TestRunArchiveSelection = Readonly<{
   archivePath: string;
-  version: ModVerItem;
+  version: Release;
   moduleConfigurationVersionId: string | null;
 }>;
 
@@ -2739,381 +2922,129 @@ async function noCodeDetails(id: string): Promise<NoCodeDetails | undefined> {
 export const registryRoutes = new Elysia({ name: "registry" })
   .use(authPlugin)
   // --- Module Registry Protocol ---
-  .get(
-    "/api/registry/v1/modules/:namespace/:name/:provider/versions",
-    async ({ params, user, orgId: tokenOrgId, run, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const name = params["name"] ?? "";
-      const provider = params["provider"] ?? "";
-      const mod = await findRegistryModule(namespace, name, provider, user?.id, tokenOrgId, run);
-      if (mod === undefined) return registryNotFound(set);
-      const verList = await availableModuleVersions(mod.id);
-      return {
-        modules: [{ versions: verList.map((v: ModVerItem): Record<string, string> => ({ version: v.version })) }],
-      };
-    },
-  )
-  .get(
-    "/api/registry/v1/modules/:namespace/:name/:provider/:version",
-    async ({ params, user, orgId: tokenOrgId, run, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const name = params["name"] ?? "";
-      const provider = params["provider"] ?? "";
-      const version = params["version"] ?? "";
-      const mod = await findRegistryModule(namespace, name, provider, user?.id, tokenOrgId, run);
-      if (mod === undefined) return registryNotFound(set);
-      const ver = await db.query.registryModuleVersions.findFirst({
-        where: and(eq(registryModuleVersions.moduleId, mod.id), eq(registryModuleVersions.version, version)),
-      });
-      if (
-        ver === undefined ||
-        ver.status !== "ok" ||
-        ver.isRevoked === true ||
-        ver.archivePath === null ||
-        !(await Bun.file(ver.archivePath).exists())
-      )
-        return registryNotFound(set);
-      return {
-        id: `${namespace}/${name}/${provider}/${version}`,
-        owner: namespace,
-        namespace,
-        name,
-        provider,
-        version: ver.version,
-        status: ver.status,
-        download_url: `/api/registry/v1/modules/${namespace}/${name}/${provider}/${version}/download`,
-      };
-    },
-  )
+  .get("/api/registry/v1/modules/:namespace/:name/:provider/versions", async (context: ParamCtx): Promise<unknown> => {
+    const mod = await findRegistryModule(context);
+    if (mod === undefined) return registryNotFound(context.set);
+    const versions = await availableModuleVersions(mod.id);
+    return { modules: [{ versions: versions.map(({ version }) => ({ version })) }] };
+  })
+  .get("/api/registry/v1/modules/:namespace/:name/:provider/:version", async (context: ParamCtx): Promise<unknown> => {
+    if ((await publishedArchive(context)) === undefined) return registryNotFound(context.set);
+    const { namespace, name, provider, version } = context.params;
+    const id = `${namespace}/${name}/${provider}/${version}`;
+    return {
+      id,
+      owner: namespace,
+      namespace,
+      name,
+      provider,
+      version,
+      status: "ok",
+      download_url: `/api/registry/v1/modules/${id}/download`,
+    };
+  })
   .get(
     "/api/registry/v1/modules/:namespace/:name/:provider/:version/download",
-    async ({ params, user, orgId: tokenOrgId, run, request, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const name = params["name"] ?? "";
-      const provider = params["provider"] ?? "";
-      const version = params["version"] ?? "";
-      const mod = await findRegistryModule(namespace, name, provider, user?.id, tokenOrgId, run);
-      if (mod === undefined) return registryNotFound(set);
-      const ver = await db.query.registryModuleVersions.findFirst({
-        where: and(eq(registryModuleVersions.moduleId, mod.id), eq(registryModuleVersions.version, version)),
-      });
-      if (
-        ver === undefined ||
-        ver.status !== "ok" ||
-        ver.isRevoked === true ||
-        ver.archivePath === null ||
-        !(await Bun.file(ver.archivePath).exists())
-      )
-        return registryNotFound(set);
-      // Terraform fetches the archive WITHOUT an Authorization header, so the
-      // archive URL is signed (the reference format model).
-      // The URL ends in .tar.gz so go-getter detects the archive format from
-      // the extension (a bare /archive path falls back to XML sniffing).
-      const archivePath = `/api/registry/v1/modules/${namespace}/${name}/${provider}/${version}/archive.tar.gz`;
-      (set.headers as Record<string, string | number>)["X-Terraform-Get"] = signedApiURL(request, archivePath, "GET");
+    async (context: ParamCtx): Promise<unknown> => {
+      const { request, set, params } = context;
+      if ((await publishedArchive(context)) === undefined) return registryNotFound(set);
+      // The CLI follows the signed archive link without its bearer credential.
+      (set.headers as Record<string, string | number>)["X-Terraform-Get"] = signedApiURL(
+        request,
+        moduleArchivePath(params),
+        "GET",
+      );
       (set as { status: number }).status = 204;
       return undefined;
     },
   )
   .get(
     "/api/registry/v1/modules/:namespace/:name/:provider/:version/archive.tar.gz",
-    async ({ params, user, orgId: tokenOrgId, run, request, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const name = params["name"] ?? "";
-      const provider = params["provider"] ?? "";
-      const version = params["version"] ?? "";
-      const archivePath = `/api/registry/v1/modules/${namespace}/${name}/${provider}/${version}/archive.tar.gz`;
-      // Terraform fetches the archive without an Authorization header; a valid
-      // signed URL (issued by the download endpoint) authorizes the fetch.
-      const signedOk = validSignedApiURL(request, archivePath, "GET");
-      let mod = await findRegistryModule(namespace, name, provider, user?.id, tokenOrgId, run);
-      if (mod === undefined && signedOk) {
-        mod = await db.query.registryModules.findFirst({
-          where: and(
-            eq(registryModules.namespace, namespace),
-            eq(registryModules.name, name),
-            eq(registryModules.provider, provider),
-          ),
-        });
-      }
-      if (mod === undefined) return registryNotFound(set);
-      const ver = await db.query.registryModuleVersions.findFirst({
-        where: and(eq(registryModuleVersions.moduleId, mod.id), eq(registryModuleVersions.version, version)),
-      });
-      if (
-        ver === undefined ||
-        ver.status !== "ok" ||
-        ver.isRevoked === true ||
-        ver.archivePath === null ||
-        !(await Bun.file(ver.archivePath).exists())
-      )
-        return registryNotFound(set);
+    async (context: ParamCtx): Promise<unknown> => {
+      const { request, set, params } = context;
+      const file = await publishedArchive(context, validSignedApiURL(request, moduleArchivePath(params), "GET"));
+      if (file === undefined) return registryNotFound(set);
       (set.headers as Record<string, string | number>)["Content-Type"] = "application/x-gzip";
-      return Bun.file(ver.archivePath);
+      return file;
     },
   )
-  .get(
-    "/api/registry/v1/modules/:namespace/:name",
-    async ({ params, user, orgId: tokenOrgId, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const name = params["name"] ?? "";
-      const found = await db.query.registryModules.findMany({
-        where: and(eq(registryModules.namespace, namespace), eq(registryModules.name, name)),
-      });
-      const readable = await Promise.all(
-        found.map(
-          async (mod): Promise<boolean> => checkRegistryReadPermission(user?.id, mod.orgId, "modules", tokenOrgId),
-        ),
-      );
-      const mods = found.filter((_, index): boolean => readable[index] === true);
-      if (mods.length === 0) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      return {
-        modules: mods.map(
-          (m: ModItem): Record<string, unknown> => ({
-            id: `${namespace}/${name}/${m.provider}`,
-            owner: namespace,
-            namespace,
-            name,
-            provider: m.provider,
-            versions: [],
-          }),
-        ),
-      };
-    },
-  )
-  .get(
-    "/api/registry/v1/modules/:namespace/:name/:provider",
-    async ({ params, user, orgId: tokenOrgId, run, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const name = params["name"] ?? "";
-      const provider = params["provider"] ?? "";
-      const mod = await findRegistryModule(namespace, name, provider, user?.id, tokenOrgId, run);
-      if (mod === undefined) return registryNotFound(set);
-      const verList = await availableModuleVersions(mod.id);
-      const latestVersion = verList[0]?.version ?? "0.0.0";
-      const status = verList[0]?.status ?? "pending";
-      return {
-        id: `${namespace}/${name}/${provider}/${latestVersion}`,
-        owner: namespace,
-        namespace,
-        name,
-        provider,
-        version: latestVersion,
-        status,
-        versions: verList.map((v: ModVerItem): Record<string, string> => ({ version: v.version })),
-      };
-    },
-  )
-  .get(
-    "/api/registry/v1/modules/:namespace",
-    async ({ params, user, orgId: tokenOrgId }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const found = await db.query.registryModules.findMany({ where: eq(registryModules.namespace, namespace) });
-      const readable = await Promise.all(
-        found.map(
-          async (mod): Promise<boolean> => checkRegistryReadPermission(user?.id, mod.orgId, "modules", tokenOrgId),
-        ),
-      );
-      const mods = found.filter((_, index): boolean => readable[index] === true);
-      const modules = await Promise.all(
-        mods.map(async (m: ModItem): Promise<Record<string, unknown>> => {
-          const verList = await availableModuleVersions(m.id);
-          return {
-            id: `${m.namespace}/${m.name}/${m.provider}`,
-            owner: m.namespace,
-            namespace: m.namespace,
-            name: m.name,
-            provider: m.provider,
-            version: verList[0]?.version ?? null,
-            versions: verList.map((v: ModVerItem): Record<string, string> => ({ version: v.version })),
-          };
-        }),
-      );
-      return { modules };
-    },
-  )
-  .get("/api/registry/v1/modules", async ({ query, user, orgId: tokenOrgId }: ParamCtx): Promise<unknown> => {
-    const searchQuery = (query?.["q"] ?? "").trim();
-    let mods: (typeof registryModules.$inferSelect)[];
-    if (searchQuery !== "") {
-      mods = await db.query.registryModules.findMany({
-        where: or(
-          caseInsensitiveLike(registryModules.name, `%${searchQuery}%`),
-          caseInsensitiveLike(registryModules.namespace, `%${searchQuery}%`),
-          caseInsensitiveLike(registryModules.provider, `%${searchQuery}%`),
-        ),
-        limit: 50,
-      });
-    } else {
-      mods = await db.query.registryModules.findMany({ limit: 50 });
-    }
-    const readable = await Promise.all(
-      mods.map(
-        async (mod): Promise<boolean> => checkRegistryReadPermission(user?.id, mod.orgId, "modules", tokenOrgId),
-      ),
-    );
-    const modules = await Promise.all(
-      mods
-        .filter((_, index): boolean => readable[index] === true)
-        .map(async (m: ModItem): Promise<Record<string, unknown>> => {
-          const verList = await availableModuleVersions(m.id);
-          return {
-            id: `${m.namespace}/${m.name}/${m.provider}`,
-            owner: m.namespace,
-            namespace: m.namespace,
-            name: m.name,
-            provider: m.provider,
-            version: verList[0]?.version ?? null,
-            versions: verList.map((v: ModVerItem): Record<string, string> => ({ version: v.version })),
-          };
-        }),
-    );
-    return { modules };
+  .get("/api/registry/v1/modules/:namespace/:name", protocolModules)
+  .get("/api/registry/v1/modules/:namespace/:name/:provider", async (context: ParamCtx): Promise<unknown> => {
+    const mod = await findRegistryModule(context);
+    if (mod === undefined) return registryNotFound(context.set);
+    const { namespace, name, provider } = context.params;
+    const list = await availableModuleVersions(mod.id);
+    const version = list[0]?.version ?? "0.0.0";
+    return {
+      id: `${namespace}/${name}/${provider}/${version}`,
+      owner: namespace,
+      namespace,
+      name,
+      provider,
+      version,
+      status: list[0]?.status ?? "pending",
+      versions: list.map((v) => ({ version: v.version })),
+    };
   })
+  .get("/api/registry/v1/modules/:namespace", protocolModules)
+  .get("/api/registry/v1/modules", protocolModules)
   // --- Provider Registry Protocol ---
-  .get(
-    "/api/registry/v1/providers/-/versions",
-    async ({ query, user, orgId: tokenOrgId }: ParamCtx): Promise<unknown> => {
-      const searchQuery = (query?.["q"] ?? "").trim();
-      let provs: (typeof registryProviders.$inferSelect)[];
-      if (searchQuery !== "") {
-        provs = await db.query.registryProviders.findMany({
-          where: or(
-            caseInsensitiveLike(registryProviders.namespace, `%${searchQuery}%`),
-            caseInsensitiveLike(registryProviders.type, `%${searchQuery}%`),
-          ),
-          limit: 50,
-        });
-      } else {
-        provs = await db.query.registryProviders.findMany({ limit: 50 });
-      }
-      const readable = await Promise.all(
-        provs.map(
-          async (provider): Promise<boolean> =>
-            checkRegistryReadPermission(user?.id, provider.orgId, "providers", tokenOrgId),
-        ),
-      );
-      const versions = await Promise.all(
-        provs
-          .filter((_, index): boolean => readable[index] === true)
-          .map(async (p: ProvItem): Promise<Record<string, unknown>> => {
-            const verList = sortModuleVersionsDescending(
-              await db.query.registryProviderVersions.findMany({
-                where: eq(registryProviderVersions.providerId, p.id),
-                orderBy: [desc(registryProviderVersions.createdAt)],
-              }),
-            );
-            return {
-              id: `${p.namespace}/${p.type}`,
-              namespace: p.namespace,
-              versions: verList.map(
-                (v: ProvVerItem): Record<string, unknown> => ({
-                  version: v.version,
-                  protocols: v.protocols ?? ["5.0"],
-                  platforms: [],
-                }),
-              ),
-            };
-          }),
-      );
-      return { versions };
-    },
-  )
-  .get(
-    "/api/registry/v1/providers/:namespace/:type/versions",
-    async ({ params, user, orgId: tokenOrgId }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const type = params["type"] ?? "";
-      const prov = await db.query.registryProviders.findFirst({
-        where: and(eq(registryProviders.namespace, namespace), eq(registryProviders.type, type)),
-      });
-      if (prov === undefined || !(await checkRegistryReadPermission(user?.id, prov.orgId, "providers", tokenOrgId))) {
-        return { versions: [] };
-      }
-      const verList = sortModuleVersionsDescending(
-        await db.query.registryProviderVersions.findMany({ where: eq(registryProviderVersions.providerId, prov.id) }),
-      );
-      const versions = await Promise.all(
-        verList.map(async (v: ProvVerItem): Promise<Record<string, unknown>> => {
-          const platList = await db.query.registryProviderPlatforms.findMany({
-            where: eq(registryProviderPlatforms.versionId, v.id),
-          });
-          return {
-            version: v.version,
-            protocols: v.protocols ?? ["5.0"],
-            platforms: platList.map((p: PlatItem): Record<string, string> => ({ os: p.os, arch: p.arch })),
-          };
-        }),
-      );
-      return { versions };
-    },
-  )
+  .get("/api/registry/v1/providers/-/versions", protocolProviders)
+  .get("/api/registry/v1/providers/:namespace/:type/versions", providerPlatforms)
   .get(
     "/api/registry/v1/providers/:namespace/:type/:version/download/:os/:arch",
-    async ({ params, user, orgId: tokenOrgId, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const type = params["type"] ?? "";
-      const version = params["version"] ?? "";
-      const os = params["os"] ?? "";
-      const arch = params["arch"] ?? "";
-      const prov = await db.query.registryProviders.findFirst({
-        where: and(eq(registryProviders.namespace, namespace), eq(registryProviders.type, type)),
-      });
-      if (prov === undefined || !(await checkRegistryReadPermission(user?.id, prov.orgId, "providers", tokenOrgId))) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const ver = await db.query.registryProviderVersions.findFirst({
-        where: and(eq(registryProviderVersions.providerId, prov.id), eq(registryProviderVersions.version, version)),
-      });
-      if (ver === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const plat = await db.query.registryProviderPlatforms.findFirst({
-        where: and(
-          eq(registryProviderPlatforms.versionId, ver.id),
-          eq(registryProviderPlatforms.os, os),
-          eq(registryProviderPlatforms.arch, arch),
-        ),
-      });
-      if (plat === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const signingKey = await registrySigningKey(prov.orgId, prov.namespace, ver.keyId);
+    async (context: ParamCtx): Promise<unknown> => {
+      const { params, set } = context;
+      const prov = await findRegistryProvider(context);
+      if (prov === undefined) return registryNotFound(set);
+      const [release] = await db
+        .select({
+          protocols: registryProviderVersions.protocols,
+          shasumsUrl: registryProviderVersions.shasumsUrl,
+          shasumsSignatureUrl: registryProviderVersions.shasumsSignatureUrl,
+          signingKey: { key_id: registryGpgKeys.keyId, ascii_armor: registryGpgKeys.asciiArmor },
+          platform: registryProviderPlatforms,
+        })
+        .from(registryProviderVersions)
+        .innerJoin(registryProviderPlatforms, eq(registryProviderPlatforms.versionId, registryProviderVersions.id))
+        .leftJoin(
+          registryGpgKeys,
+          and(
+            eq(registryGpgKeys.orgId, prov.orgId),
+            eq(registryGpgKeys.namespace, prov.namespace),
+            eq(registryGpgKeys.keyId, registryProviderVersions.keyId),
+          ),
+        )
+        .where(
+          and(
+            eq(registryProviderVersions.providerId, prov.id),
+            eq(registryProviderVersions.version, params["version"] ?? ""),
+            eq(registryProviderPlatforms.os, params["os"] ?? ""),
+            eq(registryProviderPlatforms.arch, params["arch"] ?? ""),
+          ),
+        );
+      if (release === undefined) return registryNotFound(set);
+      const plat = release.platform;
       return {
-        protocols: ver.protocols ?? ["5.0"],
+        protocols: release.protocols ?? ["5.0"],
         os: plat.os,
         arch: plat.arch,
         filename: plat.filename,
         download_url: plat.downloadUrl,
+        shasums_url: release.shasumsUrl ?? undefined,
+        shasums_signature_url: release.shasumsSignatureUrl ?? undefined,
         shasum: plat.shasum,
-        signing_keys: {
-          gpg_public_keys:
-            signingKey === undefined ? [] : [{ key_id: signingKey.keyId, ascii_armor: signingKey.asciiArmor }],
-        },
+        signing_keys: { gpg_public_keys: release.signingKey === null ? [] : [release.signingKey] },
       };
     },
   )
   // --- Provider Network Mirror Protocol ---
   .get(
     "/api/registry/v1/provider-mirror/:hostname/:namespace/:type/index.json",
-    async ({ params, request, user, orgId: tokenOrgId }: ParamCtx): Promise<Response> => {
-      const prov = await db.query.registryProviders.findFirst({
-        where: and(
-          eq(registryProviders.namespace, params["namespace"] ?? ""),
-          eq(registryProviders.type, params["type"] ?? ""),
-        ),
-      });
-      if (
-        prov === undefined ||
-        !matchesMirrorHostname(prov, params["hostname"] ?? "", request.url) ||
-        !(await checkRegistryReadPermission(user?.id, prov.orgId, "providers", tokenOrgId))
-      ) {
+    async (context: ParamCtx): Promise<Response> => {
+      const { params, request } = context;
+      const prov = await findRegistryProvider(context);
+      if (prov === undefined || !matchesMirrorHostname(prov, params["hostname"] ?? "", request.url)) {
         return new Response(null, { status: 404 });
       }
       const versions = sortModuleVersionsDescending(
@@ -3128,18 +3059,10 @@ export const registryRoutes = new Elysia({ name: "registry" })
   )
   .get(
     "/api/registry/v1/provider-mirror/:hostname/:namespace/:type/:version",
-    async ({ params, request, user, orgId: tokenOrgId }: ParamCtx): Promise<Response> => {
-      const prov = await db.query.registryProviders.findFirst({
-        where: and(
-          eq(registryProviders.namespace, params["namespace"] ?? ""),
-          eq(registryProviders.type, params["type"] ?? ""),
-        ),
-      });
-      if (
-        prov === undefined ||
-        !matchesMirrorHostname(prov, params["hostname"] ?? "", request.url) ||
-        !(await checkRegistryReadPermission(user?.id, prov.orgId, "providers", tokenOrgId))
-      ) {
+    async (context: ParamCtx): Promise<Response> => {
+      const { params, request } = context;
+      const prov = await findRegistryProvider(context);
+      if (prov === undefined || !matchesMirrorHostname(prov, params["hostname"] ?? "", request.url)) {
         return new Response(null, { status: 404 });
       }
       const versionParam = params["version"] ?? "";

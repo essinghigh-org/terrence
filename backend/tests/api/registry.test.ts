@@ -56,7 +56,6 @@ describe("Private Module & Provider Registries API contract", () => {
   });
 
   afterAll(async () => {
-    await db.delete(apiTokens).where(eq(apiTokens.token, token));
     await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, orgId));
     await db.delete(organizations).where(eq(organizations.id, orgId));
     await db.delete(users).where(eq(users.username, userId));
@@ -306,77 +305,38 @@ describe("Private Module & Provider Registries API contract", () => {
       data: { attributes: { name: "lifecycle", provider: "aws", namespace: orgName } },
     });
     const moduleId = (await created.json()).data.id as string;
+    const path = `/api/registry/v1/modules/${orgName}/lifecycle/aws`;
+    const rows = [
+      { version: "1.0.0", status: "pending" },
+      { version: "1.1.0", status: "errored" },
+      { version: "1.2.0", isDeprecated: true },
+      { version: "1.3.0", isRevoked: true },
+      { version: "1.4.0", isRevoked: null },
+      { version: "10.0.0" },
+      { version: "2.0.0" },
+      { version: "11.0.0", archivePath: join(fixtureDirectory, "removed.tar.gz") },
+    ];
     const now = Date.now();
-    await db.insert(registryModuleVersions).values([
-      {
-        id: `pending-${suffix}`,
+    await db.insert(registryModuleVersions).values(
+      rows.map((row, index) => ({
+        id: crypto.randomUUID(),
         moduleId,
-        version: "1.0.0",
-        status: "pending",
-        archivePath: moduleArchive,
-        createdAt: now,
-      },
-      {
-        id: `errored-${suffix}`,
-        moduleId,
-        version: "1.1.0",
-        status: "errored",
-        archivePath: moduleArchive,
-        createdAt: now + 1,
-      },
-      {
-        id: `deprecated-${suffix}`,
-        moduleId,
-        version: "1.2.0",
         status: "ok",
         archivePath: moduleArchive,
-        isDeprecated: true,
-        createdAt: now + 2,
-      },
-      {
-        id: `revoked-${suffix}`,
-        moduleId,
-        version: "1.3.0",
-        status: "ok",
-        archivePath: moduleArchive,
-        isRevoked: true,
-        createdAt: now + 3,
-      },
-      {
-        id: `healthy-${suffix}`,
-        moduleId,
-        version: "1.4.0",
-        status: "ok",
-        archivePath: moduleArchive,
-        createdAt: now + 4,
-      },
-      {
-        id: `newest-created-${suffix}`,
-        moduleId,
-        version: "2.0.0",
-        status: "ok",
-        archivePath: moduleArchive,
-        createdAt: now + 6,
-      },
-      {
-        id: `highest-${suffix}`,
-        moduleId,
-        version: "10.0.0",
-        status: "ok",
-        archivePath: moduleArchive,
-        createdAt: now + 5,
-      },
-    ]);
-
-    const response = await request(`/api/registry/v1/modules/${orgName}/lifecycle/aws/versions`);
-    const versions = (await response.json()).modules[0].versions.map(
-      (version: { version: string }): string => version.version,
+        createdAt: now + index,
+        ...row,
+      })),
     );
-    expect(versions).toEqual(["10.0.0", "2.0.0", "1.4.0", "1.2.0"]);
-    expect((await request(`/api/registry/v1/modules/${orgName}/lifecycle/aws/1.2.0/download`)).status).toBe(204);
-    expect((await request(`/api/registry/v1/modules/${orgName}/lifecycle/aws/1.0.0/download`)).status).toBe(404);
-    expect((await request(`/api/registry/v1/modules/${orgName}/lifecycle/aws/1.3.0/download`)).status).toBe(404);
-    expect((await request(`/api/registry/v1/modules/${orgName}/lifecycle/aws/1.1.0/download`)).status).toBe(404);
+    const versions = ["10.0.0", "2.0.0", "1.4.0", "1.2.0"].map((version) => ({ version }));
+    expect(await (await request(path + "/versions")).json()).toEqual({ modules: [{ versions }] });
+    const search = await request(`/api/registry/v1/modules?q=${orgName}`, "GET", undefined, orgToken);
+    expect((await search.json()).modules).toContainEqual(
+      expect.objectContaining({ name: "lifecycle", version: "10.0.0", versions }),
+    );
+    expect((await request(path + "/1.2.0/download")).status).toBe(204);
+    for (const version of ["1.0.0", "1.1.0", "1.3.0", "11.0.0"]) {
+      expect((await request(path + "/" + version + "/download")).status).toBe(404);
+    }
     await db.delete(registryModules).where(eq(registryModules.id, moduleId));
   });
 
@@ -428,7 +388,10 @@ describe("Private Module & Provider Registries API contract", () => {
     const provVerRes = await request(`/api/registry/v1/providers/${orgName}/customcloud/versions`);
     expect(provVerRes.status).toBe(200);
     const provVerBody = await provVerRes.json();
-    expect(provVerBody.versions[0].version).toBe("10.0.0");
+    expect(provVerBody.versions).toMatchObject([
+      { version: "10.0.0", platforms: [] },
+      { version: "2.1.0", platforms: [{ os: "linux", arch: "amd64" }] },
+    ]);
 
     // 4. Download binary metadata via standard protocol
     const dlPlatRes = await request(`/api/registry/v1/providers/${orgName}/customcloud/2.1.0/download/linux/amd64`);

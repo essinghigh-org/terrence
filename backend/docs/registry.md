@@ -69,7 +69,7 @@ Providers follow the same registry model. Publish provider versions with metadat
 - Platform-specific archives.
 - Signing key.
 
-Provider versions are verified with the organization's GPG keys when configured.
+For a signed release, register the public key in the provider's namespace and save its key ID, checksum file URL and detached signature URL on the version. Each platform needs its archive URL, SHA-256 and the exact filename listed in the checksum file. Terrence returns these fields to the [provider registry client](https://developer.hashicorp.com/terraform/internals/provider-registry-protocol#find-a-provider-package) for verification. The publisher hosts the files and signs the checksum list. A legacy record missing the signing material can still appear in the catalog but may fail during installation.
 
 ## Artifact tags
 
@@ -84,6 +84,17 @@ The same bindings are available through `tfe_registry_artifact_tag` and `tfe_reg
 During a run, Terraform resolves registry references against the instance hostname. The run token authenticates the resolution. Private modules and providers are available only to runs and users with access.
 
 Local `terraform init` resolves the same way, using the credentials from `terraform login`.
+
+### Sharing between organizations
+
+An instance administrator can let other organizations install from a producer's registry. Choose sharing for modules and providers independently. For example, you can share network modules across your lab and reserve a provider for just one other organization.
+
+- Use a partnership for named consumers. The admin API accepts `PUT /api/v2/admin/organizations/:org_name/registry-partnerships` with `module_consumers` and `provider_consumers` in `data.attributes`. Each list contains organization names.
+- Global sharing covers the organizations on this instance. Enabling it clears named partnerships for that artifact type. Anonymous visitors cannot browse or install global releases.
+
+Runs use their workspace's organization for installation. A team token uses the team's organization. Personal credentials need active membership or site administration rights. For a scoped user token, include the producer in its organizations and grant `registry:read`. Sharing allows installs without granting publication rights, access to no-code settings or access to private registry components.
+
+Removing a partnership prevents new downloads through that grant. An already issued signed module URL can still be used until its short expiration. Revoke the release to stop downloads through outstanding links as well.
 
 ## Registry compatibility
 

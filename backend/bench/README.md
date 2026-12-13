@@ -4,7 +4,7 @@ Run from the backend dir: `bun run bench/<file>.ts [--json out.json]`
 Run from the frontend dir: `bun run bench/frontend.bench.ts [--json out.json]`
 
 The harness (`bench/harness.ts`) is a tiny warmup + median/p95 runner: this Bun
-build has no `bun bench` subcommand. Most files are standalone. The retention benchmark uses the test runner
+build has no `bun bench` subcommand. Most files are standalone. The registry and retention benchmarks use the test runner
 for disposable SQLite and PostgreSQL databases.
 
 ## Files
@@ -19,6 +19,7 @@ for disposable SQLite and PostgreSQL databases.
 | `run-logs.bench.ts` | Live and archived log slices, authenticated reads and polls after new output arrives. |
 | `worker-poll.bench.ts` | Work selection with empty queues, future jobs, exited agents and locked workspaces. |
 | `retention.bench.ts` | Cleanup of old state, configurations and runs. Run with `bun --no-env-file test ./bench/retention.bench.ts`. |
+| `registry.bench.ts` | Authenticated module and provider search and provider platform resolution. |
 | `state.bench.ts` | Encrypted state writes, authenticated history, downloads, resources, dependency graph, outputs and MCP reads. |
 | `varsets.bench.ts` | Authenticated workspace variable set refresh with 100 sets and 1,600 variables. |
 | `frontend/bench/frontend.bench.ts` | cn() patterns |
@@ -52,6 +53,29 @@ exclude network latency and browser rendering.
 The database workloads use temporary SQLite files. The overview replaces
 full account, audit and provider lists with counts and a short event list.
 The detailed collections are still available on their own pages.
+
+### Private registry
+
+From `backend`, run `TERRENCE_QUERY_COUNT=1 bun --no-env-file test ./bench/registry.bench.ts`.
+Use the same benchmark on `c447688` for the baseline. The test harness defaults
+to temporary SQLite. For PostgreSQL, supply a disposable test server through
+`DATABASE_URL` as described in the test setup.
+
+These are the medians of five alternating pairs on Bun 1.4.5, with one warmup
+and 15 measured requests per operation. SQLite and local PostgreSQL 19 ran
+side by side. The synthetic catalog had 50 providers, 50 published modules
+and one Linux platform per release. All modules used the same local archive
+path. Timings include auth and response decoding and exclude network latency.
+
+| Operation | SQLite (ms) | PostgreSQL (ms) | SQL statements on either database |
+|---|---:|---:|---:|
+| Search 50 modules | 5.36 → 0.91 | 5.19 → 1.14 | 53 → 3 |
+| Search 50 providers | 3.32 → 0.92 | 2.80 → 1.01 | 53 → 3 |
+| Platforms for 100 provider releases | 4.69 → 0.73 | 4.16 → 0.79 | 104 → 3 |
+
+The server now applies visibility before the search limit and groups releases
+per page. A namespace listing over 500 modules uses additional batches.
+Published module listings still check local archive availability.
 
 ### API discovery
 
