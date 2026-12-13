@@ -68,13 +68,18 @@ test("returns null for an invalid INFRACOST_VERSION without attempting a downloa
   const dir = await mkdtemp(join(tmpdir(), "terrence-infracost-inv-"));
   try {
     const script = `
-      process.env.INFRACOST_VERSION = "not-a-version";
-      globalThis.fetch = async () => { throw new Error("network must not be touched"); };
+      delete process.env.INFRACOST_BINARY;
+      let requests = 0;
+      globalThis.fetch = async () => { requests++; return new Response(null, {status: 404}); };
       const { resolveInfracostBinary } = await import("./src/lib/infracost-bin.ts");
-      console.log(JSON.stringify(await resolveInfracostBinary()));
+      for (const version of ["not-a-version", "", "1.2", "vv1.2.3", " v0.1.2-alpha "]) {
+        process.env.INFRACOST_VERSION = version;
+        if (await resolveInfracostBinary() !== null) throw new Error("resolved " + version);
+      }
+      console.log(JSON.stringify({requests}));
     `;
     const out = await runChild(script, { TEST_DIR: dir });
-    expect(JSON.parse(out.trim())).toBeNull();
+    expect(JSON.parse(out)).toEqual({ requests: 0 });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

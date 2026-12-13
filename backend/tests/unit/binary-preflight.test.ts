@@ -154,27 +154,15 @@ describe("fetchBinaryArchive", (): void => {
     expect(new TextDecoder().decode(buffer)).toBe("archive-bytes");
   });
 
-  test("404 fails fast as non-retryable", async (): Promise<void> => {
-    globalThis.fetch = (async (): Promise<Response> =>
-      new Response("nope", { status: 404 })) as unknown as typeof fetch;
-    const failure = await fetchBinaryArchive("https://example.invalid/pkg.zip", 5000).then(
-      (): null => null,
-      (err: unknown): unknown => err,
-    );
-    expect(failure).toBeInstanceOf(BinaryDownloadError);
-    expect((failure as BinaryDownloadError).retryable).toBe(false);
-    expect((failure as Error).message).toContain("404");
-  });
-
-  test("500 is retryable", async (): Promise<void> => {
-    globalThis.fetch = (async (): Promise<Response> =>
-      new Response("boom", { status: 500 })) as unknown as typeof fetch;
-    const failure = await fetchBinaryArchive("https://example.invalid/pkg.zip", 5000).then(
-      (): null => null,
-      (err: unknown): unknown => err,
-    );
-    expect(failure).toBeInstanceOf(BinaryDownloadError);
-    expect((failure as BinaryDownloadError).retryable).toBe(true);
+  // Regression: 676120d
+  test("only rate limiting and server errors retry across all HTTP error statuses", async (): Promise<void> => {
+    for (let status = 400; status <= 599; status++) {
+      globalThis.fetch = (async () => new Response(null, { status })) as unknown as typeof fetch;
+      const failure = await fetchBinaryArchive("https://example.invalid/pkg.zip", 5000).catch((err: unknown) => err);
+      expect(failure).toBeInstanceOf(BinaryDownloadError);
+      expect(isRetryableBinaryDownloadError(failure)).toBe(status === 429 || status >= 500);
+      expect((failure as Error).message).toContain(String(status));
+    }
   });
 
   test("oversize content-length fails fast without downloading", async (): Promise<void> => {
@@ -196,25 +184,26 @@ describe("fetchBinaryArchive", (): void => {
     expect((failure as Error).message).toContain("too large");
   });
 
-  test("rejects a streamed body that exceeds the cap without a content-length", async (): Promise<void> => {
+  // Regression: d716ded 676120d
+  test("the first byte past the cap fails even with a missing or understated length", async (): Promise<void> => {
     const chunk = new Uint8Array(1024 * 1024);
-    const body = new ReadableStream<Uint8Array>({
-      start(controller): void {
-        // Reuse one backing buffer so the test exercises the byte accounting
-        // without allocating the entire 101 MiB response in the fixture.
-        for (let index = 0; index < 101; index += 1) controller.enqueue(chunk);
-        controller.close();
-      },
-    });
-    globalThis.fetch = (async (): Promise<Response> => new Response(body, { status: 200 })) as unknown as typeof fetch;
-
-    const failure = await fetchBinaryArchive("https://example.invalid/pkg.zip", 5000).then(
-      (): null => null,
-      (error: unknown): unknown => error,
-    );
-    expect(failure).toBeInstanceOf(BinaryDownloadError);
-    expect((failure as BinaryDownloadError).retryable).toBe(false);
-    expect((failure as Error).message).toContain("too large");
+    for (const declared of [null, "1", String(100 * chunk.byteLength)]) {
+      const headers = new Headers();
+      if (declared !== null) headers.set("content-length", declared);
+      const body = new ReadableStream<Uint8Array>({
+        start(controller): void {
+          // Reuse one backing buffer to cross the boundary without allocating 100 MiB.
+          for (let index = 0; index < 100; index++) controller.enqueue(chunk);
+          controller.enqueue(chunk.subarray(0, 1));
+          controller.close();
+        },
+      });
+      globalThis.fetch = (async () => new Response(body, { headers })) as unknown as typeof fetch;
+      const failure = await fetchBinaryArchive("https://example.invalid/pkg.zip", 5000).catch((err: unknown) => err);
+      expect(failure).toBeInstanceOf(BinaryDownloadError);
+      expect(isRetryableBinaryDownloadError(failure)).toBe(false);
+      expect((failure as Error).message).toContain("too large");
+    }
   });
 
   test("a hung download surfaces a retryable timeout", async (): Promise<void> => {

@@ -47,6 +47,19 @@ The database workloads use temporary SQLite files. The overview replaces
 full account, audit and provider lists with counts and a short event list.
 The detailed collections are still available on their own pages.
 
+### Managed tool installation
+
+Run `bun run bench/managed-tool.bench.ts` from `backend` in a fresh process
+for each trial. Copy the script to the baseline revision. It streams a
+synthetic 64 MiB OPA response into an empty cache in 64 KiB chunks, checks
+the installed size and deletes the fixture. It never runs the executable.
+
+Across five paired trials on Linux, median cold installation time fell
+from 161.2 to 86.3 ms, process CPU time from 179.2 to 114.9 ms, and peak
+process RSS from 313,064 to 69,364 KiB. RSS includes Bun startup and the
+mock. Both revisions verify the digest. The new installer streams to a
+staging file and verifies it before publication. Network time is excluded.
+
 ### Sign-in traffic
 
 Build each revision with `bun run build` and serve the production assets

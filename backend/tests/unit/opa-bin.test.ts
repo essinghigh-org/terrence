@@ -48,17 +48,27 @@ const PLATFORM_SNIPPET = `
   const asset = "opa_" + os + "_" + arch;
 `;
 
-test("returns null for an invalid OPA_VERSION without attempting a download", async () => {
+// Regression: 39957ea
+test("rejects malformed OPA versions before any download attempt", async () => {
   const dir = await mkdtemp(join(tmpdir(), "terrence-opa-inv-"));
   try {
+    const versions = ["", "not-a-version", "vv1.2.3", "1.2", "1.2.3-rc1", "1.2.3/opa"];
     const script = `
-      process.env.OPA_VERSION = "not-a-version";
-      globalThis.fetch = async () => { throw new Error("network must not be touched"); };
+      const downloads = [];
+      globalThis.fetch = async () => {
+        downloads.push(process.env.OPA_VERSION);
+        return new Response(null, { status: 404 });
+      };
       const { resolveManagedOpaBinary } = await import("./src/lib/opa-bin.ts");
-      console.log(JSON.stringify(await resolveManagedOpaBinary()));
+      const results = [];
+      for (const version of ${JSON.stringify(versions)}) {
+        process.env.OPA_VERSION = version;
+        results.push(await resolveManagedOpaBinary());
+      }
+      console.log(JSON.stringify({ results, downloads }));
     `;
     const out = await runChild(script, { TEST_DIR: dir });
-    expect(JSON.parse(out.trim())).toBeNull();
+    expect(JSON.parse(out)).toEqual({ results: versions.map(() => null), downloads: [] });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -87,7 +97,7 @@ test("downloads, verifies, installs, and reuses the managed OPA binary", async (
   const dir = await mkdtemp(join(tmpdir(), "terrence-opa-ok-"));
   try {
     const script = `
-      const { stat, readFile, readdir } = await import("node:fs/promises");
+      const { stat, readFile, readdir, writeFile } = await import("node:fs/promises");
       const { join } = await import("node:path");
       ${PLATFORM_SNIPPET}
       const payload = new TextEncoder().encode("#!/bin/sh\\nexit 0\\n");
@@ -106,9 +116,15 @@ test("downloads, verifies, installs, and reuses the managed OPA binary", async (
       const integrity = JSON.parse(await readFile(join(first.binaryPath, "..", ".integrity.json"), "utf8"));
       const root = join(process.env.TEST_DIR, "storage", "binaries", "opa");
       const entries = await readdir(root);
-      // Second resolution must hit the cache without touching the network.
+      // An explicit v-prefixed pin must hit the same cache as the default.
+      process.env.OPA_VERSION = " v" + first.version + " ";
       globalThis.fetch = async () => { throw new Error("network must not be touched"); };
       const second = await resolveManagedOpaBinary();
+      // A matching hash alone cannot establish which tool and version this is.
+      for (const patch of [{version: "1.0.0"}, {tool: "infracost"}, {binarySha256: "0".repeat(64)}]) {
+        await writeFile(join(first.binaryPath, "..", ".integrity.json"), JSON.stringify({ ...integrity, ...patch }));
+        if (await resolveManagedOpaBinary() !== null) throw new Error("accepted wrong cache metadata");
+      }
       console.log(JSON.stringify({ first, executable: (mode & 0o111) !== 0, integrity, entries, second }));
     `;
     const out = await runChild(script, { TEST_DIR: dir });

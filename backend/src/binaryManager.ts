@@ -298,6 +298,13 @@ function matchesConstraints(version: string, constraintExpr: string): boolean {
   return constraints.every((c: string): boolean => matchesConstraint(version, c));
 }
 
+// A resolved release must be concrete. validateVersion also accepts selectors
+// such as "latest" and ranges, which are only valid as inputs to discovery.
+function releaseVersion(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return /^v?([0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)?)$/.exec(value)?.[1];
+}
+
 export async function resolveLatestVersion(tool: "tofu" | "terraform"): Promise<string> {
   try {
     if (tool === "tofu") {
@@ -315,9 +322,8 @@ export async function resolveLatestVersion(tool: "tofu" | "terraform"): Promise<
       guardUpstreamRateLimit(res, "releases/latest");
       if (res.ok) {
         const data = (await res.json()) as Record<string, unknown>;
-        const tagName = data["tag_name"];
-        const tag = typeof tagName === "string" ? tagName.replace(/^v/, "") : undefined;
-        if (tag !== undefined && validateVersion(tag)) return tag;
+        const tag = releaseVersion(data["tag_name"]);
+        if (tag !== undefined) return tag;
       }
     } else {
       const res = await fetch("https://checkpoint-api.hashicorp.com/v1/check/terraform", {
@@ -326,8 +332,8 @@ export async function resolveLatestVersion(tool: "tofu" | "terraform"): Promise<
       });
       if (res.ok) {
         const data = (await res.json()) as Record<string, unknown>;
-        const currentVersion = data["current_version"];
-        if (typeof currentVersion === "string" && validateVersion(currentVersion)) return currentVersion;
+        const currentVersion = releaseVersion(data["current_version"]);
+        if (currentVersion !== undefined) return currentVersion;
       }
     }
   } catch (err: unknown) {
@@ -346,23 +352,23 @@ export async function resolveLatestVersion(tool: "tofu" | "terraform"): Promise<
   );
 }
 
+function highestRelease(versions: readonly string[]): string | undefined {
+  let best: string | undefined;
+  for (const value of versions) {
+    const version = releaseVersion(value);
+    if (version !== undefined && (best === undefined || compareSemver(version, best) > 0)) best = version;
+  }
+  return best;
+}
+
 // Highest version from the persistent discovery cache (kanban 6.10), then
 // from the installed-binary directory. Returns undefined when neither has
 // usable data.
 async function lastKnownGoodVersion(tool: "tofu" | "terraform"): Promise<string | undefined> {
-  const cached = (versionCache.get(tool)?.versions ?? []).reduce(
-    (best: string | undefined, candidate: string): string | undefined =>
-      best === undefined || compareSemver(candidate, best) > 0 ? candidate : best,
-    undefined,
-  );
+  const cached = highestRelease(versionCache.get(tool)?.versions ?? []);
   if (cached !== undefined) return cached;
   try {
-    const entries = await readdir(join(BINARY_BASE_DIR, tool));
-    return entries.reduce(
-      (best: string | undefined, entry: string): string | undefined =>
-        validateVersion(entry) && (best === undefined || compareSemver(entry, best) > 0) ? entry : best,
-      undefined,
-    );
+    return highestRelease(await readdir(join(BINARY_BASE_DIR, tool)));
   } catch {
     return undefined;
   }

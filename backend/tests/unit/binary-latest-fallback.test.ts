@@ -55,28 +55,95 @@ out.remoteWins = (await resolveLatestVersion("tofu")) === "1.8.1";
 console.log(JSON.stringify(out));
 `;
 
-test("latest-version resolution falls back to last-known-good, never hard-coded (kanban 6.9)", async () => {
+async function runDiscovery(program: string, primary = "", fallback = ""): Promise<string> {
   const dir = await tempDir();
-  const result = Bun.spawnSync([Bun.which("bun")!, "-e", script], {
+  const result = Bun.spawnSync([Bun.which("bun")!, "-e", program], {
     cwd: join(import.meta.dir, "../.."),
     env: {
       ...(process.env as Record<string, string>),
+      GITHUB_TOKEN: primary,
+      GH_TOKEN: fallback,
       STORAGE_DIR: join(dir, "storage"),
       TERRENCE_BINARY_CACHE_DIR: join(dir, "binaries"),
     },
     stdout: "pipe",
     stderr: "pipe",
   });
-  const stdout = result.stdout.toString();
-  const stderr = result.stderr.toString();
-  expect(result.exitCode).toBe(0);
-  const verdict = JSON.parse(stdout.trim().split("\n").at(-1) ?? "{}") as Record<string, unknown>;
-  for (const [key, value] of Object.entries(verdict)) {
-    expect(value, key).toBe(true);
+  expect(result.exitCode, result.stderr.toString().slice(0, 1000)).toBe(0);
+  return result.stdout.toString().trim().split("\n").at(-1) ?? "";
+}
+
+test("latest-version resolution falls back to last-known-good, never hard-coded (kanban 6.9)", async () => {
+  expect(JSON.parse(await runDiscovery(script))).toEqual({
+    explicitFailure: true,
+    installedFallback: true,
+    remoteWins: true,
+  });
+});
+
+test("latest requires a concrete release even if upstream or cached responses contain selectors", async () => {
+  const result = await runDiscovery(`
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const { join } = await import("node:path");
+    const dir = process.env.STORAGE_DIR;
+    await mkdir(dir, {recursive: true});
+    const invalid = ["vv1.2.3", "latest", ">= 1.3", "~> 1.2.3", "9.9.9-rc..1", "1.2"];
+    const entry = {versions: [...invalid, "1.0.3", "1.0.2"], fetchedAt: Date.now()};
+    await writeFile(join(dir, "version-cache.json"), JSON.stringify({tofu: entry, terraform: entry}));
+    const { resolveLatestVersion } = await import("./src/binaryManager.ts");
+    const rows = [];
+    for (const value of [...invalid, null, 123, "1.2.3", "v1.2.3", "v1.2.3-rc.1"]) {
+      globalThis.fetch = async () => Response.json({tag_name: value, current_version: value});
+      rows.push([value, await resolveLatestVersion("tofu"), await resolveLatestVersion("terraform")]);
+    }
+    console.log(JSON.stringify(rows));
+  `);
+  for (const [input, tofu, terraform] of JSON.parse(result) as [unknown, string, string][]) {
+    const exact = input === "v1.2.3-rc.1" ? "1.2.3-rc.1" : input === "v1.2.3" || input === "1.2.3" ? "1.2.3" : "1.0.3";
+    expect([tofu, terraform], String(input)).toEqual([exact, exact]);
   }
-  // The fallback path logs expected warnings to stderr; surface them only
-  // when a verdict failed so debugging output is still available.
-  if (stderr !== "" && Object.values(verdict).some((value): boolean => value !== true)) {
-    throw new Error(`subprocess stderr: ${stderr.slice(0, 1000)}`);
+});
+
+// Regression: d6a65c1
+test("both release lookups send the preferred token only to GitHub, including later pages", async () => {
+  for (const [primary, fallback] of [
+    ["", ""],
+    ["", "secondary"],
+    ["primary", ""],
+    ["primary", "secondary"],
+  ] as const) {
+    const result = await runDiscovery(
+      `
+      if (!process.env.GITHUB_TOKEN) delete process.env.GITHUB_TOKEN;
+      if (!process.env.GH_TOKEN) delete process.env.GH_TOKEN;
+      const { availableVersions, resolveLatestVersion } = await import("./src/binaryManager.ts");
+      const calls = [];
+      globalThis.fetch = async (url, init) => {
+        const { hostname, searchParams, pathname } = new URL(url);
+        calls.push([hostname, new Headers(init?.headers).get("authorization")]);
+        if (pathname.endsWith("/latest")) return Response.json({tag_name: "v1.2.3"});
+        if (pathname.endsWith("/releases")) {
+          return Response.json(searchParams.get("page") === "1" ? Array(100).fill({tag_name: "v1.2.3"}) : []);
+        }
+        return Response.json({current_version: "1.2.3", versions: {"1.2.3": {}}});
+      };
+      for (const tool of ["tofu", "terraform"]) {
+        await resolveLatestVersion(tool);
+        await availableVersions(tool);
+      }
+      console.log(JSON.stringify(calls));
+    `,
+      primary,
+      fallback,
+    );
+    const token = primary || fallback;
+    const github = ["api.github.com", token === "" ? null : `Bearer ${token}`];
+    expect(JSON.parse(result)).toEqual([
+      github,
+      github,
+      github,
+      ["checkpoint-api.hashicorp.com", null],
+      ["releases.hashicorp.com", null],
+    ]);
   }
 });
