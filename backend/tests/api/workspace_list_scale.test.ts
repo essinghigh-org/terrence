@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db, getQueryCount, resetQueryCount } from "../../src/db";
-import { runs, workspaces, workspaceTags } from "../../src/db/schema";
+import { runs, users, workspaces, workspaceTags } from "../../src/db/schema";
+import { hashPassword } from "../../src/lib/password-hashing";
 import { cleanupSeed, persistSeed, seedOrg } from "./compat_contract_helpers";
 import { createBrowser, type BrowserPage } from "../../../frontend/tests/browser/helpers/browser";
 import { startTestServer, type TestServer } from "../../../frontend/tests/browser/helpers/server";
@@ -20,9 +21,16 @@ test.skipIf(process.env["WORKSPACE_SCALE"] !== "1")(
     const workspacePath = `/api/v2/organizations/${seed.orgName}/workspaces`;
     const workspaceTimes: number[] = [];
     const workspaceQueries: string[] = [];
+    const unnecessaryRequests: string[] = [];
+    let refreshed = false;
     let bytes = 0;
     try {
       await persistSeed(seed);
+      const password = crypto.randomUUID();
+      await db
+        .update(users)
+        .set({ passwordHash: await hashPassword(password) })
+        .where(eq(users.id, seed.userId));
       for (let offset = 0; offset < 10000; offset += 100) {
         const batch = Array.from({ length: 100 }, (_, j) => ({
           id: `ws-${seed.suffix}-${offset + j}`,
@@ -41,17 +49,12 @@ test.skipIf(process.env["WORKSPACE_SCALE"] !== "1")(
         );
       }
       server = await startTestServer(async (path, req) => {
-        // Only session bootstrap is stubbed; list authorization and every query use the real application.
-        if (path === "/api/v2/users/refresh")
-          return Response.json({
-            data: {
-              type: "sessions",
-              id: "scale-session",
-              attributes: { token: seed.token, "expired-at": new Date(Date.now() + 3600000).toISOString() },
-            },
-          });
         const start = performance.now();
         const response = await app.handle(req);
+        if (path === "/api/v2/users/refresh" && response.ok) refreshed = true;
+        if (/\/(?:current-state-version|state-versions|providers|provider-sets)(?:\/|$)/.test(path)) {
+          unnecessaryRequests.push(path);
+        }
         if (path !== workspacePath) return response;
         workspaceQueries.push(new URL(req.url).search);
         const body = await response.arrayBuffer();
@@ -60,12 +63,27 @@ test.skipIf(process.env["WORKSPACE_SCALE"] !== "1")(
         return new Response(body, { status: response.status, headers: response.headers });
       });
       browser = await createBrowser({ width: 1440, height: 1000 });
+      // Establish a real HttpOnly session before timing the first application
+      // navigation. The measured page still has to refresh that session.
+      await browser.goto(`${server.baseUrl}/api/v2/ping`);
+      const credentials = { username: seed.username, password, "browser-session": true };
+      const loginStatus = await browser.evaluate<number>(async (attributes) => {
+        const response = await fetch("/api/v2/users/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/vnd.api+json" },
+          body: JSON.stringify({ data: { attributes } }),
+        });
+        return response.status;
+      }, credentials);
+      expect(loginStatus).toBe(200);
       resetQueryCount();
       const start = performance.now();
       await browser.goto(`${server.baseUrl}/app/${seed.orgName}`);
       await browser.waitForSelector(`a[href="/app/${seed.orgName}/workspaces/workspace-00000"]`, { timeout: 120000 });
       const firstUsefulMs = performance.now() - start;
-      const rowCount = await browser.evaluate<number>("document.querySelectorAll('tbody tr').length");
+      const rows = await browser.evaluate<string[]>(`
+        Array.from(document.querySelectorAll("tbody tr"), row => row.querySelector("a[href*='/workspaces/']")?.pathname)
+      `);
       await browser.webview.cdp("HeapProfiler.collectGarbage");
       const heap = (await browser.webview.cdp("Runtime.getHeapUsage")) as {
         usedSize: number;
@@ -77,7 +95,7 @@ test.skipIf(process.env["WORKSPACE_SCALE"] !== "1")(
         phase,
         workspaces: 10000,
         runs: 20000,
-        renderedRows: rowCount,
+        renderedRows: rows.length,
         workspaceRequests: workspaceTimes.length,
         workspaceQueries,
         responseBytes: bytes,
@@ -95,7 +113,14 @@ test.skipIf(process.env["WORKSPACE_SCALE"] !== "1")(
       const reportPath = process.env["WORKSPACE_SCALE_REPORT"];
       if (reportPath) await Bun.write(reportPath, JSON.stringify(report, null, 2) + "\n");
       if (phase !== "before") {
-        expect(rowCount).toBe(50);
+        expect(refreshed).toBe(true);
+        expect(unnecessaryRequests).toEqual([]);
+        expect(rows).toEqual(
+          Array.from(
+            { length: 50 },
+            (_, index) => `/app/${seed.orgName}/workspaces/workspace-${String(index).padStart(5, "0")}`,
+          ),
+        );
         expect(workspaceTimes).toHaveLength(1);
         expect(bytes).toBeLessThan(70000);
         if (process.env["TERRENCE_QUERY_COUNT"] === "1") {

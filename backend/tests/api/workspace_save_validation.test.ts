@@ -1,9 +1,6 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { db } from "../../src/db";
-import { configurationVersions, workspaces } from "../../src/db/schema";
+import { workspaces } from "../../src/db/schema";
 import {
   cleanupSeed,
   expectErrorResponse,
@@ -15,41 +12,51 @@ import {
 } from "./compat_contract_helpers";
 
 describe("workspace settings with an uploaded configuration", () => {
-  const seed = seedOrg("wsval");
-  const workspaceId = `ws-${seed.suffix}`;
-  const configId = `cv-${seed.suffix}`;
-  const path = `/api/v2/workspaces/${workspaceId}`;
-  const headers = jsonHeaders(seed.token);
+  let seed: ReturnType<typeof seedOrg>;
+  let path: string;
+  let headers: Record<string, string>;
+  let configId: string;
   const patch = (attributes: Record<string, unknown>) =>
     request(path, {
       method: "PATCH",
       headers,
       body: JSON.stringify({ data: { type: "workspaces", attributes } }),
     });
-  let directory: string;
 
-  beforeAll(async () => {
+  beforeEach(async () => {
+    seed = seedOrg("wsval");
+    const workspaceId = `ws-${seed.suffix}`;
+    path = `/api/v2/workspaces/${workspaceId}`;
+    headers = jsonHeaders(seed.token);
     await persistSeed(seed);
     await db.insert(workspaces).values({ id: workspaceId, orgId: seed.orgId, name: "cluster" });
-    directory = await mkdtemp(join(tmpdir(), "terrence-wsval-"));
-    const config = join(directory, "config");
-    await mkdir(join(config, "terraform", "cluster"), { recursive: true });
-    await writeFile(join(config, "main.tf"), "terraform {}");
-    await writeFile(join(config, "terraform", "cluster", "main.tf"), "terraform {}");
-    const archivePath = join(directory, "config.tar.gz");
-    const archive = Bun.spawn(["tar", "-czf", archivePath, "-C", config, "."]);
-    expect(await archive.exited).toBe(0);
-    const now = Date.now();
-    await db.insert(configurationVersions).values([
-      { id: configId, workspaceId, status: "uploaded", archivePath, createdAt: now - 1000 },
-      { id: `pending-${configId}`, workspaceId, status: "pending", createdAt: now },
-    ]);
+    const reserve = async () => {
+      const response = await request(`${path}/configuration-versions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ data: { type: "configuration-versions", attributes: { "auto-queue-runs": false } } }),
+      });
+      return expectSuccessResponse(response, 201, "configuration-versions");
+    };
+    const uploaded = await reserve();
+    configId = uploaded.id;
+    const archive = new Bun.Archive(
+      {
+        "main.tf": "terraform {}",
+        "terraform/cluster/main.tf": "terraform {}",
+      },
+      { compress: "gzip" },
+    );
+    const upload = await request(String(uploaded.attributes["upload-url"]), {
+      method: "PUT",
+      headers: { ...headers, "Content-Type": "application/octet-stream" },
+      body: await archive.bytes(),
+    });
+    expect(upload.status).toBe(200);
+    // A later reservation cannot supersede the last complete upload.
+    expect((await reserve()).attributes["status"]).toBe("pending");
   });
-
-  afterAll(async () => {
-    if (directory) await rm(directory, { recursive: true, force: true });
-    await cleanupSeed(seed);
-  });
+  afterEach(() => cleanupSeed(seed));
 
   test("rejects a missing directory and preserves the working directory from the latest upload", async () => {
     const saved = { "working-directory": "terraform/cluster" };

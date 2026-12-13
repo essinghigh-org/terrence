@@ -1,14 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { eq } from "drizzle-orm";
-import { db } from "../../src/db";
+import { db, getQueryCount, resetQueryCount } from "../../src/db";
 import {
+  agentJobs,
   agents,
   agentPools,
   apiTokens,
   auditLogs,
   configurationVersions,
   organizationMemberships,
-  organizations,
   policies,
   policySetParameters,
   policySets,
@@ -24,7 +24,6 @@ import {
 } from "../../src/db/schema";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { MAX_TAG_RULE_DEPTH } from "../../src/lib/token-scopes";
-import { scopeWorkspaceIdsForOrg } from "../../src/lib/utils";
 import { variableValueForRead } from "../../src/lib/variable-crypto";
 import {
   cleanupSeed,
@@ -76,7 +75,6 @@ beforeEach(async () => {
     { id: crypto.randomUUID(), workspaceId: s.wsA2, key: "tier", value: "shared" },
     { id: crypto.randomUUID(), workspaceId: s.halfMatch, key: "region", value: "west" },
   ]);
-  await db.insert(configurationVersions).values({ id: `cv-${s.suffix}`, workspaceId: s.wsA1, status: "uploaded" });
 });
 afterEach(() => cleanupSeed(s));
 
@@ -456,49 +454,55 @@ describe("scoped MCP tools", () => {
 });
 
 describe("fine-grained tag expressions", () => {
-  it("preserves exact tag scope while bounding lookups at the workspace batch boundary", async () => {
-    const orgId = `chunk-${s.suffix}`;
-    await db.insert(organizations).values({ id: orgId, name: orgId });
-    const lookup = spyOn(db.query.workspaceTags, "findMany");
+  it("keeps tag-scoped pages and totals accurate across a large organization without per-workspace queries", async () => {
+    const { secret } = await issue({ "workspaces:read": true }, { tags: [{ key: "environment", value: "prod" }] });
+    const previous = process.env["TERRENCE_QUERY_COUNT"];
+    process.env["TERRENCE_QUERY_COUNT"] = "1";
+    const page = async (number: number) => {
+      resetQueryCount();
+      const body = await read(
+        `${s.orgPath}/workspaces?fields[workspaces]=name&page[size]=100&page[number]=${number}`,
+        secret,
+      );
+      return { rows: ids(body.data), total: body.meta.pagination["total-count"], queries: getQueryCount() };
+    };
     try {
+      const baseline = await page(1);
+      expect(baseline.rows).toEqual([s.tagWsId]);
+      expect(baseline.queries).toBeGreaterThan(0);
+
+      // Span multiple tag lookup batches, with allowed and denied rows
+      // interleaved in the alphabetical order seen by API clients.
       const expected: string[] = [];
-      let size = 0;
-      for (const count of [499, 500, 501]) {
-        while (size < count) {
-          const batch = Array.from({ length: Math.min(count - size, 100) }, (_, index) => ({
-            id: `${orgId}-${index + size}`,
-            orgId,
-            name: `ws-${index + size}`,
-          }));
-          await db.insert(workspaces).values(batch);
-          const tags = batch.map(({ id }, index) => ({
-            id: crypto.randomUUID(),
-            workspaceId: id,
-            key: "env",
-            value: (size + index) % 2 === 0 ? "prod" : "dev",
-          }));
-          await db.insert(workspaceTags).values(tags);
-          expected.push(...tags.filter((tag) => tag.value === "prod").map((tag) => tag.workspaceId));
-          size += batch.length;
-        }
-        lookup.mockClear();
-        const ids = await scopeWorkspaceIdsForOrg(
-          {
-            version: 1,
-            orgs: [orgId],
-            projects: null,
-            workspaces: null,
-            permissions: {},
-            tags: { combinator: "OR", rules: [{ key: "env", value: "prod" }] },
-          },
-          orgId,
-        );
-        expect([...(ids ?? [])].sort()).toEqual(expected.sort());
-        expect(lookup).toHaveBeenCalledTimes(Math.ceil(count / 500));
+      for (let offset = 0; offset < 501; offset += 100) {
+        const batch = Array.from({ length: Math.min(100, 501 - offset) }, (_, index) => ({
+          id: `ws-${s.suffix}-${offset + index}`,
+          name: `fleet-${String(offset + index).padStart(3, "0")}`,
+          orgId: s.orgId,
+        }));
+        await db.insert(workspaces).values(batch);
+        const tags = batch.map(({ id }, index) => ({
+          id: crypto.randomUUID(),
+          workspaceId: id,
+          key: "environment",
+          value: index % 2 === 0 ? "prod" : "dev",
+        }));
+        await db.insert(workspaceTags).values(tags);
+        expected.push(...tags.filter((tag) => tag.value === "prod").map((tag) => tag.workspaceId));
       }
+      expected.push(s.tagWsId);
+      const visible: string[] = [];
+      for (const number of [1, 2, 3]) {
+        const result = await page(number);
+        expect(result.total).toBe(expected.length);
+        expect(result.queries).toBeGreaterThan(0);
+        expect(result.queries).toBeLessThanOrEqual(baseline.queries + 2);
+        visible.push(...result.rows);
+      }
+      expect(visible).toEqual(expected);
     } finally {
-      lookup.mockRestore();
-      await db.delete(organizations).where(eq(organizations.id, orgId));
+      if (previous === undefined) delete process.env["TERRENCE_QUERY_COUNT"];
+      else process.env["TERRENCE_QUERY_COUNT"] = previous;
     }
   });
 
@@ -562,6 +566,9 @@ describe("fine-grained tag expressions", () => {
 });
 
 describe("fine-grained run actions", () => {
+  beforeEach(async () => {
+    await db.insert(configurationVersions).values({ id: `cv-${s.suffix}`, workspaceId: s.wsA1, status: "uploaded" });
+  });
   const create = (token: string) =>
     post(`/api/v2/workspaces/${s.wsA1}/runs`, token, { type: "runs", attributes: { message: "scoped run" } });
   const pending = async (token = s.token) => {
@@ -582,6 +589,9 @@ describe("fine-grained run actions", () => {
   const act = (token: string, id: string, action: string) => post(`/api/v2/runs/${id}/actions/${action}`, token);
 
   it("allows planning without applying or terminating a run, and applying without creating or terminating", async () => {
+    const pool = `pool-${s.suffix}`;
+    await db.insert(agentPools).values({ id: pool, orgId: s.orgId, name: "Review", organizationScoped: true });
+    await db.update(workspaces).set({ executionMode: "agent", agentPoolId: pool }).where(eq(workspaces.id, s.wsA1));
     const planner = await grant("plan");
     const approver = await grant("apply");
     await expectErrorResponse(await create(approver.secret), 403);
@@ -601,9 +611,24 @@ describe("fine-grained run actions", () => {
     }
     await expectErrorResponse(await act(planner.secret, id, "apply"), 403);
     expect(await current(id)).toBe("pending");
-    const discarder = await grant("apply", "discard");
-    expect((await act(discarder.secret, id, "discard")).status).toBe(202);
-    expect(await current(id)).toBe("discarded");
+    // Once the agent has returned a plan, only the approver may release an
+    // apply job. No agent consumes the queued work in this isolated database.
+    await db.update(runs).set({ status: "planned" }).where(eq(runs.id, id));
+    for (const [token, allowed] of [
+      [planner.secret, false],
+      [approver.secret, true],
+    ] as const) {
+      const { attributes } = (await read(`/api/v2/runs/${id}`, token)).data;
+      expect(attributes.actions["is-confirmable"]).toBe(allowed);
+      expect(attributes.permissions["can-apply"]).toBe(allowed);
+    }
+    const jobs = () => db.query.agentJobs.findMany({ where: eq(agentJobs.runId, id) });
+    await expectErrorResponse(await act(planner.secret, id, "apply"), 403);
+    expect(await current(id)).toBe("planned");
+    expect(await jobs()).toEqual([]);
+    expect((await act(approver.secret, id, "apply")).status).toBe(202);
+    expect(await current(id)).toBe("apply_queued");
+    expect(await jobs()).toMatchObject([{ phase: "apply", agentPoolId: pool }]);
   });
 
   for (const [action, denied, status] of [

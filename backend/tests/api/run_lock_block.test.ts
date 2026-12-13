@@ -1,141 +1,64 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { app } from "../../src/app";
+import { describe, expect, it } from "bun:test";
 import { db } from "../../src/db";
-import { apiTokens, logs, organizationMemberships, organizations, runs, users, workspaces } from "../../src/db/schema";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { and, eq } from "drizzle-orm";
-import { clearPlanLockLoggedForTests } from "../../src/worker";
+import { runs, workspaces } from "../../src/db/schema";
+import { applyDueScheduledRuns, pollWorkerQueue } from "../../src/worker";
+import {
+  cleanupSeed,
+  expectSuccessResponse,
+  jsonHeaders,
+  persistSeed,
+  request,
+  seedOrg,
+} from "./compat_contract_helpers";
 
-// Issue #575: a lock acquired after run creation must not park the run
-// silently. The queue pollers log the block (throttled) naming the reason.
-describe("locked workspaces surface blocked runs (#575)", () => {
-  const suffix = crypto.randomUUID().replace(/-/g, "").slice(0, 10);
-  const userId = `usr-lockblk-${suffix}`;
-  const orgId = `org-lockblk-${suffix}`;
-  const orgName = `lockblk-${suffix}`;
-  const token = `token-lockblk-${suffix}`;
-  const wsId = `ws-lockblk-${suffix}`;
-  const pendingRunId = `run-lockblk-pending-${suffix}`;
-  const confirmedRunId = `run-lockblk-confirmed-${suffix}`;
+describe("a workspace locked after queueing a run", () => {
+  for (const [phase, status, poll] of [
+    ["plan", "pending", pollWorkerQueue],
+    ["apply", "confirmed", applyDueScheduledRuns],
+  ] as const) {
+    it(`shows the lock reason once in the ${phase} log and leaves the run ${status}`, async () => {
+      const seed = seedOrg("lock-block");
+      const workspaceId = `ws-${seed.suffix}`;
+      const runId = `run-${seed.suffix}`;
+      const path = `/api/v2/runs/${runId}`;
+      const headers = jsonHeaders(seed.token);
+      const now = Date.now();
+      try {
+        await persistSeed(seed);
+        await db.insert(workspaces).values({ id: workspaceId, name: "network", orgId: seed.orgId });
+        await db.insert(runs).values({
+          id: runId,
+          workspaceId,
+          status,
+          createdAt: now - 60_000,
+          scheduledAt: phase === "apply" ? now - 1000 : null,
+          logToken: crypto.randomUUID(),
+        });
+        const lock = await request(`/api/v2/workspaces/${workspaceId}/actions/lock`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ data: { attributes: { reason: "deploy freeze" } } }),
+        });
+        expect((await expectSuccessResponse(lock, 200, "workspaces")).attributes).toMatchObject({
+          locked: true,
+          "locked-reason": "deploy freeze",
+        });
 
-  const request = (path: string, method = "GET", body?: unknown) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      }),
-    );
-
-  const logText = async (runId: string, phase: "plan" | "apply"): Promise<string> => {
-    const rows = await db.query.logs.findMany({
-      where: and(eq(logs.runId, runId), eq(logs.phase, phase)),
+        // The queue cursor wraps at the end of a pass. Poll through a second
+        // complete pass so a missing throttle actually produces duplicate logs.
+        for (let attempt = 0; attempt < 4; attempt++) expect(await poll()).not.toContain(runId);
+        const run = await expectSuccessResponse(await request(path, { headers }), 200, "runs");
+        expect(run.attributes["status"]).toBe(status);
+        const log = await request(`${path}/logs`, { headers });
+        expect(log.status).toBe(200);
+        const { data } = await log.json();
+        expect(data).toHaveLength(1);
+        expect(data[0].attributes.phase).toBe(phase);
+        expect(data[0].attributes["output-text"]).toContain("workspace is locked");
+        expect(data[0].attributes["output-text"]).toContain("deploy freeze");
+      } finally {
+        await cleanupSeed(seed);
+      }
     });
-    return rows.map((row): string => row.outputText).join("\n");
-  };
-
-  beforeAll(async () => {
-    clearPlanLockLoggedForTests();
-    await db.insert(users).values({ id: userId, username: userId, passwordHash: "unused" });
-    await db.insert(organizations).values({ id: orgId, name: orgName });
-    await db.insert(organizationMemberships).values({
-      id: `mem-${suffix}`,
-      userId,
-      orgId,
-      role: "owner",
-      status: "active",
-    });
-    await db.insert(apiTokens).values({ id: `tok-${suffix}`, token: hashAuthenticationToken(token), userId });
-    await db.insert(workspaces).values([{ id: wsId, name: `lockblk-ws-${suffix}`, orgId, executionMode: "remote" }]);
-    await db.insert(runs).values([
-      {
-        id: pendingRunId,
-        workspaceId: wsId,
-        status: "pending",
-        logToken: crypto.randomUUID(),
-        createdAt: Date.now(),
-      },
-      {
-        id: confirmedRunId,
-        workspaceId: wsId,
-        status: "confirmed",
-        scheduledAt: Date.now() - 1000,
-        logToken: crypto.randomUUID(),
-        createdAt: Date.now(),
-      },
-    ]);
-    const lockRes = await request(`/api/v2/workspaces/${wsId}/actions/lock`, "POST", {
-      data: { attributes: { reason: "deploy freeze" } },
-    });
-    expect(lockRes.status).toBe(200);
-  });
-
-  afterAll(async () => {
-    await db
-      .delete(logs)
-      .where(eq(logs.runId, pendingRunId))
-      .catch((): void => undefined);
-    await db
-      .delete(logs)
-      .where(eq(logs.runId, confirmedRunId))
-      .catch((): void => undefined);
-    await db
-      .delete(runs)
-      .where(eq(runs.workspaceId, wsId))
-      .catch((): void => undefined);
-    await db
-      .delete(workspaces)
-      .where(eq(workspaces.orgId, orgId))
-      .catch((): void => undefined);
-    await db
-      .delete(apiTokens)
-      .where(eq(apiTokens.id, `tok-${suffix}`))
-      .catch((): void => undefined);
-    await db
-      .delete(organizationMemberships)
-      .where(eq(organizationMemberships.id, `mem-${suffix}`))
-      .catch((): void => undefined);
-    await db
-      .delete(organizations)
-      .where(eq(organizations.id, orgId))
-      .catch((): void => undefined);
-    await db
-      .delete(users)
-      .where(eq(users.id, userId))
-      .catch((): void => undefined);
-  });
-
-  it("logs the lock block for pending runs without starting them", async () => {
-    const { pollWorkerQueue } = await import("../../src/worker");
-    await pollWorkerQueue();
-    const row = await db.query.runs.findFirst({ where: eq(runs.id, pendingRunId) });
-    expect(row?.status).toBe("pending");
-    expect(await logText(pendingRunId, "plan")).toContain("workspace is locked");
-    expect(await logText(pendingRunId, "plan")).toContain("deploy freeze");
-  });
-
-  it("does not spam the lock-blocked log on every poll", async () => {
-    const { pollWorkerQueue } = await import("../../src/worker");
-    await pollWorkerQueue();
-    const rows = await db.query.logs.findMany({
-      where: and(eq(logs.runId, pendingRunId), eq(logs.phase, "plan")),
-    });
-    expect(rows.length).toBe(1);
-  });
-
-  it("logs the lock block for confirmed applies without dispatching them", async () => {
-    const { applyDueScheduledRuns } = await import("../../src/worker");
-    await applyDueScheduledRuns();
-    const row = await db.query.runs.findFirst({ where: eq(runs.id, confirmedRunId) });
-    expect(row?.status).toBe("confirmed");
-    expect(await logText(confirmedRunId, "apply")).toContain("workspace is locked");
-    await applyDueScheduledRuns();
-    const rows = await db.query.logs.findMany({
-      where: and(eq(logs.runId, confirmedRunId), eq(logs.phase, "apply")),
-    });
-    expect(rows.length).toBe(1);
-  });
+  }
 });
