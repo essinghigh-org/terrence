@@ -3,9 +3,11 @@ import { newResourceId } from "./resource-id";
 import { mkdir, mkdtemp, open, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
-import { eq } from "drizzle-orm";
+import { eq, and, ne, or, inArray } from "drizzle-orm";
+import { isDeepStrictEqual } from "node:util";
+import { type PolicyDatabase, lockPolicySets, hasManualLinks, policyTransactionOptions } from "./policy-membership";
 import { db } from "../db";
-import { policies, policySetVersions } from "../db/schema";
+import { policies, policySetVersions, policySetPolicies } from "../db/schema";
 import type { policySets } from "../db/schema";
 import type { DeepReadonly } from "./utils";
 import { extractSafeTarArchive } from "./archive";
@@ -358,6 +360,31 @@ function policyDeliveryVersionId(
     : newResourceId("polsetver");
 }
 
+// Never hold the set lock across downloading or unpacking the repository.
+// The source may have changed while the webhook was in flight.
+async function currentSource(database: PolicyDatabase, expected: VcsPolicySet): Promise<boolean> {
+  const [live] = await lockPolicySets(database, [expected.id], expected.orgId);
+  if (
+    !live ||
+    live.vcsRepo === null ||
+    live.kind !== expected.kind ||
+    live.policiesPath !== expected.policiesPath ||
+    !isDeepStrictEqual(live.vcsRepo, expected.vcsRepo) ||
+    !isDeepStrictEqual(live.policyUpdatePatterns, expected.policyUpdatePatterns) ||
+    (await hasManualLinks(database, expected.id))
+  )
+    return false;
+  const shared = database.select({ id: policySetPolicies.policyId }).from(policySetPolicies);
+  const invalid = await database
+    .select({ id: policies.id })
+    .from(policies)
+    .where(
+      and(eq(policies.policySetId, expected.id), or(ne(policies.orgId, expected.orgId), inArray(policies.id, shared))),
+    )
+    .limit(1);
+  return invalid.length === 0;
+}
+
 export async function synchronizeVcsPolicySet(
   policySet: DeepReadonly<typeof policySets.$inferSelect>,
   provider: PolicyVcsProvider,
@@ -368,9 +395,6 @@ export async function synchronizeVcsPolicySet(
 ): Promise<void> {
   const now = Date.now();
   const versionId = policyDeliveryVersionId(policySet.id, provider, details);
-  const existing = await db.query.policySetVersions.findFirst({ where: eq(policySetVersions.id, versionId) });
-  // A retried multi-target delivery must not reapply an older ready version.
-  if (existing?.status === "ready" || existing?.status === "errored") return;
   const baseIngress = {
     provider,
     repository: details.repoFullName,
@@ -378,9 +402,12 @@ export async function synchronizeVcsPolicySet(
     ...(details.branch === undefined ? {} : { branch: details.branch }),
     ...(details.tag === undefined ? {} : { tag: details.tag }),
   };
-  await db
-    .insert(policySetVersions)
-    .values({
+  const admitted = await db.transaction(async (tx) => {
+    if (policySet.vcsRepo?.identifier !== details.repoFullName || !(await currentSource(tx, policySet))) return false;
+    // A retried multi-target delivery must not reapply an older ready version.
+    const existing = await tx.query.policySetVersions.findFirst({ where: eq(policySetVersions.id, versionId) });
+    if (existing !== undefined) return existing.status === "pending";
+    await tx.insert(policySetVersions).values({
       id: versionId,
       policySetId: policySet.id,
       source: provider,
@@ -390,8 +417,10 @@ export async function synchronizeVcsPolicySet(
       ingressAttributes: baseIngress,
       createdAt: now,
       updatedAt: now,
-    })
-    .onConflictDoNothing();
+    });
+    return true;
+  }, policyTransactionOptions);
+  if (!admitted) return;
 
   const stagingDirectory = await mkdtemp(join(tmpdir(), "terrence-policy-sync-"));
   const extractionDirectory = join(stagingDirectory, "repository");
@@ -429,11 +458,13 @@ export async function synchronizeVcsPolicySet(
     const parsed = await parseManifest(policySet, root);
     const readyAt = new Date().toISOString();
     await db.transaction(async (tx): Promise<void> => {
+      if (!(await currentSource(tx, policySet))) throw new Error("Policy set source changed during synchronization");
       await tx.delete(policies).where(eq(policies.policySetId, policySet.id));
       if (parsed.policies.length > 0)
         await tx.insert(policies).values(
           parsed.policies.map((policy): typeof policies.$inferInsert => ({
             id: newResourceId("pol"),
+            orgId: policySet.orgId,
             policySetId: policySet.id,
             policySetVersionId: versionId,
             name: policy.name,
@@ -457,7 +488,7 @@ export async function synchronizeVcsPolicySet(
           updatedAt: Date.now(),
         })
         .where(eq(policySetVersions.id, versionId));
-    });
+    }, policyTransactionOptions);
   } catch (error) {
     const erroredAt = new Date().toISOString();
     const message = (error instanceof Error ? error.message : "Policy synchronization failed").slice(0, 2_000);

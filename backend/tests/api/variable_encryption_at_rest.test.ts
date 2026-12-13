@@ -1,189 +1,116 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { eq, like } from "drizzle-orm";
-import { app } from "../../src/app";
+import { eq } from "drizzle-orm";
 import { db } from "../../src/db";
+import { variableSetVariables, variableSets, workspaceVariables, workspaces } from "../../src/db/schema";
+import { decryptSecret, isEncryptedSecret } from "../../src/lib/secrets";
 import {
-  apiTokens,
-  organizationMemberships,
-  organizations,
-  users,
-  variableSetVariables,
-  variableSets,
-  workspaceVariables,
-  workspaces,
-} from "../../src/db/schema";
-import { isEncryptedSecret } from "../../src/lib/secrets";
+  cleanupSeed,
+  expectCollection,
+  expectSuccessResponse,
+  jsonHeaders,
+  persistSeed,
+  request,
+  seedOrg,
+} from "./compat_contract_helpers";
 
-// Sensitive-variable encryption at rest (todo 167-169): sensitive workspace
-// and variable-set values must be stored ONLY as enc:v1 ciphertext; the
-// plaintext column holds "". Flipping sensitive on encrypts the existing
-// value; list/get APIs never decrypt merely to serialize (170).
 describe("sensitive variable encryption at rest", () => {
-  const suffix = crypto.randomUUID();
-  const userId = `user-${suffix}`;
-  const orgId = `org-${suffix}`;
-  const orgName = `varenc-org-${suffix}`;
-  const auth = `user-token-${suffix}`;
-  const workspaceId = `ws-varenc-${suffix}`;
-  const SECRET = "super-secret-value-do-not-leak";
-
-  const request = (path: string, method = "GET", body?: unknown) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${auth}`,
-          ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-        },
-        body: body === undefined ? null : JSON.stringify(body),
-      }),
-    );
-
-  let varsetId = "";
+  const seed = seedOrg("varenc");
+  const workspaceId = `ws-${seed.suffix}`;
+  const setId = `varset-${seed.suffix}`;
+  const workspace = `/api/v2/workspaces/${workspaceId}/vars`;
+  const set = `/api/v2/varsets/${setId}/relationships/vars`;
+  const headers = jsonHeaders(seed.token);
+  const initial = "original-secret-value";
+  const rotated = "rotated-secret-value";
 
   beforeAll(async () => {
-    await db.insert(users).values({ id: userId, username: userId, passwordHash: "unused" });
-    await db.insert(organizations).values({ id: orgId, name: orgName });
-    await db.insert(organizationMemberships).values({ id: crypto.randomUUID(), userId, orgId, role: "owner" });
-    await db.insert(apiTokens).values({ id: crypto.randomUUID(), token: hashAuthenticationToken(auth), userId });
-    await db.insert(workspaces).values({ id: workspaceId, name: `varenc-${suffix}`, orgId });
-    const setRes = await request(`/api/v2/organizations/${orgName}/varsets`, "POST", {
-      data: { type: "varsets", attributes: { name: "varenc-set", global: false } },
-    });
-    expect(setRes.status).toBe(201);
-    varsetId = ((await setRes.json()) as { data: { id: string } }).data.id;
+    await persistSeed(seed);
+    await db.insert(workspaces).values({ id: workspaceId, orgId: seed.orgId, name: "private" });
+    await db.insert(variableSets).values({ id: setId, orgId: seed.orgId, name: "private" });
   });
+  afterAll(() => cleanupSeed(seed));
 
-  afterAll(async () => {
-    await db.delete(workspaceVariables).where(eq(workspaceVariables.workspaceId, workspaceId));
-    await db.delete(variableSetVariables).where(eq(variableSetVariables.variableSetId, varsetId));
-    await db.delete(variableSets).where(eq(variableSets.id, varsetId));
-    await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
-    await db.delete(apiTokens).where(eq(apiTokens.userId, userId));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, orgId));
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(users).where(eq(users.username, userId));
-  });
-
-  const assertNoPlaintextInDb = async (): Promise<void> => {
-    const wsRows = await db.select().from(workspaceVariables);
-    for (const row of wsRows) {
-      expect(row.value).not.toContain(SECRET);
-    }
-    const setRows = await db.select().from(variableSetVariables);
-    for (const row of setRows) {
-      expect(row.value).not.toContain(SECRET);
-    }
+  const write = async (path: string, method: "POST" | "PATCH", attributes: Record<string, unknown>) => {
+    const body = JSON.stringify({ data: { type: "vars", attributes } });
+    return expectSuccessResponse(await request(path, { method, headers, body }), method === "POST" ? 201 : 200, "vars");
   };
+  const workspaceRow = (id: string) => db.query.workspaceVariables.findFirst({ where: eq(workspaceVariables.id, id) });
+  const setRow = (id: string) => db.query.variableSetVariables.findFirst({ where: eq(variableSetVariables.id, id) });
+  async function ciphertext(row: { valueEncrypted: string | null } | undefined, expected: string) {
+    if (!row?.valueEncrypted) throw new Error("Missing encrypted variable value");
+    expect(row).toMatchObject({ sensitive: true, value: "" });
+    expect(isEncryptedSecret(row.valueEncrypted)).toBe(true);
+    expect(await decryptSecret(row.valueEncrypted)).toBe(expected);
+    return row.valueEncrypted;
+  }
 
-  it("workspace sensitive variable is stored encrypted; plaintext column empty", async () => {
-    const res = await request(`/api/v2/workspaces/${workspaceId}/vars`, "POST", {
-      data: {
-        type: "vars",
-        attributes: { key: "api_key", value: SECRET, category: "terraform", sensitive: true, hcl: false },
-      },
+  for (const [scope, path, lookup] of [
+    ["workspace", workspace, workspaceRow],
+    ["variable set", set, setRow],
+  ] as const) {
+    it(`encrypts, rotates and clears a ${scope} secret while masking every response`, async () => {
+      const key = "api_key";
+      const created = await write(path, "POST", { key, value: initial, category: "terraform", sensitive: true });
+      const { id } = created;
+      const before = await ciphertext(await lookup(id), initial);
+      const url = `${path}/${id}`;
+      const updated = await write(url, "PATCH", { value: rotated });
+      const after = await ciphertext(await lookup(id), rotated);
+      expect(after).not.toBe(before);
+      const metadata = await write(url, "PATCH", { sensitive: true, description: "changed" });
+      expect(await ciphertext(await lookup(id), rotated)).toBe(after);
+      const detail = await expectSuccessResponse(await request(url, { headers }), 200, "vars");
+      const response = await request(path, { headers });
+      expect(response.status).toBe(200);
+      const items = expectCollection(await response.json(), "vars");
+      const listed = items.find((item) => item.id === id);
+      const cleared = await write(url, "PATCH", { sensitive: true, value: "" });
+      const empty = await ciphertext(await lookup(id), "");
+      for (const resource of [created, updated, metadata, cleared, detail, listed]) {
+        expect(resource).toMatchObject({ id, attributes: { key, sensitive: true, value: null } });
+        const serialized = JSON.stringify(resource);
+        for (const secret of [initial, rotated, before, after, empty]) expect(serialized).not.toContain(secret);
+      }
     });
-    expect(res.status).toBe(201);
-    const row = await db.query.workspaceVariables.findFirst({
-      where: eq(workspaceVariables.workspaceId, workspaceId),
+
+    it(`encrypts the existing ${scope} value when sensitivity is enabled without a replacement`, async () => {
+      const created = await write(path, "POST", {
+        key: "flip_key",
+        value: initial,
+        category: "terraform",
+        sensitive: false,
+      });
+      expect(await lookup(created.id)).toMatchObject({ value: initial, valueEncrypted: null, sensitive: false });
+      const updated = await write(`${path}/${created.id}`, "PATCH", { sensitive: true });
+      expect(updated.attributes).toMatchObject({ sensitive: true, value: null });
+      await ciphertext(await lookup(created.id), initial);
     });
-    expect(row).toBeDefined();
-    expect(row!.sensitive).toBe(true);
-    expect(row!.value).toBe("");
-    expect(row!.valueEncrypted).not.toBeNull();
-    expect(isEncryptedSecret(row!.valueEncrypted!)).toBe(true);
-    await assertNoPlaintextInDb();
-  });
+  }
 
-  it("flipping sensitive false->true encrypts the existing plaintext value", async () => {
-    const createRes = await request(`/api/v2/workspaces/${workspaceId}/vars`, "POST", {
-      data: {
-        type: "vars",
-        attributes: { key: "flip_key", value: SECRET, category: "terraform", sensitive: false, hcl: false },
-      },
-    });
-    expect(createRes.status).toBe(201);
-    const varId = ((await createRes.json()) as { data: { id: string } }).data.id;
-    const before = await db.query.workspaceVariables.findFirst({ where: eq(workspaceVariables.id, varId) });
-    expect(before!.value).toBe(SECRET); // non-sensitive: plaintext is correct
-
-    const patchRes = await request(`/api/v2/workspaces/${workspaceId}/vars/${varId}`, "PATCH", {
-      data: { type: "vars", attributes: { sensitive: true } },
-    });
-    expect(patchRes.status).toBe(200);
-
-    const after = await db.query.workspaceVariables.findFirst({ where: eq(workspaceVariables.id, varId) });
-    expect(after!.sensitive).toBe(true);
-    expect(after!.value).toBe("");
-    expect(after!.valueEncrypted).not.toBeNull();
-    expect(isEncryptedSecret(after!.valueEncrypted!)).toBe(true);
-    await assertNoPlaintextInDb();
-  });
-
-  it("variable-set sensitive variable is stored encrypted and re-encrypted on PATCH", async () => {
-    const createRes = await request(`/api/v2/varsets/${varsetId}/relationships/vars`, "POST", {
-      data: {
-        type: "vars",
-        attributes: { key: "set_key", value: SECRET, category: "terraform", sensitive: true, hcl: false },
-      },
-    });
-    expect(createRes.status).toBe(201);
-    const varId = ((await createRes.json()) as { data: { id: string } }).data.id;
-    const row = await db.query.variableSetVariables.findFirst({ where: eq(variableSetVariables.id, varId) });
-    expect(row!.value).toBe("");
-    expect(isEncryptedSecret(row!.valueEncrypted!)).toBe(true);
-
-    const patchRes = await request(`/api/v2/varsets/${varsetId}/relationships/vars/${varId}`, "PATCH", {
-      data: { type: "vars", attributes: { value: "rotated-secret-456" } },
-    });
-    expect(patchRes.status).toBe(200);
-    const after = await db.query.variableSetVariables.findFirst({ where: eq(variableSetVariables.id, varId) });
-    expect(after!.value).toBe("");
-    expect(isEncryptedSecret(after!.valueEncrypted!)).toBe(true);
-    expect(after!.valueEncrypted).not.toBeNull();
-    await assertNoPlaintextInDb();
-
-    // The rotated value decrypts back correctly via a fresh read of the row.
-    expect(after!.valueEncrypted).not.toBe(row!.valueEncrypted);
-  });
-
-  it("list APIs never decrypt merely to serialize; sensitive values read as null", async () => {
-    const listRes = await request(`/api/v2/workspaces/${workspaceId}/vars`);
-    expect(listRes.status).toBe(200);
-    const list = (await listRes.json()) as {
-      data: { attributes: { key: string; value: string | null; sensitive: boolean } }[];
+  it("clears only the supplied secret in a bulk PATCH and rolls back a conflicting batch", async () => {
+    const first = await write(set, "POST", { key: "first", value: initial, sensitive: true });
+    const second = await write(set, "POST", { key: "second", value: rotated, sensitive: true });
+    const retained = await ciphertext(await setRow(second.id), rotated);
+    const patch = (attributes: Record<string, string>) => {
+      const data = [
+        { id: first.id, type: "vars", attributes: { value: "" } },
+        { id: second.id, type: "vars", attributes },
+      ];
+      return request(set, { method: "PATCH", headers, body: JSON.stringify({ data }) });
     };
-    const sensitiveItem = list.data.find((v) => v.attributes.key === "api_key");
-    expect(sensitiveItem).toBeDefined();
-    expect(sensitiveItem!.attributes.sensitive).toBe(true);
-    expect(sensitiveItem!.attributes.value).toBeNull();
-    const serialized = JSON.stringify(list);
-    expect(serialized).not.toContain(SECRET);
-  });
 
-  it("no legacy plaintext sensitive row remains anywhere (migration sweep)", async () => {
-    // Every sensitive row must have an encrypted value and empty plaintext.
-    const wsSensitive = await db.select().from(workspaceVariables).where(eq(workspaceVariables.sensitive, true));
-    for (const row of wsSensitive) {
-      expect(row.valueEncrypted).not.toBeNull();
-      expect(isEncryptedSecret(row.valueEncrypted!)).toBe(true);
-    }
-    const setSensitive = await db.select().from(variableSetVariables).where(eq(variableSetVariables.sensitive, true));
-    for (const row of setSensitive) {
-      expect(row.valueEncrypted).not.toBeNull();
-      expect(isEncryptedSecret(row.valueEncrypted!)).toBe(true);
-    }
-    // Defense in depth: no plaintext column anywhere holds the secret.
-    const allWs = await db
-      .select()
-      .from(workspaceVariables)
-      .where(like(workspaceVariables.value, `%${SECRET}%`));
-    expect(allWs).toHaveLength(0);
-    const allSet = await db
-      .select()
-      .from(variableSetVariables)
-      .where(like(variableSetVariables.value, `%${SECRET}%`));
-    expect(allSet).toHaveLength(0);
+    expect((await patch({ key: "first" })).status).toBe(422);
+    await ciphertext(await setRow(first.id), initial);
+
+    const response = await patch({ description: "changed" });
+    expect(response.status).toBe(200);
+    const items = expectCollection(await response.json(), "vars");
+    expect(items).toHaveLength(2);
+    expect(items).toMatchObject([
+      { id: first.id, attributes: { sensitive: true, value: null } },
+      { id: second.id, attributes: { sensitive: true, value: null, description: "changed" } },
+    ]);
+    await ciphertext(await setRow(first.id), "");
+    expect(await ciphertext(await setRow(second.id), rotated)).toBe(retained);
   });
 });

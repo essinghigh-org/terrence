@@ -1,40 +1,38 @@
-import { Terrence } from "../components/brand/Terrence";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { fetchApi } from "../lib/api";
-import type { JsonValue } from "../lib/json";
+import { useEffect, useReducer, useState } from "react";
+import { ArrowRight, Check, Database, Power, X } from "lucide-react";
+import { PageHeader, PageShell, SettingsSection } from "../components/PageHeader";
 import { Button } from "../components/ui/button";
+import { Callout } from "../components/ui/callout";
 import { Input } from "../components/ui/input";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../components/ui/card";
 import { Spinner } from "../components/ui/spinner";
-import { PageHeader, PageShell } from "../components/PageHeader";
-import {
-  AlertTriangle,
-  ArrowRight,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Database,
-  Minus,
-  Power,
-  RefreshCw,
-  TriangleAlert,
-  X,
-} from "lucide-react";
+import { fetchApi } from "../lib/api";
 import { cn, formatDateTime } from "../lib/utils";
-import { Callout } from "@/components/ui/callout";
 
-type StepStatus = "pending" | "running" | "passed" | "failed" | "skipped";
+const base = "/admin/db-migration";
 
-type WizardStep = {
-  key: string;
-  status: StepStatus;
-  startedAt: string | null;
-  finishedAt: string | null;
-  detail: string | null;
-  error: string | null;
+const phases = {
+  idle: "SQLite is active",
+  draining: "Preparing the copy",
+  copying: "Copying records",
+  verifying: "Verifying PostgreSQL",
+  ready_to_switch: "Ready to switch",
+  switched: "Restart required",
+  interrupted: "Migration interrupted",
+  failed: "Migration failed",
+  aborted: "Migration cancelled",
 };
 
-type VerifyResult = {
+const steps = {
+  compatibility: "Check compatibility",
+  maintenance: "Enter maintenance mode",
+  drain: "Finish active runs",
+  checkpoint: "Checkpoint the SQLite log",
+  schema: "Create the schema",
+  copy: "Copy records",
+  verify: "Verify the copy",
+};
+
+type Verification = {
   table: string;
   sourceCount: number;
   targetCount: number;
@@ -43,7 +41,8 @@ type VerifyResult = {
   digestSkipped: string | null;
 };
 
-type MigrationReport = {
+type Report = {
+  artifactReferences: { table: string; column: string; checked: number; unavailable: number }[];
   triggersSkipped: number;
   defaultsDropped: string[];
   checksSkipped: string[];
@@ -52,527 +51,325 @@ type MigrationReport = {
   journalMatch: boolean;
 };
 
-type CopyProgress = {
-  table: string;
-  rows: number;
-  totalTables: number;
-  doneTables: number;
-};
-
-type WizardState = {
+type Wizard = {
   id: string;
-  phase: string;
-  createdAt: string;
+  phase: keyof typeof phases;
   updatedAt: string;
-  targetUrl: string;
   targetMasked: string;
-  steps: WizardStep[];
-  verification: VerifyResult[] | null;
-  report: MigrationReport | null;
+  canResume: boolean;
+  steps: {
+    key: keyof typeof steps;
+    status: "pending" | "running" | "passed" | "failed" | "skipped";
+    detail: string | null;
+    error: string | null;
+  }[];
+  verification: Verification[] | null;
+  report: Report | null;
   error: string | null;
-  copyProgress: CopyProgress | null;
+  copyProgress: { table: string; rows: number; totalTables: number; doneTables: number } | null;
 };
 
-type StatusBody = {
-  wizard: WizardState | null;
+type Status = {
+  wizard: Wizard | null;
   running: boolean;
-  "source-database": { path: string; memory: boolean } | null;
+  "source-database": { path: string } | null;
   "restart-disabled": boolean;
   "environment-database-url": string | null;
 };
 
-const ACTIVE_PHASES = new Set(["draining", "copying", "verifying"]);
+type Action = "start" | "cancel" | "switch" | "restart";
+type Controls = Readonly<{ disabled: boolean; submit: (path: Action, url?: string) => Promise<void> }>;
 
-const STEP_LABELS = {
-  compatibility: "Compatibility check",
-  maintenance: "Maintenance mode",
-  drain: "Drain active work",
-  checkpoint: "WAL checkpoint",
-  schema: "Create target schema",
-  copy: "Copy records",
-  verify: "Verify integrity",
-};
-
-function stepSymbol(status: StepStatus): React.JSX.Element {
-  switch (status) {
-    case "running":
-      return <Spinner className="size-3.5" />;
-    case "passed":
-      return <Check className="size-3.5 text-success" aria-hidden />;
-    case "failed":
-      return <X className="size-3.5 text-destructive" aria-hidden />;
-    case "skipped":
-      return <Minus className="size-3.5 text-muted-foreground" aria-hidden />;
-    case "pending":
-      return <span className="size-3.5 rounded-full border border-border" aria-hidden />;
-  }
+async function post<T>(path: string, url?: string): Promise<T> {
+  const { data } = await fetchApi<{ data: T }>(`${base}/${path}`, {
+    method: "POST",
+    ...(url === undefined ? {} : { body: JSON.stringify({ data: { attributes: { url: url.trim() } } }) }),
+  });
+  return data;
 }
 
-function phaseLabel(phase: string): string {
-  switch (phase) {
-    case "idle":
-      return "Idle";
-    case "draining":
-      return "Draining active work";
-    case "copying":
-      return "Copying records";
-    case "verifying":
-      return "Verifying the target";
-    case "ready_to_switch":
-      return "Ready to switch";
-    case "switched":
-      return "Switched to PostgreSQL";
-    case "interrupted":
-      return "Interrupted";
-    case "failed":
-      return "Failed";
-    case "aborted":
-      return "Aborted";
-    default:
-      return phase;
-  }
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
-type TimelineStatus = "complete" | "active" | "pending" | "failed";
+function useMigration(): {
+  status: Status | null;
+  readError: string | null;
+  actionError: string | null;
+  pending: Action | null;
+  restarting: boolean;
+  refresh: () => void;
+  controls: Controls;
+} {
+  const [status, setStatus] = useState<Status | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [pending, setPending] = useState<Action | null>(null);
+  const [restarting, setRestarting] = useState(false);
+  const [refreshing, setRefreshing] = useState(true);
+  const [revision, refresh] = useReducer((value: number): number => value + 1, 0);
 
-const MIGRATION_TIMELINE = [
-  {
-    key: "preflight",
-    label: "Preflight",
-    description: "Check the target connection, version, permissions, and emptiness.",
-    steps: ["compatibility"],
-  },
-  {
-    key: "quiescence",
-    label: "Write quiescence",
-    description: "Pause new runs and drain active work before copying data.",
-    steps: ["maintenance", "drain"],
-  },
-  {
-    key: "transfer",
-    label: "Transfer",
-    description: "Checkpoint SQLite, create the target schema, and copy records.",
-    steps: ["checkpoint", "schema", "copy"],
-  },
-  {
-    key: "consistency",
-    label: "Consistency checks",
-    description: "Compare counts, digests, references, and the migration journal.",
-    steps: ["verify"],
-  },
-  {
-    key: "cutover",
-    label: "Cutover",
-    description: "Write the boot configuration only after verification succeeds.",
-    steps: [],
-  },
-  {
-    key: "post-cutover",
-    label: "Post-cutover validation",
-    description: "Restart, confirm the target identity, and keep the SQLite rollback image.",
-    steps: [],
-  },
-] as const;
+  // Stop polling during writes. A late status read must never re-enable an old action.
+  useEffect((): (() => void) | undefined => {
+    if (pending !== null) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async (): Promise<void> => {
+      let delay = 5_000;
+      try {
+        const { data } = await fetchApi<{ data: Status }>(`${base}/status`, { signal });
+        if (signal.aborted) return;
+        setStatus(data);
+        setReadError(null);
+        delay = data["source-database"] === null ? 0 : data.running || restarting ? 2_000 : 15_000;
+      } catch (error) {
+        if (!signal.aborted) setReadError(message(error));
+      } finally {
+        if (!signal.aborted) {
+          setRefreshing(false);
+          if (delay > 0) timer = setTimeout((): void => void poll(), delay);
+        }
+      }
+    };
+    void poll();
+    return (): void => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [pending, restarting, revision]);
 
-function midTimelineStatus(timelineIndex: number, phase: string, matchingSteps: readonly WizardStep[]): TimelineStatus {
-  if (timelineIndex === 0 && phase !== "idle")
-    return matchingSteps.some((step): boolean => step.status === "running") ? "active" : "complete";
-  if (timelineIndex === 1 && phase === "draining") return "active";
-  if (timelineIndex === 2 && phase === "copying") return "active";
-  if (timelineIndex === 3 && phase === "verifying") return "active";
-  if (["failed", "aborted", "interrupted"].includes(phase) && timelineIndex <= 3) return "failed";
-  return "pending";
-}
-
-function timelineStatus(timelineIndex: number, phase: string, steps: readonly WizardStep[]): TimelineStatus {
-  const stepKeys = MIGRATION_TIMELINE[timelineIndex]?.steps ?? [];
-  const matchingSteps = steps.filter((step): boolean => (stepKeys as readonly string[]).includes(step.key));
-  if (matchingSteps.some((step): boolean => step.status === "failed")) return "failed";
-  if (
-    matchingSteps.length > 0 &&
-    matchingSteps.every((step): boolean => step.status === "passed" || step.status === "skipped")
-  )
-    return "complete";
-  if (timelineIndex === 4 && phase === "switched") return "complete";
-  if (timelineIndex === 5 && phase === "switched") return "active";
-  if (timelineIndex === 4 && phase === "ready_to_switch") return "active";
-  return midTimelineStatus(timelineIndex, phase, matchingSteps);
-}
-
-function recoveryGuidance(
-  phase: string,
-  hasSqliteSource: boolean,
-): Readonly<{ tone: "info" | "success" | "warning" | "danger"; title: string; body: string }> {
-  if (phase === "ready_to_switch") {
-    return {
-      tone: "success",
-      title: "Verified and reversible",
-      body: "The target matches the source checks. SQLite remains the rollback image until you switch the boot configuration; review the report before proceeding.",
-    };
-  }
-  if (phase === "switched") {
-    return {
-      tone: "warning",
-      title: "Restart is the next checkpoint",
-      body: "The boot configuration points at PostgreSQL, but the process must restart before it uses the target. After new writes land there, rollback requires reconciliation with the SQLite image.",
-    };
-  }
-  if (["failed", "aborted", "interrupted"].includes(phase)) {
-    return {
-      tone: "danger",
-      title: "Recovery requires operator review",
-      body: "SQLite remains authoritative until cutover. Inspect the failed step and its recovery detail; do not assume rollback is safe after any target writes without reconciliation.",
-    };
-  }
-  if (phase !== "idle") {
-    return {
-      tone: "warning",
-      title: "Migration is in progress",
-      body: "New runs are paused after write quiescence. The durable checkpoint remains visible after a refresh, and the source SQLite database is unchanged until cutover.",
-    };
-  }
-  if (!hasSqliteSource) {
-    return {
-      tone: "info",
-      title: "PostgreSQL is active",
-      body: "This instance has no SQLite source database to migrate. The PostgreSQL backend is already authoritative.",
-    };
-  }
-  return {
-    tone: "info",
-    title: "SQLite is a supported source",
-    body: "The source stays intact while you test the target and review compatibility. Nothing is written until you confirm the start action.",
+  const submit = async (path: Action, url?: string): Promise<void> => {
+    setPending(path);
+    setActionError(null);
+    try {
+      if (path === "restart") {
+        const result = await post<{ restartScheduled: boolean; note: string }>(path);
+        if (result.restartScheduled) setRestarting(true);
+        else setActionError(result.note);
+      } else {
+        await post(path, url);
+      }
+    } catch (error) {
+      setActionError(message(error));
+    } finally {
+      setPending(null);
+      setRefreshing(true);
+      refresh();
+    }
   };
+  const disabled = pending !== null || refreshing || readError !== null || restarting;
+  return { status, readError, actionError, pending, restarting, refresh, controls: { disabled, submit } };
 }
 
-function Section({
-  defaultOpen,
-  title,
-  children,
-}: Readonly<{ defaultOpen: boolean; title: string; children: React.ReactNode }>): React.JSX.Element {
-  const [open, setOpen] = useState(defaultOpen);
-  return (
-    <div className="border-t border-border first:border-t-0">
-      <button
-        className="flex w-full items-center gap-1.5 py-2.5 text-left text-sm font-medium text-foreground hover:text-primary"
-        onClick={(): void => {
-          setOpen((v): boolean => !v);
-        }}
-        type="button"
-      >
-        {open ? (
-          <ChevronDown className="size-4 text-muted-foreground" aria-hidden />
-        ) : (
-          <ChevronRight className="size-4 text-muted-foreground" aria-hidden />
-        )}
-        {title}
-      </button>
-      {open && <div className="pb-3">{children}</div>}
-    </div>
-  );
+type Check = { name: string; ok: boolean; detail: string };
+type Checks = { ok: boolean; checks: Check[] };
+
+function destinationName(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return parsed.host + parsed.pathname;
+  } catch {
+    return "the selected database";
+  }
 }
 
-function Field({ label, children }: Readonly<{ label: string; children: React.ReactNode }>): React.JSX.Element {
-  return (
-    <div className="grid grid-cols-[minmax(0,180px)_minmax(0,1fr)] items-start gap-3 py-1.5 text-sm">
-      <div className="text-muted-foreground">{label}</div>
-      <div className="min-w-0 break-words">{children}</div>
-    </div>
-  );
-}
+function Destination({ disabled, submit }: Controls): React.JSX.Element {
+  const [url, setUrl] = useState("");
+  const [checking, setChecking] = useState(false);
+  const [result, setResult] = useState<Checks | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const blocked = disabled || checking || url.trim() === "";
 
-function MigrationErrorBanner({
-  error,
-  onRetry,
-}: Readonly<{
-  error: string;
-  onRetry: () => void;
-}>): React.JSX.Element {
-  return (
-    <div
-      role="alert"
-      className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
-    >
-      <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
-      <div className="min-w-0 flex-1">
-        <span className="font-semibold">Migration action failed.</span> {error}
-      </div>
-      <Button type="button" size="sm" variant="outline" onClick={onRetry}>
-        Try again
-      </Button>
-    </div>
-  );
-}
-
-function StatusFields({
-  status,
-  wizard,
-  isSwitched,
-}: Readonly<{
-  status: StatusBody;
-  wizard: WizardState | null;
-  isSwitched: boolean;
-}>): React.JSX.Element {
-  return (
-    <div className="grid gap-3 rounded-lg border bg-muted/20 p-3 text-sm sm:grid-cols-2">
-      <Field
-        label="Current source"
-        children={
-          status["source-database"] === null ? (
-            "PostgreSQL backend"
-          ) : (
-            <>
-              <span className="font-medium">SQLite</span>
-              <span className="ml-2 font-mono text-xs text-muted-foreground">{status["source-database"].path}</span>
-            </>
-          )
-        }
-      />
-      <Field
-        label="Target identity"
-        children={
-          wizard?.targetMasked !== undefined && wizard.targetMasked !== "" ? (
-            <span className="font-mono text-xs">{wizard.targetMasked}</span>
-          ) : (
-            "No target selected"
-          )
-        }
-      />
-      <Field
-        label="Authoritative source"
-        children={
-          status["source-database"] === null
-            ? "PostgreSQL backend"
-            : isSwitched
-              ? "PostgreSQL after restart; SQLite rollback image retained"
-              : "SQLite until cutover"
-        }
-      />
-      <Field
-        label="Persisted checkpoint"
-        children={
-          wizard?.updatedAt !== undefined ? (
-            <time dateTime={wizard.updatedAt}>{formatDateTime(wizard.updatedAt, "Unknown")}</time>
-          ) : (
-            "No migration checkpoint"
-          )
-        }
-      />
-    </div>
-  );
-}
-
-function GuidanceCallout({
-  tone,
-  title,
-  body,
-  phase,
-}: Readonly<{
-  tone: "info" | "success" | "warning" | "danger";
-  title: string;
-  body: string;
-  phase: string;
-}>): React.JSX.Element {
-  return (
-    <Callout
-      tone={tone}
-      title={title}
-      role={phase === "failed" || phase === "aborted" || phase === "interrupted" ? "alert" : "status"}
-    >
-      {body}
-    </Callout>
-  );
-}
-
-function MigrationTimeline({
-  phase,
-  wizard,
-}: Readonly<{
-  phase: string;
-  wizard: WizardState | null;
-}>): React.JSX.Element {
-  const steps = wizard?.steps ?? [];
-  return (
-    <ol aria-label="Migration phases" className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-      {MIGRATION_TIMELINE.map((item, index): React.JSX.Element => {
-        const state = timelineStatus(index, phase, steps);
-        return (
-          <li
-            key={item.key}
-            className={cn(
-              "rounded-lg border p-3",
-              state === "complete" && "border-success/30 bg-success/5",
-              state === "active" && "border-primary/30 bg-primary/5",
-              state === "failed" && "border-destructive/30 bg-destructive/5",
-              state === "pending" && "bg-muted/20",
-            )}
-          >
-            <div className="flex items-center gap-2 text-sm font-semibold">
-              <span
-                className={cn(
-                  "flex size-6 items-center justify-center rounded-full border text-xs",
-                  state === "complete" && "border-success/40 text-success",
-                  state === "active" && "border-primary/40 text-primary",
-                  state === "failed" && "border-destructive/40 text-destructive",
-                  state === "pending" && "border-border text-muted-foreground",
-                )}
-                aria-hidden="true"
-              >
-                {state === "complete" ? (
-                  <Check className="size-3.5" />
-                ) : state === "failed" ? (
-                  <X className="size-3.5" />
-                ) : (
-                  index + 1
-                )}
-              </span>
-              <span>{item.label}</span>
-              {state === "active" && <Spinner className="size-3.5" />}
-            </div>
-            <p className="mt-2 text-xs text-muted-foreground">{item.description}</p>
-          </li>
+  const check = async (connectionOnly: boolean): Promise<void> => {
+    setChecking(true);
+    setResult(null);
+    setFeedback(null);
+    try {
+      if (connectionOnly) {
+        const probe = await post<{ ok: boolean; database: string | null; latencyMs: number; error: string | null }>(
+          "test-connection",
+          url,
         );
-      })}
-    </ol>
-  );
-}
+        setFeedback(
+          probe.ok
+            ? `Connected to ${probe.database ?? "PostgreSQL"} in ${probe.latencyMs} ms.`
+            : (probe.error ?? "Connection failed."),
+        );
+      } else {
+        setResult(await post<Checks>("compatibility", url));
+      }
+    } catch (error) {
+      setFeedback(message(error));
+    } finally {
+      setChecking(false);
+    }
+  };
 
-function MaintenanceBanner({
-  active,
-  wizard,
-}: Readonly<{
-  active: boolean;
-  wizard: WizardState | null;
-}>): React.JSX.Element | null {
-  if (
-    !(active && wizard?.steps.some((step): boolean => step.key === "maintenance" && step.status === "passed") === true)
-  )
-    return null;
   return (
-    <div className="flex items-center gap-4 rounded-lg border bg-muted/30 p-4">
-      <Terrence pose="maintenance" detail="small" className="w-28" />
-      <div>
-        <h2 className="font-heading font-semibold">Maintenance mode</h2>
-        <p className="mt-1 text-sm text-muted-foreground">
-          New runs are paused while the database migration is in progress.
-        </p>
-      </div>
-    </div>
-  );
-}
-
-function PhaseStatusRow({
-  active,
-  phase,
-  terminalFailed,
-  wizard,
-}: Readonly<{
-  active: boolean;
-  phase: string;
-  terminalFailed: boolean;
-  wizard: WizardState | null;
-}>): React.JSX.Element {
-  return (
-    <div className="flex flex-wrap items-center gap-3">
-      <span
-        aria-live="polite"
-        aria-atomic="true"
-        className={cn(
-          "font-medium",
-          active && "text-warning-text",
-          phase === "ready_to_switch" && "text-success",
-          phase === "switched" && "text-success",
-          terminalFailed && "text-destructive",
-        )}
-      >
-        {phaseLabel(phase)}
-      </span>
-      {wizard?.targetMasked !== "" && wizard?.targetMasked !== undefined && (
-        <span className="font-mono text-xs text-muted-foreground">{wizard.targetMasked}</span>
-      )}
-      {active && <Spinner className="size-4" />}
-    </div>
-  );
-}
-
-function WizardErrorNote({ wizard }: Readonly<{ wizard: WizardState | null }>): React.JSX.Element | null {
-  if (!(wizard?.error !== null && wizard?.error !== undefined)) return null;
-  return (
-    <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-      {wizard.error}
-    </div>
-  );
-}
-
-function StepsList({ wizard }: Readonly<{ wizard: WizardState | null }>): React.JSX.Element | null {
-  if (!(wizard !== null && wizard.steps.length > 0)) return null;
-  return (
-    <div>
-      <div className="mb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">Steps</div>
-      <ul className="space-y-1">
-        {wizard.steps.map((step): React.JSX.Element => {
-          // SAFETY: unknown migration steps fall back to the raw step key below.
-          const stepLabel = Object.prototype.hasOwnProperty.call(STEP_LABELS, step.key)
-            ? STEP_LABELS[step.key as keyof typeof STEP_LABELS]
-            : step.key;
-          return (
-            <li key={step.key} className="flex items-center gap-2 text-sm">
-              {stepSymbol(step.status)}
-              <span className={cn(step.status === "failed" && "text-destructive")}>{stepLabel}</span>
-              {step.detail !== null && (
-                <span className="truncate font-mono text-xs text-muted-foreground">{step.detail}</span>
+    <SettingsSection
+      title="PostgreSQL destination"
+      description="Choose an empty database. Check the connection and permissions before copying any records."
+    >
+      <div className="space-y-3">
+        <label className="block font-medium">
+          PostgreSQL connection URL
+          <Input
+            autoComplete="off"
+            className="mt-2 font-mono"
+            disabled={checking || disabled}
+            onInput={(event): void => {
+              setUrl(event.currentTarget.value);
+              setResult(null);
+              setFeedback(null);
+            }}
+            placeholder="postgres://user:password@host:5432/database"
+            spellCheck={false}
+            type="password"
+            value={url}
+          />
+        </label>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            disabled={blocked}
+            onClick={(): void => void check(false)}
+            variant={result?.ok === true ? "outline" : "default"}
+          >
+            Check compatibility
+          </Button>
+          <Button variant="outline" disabled={blocked} onClick={(): void => void check(true)}>
+            Test connection
+          </Button>
+        </div>
+        <div role="status">
+          {checking && (
+            <span className="flex items-center gap-2">
+              <Spinner />
+              Checking PostgreSQL…
+            </span>
+          )}
+          {feedback}
+          {result !== null && (
+            <ul className="space-y-1.5">
+              {result.checks.map(
+                ({ name, ok, detail }): React.JSX.Element => (
+                  <li key={name} className={cn("flex items-start gap-2", !ok && "text-destructive")}>
+                    {ok ? (
+                      <Check className="mt-0.5 size-4 shrink-0 text-success" aria-hidden />
+                    ) : (
+                      <X className="mt-0.5 size-4 shrink-0" aria-hidden />
+                    )}
+                    <span>
+                      <span className="sr-only">{ok ? "Passed" : "Failed"} </span>
+                      {detail !== "" ? detail : name}
+                    </span>
+                  </li>
+                ),
               )}
-              {step.error !== null && <span className="text-xs text-destructive">{step.error}</span>}
+            </ul>
+          )}
+        </div>
+        {result?.ok === true && (
+          <Callout
+            tone="warning"
+            title={`Copy to ${destinationName(url)}?`}
+            actions={
+              <Button disabled={blocked} onClick={(): void => void submit("start", url)}>
+                Start migration
+              </Button>
+            }
+          >
+            Back up SQLite first. Terrence pauses new runs and waits for active runs to finish. Keep writes paused until
+            you switch and restart.
+          </Callout>
+        )}
+      </div>
+    </SettingsSection>
+  );
+}
+
+function Progress({ wizard }: Readonly<{ wizard: Wizard }>): React.JSX.Element {
+  const progress = wizard.copyProgress;
+  return (
+    <>
+      {progress !== null && (
+        <div role="status" className="space-y-1">
+          <p>
+            {progress.doneTables} of {progress.totalTables} tables copied · <code>{progress.table}</code>
+            {progress.rows > 0 && ` · ${progress.rows.toLocaleString()} rows`}
+          </p>
+          <progress
+            aria-label="Tables copied"
+            className="h-2 w-full accent-primary"
+            max={progress.totalTables}
+            value={progress.doneTables}
+          />
+        </div>
+      )}
+      <ol aria-label="Migration steps" className="divide-y">
+        {wizard.steps.map(
+          ({ key, status, detail, error }): React.JSX.Element => (
+            <li key={key} className="py-2">
+              <div className="flex flex-wrap justify-between gap-x-3">
+                {steps[key]}
+                <span
+                  className={cn(
+                    "flex items-center gap-1.5 capitalize text-muted-foreground",
+                    status === "failed" && "text-destructive",
+                    status === "passed" && "text-success",
+                  )}
+                >
+                  {status === "running" && <Spinner />}
+                  {status}
+                </span>
+              </div>
+              {detail !== null && <p className="text-xs text-muted-foreground">{detail}</p>}
+              {error !== null && error !== wizard.error && <p className="text-destructive">{error}</p>}
             </li>
-          );
-        })}
-      </ul>
-    </div>
+          ),
+        )}
+      </ol>
+    </>
   );
 }
 
-function CopyProgressNote({ wizard }: Readonly<{ wizard: WizardState | null }>): React.JSX.Element | null {
-  if (!(wizard?.copyProgress !== null && wizard?.copyProgress !== undefined)) return null;
+function TableChecks({ rows }: Readonly<{ rows: readonly Verification[] }>): React.JSX.Element {
+  const mismatches = rows.filter((row): boolean => !row.countMatch || row.digestMatch === false);
+  const skipped = rows.filter((row): boolean => row.digestMatch === null).length;
   return (
-    <div className="text-sm text-muted-foreground">
-      Copying <span className="font-medium text-foreground">{wizard.copyProgress.table}</span> —{" "}
-      {wizard.copyProgress.doneTables}/{wizard.copyProgress.totalTables} tables,{" "}
-      {wizard.copyProgress.rows.toLocaleString()} rows in the current table
-    </div>
-  );
-}
-
-function VerificationSection({
-  verification,
-}: Readonly<{
-  verification: readonly VerifyResult[] | null | undefined;
-}>): React.JSX.Element | null {
-  if (!(verification !== null && verification !== undefined && verification.length > 0)) return null;
-  return (
-    <Section defaultOpen={false} title={`Verification (${verification.length} tables)`}>
-      <div className="overflow-x-auto rounded-lg border border-border">
-        <table className="w-full text-xs">
-          <thead>
-            <tr className="border-b border-border text-left text-muted-foreground">
-              <th className="px-2 py-1.5 font-medium">Table</th>
-              <th className="px-2 py-1.5 font-medium">Source</th>
-              <th className="px-2 py-1.5 font-medium">Target</th>
-              <th className="px-2 py-1.5 font-medium">Digest</th>
+    <details open={mismatches.length > 0}>
+      <summary className="cursor-pointer py-2 font-medium">
+        {rows.length} tables checked · {mismatches.length} mismatched · {skipped} digests skipped
+      </summary>
+      <div className="max-h-80 overflow-auto" role="region" aria-label="Table verification" tabIndex={0}>
+        <table className="w-full min-w-96 text-left text-xs tabular-nums">
+          <thead className="sticky top-0 bg-muted">
+            <tr>
+              <th className="p-2">Table</th>
+              <th className="p-2">SQLite</th>
+              <th className="p-2">PostgreSQL</th>
+              <th className="p-2">Digest</th>
             </tr>
           </thead>
-          <tbody>
-            {verification.map(
+          <tbody className="divide-y">
+            {rows.map(
               (row): React.JSX.Element => (
-                <tr key={row.table} className="border-b border-border last:border-b-0">
-                  <td className="px-2 py-1.5 font-mono">{row.table}</td>
-                  <td className="px-2 py-1.5">{row.sourceCount.toLocaleString()}</td>
-                  <td className="px-2 py-1.5">{row.targetCount.toLocaleString()}</td>
-                  <td className={cn("px-2 py-1.5", row.digestMatch === false && "text-destructive")}>
-                    {row.digestMatch === null
-                      ? (row.digestSkipped ?? "skipped")
-                      : row.digestMatch
-                        ? "match"
-                        : "MISMATCH"}
+                <tr
+                  key={row.table}
+                  className={cn((!row.countMatch || row.digestMatch === false) && "text-destructive")}
+                >
+                  <th scope="row" className="p-2 font-mono font-normal">
+                    {row.table}
+                  </th>
+                  <td className="p-2">{row.sourceCount.toLocaleString()}</td>
+                  <td className="p-2">
+                    {row.targetCount.toLocaleString()}
+                    {!row.countMatch && " (mismatch)"}
+                  </td>
+                  <td className="p-2">
+                    {row.digestMatch === true
+                      ? "Match"
+                      : (row.digestSkipped ?? (row.digestMatch === false ? "Mismatch" : "Skipped"))}
                   </td>
                 </tr>
               ),
@@ -580,573 +377,295 @@ function VerificationSection({
           </tbody>
         </table>
       </div>
-    </Section>
+    </details>
   );
 }
 
-function MigrationReportSection({
-  report,
-}: Readonly<{
-  report: MigrationReport | null | undefined;
-}>): React.JSX.Element | null {
-  if (!(report !== null && report !== undefined)) return null;
+function SchemaReport({ report }: Readonly<{ report: Report }>): React.JSX.Element {
+  const changes = [
+    ["Triggers skipped", report.triggersSkipped],
+    ["Defaults dropped", report.defaultsDropped.join(", ")],
+    ["Checks skipped", report.checksSkipped.join(", ")],
+    ["Indexes skipped", report.indexesSkipped.join(", ")],
+  ] as const;
   return (
-    <Section defaultOpen={false} title="Migration report">
-      <div className="space-y-1">
-        <Field
-          label="Triggers skipped"
-          children={
-            <span className={report.triggersSkipped > 0 ? "text-warning-text" : undefined}>
-              {report.triggersSkipped}
-            </span>
-          }
-        />
-        <Field
-          label="Defaults dropped"
-          children={
-            <span className={report.defaultsDropped.length > 0 ? "text-warning-text" : undefined}>
-              {report.defaultsDropped.length > 0 ? report.defaultsDropped.join(", ") : "none"}
-            </span>
-          }
-        />
-        <Field
-          label="Checks skipped"
-          children={
-            <span className={report.checksSkipped.length > 0 ? "text-warning-text" : undefined}>
-              {report.checksSkipped.length > 0 ? report.checksSkipped.join(", ") : "none"}
-            </span>
-          }
-        />
-        <Field
-          label="Indexes skipped"
-          children={
-            <span className={report.indexesSkipped.length > 0 ? "text-warning-text" : undefined}>
-              {report.indexesSkipped.length > 0 ? report.indexesSkipped.join(", ") : "none"}
-            </span>
-          }
-        />
-        <Field
-          label="FK violations"
-          children={
-            <span className={report.fkViolations.length > 0 ? "text-destructive" : undefined}>
-              {report.fkViolations.length}
-            </span>
-          }
-        />
-        <Field label="Journal match" children={report.journalMatch ? "ok" : "mismatch"} />
-      </div>
-    </Section>
-  );
-}
-
-function ReadyToSwitchPanel({
-  wizard,
-  envDbUrl,
-  busy,
-  onAction,
-}: Readonly<{
-  wizard: WizardState | null;
-  envDbUrl: string | null;
-  busy: string | null;
-  onAction: (path: string, method: string, body?: JsonValue) => Promise<void>;
-}>): React.JSX.Element {
-  return (
-    <div className="space-y-3">
-      <div className="text-sm text-muted-foreground">
-        Verification passed: every table matches by row count and content digest. Switch the boot configuration to
-        PostgreSQL, then restart the process.
-      </div>
-      <VerificationSection verification={wizard?.verification} />
-      <MigrationReportSection report={wizard?.report} />
-      <div className="flex flex-wrap items-center gap-2 pt-1">
-        <Button
-          aria-describedby={envDbUrl !== null ? "migration-switch-reason" : undefined}
-          disabled={envDbUrl !== null || busy !== null}
-          onClick={(): void => {
-            void onAction("switch", "POST");
-          }}
-        >
-          <ArrowRight className="size-4" aria-hidden />
-          Switch to PostgreSQL
-        </Button>
-        <Button
-          variant="outline"
-          onClick={(): void => {
-            void onAction("cancel", "POST");
-          }}
-        >
-          Cancel
-        </Button>
-        {envDbUrl !== null && (
-          <p id="migration-switch-reason" className="basis-full text-xs text-muted-foreground">
-            Switch is unavailable while DATABASE_URL is set. Remove or empty that environment value before cutover.
+    <div className="space-y-2">
+      <p>
+        {report.journalMatch ? "Migration journal matched" : "Migration journal match unconfirmed"} ·{" "}
+        {report.fkViolations.length} foreign key violations
+      </p>
+      {report.fkViolations.map(
+        ({ table, constraint, error }): React.JSX.Element => (
+          <p className="text-destructive" key={`${table}.${constraint}`}>
+            <code>
+              {table}.{constraint}
+            </code>{" "}
+            — {error}
           </p>
-        )}
-      </div>
+        ),
+      )}
+      {report.artifactReferences.map(
+        ({ table, column, checked, unavailable }): React.JSX.Element => (
+          <p key={`${table}.${column}`} className={cn(unavailable > 0 && "text-destructive")}>
+            <code>
+              {table}.{column}
+            </code>{" "}
+            · {checked.toLocaleString()} artifact references checked · {unavailable.toLocaleString()} unavailable
+          </p>
+        ),
+      )}
+      {changes.map(([label, value]): React.JSX.Element | null =>
+        value !== 0 && value !== "" ? (
+          <p key={label} className="text-warning-text">
+            {label} · {value}
+          </p>
+        ) : null,
+      )}
     </div>
   );
 }
 
-function SwitchedPanel({
-  restartDisabled,
-  busy,
-  onAction,
-}: Readonly<{
-  restartDisabled: boolean;
-  busy: string | null;
-  onAction: (path: string, method: string, body?: JsonValue) => Promise<void>;
-}>): React.JSX.Element {
+function MigrationReport({ wizard }: Readonly<{ wizard: Wizard }>): React.JSX.Element | null {
+  if (wizard.report === null && wizard.verification === null) return null;
   return (
-    <div className="space-y-3">
-      <div className="text-sm text-muted-foreground">
-        The boot configuration now points at PostgreSQL. Restart the process to boot on the new backend; the SQLite
-        database remains as the rollback image.
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <Button
-          aria-describedby={restartDisabled ? "migration-restart-reason" : undefined}
-          disabled={restartDisabled || busy !== null}
-          onClick={(): void => {
-            void onAction("restart", "POST");
-          }}
-        >
-          <Power className="size-4" aria-hidden />
-          Restart process
-        </Button>
-        {restartDisabled && (
-          <span id="migration-restart-reason" className="text-xs text-muted-foreground">
-            Restart is suppressed in this environment; restart the process manually.
-          </span>
-        )}
-      </div>
-    </div>
+    <SettingsSection
+      title="Verification report"
+      description="Row counts and content checks compare PostgreSQL with the SQLite snapshot."
+    >
+      {wizard.report !== null && <SchemaReport report={wizard.report} />}
+      {wizard.verification !== null && <TableChecks rows={wizard.verification} />}
+    </SettingsSection>
   );
 }
 
-function MigrationStatusCard({
-  status,
-  wizard,
-  phase,
-  active,
-  terminalFailed,
-  guidance,
-  busy,
-  onAction,
-}: Readonly<{
-  status: StatusBody;
-  wizard: WizardState | null;
-  phase: string;
-  active: boolean;
-  terminalFailed: boolean;
-  guidance: Readonly<{ tone: "info" | "success" | "warning" | "danger"; title: string; body: string }>;
-  busy: string | null;
-  onAction: (path: string, method: string, body?: JsonValue) => Promise<void>;
-}>): React.JSX.Element {
+function Recovery({ wizard, controls }: Readonly<{ wizard: Wizard; controls: Controls }>): React.JSX.Element {
+  const { disabled, submit } = controls;
+  const [changeTarget, setChangeTarget] = useState(false);
+  const aborted = wizard.phase === "aborted";
+  if (aborted && !wizard.canResume) return <Destination {...controls} />;
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2 text-base">
-          <Database className="size-4 text-muted-foreground" aria-hidden />
-          Migration status
-        </CardTitle>
-        <CardDescription>
-          Source database:{" "}
-          <span className="font-mono text-xs">
-            {status["source-database"] === null ? "none (PostgreSQL backend)" : status["source-database"].path}
-          </span>
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <StatusFields status={status} wizard={wizard} isSwitched={phase === "switched"} />
-
-        <GuidanceCallout tone={guidance.tone} title={guidance.title} body={guidance.body} phase={phase} />
-
-        <MigrationTimeline phase={phase} wizard={wizard} />
-
-        <MaintenanceBanner active={active} wizard={wizard} />
-        <PhaseStatusRow active={active} phase={phase} terminalFailed={terminalFailed} wizard={wizard} />
-
-        <WizardErrorNote wizard={wizard} />
-
-        {status["environment-database-url"] !== null && (
-          <Callout tone="warning" className="p-3">
-            {status["environment-database-url"]}
-          </Callout>
-        )}
-
-        <StepsList wizard={wizard} />
-
-        <CopyProgressNote wizard={wizard} />
-
-        {phase === "ready_to_switch" && (
-          <ReadyToSwitchPanel
-            wizard={wizard}
-            envDbUrl={status["environment-database-url"]}
-            busy={busy}
-            onAction={onAction}
-          />
-        )}
-
-        {phase === "switched" && (
-          <SwitchedPanel restartDisabled={status["restart-disabled"]} busy={busy} onAction={onAction} />
-        )}
-
-        {terminalFailed && (
-          <div className="flex flex-wrap items-center gap-2 pt-1">
+    <>
+      <SettingsSection
+        title="Continue on SQLite"
+        description="Fix any errors before resuming. Cancelling leaves both databases intact."
+      >
+        <div className="flex flex-wrap gap-2">
+          {wizard.canResume && !changeTarget && (
+            <Button disabled={disabled} onClick={(): void => void submit("start")}>
+              Resume migration
+            </Button>
+          )}
+          {aborted ? (
             <Button
               variant="outline"
+              aria-expanded={changeTarget}
+              disabled={disabled}
               onClick={(): void => {
-                void onAction("cancel", "POST");
+                setChangeTarget(!changeTarget);
               }}
             >
-              Clear
+              {changeTarget ? "Hide destination" : "Use a different target"}
             </Button>
-          </div>
-        )}
-      </CardContent>
-    </Card>
+          ) : (
+            <Button variant="outline" disabled={disabled} onClick={(): void => void submit("cancel")}>
+              Cancel migration
+            </Button>
+          )}
+        </div>
+      </SettingsSection>
+      {aborted && changeTarget && <Destination {...controls} />}
+    </>
   );
 }
 
-type CompatResult = {
-  ok: boolean;
-  checks: { name: string; ok: boolean; detail: string }[];
-};
-
-function TargetCheckButtons({
-  urlBlank,
-  busy,
-  onTest,
-  onCheck,
-}: Readonly<{
-  urlBlank: boolean;
-  busy: string | null;
-  onTest: () => void;
-  onCheck: () => void;
-}>): React.JSX.Element {
-  return (
-    <div className="flex shrink-0 gap-2">
-      <Button disabled={urlBlank || busy !== null} onClick={onTest} variant="outline">
-        <RefreshCw className="size-4" aria-hidden />
-        Test connection
-      </Button>
-      <Button disabled={urlBlank || busy !== null} onClick={onCheck} variant="outline">
-        <Check className="size-4" aria-hidden />
-        Compatibility
-      </Button>
-    </div>
-  );
-}
-
-function StartConfirmSection({
-  urlBlank,
-  busy,
-  running,
-  confirmStart,
-  onRequestStart,
-  onConfirmStart,
-  onCancelConfirm,
-}: Readonly<{
-  urlBlank: boolean;
-  busy: string | null;
-  running: boolean;
-  confirmStart: boolean;
-  onRequestStart: () => void;
-  onConfirmStart: () => void;
-  onCancelConfirm: () => void;
-}>): React.JSX.Element {
-  if (!confirmStart) {
+function NextStep({
+  status,
+  controls,
+  restarting,
+}: Readonly<{ status: Status; controls: Controls; restarting: boolean }>): React.JSX.Element | null {
+  const { disabled, submit } = controls;
+  const { wizard } = status;
+  if (status["source-database"] === null) return null;
+  if (status.running) {
+    if (wizard === null || !["draining", "copying", "verifying"].includes(wizard.phase)) return null;
     return (
-      <Button disabled={urlBlank || busy !== null || running} onClick={onRequestStart}>
-        Start migration
+      <Button variant="outline" disabled={disabled} onClick={(): void => void submit("cancel")}>
+        Cancel migration
       </Button>
     );
   }
-  return (
-    <Callout
-      tone="warning"
-      className="p-3"
-      actions={
-        <>
-          <Button disabled={busy !== null} onClick={onConfirmStart}>
-            Confirm start
+  if (wizard === null || wizard.phase === "idle") return <Destination {...controls} />;
+  if (wizard.phase === "ready_to_switch") {
+    const blocked = status["environment-database-url"] !== null;
+    return (
+      <SettingsSection
+        title="Switch on restart"
+        description="SQLite stays active until you restart. Cancelling leaves both databases intact."
+      >
+        <p>
+          Pause writes to SQLite. Terrence checks the snapshot again before switching. If the source has changed, cancel
+          and copy into a new empty database.
+        </p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <Button
+            disabled={disabled || blocked}
+            aria-describedby={blocked ? "switch-blocked" : undefined}
+            onClick={(): void => void submit("switch")}
+          >
+            <ArrowRight aria-hidden />
+            Switch to PostgreSQL
           </Button>
-          <Button variant="outline" onClick={onCancelConfirm}>
-            Back
+          <Button variant="outline" disabled={disabled} onClick={(): void => void submit("cancel")}>
+            Cancel migration
           </Button>
-        </>
-      }
-    >
-      The backend enters maintenance mode: existing runs finish, new runs are blocked until the copy completes and you
-      decide to switch.
-    </Callout>
-  );
+        </div>
+      </SettingsSection>
+    );
+  }
+  if (wizard.phase === "switched") {
+    const manual = status["restart-disabled"];
+    return (
+      <SettingsSection
+        title="Start using PostgreSQL"
+        description="The new connection is saved. Keep writes paused until PostgreSQL is active."
+      >
+        {restarting ? (
+          <p role="status">Restart requested. Waiting for PostgreSQL…</p>
+        ) : (
+          <>
+            <p id="restart-note">
+              {manual
+                ? "Restart the process manually in this environment."
+                : "Restart stops Terrence. Make sure your service manager will start it again."}
+            </p>
+            <Button
+              className="mt-3"
+              aria-describedby="restart-note"
+              disabled={disabled || manual}
+              onClick={(): void => void submit("restart")}
+            >
+              <Power aria-hidden />
+              Restart process
+            </Button>
+          </>
+        )}
+      </SettingsSection>
+    );
+  }
+  if (["interrupted", "failed", "aborted"].includes(wizard.phase))
+    return <Recovery key={wizard.id} wizard={wizard} controls={controls} />;
+  return null;
 }
 
-function StartMigrationCard({
-  hasSqliteSource,
-  active,
-  phase,
-  running,
-  busy,
-  act,
-  onBusyChange,
-  onError,
-  onAction,
-}: Readonly<{
-  hasSqliteSource: boolean;
-  active: boolean;
-  phase: string;
-  running: boolean;
-  busy: string | null;
-  act: (path: string, method: string, body?: JsonValue) => Promise<JsonValue>;
-  onBusyChange: (busy: string | null) => void;
-  onError: (message: string) => void;
-  onAction: (path: string, method: string, body?: JsonValue) => Promise<void>;
-}>): React.JSX.Element | null {
-  const [url, setUrl] = useState("");
-  const [testResult, setTestResult] = useState<string | null>(null);
-  const [compatResult, setCompatResult] = useState<CompatResult | null>(null);
-  const [confirmStart, setConfirmStart] = useState(false);
-  if (
-    !hasSqliteSource ||
-    active ||
-    (phase !== "idle" && phase !== "failed" && phase !== "aborted" && phase !== "interrupted")
-  )
-    return null;
-  const urlBlank = url.trim() === "";
-
-  const handleTestConnection = (): void => {
-    onBusyChange("test-connection");
-    setTestResult(null);
-    act("test-connection", "POST", { data: { attributes: { url } } })
-      .then((body): void => {
-        // SAFETY: the fixture matches the JSON:API envelope the component consumes.
-        const result = (body as { data: { ok?: boolean; detail?: string } }).data;
-        setTestResult(result.ok === false ? `Connection failed: ${result.detail ?? "unknown error"}` : "Connection OK");
-      })
-      .catch((err: unknown): void => {
-        onError(err instanceof Error ? err.message : String(err));
-      })
-      .finally((): void => {
-        onBusyChange(null);
-      });
-  };
-
-  const handleCheckCompatibility = (): void => {
-    onBusyChange("compatibility");
-    setCompatResult(null);
-    act("compatibility", "POST", { data: { attributes: { url } } })
-      .then((body): void => {
-        // SAFETY: the fixture matches the JSON:API envelope the component consumes.
-        setCompatResult((body as { data: CompatResult }).data);
-      })
-      .catch((err: unknown): void => {
-        onError(err instanceof Error ? err.message : String(err));
-      })
-      .finally((): void => {
-        onBusyChange(null);
-      });
-  };
-
+function MigrationStatus({ status }: Readonly<{ status: Status }>): React.JSX.Element {
+  const { wizard } = status;
+  const source = status["source-database"];
+  const warning = status["environment-database-url"];
+  const error = wizard?.error ?? null;
+  const phase = wizard === null ? "idle" : wizard.phase;
+  const open = status.running || ["failed", "interrupted"].includes(phase);
+  const title = source === null ? "PostgreSQL is active" : phases[phase];
   return (
-    <Card>
-      <CardHeader variant="danger">
-        <CardTitle className="flex items-center gap-2 text-base">
-          <AlertTriangle className="size-4" aria-hidden="true" />
-          Start a migration
-        </CardTitle>
-        <CardDescription>
-          Enter the target PostgreSQL connection URL. The target database must be empty; the wizard creates the schema
-          and copies all records. The backend enters maintenance mode for the duration of the copy.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <p className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive">
-          This changes the storage backend and puts the instance into maintenance mode. Verify the target and rollback
-          plan before continuing.
-        </p>
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <Input
-            aria-label="PostgreSQL connection URL"
-            className="font-mono text-xs"
-            onChange={(event): void => {
-              setUrl(event.target.value);
-            }}
-            placeholder="postgres://user:***@host:5432/terrence"
-            spellCheck={false}
-            value={url}
-          />
-          <TargetCheckButtons
-            urlBlank={urlBlank}
-            busy={busy}
-            onTest={handleTestConnection}
-            onCheck={handleCheckCompatibility}
-          />
-        </div>
-
-        {busy === "test-connection" && <div className="text-sm text-muted-foreground">Testing connection…</div>}
-        {testResult !== null && (
-          <div
-            className={cn("text-sm", testResult.startsWith("Connection failed") ? "text-destructive" : "text-success")}
-          >
-            {testResult}
-          </div>
+    <SettingsSection
+      title={
+        <span className="flex items-center gap-2" aria-live="polite">
+          <Database className="size-4 shrink-0" aria-hidden />
+          {title}
+        </span>
+      }
+      description={
+        wizard === null ? undefined : (
+          <>
+            Last update <time dateTime={wizard.updatedAt}>{formatDateTime(wizard.updatedAt, "Unknown")}</time>
+          </>
+        )
+      }
+    >
+      <div className="space-y-3">
+        {source === null ? (
+          <p>There is no SQLite database to migrate.</p>
+        ) : (
+          <p>
+            Source · <code>{source.path}</code>
+          </p>
         )}
-        {busy === "compatibility" && <div className="text-sm text-muted-foreground">Checking target…</div>}
-
-        {compatResult !== null && (
-          <ul className="space-y-1 text-sm">
-            {compatResult.checks.map(
-              (check): React.JSX.Element => (
-                <li key={check.name} className="flex items-center gap-2">
-                  {check.ok ? (
-                    <Check className="size-3.5 text-success" aria-hidden />
-                  ) : (
-                    <X className="size-3.5 text-destructive" aria-hidden />
-                  )}
-                  <span className={cn(!check.ok && "text-destructive")}>{check.name}</span>
-                  {check.detail !== "" && (
-                    <span className="font-mono text-xs text-muted-foreground">{check.detail}</span>
-                  )}
-                </li>
-              ),
-            )}
-          </ul>
+        {wizard !== null && wizard.targetMasked !== "" && (
+          <p>
+            Destination · <code>{wizard.targetMasked}</code>
+          </p>
         )}
-
-        <StartConfirmSection
-          urlBlank={urlBlank}
-          busy={busy}
-          running={running}
-          confirmStart={confirmStart}
-          onRequestStart={(): void => {
-            setConfirmStart(true);
-          }}
-          onConfirmStart={(): void => {
-            setConfirmStart(false);
-            void onAction("start", "POST", { data: { attributes: { url } } });
-          }}
-          onCancelConfirm={(): void => {
-            setConfirmStart(false);
-          }}
-        />
-      </CardContent>
-    </Card>
+        {source !== null && warning !== null && (
+          <Callout tone="warning">
+            <span id="switch-blocked">{warning}</span>
+          </Callout>
+        )}
+        {error !== null && (
+          <Callout role="alert" tone="danger">
+            {error}
+          </Callout>
+        )}
+        {wizard !== null && wizard.steps.length > 0 && (
+          <details open={open}>
+            <summary className="cursor-pointer font-medium">Migration steps</summary>
+            <Progress wizard={wizard} />
+          </details>
+        )}
+      </div>
+    </SettingsSection>
   );
 }
 
 export function AdminDatabaseMigration(): React.JSX.Element {
-  const [status, setStatus] = useState<StatusBody | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const load = useCallback(async (): Promise<void> => {
-    try {
-      // SAFETY: the fixture matches the JSON:API envelope the component consumes.
-      const body = (await fetchApi("/admin/db-migration/status")) as { data: StatusBody };
-      setStatus(body.data);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
-
-  useEffect((): void => {
-    void load();
-  }, [load]);
-
-  useEffect((): (() => void) => {
-    // Poll adaptively: while a job is running, refresh every 2 seconds;
-    // otherwise settle down to 15 seconds. The timeout is rescheduled on
-    // every status change and cleared on unmount.
-    // The backend reports wizard: null when no migration state exists yet.
-    if (pollTimer.current !== null) clearTimeout(pollTimer.current);
-    const active =
-      status !== null && (status.running || (status.wizard !== null && ACTIVE_PHASES.has(status.wizard.phase)));
-    pollTimer.current = setTimeout(
-      (): void => {
-        void load();
-      },
-      active ? 2_000 : 15_000,
-    );
-    return (): void => {
-      if (pollTimer.current !== null) clearTimeout(pollTimer.current);
-    };
-  }, [status, error, load]);
-
-  const act = useCallback(async (path: string, method: string, body?: JsonValue): Promise<JsonValue> => {
-    setError(null);
-    return fetchApi<JsonValue>(`/admin/db-migration/${path}`, {
-      method,
-      ...(body === undefined ? undefined : { body: JSON.stringify(body) }),
-    });
-  }, []);
-
-  const runAction = useCallback(
-    async (path: string, method: string, body?: JsonValue, thenLoad = true): Promise<void> => {
-      setBusy(path);
-      try {
-        await act(path, method, body);
-        if (thenLoad) await load();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(null);
-      }
-    },
-    [act, load],
-  );
-
-  const wizard = status?.wizard ?? null;
-  const phase = wizard?.phase ?? "idle";
-  const active = status?.running === true || ACTIVE_PHASES.has(phase);
-  const terminalFailed = phase === "failed" || phase === "aborted" || phase === "interrupted";
-  const hasSqliteSource = status !== null && status["source-database"] !== null;
-  const guidance = recoveryGuidance(phase, hasSqliteSource);
-
+  const { status, readError, actionError, pending, restarting, refresh, controls } = useMigration();
   return (
-    <PageShell variant="form">
+    <PageShell variant="form" className="[overflow-wrap:anywhere]">
       <PageHeader
         breadcrumbs={[{ label: "Admin", to: "/app/admin" }, { label: "Database" }]}
         title="Database"
-        description="Migrate the backend database from SQLite to PostgreSQL. The source database stays untouched as the rollback image; the switch is a single boot-config write followed by a restart."
+        description={
+          status?.["source-database"] === null
+            ? undefined
+            : "Move Terrence from SQLite to PostgreSQL. Review the copy before you switch, then restart."
+        }
       />
-
-      {error !== null && (
-        <MigrationErrorBanner
-          error={error}
-          onRetry={(): void => {
-            void load();
-          }}
-        />
+      {readError !== null && (
+        <Callout
+          tone="danger"
+          role="alert"
+          title="Could not refresh migration status"
+          actions={
+            <Button variant="outline" onClick={refresh}>
+              Retry
+            </Button>
+          }
+        >
+          {readError}
+        </Callout>
       )}
-
+      {actionError !== null && (
+        <Callout tone="danger" role="alert">
+          {actionError}
+        </Callout>
+      )}
+      {status === null && readError === null && (
+        <p role="status" className="flex items-center gap-2 text-sm">
+          <Spinner />
+          Loading database status…
+        </p>
+      )}
       {status !== null && (
-        <MigrationStatusCard
-          status={status}
-          wizard={wizard}
-          phase={phase}
-          active={active}
-          terminalFailed={terminalFailed}
-          guidance={guidance}
-          busy={busy}
-          onAction={runAction}
-        />
+        <>
+          <MigrationStatus status={status} />
+          {!status.running && status.wizard !== null && <MigrationReport wizard={status.wizard} />}
+          {pending !== null && (
+            <p role="status" className="flex items-center gap-2 text-sm">
+              <Spinner />
+              {pending === "switch" ? "Rechecking the snapshot…" : "Updating migration…"}
+            </p>
+          )}
+          <NextStep status={status} controls={controls} restarting={restarting} />
+        </>
       )}
-
-      <StartMigrationCard
-        hasSqliteSource={hasSqliteSource}
-        active={active}
-        phase={phase}
-        running={status?.running === true}
-        busy={busy}
-        act={act}
-        onBusyChange={setBusy}
-        onError={setError}
-        onAction={runAction}
-      />
     </PageShell>
   );
 }

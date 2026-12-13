@@ -158,13 +158,14 @@ function syntheticRun(id: string): Record<string, unknown> {
     logToken: "token",
   };
 }
+const access = { apply: true, cancel: true, discard: true, admin: true, comment: true, overridePolicy: false };
 const runList100 = Array.from({ length: 100 }, (_, i) => syntheticRun(`run-${i}`));
 await suite("run-resource", {
   "single runResource": () => {
-    runResource(runList100[0] as never, true, false, undefined, null);
+    runResource(runList100[0] as never, access);
   },
   "100-run list serialization": () => {
-    for (const run of runList100) runResource(run as never, true, false, undefined, null);
+    for (const run of runList100) runResource(run as never, access);
   },
 });
 

@@ -7,7 +7,7 @@ description: The supported provider and Terraform/OpenTofu remote-workflow contr
 
 # Compatibility contracts
 
-Terrence is a self-hosted Terraform and OpenTofu run platform. Its compatibility promise is deliberately narrow and testable.
+Terrence runs Terraform and OpenTofu on infrastructure you control. If you are moving an existing setup, start with the provider and CLI versions in the [compatibility version policy](compatibility-version.md).
 
 ## Supported contracts
 
@@ -16,9 +16,13 @@ Terrence is a self-hosted Terraform and OpenTofu run platform. Its compatibility
 - **The official `hashicorp/tfe` Terraform provider**, tracked against the explicit version recorded in `backend/src/data/provider_surface.json`.
 
 Remote client retry and idempotency behavior is documented in [Remote client
-retry contract](retry-contract).
+retry contract](retry-contract.md).
 
 The provider surface is refreshed from the provider schema and verified by provider end-to-end tests. A schema entry is not considered compatible merely because the server accepts a request: supported resources and data sources must perform their provider operations successfully.
+
+## Importing teams and stack variable set assignments
+
+New team, stack and variable set IDs use the 16-character Base58 suffix required by the provider's importers. Existing IDs and state remain valid. For a team with a legacy UUID, import `tfe_team` using `organization-name/team-name`. Keep existing `tfe_stack_variable_set` state if either legacy ID contains a zero. The provider rejects those `stack-id/variable-set-id` pairs before contacting Terrence.
 
 ## Terraform policy (`tfpolicy`) support and limits
 
@@ -40,20 +44,14 @@ Unconfigured hosts, legacy agents, OpenTofu, stock or other Terraform versions,
 and Stack deployments remain blocked when a native policy set applies. Native
 policy-set parameters, targeted plans, action-only runs and deny-network
 execution are unsupported. API/schema coverage does not establish execution
-support for these cases. See [Terraform policy runtime status](tfpolicy-runtime)
+support for these cases. See [Terraform policy runtime status](tfpolicy-runtime.md)
 for configuration, qualification evidence and the remaining limits.
 
-## Not a goal
+## Terraform Enterprise compatibility
 
-Terrence does not promise:
+Terrence aims to support Terraform Enterprise workflows on a self-hosted installation, including small home labs. Compatibility varies by feature. Check the [provider lifecycle evidence](compatibility-version.md#provider-lifecycle-evidence) and the feature documentation before you migrate. A matching resource schema alone cannot establish how imports, updates, permissions, execution or deletion behave.
 
-- General HCP Terraform API compatibility.
-- General Terraform Enterprise API compatibility.
-- Terraform Enterprise or HCP Terraform UI parity.
-- Enterprise administration or feature parity.
-- Support for arbitrary software that assumes Terrence is literally TFE.
-
-An endpoint being present in Terraform Enterprise documentation does not, by itself, make it a Terrence requirement. New compatibility work must be justified by the official provider, Terraform/OpenTofu CLI behavior, or a concrete Terrence product need.
+For example, `tfe_project` can create a project with tags, read them back, replace them, and clear them. `tfe_project_settings` can select an agent pool or reset execution settings to organization defaults. See [Projects](projects.md) for the API behavior. The HYOK flag described below has a narrower scope.
 
 An Explorer bulk action is an API-only operation. Its durable records use the logical `explorerBulkActionRecords` model over the historical `change_requests` table, and may emit the provider-valid `team:change_request` notification shape. Terrence does not expose a Change Requests list, detail, lifecycle, or UI for these records.
 
@@ -72,16 +70,16 @@ PROVIDER-only resources such as HYOK, no-code module definitions, token TTL poli
 
 ## Route ownership
 
-The manifest's `route_ownership` map covers every route module registered by `backend/src/app.ts`. A provider-only owner means the route remains for provider interoperability but must not acquire a normal-product UI by implication. New routes must be justified by one of the four supported classes; copying an HCP Terraform or Terraform Enterprise endpoint solely for parity is not sufficient.
+The manifest's `route_ownership` map covers every route module registered by `backend/src/app.ts`. A provider-only owner means the route remains for provider interoperability but must not acquire a normal-product UI by implication. For new routes, record the owning class and test the workflow that depends on each endpoint.
 
-## Accepted-but-inert compatibility surfaces
+## What changes during execution
 
-Certain callbacks and surfaces exist solely because client protocols require an acknowledgment or schema presence, rather than altering backend execution:
-
-- **Module artifacts callback (`POST /api/v2/runs/:run_id/modules`):** Sent by the Terraform CLI and `tfc-agent` during execution. Terrence acknowledges the payload with HTTP 201 (`{ data: { modules: [] } }`) to prevent client execution failure, while intentionally discarding the metadata rather than duplicating repository state.
-- **Workspace HYOK enablement (`tfe_workspace_hyok_enabled`):** The workspace `hyok-enabled` flag persists, defaults to false, and can only move to true. Destroying the provider resource leaves the flag enabled. This is headless migration metadata; it does not configure an external KMS, wrap state keys, or change Terrence's encryption.
-- **Headless provider resources (`provider-sets`, `hyok`, `token-ttl`, `admin-registry-sharing`):** Retained solely to allow `hashicorp/tfe` configuration to apply without errors when migrating existing workspace definitions.
+- **Registry sharing** lets runs install modules and providers from another organization. See [sharing between organizations](registry.md#sharing-between-organizations).
+- **Token lifetime policies** cap new organization, team, audit and agent credentials. [Lifetime limits](tokens.md#lifetime-limits) explains the scope of personal tokens and existing credentials.
+- **Provider sets** store configuration and assignments for API and provider clients. The run engine does not inject their HCL into a working directory.
+- **HYOK** persists configuration and a placeholder key version for migration. The workspace flag starts disabled. Enabling it is one-way, even if you destroy the `tfe_workspace_hyok_enabled` resource. Terrence does not contact a KMS or wrap state keys with the configured key. Storage encryption stays the same.
+- **The module artifacts callback** accepts `POST /api/v2/runs/:run_id/modules` from that run's credential. It returns HTTP 201 with an empty module list and discards the supplied metadata.
 
 ## State representation
 
-Managed state versions require plaintext Terraform/OpenTofu v4 state. Client-encrypted OpenTofu state is rejected, independently of Terrence storage encryption and provider-compatible HYOK resources. Existing encrypted bytes and completed recovery captures remain downloadable for manual recovery; structured inspection and promotion are unavailable. See [State: client encryption and recovery](state#client-encrypted-opentofu-state).
+Managed state versions require plaintext Terraform/OpenTofu v4 state. Client-encrypted OpenTofu state is rejected, independently of Terrence storage encryption and provider-compatible HYOK resources. Existing encrypted bytes and completed recovery captures remain downloadable for manual recovery; structured inspection and promotion are unavailable. See [State: client encryption and recovery](state.md#client-encrypted-opentofu-state).

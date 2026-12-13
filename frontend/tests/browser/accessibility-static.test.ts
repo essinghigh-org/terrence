@@ -1,6 +1,6 @@
-import { describe, expect, test, beforeAll, afterAll, afterEach } from "bun:test";
+import { describe, expect, test, beforeAll, afterAll } from "bun:test";
 import { createBrowser, type BrowserPage } from "./helpers/browser";
-import { startStaticServer, type TestServer } from "./helpers/server";
+import { startTestServer, type TestServer } from "./helpers/server";
 import { expectNoA11yViolations } from "./helpers/axe";
 import { THEMES } from "../../src/lib/theme";
 
@@ -11,8 +11,11 @@ let server: TestServer;
 let page: BrowserPage;
 
 beforeAll(async (): Promise<void> => {
-  server = await startStaticServer();
+  server = await startTestServer((path) =>
+    path === "/api/v2/users/refresh" ? new Response(null, { status: 401 }) : undefined,
+  );
   page = await createBrowser();
+  await page.goto(server.baseUrl + "/404.html");
 }, 25_000);
 
 afterAll(async (): Promise<void> => {
@@ -20,43 +23,18 @@ afterAll(async (): Promise<void> => {
   await server?.close();
 });
 
-afterEach(async (): Promise<void> => {
-  await page.clearInitScripts();
-});
-
-describe("accessibility-static: public routes across themes", () => {
+describe("public routes across themes", () => {
   for (const theme of THEMES) {
-    test(`login has no detectable wcag2a/aa violations — ${theme.id} (static preview)`, async (): Promise<void> => {
-      await page.goto(`${server.baseUrl}/login`, {
-        initStorage: { "terrence-theme": theme.id },
-        waitUntil: "domcontentloaded",
-        timeout: 15000,
-      });
-      await page.waitForAppReady();
-
-      const activeTheme = await page.evaluate<string>("document.documentElement.dataset.theme");
-      expect(activeTheme).toBe(theme.id);
-
-      const currentPath = new URL(page.url).pathname;
-      expect(currentPath).toBe("/login");
-      await expectNoA11yViolations(page, { filterInputPlaceholderContrast: true });
-    }, 15000);
-
-    test(`register has no detectable wcag2a/aa violations — ${theme.id} (static preview)`, async (): Promise<void> => {
-      await page.goto(`${server.baseUrl}/register`, {
-        initStorage: { "terrence-theme": theme.id },
-        waitUntil: "domcontentloaded",
-        timeout: 15000,
-      });
-      await page.waitForAppReady();
-
-      const activeTheme = await page.evaluate<string>("document.documentElement.dataset.theme");
-      expect(activeTheme).toBe(theme.id);
-
-      const currentPath = new URL(page.url).pathname;
-      expect(["/login", "/register"].includes(currentPath)).toBe(true);
-      await expectNoA11yViolations(page, { filterInputPlaceholderContrast: true });
-    }, 15000);
+    for (const route of ["login", "register"]) {
+      test(`${route} form is accessible in ${theme.id}`, async () => {
+        await page.evaluate(`localStorage.setItem("terrence-theme",${JSON.stringify(theme.id)})`);
+        await page.goto(`${server.baseUrl}/${route}`);
+        await page.waitForSelector(`#${route}-username`);
+        expect(await page.evaluate<string>("document.documentElement.dataset.theme")).toBe(theme.id);
+        expect(new URL(page.url).pathname).toBe(`/${route}`);
+        await expectNoA11yViolations(page);
+      }, 15000);
+    }
   }
 });
 
@@ -71,4 +49,31 @@ test("standalone 404 stays accessible and fits a mobile viewport", async (): Pro
   } finally {
     mobile.close();
   }
+}, 15000);
+
+test("a nested URL loads the built manifest, tab icon and installation icons", async () => {
+  await page.goto(server.baseUrl + "/app/account");
+  await page.waitForSelector("#login-username");
+  const result = await page.evaluate(`(async () => {
+    const manifestUrl = document.querySelector('link[rel="manifest"]').href;
+    const manifest = await (await fetch(manifestUrl)).json();
+    const dimensions = async url => {
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      return image.naturalWidth + 'x' + image.naturalHeight;
+    };
+    const icons = await Promise.all(manifest.icons.map(async icon => {
+      const size = await dimensions(new URL(icon.src, manifestUrl));
+      if (size !== icon.sizes) throw new Error(icon.src + ' declares ' + icon.sizes + ', decoded ' + size);
+      return (icon.purpose || 'any') + ' ' + size;
+    }));
+    await dimensions(document.querySelector('link[rel="icon"][type="image/svg+xml"]').href);
+    return { display: manifest.display, icons, touch: await dimensions(document.querySelector('link[rel="apple-touch-icon"]').href) };
+  })()`);
+  expect(result).toEqual({
+    display: "standalone",
+    icons: expect.arrayContaining(["any 192x192", "any 512x512", "maskable 512x512"]),
+    touch: "180x180",
+  });
 }, 15000);

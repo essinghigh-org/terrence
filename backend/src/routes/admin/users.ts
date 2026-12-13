@@ -335,7 +335,7 @@ export const usersRoutes = new Elysia({ name: "admin-users" })
     }
     const where = conditions.length === 0 ? undefined : conditions.length === 1 ? conditions[0] : and(...conditions);
     const [allUsers, countRows] = await Promise.all([
-      db.query.users.findMany({ where, limit: size, offset: (number - 1) * size }),
+      db.query.users.findMany({ where, orderBy: [users.username], limit: size, offset: (number - 1) * size }),
       db.select({ total: count() }).from(users).where(where),
     ]);
     const totalCount = countRows[0]?.total ?? 0;

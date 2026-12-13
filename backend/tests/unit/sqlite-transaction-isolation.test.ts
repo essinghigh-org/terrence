@@ -1,9 +1,35 @@
 import { expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
-import { db, isPostgres } from "../../src/db";
+import { eq, sql } from "drizzle-orm";
+import { db, getQueryCount, isPostgres, resetQueryCount } from "../../src/db";
 import { organizations } from "../../src/db/schema";
 
 const sqliteTest = isPostgres ? test.skip : test;
+
+sqliteTest("query budgets count reused statements in the main session and transactions", async () => {
+  const previous = process.env["TERRENCE_QUERY_COUNT"];
+  const lookup = db
+    .select({ id: organizations.id })
+    .from(organizations)
+    .where(eq(organizations.id, sql.placeholder("id")))
+    .prepare();
+  try {
+    process.env["TERRENCE_QUERY_COUNT"] = "1";
+    resetQueryCount();
+    await lookup.execute({ id: "first" });
+    await lookup.execute({ id: "second" });
+    expect(getQueryCount()).toBe(2);
+    await db.transaction(async (tx) => {
+      const read = tx.select({ id: organizations.id }).from(organizations).limit(1).prepare();
+      await read.execute();
+      await read.execute();
+    });
+    expect(getQueryCount()).toBe(4);
+  } finally {
+    resetQueryCount();
+    if (previous === undefined) delete process.env["TERRENCE_QUERY_COUNT"];
+    else process.env["TERRENCE_QUERY_COUNT"] = previous;
+  }
+});
 
 sqliteTest(
   "plain statements cannot observe an uncommitted async transaction",

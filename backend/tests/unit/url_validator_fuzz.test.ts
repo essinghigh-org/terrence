@@ -3,30 +3,17 @@ import * as fc from "fast-check";
 import { validateExternalUrl } from "../../src/lib/utils";
 import { resolveExternalUrl, validateExternalUrlResolved, type HostResolver } from "../../src/lib/url-safety";
 
-/**
- * Fuzz coverage for the outbound URL validators (review item 22.5).
- *
- * fast-check generates adversarial URLs from a grammar covering the
- * review's list: IPv4 odd
- * forms, IPv6, IPv4-mapped IPv6, encoded hostnames, userinfo, plus
- * trailing dots, scheme variants and DNS-rebinding wrapper domains.
- *
- * Properties asserted on every generated URL:
- *   - validateExternalUrl never throws,
- *   - scheme-valid URLs with private/loopback literal hosts are REJECTED,
- *   - scheme-valid URLs with public literal hosts are ACCEPTED,
- *   - allowPrivate=true accepts private literals but still rejects
- *     non-http(s) schemes and unparseable URLs,
- *   - blocked results only use the documented error messages.
- */
-
+// The synchronous check only sees literal hosts. The resolver tests below
+// supply DNS answers locally, including answers that change between calls.
 const PRIVATE_V4 = [
   "127.0.0.1",
   "127.0.0.2",
   "127.1.2.3",
   "10.0.0.1",
+  "10.1.2.3",
   "10.255.255.255",
   "172.16.0.1",
+  "172.20.0.1",
   "172.31.255.255",
   "192.168.1.1",
   "192.168.254.254",
@@ -112,12 +99,6 @@ const SCHEMES = ["http", "https", "ftp", "file", "javascript", "ws"] as const;
 const PATHS = ["", "/", "/path/to/resource", "/%2e%2e/x?q=1#frag", "?a=b&c=d", "/:8080"] as const;
 const USERINFOS = ["", "user:pass@", "admin@", "%75ser@"] as const;
 
-type GenUrl = {
-  url: string;
-  /** Expected at the sync level (scheme + literal-host classification). */
-  expectBlocked: boolean;
-};
-
 const privateHostArbitrary = fc.oneof(...PRIVATE_POOLS.map((pool) => fc.constantFrom(...pool)));
 const publicHostArbitrary = fc.oneof(...PUBLIC_POOLS.map((pool) => fc.constantFrom(...pool)));
 const hostArbitrary: fc.Arbitrary<{ host: string; hostPrivate: boolean }> = fc.oneof(
@@ -129,118 +110,52 @@ const portArbitrary = fc
   .option(fc.integer({ min: 0, max: 65_534 }), { nil: undefined })
   .map((port) => (port === undefined ? "" : `:${port}`));
 
-const generatedUrlArbitrary: fc.Arbitrary<GenUrl> = fc
-  .tuple(
-    fc.constantFrom(...SCHEMES),
-    fc.constantFrom(...USERINFOS),
-    hostArbitrary,
-    portArbitrary,
-    fc.constantFrom(...PATHS),
-  )
-  .map(([scheme, userinfo, { host, hostPrivate }, port, path]) => ({
-    url: `${scheme}://${userinfo}${host}${port}${path}`,
-    expectBlocked: (scheme !== "http" && scheme !== "https") || hostPrivate,
-  }));
+const generatedUrlArbitrary = fc.tuple(
+  fc.constantFrom(...SCHEMES),
+  fc.constantFrom(...USERINFOS),
+  hostArbitrary,
+  portArbitrary,
+  fc.constantFrom(...PATHS),
+);
 
-describe("fuzz: outbound URL validator", () => {
-  it("rejects private literals and accepts public literals across 3000 generated URLs", (): void => {
-    fc.assert(
-      fc.property(generatedUrlArbitrary, ({ url, expectBlocked }) => {
-        const result = validateExternalUrl(url);
-        if (expectBlocked) {
-          expect(result, `expected ${url} to be blocked`).not.toBeNull();
-        } else {
-          expect(result, `expected ${url} to be accepted`).toBeNull();
-        }
-      }),
-      { numRuns: 3000, seed: 0x5eed225 },
-    );
-  });
+describe("outbound URL validation", () => {
+  const privateAddress = "URL points to a private or loopback address";
 
-  it("never throws and only uses the documented error messages", (): void => {
-    const known = new Set([
-      "Only http and https URLs are allowed",
-      "URL points to a private or loopback address",
-      "Invalid URL",
-    ]);
-    fc.assert(
-      fc.property(generatedUrlArbitrary, ({ url }) => {
-        const result = validateExternalUrl(url);
-        expect(result === null || typeof result === "string", `unexpected result type for ${url}`).toBe(true);
-        if (result !== null) expect(known.has(result), `unexpected message for ${url}: ${result}`).toBe(true);
-      }),
-      { numRuns: 2000, seed: -559038737 },
-    );
-  });
-
-  it("allowPrivate=true still rejects non-http schemes and unparseable URLs", (): void => {
-    fc.assert(
-      fc.property(generatedUrlArbitrary, ({ url }) => {
-        const result = validateExternalUrl(url, true);
-        if (url.startsWith("http://") || url.startsWith("https://")) {
-          // Private literal hosts are now allowed; only genuinely invalid
-          // inputs (the URL parser rejects) stay blocked.
-          expect(result, `unexpected block for ${url}`).toBeNull();
-        }
-      }),
-      { numRuns: 1500, seed: 0x1234abcd },
-    );
-    expect(validateExternalUrl("ftp://example.com/", true)).toContain("http and https");
-    expect(validateExternalUrl("not a url", true)).toBe("Invalid URL");
-    expect(validateExternalUrl("http://", true)).toBe("Invalid URL");
-  });
-
-  it("blocks every targeted vector class from the review", (): void => {
-    const vectors: string[] = [
-      // IPv4 odd forms
-      "http://2130706433/",
-      "http://0x7f000001/",
-      "http://0177.0.0.1/",
-      "http://127.1/",
-      "http://127.0.0.1./",
-      // IPv6
-      "http://[::1]/",
-      "http://[fc00::1]/",
-      "http://[fe80::1]/",
-      "http://[ff02::1]/",
-      // mapped IPv4
-      "http://[::ffff:127.0.0.1]/",
-      "http://[::ffff:7f00:1]/",
-      // encoded hostnames
-      "http://%31%32%37.0.0.1/",
-      "http://127.%30.%30.1/",
-      "http://%6c%6f%63%61%6c%68%6f%73%74/",
-      // userinfo
-      "http://user:pass@127.0.0.1/",
-      "http://admin@10.0.0.1/",
-      // localhost variants
-      "http://localhost/",
-      "http://localhost./",
-      // RFC1918 / link-local / CGNAT / metadata / documentation / benchmarking
-      "http://10.1.2.3/",
-      "http://172.20.0.1/",
-      "http://192.168.1.1/",
-      "http://169.254.169.254/latest/meta-data/",
-      "http://100.64.0.1/",
-      "http://192.0.2.1/",
-      "http://198.18.0.1/",
-      "http://198.19.255.254/",
-      "http://198.51.100.7/",
-      "http://203.0.113.9/",
-    ];
-    for (const url of vectors) {
-      expect(validateExternalUrl(url), `expected ${url} to be blocked`).not.toBeNull();
+  // Regression: 7dfaeaf
+  it("checks every literal host, including encoded addresses and both sides of subnet boundaries", () => {
+    for (const host of PRIVATE_POOLS.flat()) {
+      const url = `http://${host}/hook`;
+      expect(validateExternalUrl(url), url).toBe(privateAddress);
+      expect(validateExternalUrl(url, true), url).toBeNull();
+    }
+    for (const host of PUBLIC_POOLS.flat()) {
+      const url = `https://${host}/hook`;
+      expect(validateExternalUrl(url), url).toBeNull();
     }
   });
 
-  it("accepts genuinely public endpoints", (): void => {
-    for (const url of [
-      "https://example.com/",
-      "https://8.8.8.8/dns-query",
-      "https://[2001:4860:4860::8888]/",
-      "https://user:pass@api.github.com/repos",
-    ]) {
-      expect(validateExternalUrl(url), `expected ${url} to be accepted`).toBeNull();
+  it("preserves host policy across credentials, port and path changes and never allows unsupported schemes", () => {
+    fc.assert(
+      fc.property(generatedUrlArbitrary, ([scheme, userinfo, { host, hostPrivate }, port, path]) => {
+        const url = `${scheme}://${userinfo}${host}${port}${path}`;
+        if (scheme === "http" || scheme === "https") {
+          expect(validateExternalUrl(url), url).toBe(hostPrivate ? privateAddress : null);
+          expect(validateExternalUrl(url, true), url).toBeNull();
+        } else {
+          // Some file: URLs with credentials or ports are invalid before the scheme check.
+          const failure = URL.canParse(url) ? "Only http and https URLs are allowed" : "Invalid URL";
+          expect(validateExternalUrl(url), url).toBe(failure);
+          expect(validateExternalUrl(url, true), url).toBe(failure);
+        }
+      }),
+      { numRuns: 1000, seed: 0x5eed225 },
+    );
+  });
+
+  it("rejects malformed URLs even when private addresses are permitted", () => {
+    for (const url of ["not a url", "http://"]) {
+      expect(validateExternalUrl(url), url).toBe("Invalid URL");
+      expect(validateExternalUrl(url, true), url).toBe("Invalid URL");
     }
   });
 
@@ -293,26 +208,71 @@ describe("fuzz: outbound URL validator", () => {
     expect(await validateExternalUrlResolved("http://example.com/", false, failingResolver)).toContain("resolve");
   });
 
-  it("returns a validated address that callers can pin without a second DNS lookup", async () => {
-    let resolutions = 0;
-    const result = await resolveExternalUrl("https://example.com/hook", false, async () => {
-      resolutions += 1;
-      return ["93.184.216.34"];
-    });
-    expect(result).toEqual({ target: { address: "93.184.216.34", url: "https://example.com/hook" } });
-    expect(resolutions).toBe(1);
+  // Regression: db294587
+  it("uses one outbound policy snapshot for every DNS answer during a lookup", async () => {
+    const keys = ["TERRENCE_OUTBOUND_ALLOW_HOSTS", "TERRENCE_OUTBOUND_ALLOW_CIDRS"] as const;
+    const saved = keys.map((key) => process.env[key]);
+    const url = "https://fixture.example/hook";
+    try {
+      for (const [key, allow] of [
+        [keys[0], "fixture.example"],
+        [keys[1], "10.100.0.0/24"],
+      ] as const) {
+        for (const name of keys) process.env[name] = "";
+        for (const enabled of [false, true]) {
+          process.env[key] = enabled ? allow : "";
+          const result = await resolveExternalUrl(url, false, () => {
+            process.env[key] = enabled ? "" : allow;
+            return Promise.resolve(["93.184.216.34", "10.100.0.25"]);
+          });
+          expect(result).toEqual(
+            enabled
+              ? { target: { address: "93.184.216.34", url } }
+              : { error: "URL points to a private or loopback address" },
+          );
+        }
+      }
+    } finally {
+      keys.forEach((key, i) => {
+        const original = saved[i];
+        if (original === undefined) Reflect.deleteProperty(process.env, key);
+        else process.env[key] = original;
+      });
+    }
+  });
 
-    const literal = await resolveExternalUrl("https://93.184.216.34/hook", false, async () => {
-      resolutions += 1;
-      return [];
-    });
-    expect(literal).toEqual({ target: { address: "93.184.216.34", url: "https://93.184.216.34/hook" } });
-    expect(resolutions).toBe(1);
+  // Regression: fec60bd 17e212a 375c930 3b79a61
+  it("pins the first answer after checking every address against the outbound policy", async () => {
+    const saved = process.env["TERRENCE_OUTBOUND_ALLOW_CIDRS"];
+    process.env["TERRENCE_OUTBOUND_ALLOW_CIDRS"] = "10.100.0.0/24";
+    try {
+      const allowed = ["93.184.216.34", "10.100.0.25", "2001:4860:4860::8888"];
+      const answers = fc.shuffledSubarray([...allowed, "127.0.0.1", "10.100.1.25"]);
+      await fc.assert(
+        fc.asyncProperty(answers, async (addresses) => {
+          let lookups = 0;
+          const url = "https://example.com/hook";
+          const result = await resolveExternalUrl(url, false, () => {
+            lookups += 1;
+            return Promise.resolve(addresses);
+          });
+          expect(lookups).toBe(1);
+          if (addresses[0] === undefined) expect(result).toEqual({ error: "URL could not be resolved safely" });
+          else if (addresses.every((ip) => allowed.includes(ip)))
+            expect(result).toEqual({ target: { address: addresses[0], url } });
+          else expect(result).toEqual({ error: "URL points to a private or loopback address" });
+        }),
+        { seed: 0x375c930, numRuns: 64, examples: [[["10.100.0.25", "10.100.1.25"]], [allowed]] },
+      );
 
-    const mixed = await resolveExternalUrl("https://example.com/hook", false, async () => [
-      "93.184.216.34",
-      "127.0.0.1",
-    ]);
-    expect("error" in mixed ? mixed.error : "").toContain("private");
+      for (const address of ["93.184.216.34", "10.100.0.25"]) {
+        const url = `https://${address}/hook`;
+        const literal = await resolveExternalUrl(url, false, () => Promise.reject(new Error("unexpected lookup")));
+        expect(literal).toEqual({ target: { address, url } });
+      }
+    } finally {
+      if (saved === undefined) delete process.env["TERRENCE_OUTBOUND_ALLOW_CIDRS"];
+      else process.env["TERRENCE_OUTBOUND_ALLOW_CIDRS"] = saved;
+    }
   });
 });

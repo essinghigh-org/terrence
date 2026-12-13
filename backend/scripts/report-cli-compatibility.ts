@@ -7,6 +7,7 @@ import { assertLifecycleEvidence, type LifecycleContract, type LifecycleEvidence
 
 type Report = {
   fixture: string;
+  execution_mode: "real-cli";
   engine: "terraform" | "tofu";
   versions: { terraform_version: string; provider_selections: Record<string, string> };
   tier: string;
@@ -19,16 +20,43 @@ type Report = {
 };
 
 const providerLifecycleContract = lifecycleContract as LifecycleContract;
+const imports = providerLifecycleContract.fixtures
+  .filter((fixture) => fixture.required_behaviors.includes("import-minimal"))
+  .flatMap((fixture) => fixture.addresses ?? []);
+const managed = surface.resources.filter((item) => item.status === "covered");
+const sources = surface.data_sources.filter((item) => item.status === "covered");
+
+// The named lifecycle fixtures only cover part of the catalog. An older
+// artifact can pass those checks while omitting an entire later apply.
+function requireCatalog(report: Report): void {
+  const seen = new Set<string>();
+  for (const { resources, behaviors } of report.claims) {
+    const present = behaviors.includes("present-in-state");
+    const read = behaviors.includes("read");
+    const created = behaviors.includes("create") && behaviors.includes("destroy");
+    for (const address of resources) {
+      const match = /^((data\.)?tfe_\w+)\.[\w-]+$/.exec(address);
+      if (match?.[1] && (match[2] ? read && present : created && (read || present))) seen.add(match[1]);
+    }
+  }
+  const missing = [...managed.map(({ name }) => name), ...sources.map(({ name }) => `data.${name}`)].filter(
+    (name) => !seen.has(name),
+  );
+  if (missing.length)
+    throw new Error(`Missing ${report.engine} ${report.tier} provider evidence for ${missing.join(", ")}`);
+}
 
 /** Refuse a partial matrix instead of publishing a misleading support table. */
 export function compatibilityPage(input: readonly unknown[]): string {
   const providerVersion = /v(\d+\.\d+\.\d+)/.exec(surface.provider)?.[1];
+  if (!providerVersion) throw new Error("Provider catalog has no version pin");
   const reports = input.map((raw): Report => {
     const report = raw as Partial<Report> | null;
     if (
       report === null ||
       typeof report !== "object" ||
       report.fixture !== "backend/tests/e2e/provider_e2e.test.ts" ||
+      report.execution_mode !== "real-cli" ||
       !["terraform", "tofu"].includes(report.engine ?? "") ||
       typeof report.versions?.terraform_version !== "string" ||
       typeof report.binarySha256 !== "string" ||
@@ -79,6 +107,7 @@ export function compatibilityPage(input: readonly unknown[]): string {
           engine === "terraform" ? "registry.terraform.io/hashicorp/tfe" : "registry.opentofu.org/hashicorp/tfe"
         ];
       if (provider !== providerVersion) throw new Error(`Untracked provider in ${engine} ${version} evidence`);
+      requireCatalog(report);
       const hasClaim = (resource: string, behaviors: readonly string[]): boolean =>
         report.claims.some(
           (claim): boolean =>
@@ -112,7 +141,9 @@ export function compatibilityPage(input: readonly unknown[]): string {
           "restore-description",
           "unchanged-plan-after-each-update",
         ]) ||
-        !hasClaim("tfe_team.team", ["import-minimal-config", "unchanged-plan-after-import"])
+        !imports.every((address) =>
+          hasClaim(address, ["import-minimal-config", "unchanged-plan-after-import", "same-id-after-import"]),
+        )
       )
         throw new Error(`Incomplete CLI journey for ${engine} ${version}`);
       rows.push(
@@ -129,22 +160,27 @@ description: Generated results from the successful pinned CLI compatibility matr
 
 # Tested CLI compatibility
 
-Generated from successful lifecycle artifacts by \`backend/scripts/report-cli-compatibility.ts\`. Missing combinations, wrong provider versions or incomplete named lifecycle fixtures prevent generation. The latest successful CI run publishes the \`cli-compatibility-report\` artifact; this checked-in page is a release snapshot of that evidence.
+This snapshot comes from the four pinned CLI jobs. Each job used a local worker, SQLite and a trusted HTTPS proxy with \`hashicorp/tfe ${providerVersion}\`. Each CLI archive passed an upstream checksum check. The table records the SHA-256 digest of each executable.
 
 | CLI | Pin | Tested version | Completed (UTC) | Binary SHA-256 |
 |---|---|---|---|---|
 ${rows.join("\n")}
 
-These combinations use SQLite, a local worker and a trusted HTTPS proxy. CLI archives pass upstream checksum verification and cached executables are checked against their integrity records. Provider version: \`hashicorp/tfe ${providerVersion}\`.
+## What passed
 
-## What the results establish
+The test signed in through the API and gave each CLI a token through its credentials helper. The CLI discovered and initialized the remote backend and ran a plan. The fixture approved an apply interactively, pulled the resulting state and confirmed that the next plan had no changes. The state round trip used plain JSON format v4.
 
-- **Tested:** API login, CLI discovery/init, remote plan, interactive apply approval, state pull and an unchanged remote plan. The provider fixture also checks repeated convergence, normalized state after optional-value transitions, named priority-family pagination and permission probes, variable-set description transitions, minimal team import and destroy. Publication requires every named priority fixture in the lifecycle contract to pass.
-- **Supported by contract:** CLI versions between each floor and current pin use the same remote-workflow API contract, but are not individually verified by this matrix. Discovery protocol versions and agent protocol support are separate from CLI version support.
-- **Experimental:** versions newer than the current pin, including scheduled canaries. A failed canary opens a review item and does not change these pins or replace a successful matrix report.
-- **Unsupported by this matrix:** versions below the floor, encrypted-state workflows, browser-based CLI login, alternate agent implementations, and untested plan/state formats. The state journey verifies a plain JSON v4 round trip; it does not establish compatibility with arbitrary future formats.
+Each result recorded ${managed.length} managed resource types and ${sources.length} data source types. The tests created managed resources, checked them through a read or a state lookup, and destroyed them. They also read the data sources and checked their addresses in state. The no-code module check also verifies the published module, namespace, version pin, enabled flag and allowed choices.
 
-PostgreSQL and required-sandbox jobs provide separate evidence. They do not imply every database/security/version permutation was exercised. Full import/null coverage for every provider resource remains outside these measured claims.
+The [${providerLifecycleContract.fixtures.length} priority fixtures](compatibility-version.md#provider-lifecycle-evidence) check additional behavior. These include repeated plans, unchanged applies, permission checks, pagination, changing the default agent pool and restoring a cleared variable set description. A separate state imported ${imports.length} objects, matched their IDs against the originals and produced an unchanged plan. The scope differs by fixture. Recording a resource in state does not establish every import, update or null transition for that type.
+
+## How to interpret the pins
+
+The same remote workflow contract applies between the floor and current pins. Only the versions in the table ran in this matrix. Weekly canaries check newer releases separately. Versions below the floor are outside the supported range.
+
+PostgreSQL and required sandbox jobs have separate results. Encrypted state, browser login, the agent protocol and future plan or state formats fall outside these four jobs.
+
+The latest successful matrix publishes the \`cli-compatibility-report\` artifact. The [release procedure](compatibility-version.md#pinned-cli-matrix-and-canaries) explains how to refresh this snapshot.
 `;
 }
 

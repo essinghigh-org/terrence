@@ -1,50 +1,7 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "fs/promises";
-import { tmpdir } from "os";
-import { join } from "path";
-import { probeLandlockAbi } from "../../src/lib/sandbox";
+import { workerFixture, expectPhaseOrder } from "../isolated-process";
 
-// The sandboxed fake-tofu tests exercise real execution; on hosts without
-// Landlock, explicitly opt out so the suite still runs (production fail-closed
-// behaviour is covered by the sandbox + meta tests).
-const TEST_RUN_SANDBOX = probeLandlockAbi() >= 1 ? "true" : "false";
-
-async function runWorkerScript(script: string, env: Record<string, string> = {}) {
-  const testDir = await mkdtemp(join(tmpdir(), "terrence-worker-"));
-
-  try {
-    const child = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: {
-        ...Bun.env,
-        TEST_DIR: testDir,
-        DATABASE_URL: `file:${join(testDir, "terrence.db")}`,
-        STORAGE_DIR: join(testDir, "storage"),
-        // These scripts fabricate a fake tofu under their own storage dir,
-        // so pin the binary cache back to the per-test dir (setup.ts points
-        // it at the shared disk cache by default).
-        TERRENCE_BINARY_CACHE_DIR: join(testDir, "storage", "binaries"),
-        // Let the sandboxed fake-tofu write its record files.
-        TERRENCE_SANDBOX_EXTRA_RW_PATHS: join(testDir, "record"),
-        TERRENCE_SANDBOX_EXTRA_RW_ALLOWED: "true",
-        TERRENCE_RUN_SANDBOX: TEST_RUN_SANDBOX,
-        ...env,
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
-
-    if (exitCode !== 0) throw new Error(stderr || stdout);
-    return JSON.parse(stdout.trim().split("\n").at(-1)!);
-  } finally {
-    await rm(testDir, { recursive: true, force: true });
-  }
-}
+const runWorkerScript = workerFixture();
 
 test("plans uploaded cloud configuration against the latest local state and records applied state", async () => {
   const result = await runWorkerScript(
@@ -114,7 +71,7 @@ test("plans uploaded cloud configuration against the latest local state and reco
       "#!/bin/sh",
       "record_dir=" + JSON.stringify(recordDir),
       "case \\"$1\\" in",
-      '  init) echo "$@" > "$record_dir/init-args"; cp terrence_backend_override.tf "$record_dir/backend-override" ;;',
+      '  init) echo "$@" > "$record_dir/init-args"; cp terrence_backend_override.tf "$record_dir/backend-override"; stat -c %a terrence.workspace.tfvars terrence.run.tfvars terraform.tfstate > "$record_dir/input-modes" ;;',
       '  plan) printf "plan-first\\n"; touch "$record_dir/wait-sentinel"; while [ -f "$record_dir/wait-sentinel" ]; do sleep 0.01; done; printf "plan-second\\n"; printf "Plan: 9 to import, 9 to add, 9 to change, 9 to destroy.\\n"; echo "$@" > "$record_dir/plan-args"; echo "$PROVIDER_TOKEN" > "$record_dir/provider-token"; echo "$TF_LOG" > "$record_dir/plan-tf-log"; cp terraform.tfstate "$record_dir/planned-state"; cp terrence.workspace.tfvars "$record_dir/terrence.workspace.tfvars"; cp terrence.run.tfvars "$record_dir/terrence.run.tfvars"; cp z.auto.tfvars "$record_dir/uploaded.auto.tfvars"; : > tfplan ;;',
       '  show) cat "$record_dir/plan.json" ;;',
       '  apply) printf "Apply complete! Resources: 2 imported, 3 added, 4 changed, 5 destroyed.\\n"; echo "$PROVIDER_TOKEN" > "$record_dir/apply-provider-token"; echo "$TF_LOG" > "$record_dir/apply-tf-log"; cp "$record_dir/applied-state" terraform.tfstate ;;',
@@ -128,6 +85,11 @@ test("plans uploaded cloud configuration against the latest local state and reco
     await mkdir(configDir);
     await writeFile(join(configDir, "main.tf"), 'terraform { cloud { organization = "example" workspaces { name = "example" } } }');
     await writeFile(join(configDir, "z.auto.tfvars"), 'plain = "archive"');
+    // Reused upload names must never dictate permissions on worker inputs.
+    for (const name of ["terrence.workspace.tfvars", "terrence.run.tfvars", "terraform.tfstate"]) {
+      await writeFile(join(configDir, name), "stale");
+      await chmod(join(configDir, name), 0o644);
+    }
     const tar = Bun.spawn(["tar", "-czf", archivePath, "-C", configDir, "."]);
     if (await tar.exited !== 0) throw new Error("tar failed");
 
@@ -261,6 +223,7 @@ test("plans uploaded cloud configuration against the latest local state and reco
       planArgs,
       backendOverride,
       seededSerial: seededState.serial,
+      modes: (await readFile(join(recordDir, "input-modes"), "utf8")).trim().split(/\\s+/),
       tfvars,
       runTfvars,
       uploadedTfvars,
@@ -292,50 +255,52 @@ test("plans uploaded cloud configuration against the latest local state and reco
 
   expect(result).toMatchObject({
     seededSerial: 7,
+    modes: ["600", "600", "600"],
     applied: "applied",
     streamedBeforeExit: true,
     planCounts: { additions: 2, changes: 1, destructions: 2, imports: 2 },
     applyCounts: { additions: 3, changes: 4, destructions: 5, imports: 2 },
   });
-  expect(result.initArgs).toContain("-reconfigure");
-  expect(result.planArgs).toContain("-refresh-only");
-  expect(result.planArgs).toContain("-target=test_resource.target");
-  expect(result.planArgs).toContain("-replace=test_resource.replace");
-  expect(result.planArgs).toContain("-var-file=terrence.workspace.tfvars");
-  expect(result.planArgs).toContain("-var-file=terrence.run.tfvars");
+  expect(result["initArgs"]).toContain("-reconfigure");
+  expect(result["planArgs"]).toContain("-refresh-only");
+  expect(result["planArgs"]).toContain("-target=test_resource.target");
+  expect(result["planArgs"]).toContain("-replace=test_resource.replace");
+  expect(result["planArgs"]).toContain("-var-file=terrence.workspace.tfvars");
+  expect(result["planArgs"]).toContain("-var-file=terrence.run.tfvars");
   // Issue #577: run variables ride a var-file (later = wins) instead of raw
   // -var flags, so undeclared keys and secrets never reach process args.
-  expect(result.planArgs).not.toContain("-var=plain=");
-  expect(result.planArgs).not.toContain('-var=priority_only="run-priority"');
-  expect(result.planArgs).not.toContain("-var=");
-  expect(result.planArgs.indexOf("-var-file=terrence.workspace.tfvars")).toBeLessThan(
-    result.planArgs.indexOf("-var-file=terrence.run.tfvars"),
+  expect(result["planArgs"]).not.toContain("-var=plain=");
+  expect(result["planArgs"]).not.toContain('-var=priority_only="run-priority"');
+  expect(result["planArgs"]).not.toContain("-var=");
+  expect(String(result["planArgs"]).indexOf("-var-file=terrence.workspace.tfvars")).toBeLessThan(
+    String(result["planArgs"]).indexOf("-var-file=terrence.run.tfvars"),
   );
-  expect(result.runTfvars).toContain('plain = "\\"run\\""');
-  expect(result.runTfvars).not.toContain("priority_only");
-  expect(result.backendOverride).toContain('backend "local"');
-  expect(result.tfvars).toContain('plain = "hello"');
-  expect(result.tfvars).toContain('global_only = "global"');
-  expect(result.tfvars).toContain('attached_only = "attached"');
-  expect(result.tfvars).toContain('project_only = "project"');
-  expect(result.tfvars).toContain('priority_only = "set-priority"');
-  expect(result.tfvars).toContain("priority_hcl = { enabled = true }");
-  expect(result.tfvars).toContain("settings = { enabled = true }");
-  expect(result.uploadedTfvars).toBe('plain = "archive"');
-  expect(result.providerToken).toBe("from-set");
-  expect(result.applyProviderToken).toBe("from-set");
-  expect(result.planTfLog).toBe("TRACE");
-  expect(result.applyTfLog).toBe("TRACE");
-  expect(result.stateSerials).toEqual([7, 8, 9, 10, 11]);
-  expect(result.appliedState).toMatchObject({
+  expect(result["runTfvars"]).toContain('plain = "\\"run\\""');
+  expect(result["runTfvars"]).not.toContain("priority_only");
+  expect(result["backendOverride"]).toContain('backend "local"');
+  expect(result["tfvars"]).toContain('plain = "hello"');
+  expect(result["tfvars"]).toContain('global_only = "global"');
+  expect(result["tfvars"]).toContain('attached_only = "attached"');
+  expect(result["tfvars"]).toContain('project_only = "project"');
+  expect(result["tfvars"]).toContain('priority_only = "set-priority"');
+  expect(result["tfvars"]).toContain("priority_hcl = { enabled = true }");
+  expect(result["tfvars"]).toContain("settings = { enabled = true }");
+  expect(result["uploadedTfvars"]).toBe('plain = "archive"');
+  expect(result["providerToken"]).toBe("from-set");
+  expect(result["applyProviderToken"]).toBe("from-set");
+  expect(result["planTfLog"]).toBe("TRACE");
+  expect(result["applyTfLog"]).toBe("TRACE");
+  expect(result["stateSerials"]).toEqual([7, 8, 9, 10, 11]);
+  expect(result["appliedState"]).toMatchObject({
     serial: 8,
     resources: [{ mode: "managed", type: "test_resource" }],
   });
-  expect(result.persistedPlanJson).toMatchObject({
+  expect(result["persistedPlanJson"]).toMatchObject({
     format_version: "1.2",
   });
-  expect(result.persistedPlanJson.resource_changes).toHaveLength(6);
-  expect(result.persistedPlanJson.resource_changes[0]).toMatchObject({
+  const changes = (result["persistedPlanJson"] as { resource_changes: unknown[] }).resource_changes;
+  expect(changes).toHaveLength(6);
+  expect(changes[0]).toMatchObject({
     address: "test_resource.example",
     change: { actions: ["no-op"], importing: { id: "existing-1" } },
   });
@@ -537,9 +502,9 @@ test("restores a saved plan beside a single-root archive and records apply prefl
     { NODE_ENV: "production", SIMULATED_RUNS: "false" },
   );
 
-  expect(result.status).toBe("applied");
-  expect(result.applyInvoked).toBe(true);
-  expect(result.preflight).toMatchObject({
+  expect(result["status"]).toBe("applied");
+  expect(result["applyInvoked"]).toBe(true);
+  expect(result["preflight"]).toMatchObject({
     schemaVersion: 1,
     level: "info",
     event: "run.apply.preflight",
@@ -559,19 +524,19 @@ test("restores a saved plan beside a single-root archive and records apply prefl
     configurationFileCount: 2,
     configurationFiles: expect.arrayContaining(["main.tf", "terrence_backend_override.tf"]),
   });
-  expect(result.preflight.rootEntryNames).toEqual(expect.arrayContaining(["main.tf", "tfplan"]));
-  expect(result.diagnosticEvents).toContain("run.apply.preflight");
-  expect(result.diagnosticEvents).not.toContain("run.apply.preflight_failed");
+  expect(result["preflight"]).toMatchObject({ rootEntryNames: expect.arrayContaining(["main.tf", "tfplan"]) });
+  expect(result["diagnosticEvents"]).toContain("run.apply.preflight");
+  expect(result["diagnosticEvents"]).not.toContain("run.apply.preflight_failed");
 }, 30_000);
 
-test("ignores a stale client plan bookmark in the uploaded archive during saved-plan apply", async () => {
+test("applies the approved plan in its original directory and checks drift after workspace edits", async () => {
   const result = await runWorkerScript(
     `
     const { chmod, exists, mkdir, writeFile } = await import("fs/promises");
     const { join } = await import("path");
     const { db } = await import("./src/db/index.ts");
-    const { configurationVersions, organizations, runs, workspaces } = await import("./src/db/schema.ts");
-    const { executeApply, executeRun } = await import("./src/worker.ts");
+    const { assessmentResults, configurationVersions, organizations, runs, stateVersions, workspaces } = await import("./src/db/schema.ts");
+    const { executeApply, executeRun, pollAssessmentQueue } = await import("./src/worker.ts");
 
     const testDir = process.env.TEST_DIR;
     const recordDir = join(testDir, "record");
@@ -583,84 +548,12 @@ test("ignores a stale client plan bookmark in the uploaded archive during saved-
       '#!/bin/sh',
       'record_dir=' + JSON.stringify(recordDir),
       'if [ "$1" = init ]; then exit 0; fi',
-      'if [ "$1" = plan ]; then echo "Plan: 1 to add, 0 to change, 0 to destroy."; echo real-plan-marker > tfplan; exit 2; fi',
-      'if [ "$1" = show ]; then printf "{}"; exit 0; fi',
-      'if [ "$1" = apply ]; then grep -q real-plan-marker tfplan || exit 9; echo applied > "$record_dir/apply"; exit 0; fi',
-      'exit 2',
-    ].join("\\n"));
-    await chmod(binaryPath, 0o755);
-
-    // The uploaded archive carries the client's stale tfplan bookmark from a
-    // previous terraform plan -out=tfplan in the same directory. It must not
-    // shadow the verified saved plan at apply time.
-    const archiveSource = join(testDir, "archive-source");
-    await mkdir(archiveSource, { recursive: true });
-    await writeFile(join(archiveSource, "main.tf"), 'terraform { required_version = ">= 1.0" }\\\\n');
-    await writeFile(join(archiveSource, "tfplan"), '{"remote_plan_format":1,"run_id":"run-stale-client","hostname":"example.com"}');
-    const archivePath = join(testDir, "dirty.tar.gz");
-    const tar = Bun.spawn(["tar", "-czf", archivePath, "-C", archiveSource, "."]);
-    if (await tar.exited !== 0) throw new Error("tar failed");
-
-    await db.insert(organizations).values({ id: "org", name: "org" });
-    await db.insert(workspaces).values({
-      id: "workspace",
-      name: "workspace",
-      orgId: "org",
-      autoApply: false,
-      iacBinary: "tofu",
-      terraformVersion: "1.2.3",
-    });
-    await db.insert(configurationVersions).values({
-      id: "configuration",
-      workspaceId: "workspace",
-      status: "uploaded",
-      archivePath,
-    });
-    await db.insert(runs).values({
-      id: "run",
-      workspaceId: "workspace",
-      configurationVersionId: "configuration",
-      status: "pending",
-      autoApply: false,
-      savePlan: false,
-      createdAt: Date.now(),
-    });
-
-    await executeRun("run");
-    await executeApply("run");
-    const applied = await db.query.runs.findFirst({ where: (run, { eq }) => eq(run.id, "run") });
-    console.log(JSON.stringify({
-      status: applied?.status,
-      applyInvoked: await exists(join(recordDir, "apply")),
-    }));
-  `,
-    { NODE_ENV: "production", SIMULATED_RUNS: "false" },
-  );
-
-  expect(result.status).toBe("applied");
-  expect(result.applyInvoked).toBe(true);
-}, 30_000);
-
-test("restores configuration into the working directory without double-nesting", async () => {
-  const result = await runWorkerScript(
-    `
-    const { chmod, exists, mkdir, writeFile } = await import("fs/promises");
-    const { join } = await import("path");
-    const { db } = await import("./src/db/index.ts");
-    const { configurationVersions, organizations, runs, workspaces } = await import("./src/db/schema.ts");
-    const { executeApply, executeRun } = await import("./src/worker.ts");
-
-    const testDir = process.env.TEST_DIR;
-    const recordDir = join(testDir, "record");
-    const binaryDir = join(process.env.STORAGE_DIR, "binaries", "tofu", "1.2.3");
-    const binaryPath = join(binaryDir, "tofu");
-    await mkdir(recordDir, { recursive: true });
-    await mkdir(binaryDir, { recursive: true });
-    await writeFile(binaryPath, [
-      '#!/bin/sh',
-      'record_dir=' + JSON.stringify(recordDir),
-      'if [ "$1" = init ]; then exit 0; fi',
-      'if [ "$1" = plan ]; then echo "Plan: 1 to add, 0 to change, 0 to destroy."; echo subdir-marker > tfplan; exit 2; fi',
+      'if [ "$1" = plan ]; then',
+      '  test -f main.tf && grep -q storage terrence.run.tfvars && test -f terraform.tfstate || exit 7',
+      '  echo "$@" >> "$record_dir/plans"',
+      '  echo "Plan: 1 to add, 0 to change, 0 to destroy."; echo subdir-marker > tfplan; exit 2',
+      'fi',
+      'if [ "$1" = providers ]; then echo "{}"; exit 0; fi',
       'if [ "$1" = show ]; then printf "{}"; exit 0; fi',
       'if [ "$1" = apply ]; then grep -q subdir-marker tfplan || exit 9; test -f main.tf || exit 8; echo applied > "$record_dir/apply"; exit 0; fi',
       'exit 2',
@@ -672,6 +565,8 @@ test("restores configuration into the working directory without double-nesting",
     const archiveSource = join(testDir, "archive-source");
     await mkdir(join(archiveSource, "sub"), { recursive: true });
     await writeFile(join(archiveSource, "sub", "main.tf"), 'terraform { required_version = ">= 1.0" }\\\\n');
+    // A stale bookmark from a remote CLI plan must not overwrite the saved plan.
+    await writeFile(join(archiveSource, "sub", "tfplan"), '{"remote_plan_format":1,"run_id":"run-stale-client"}');
     const archivePath = join(testDir, "nested.tar.gz");
     const tar = Bun.spawn(["tar", "-czf", archivePath, "-C", archiveSource, "."]);
     if (await tar.exited !== 0) throw new Error("tar failed");
@@ -683,6 +578,7 @@ test("restores configuration into the working directory without double-nesting",
       orgId: "org",
       autoApply: false,
       workingDirectory: "sub",
+      assessmentsEnabled: true,
       iacBinary: "tofu",
       terraformVersion: "1.2.3",
     });
@@ -692,6 +588,10 @@ test("restores configuration into the working directory without double-nesting",
       status: "uploaded",
       archivePath,
     });
+    await db.insert(stateVersions).values({
+      id: "prior", workspaceId: "workspace", serial: 1,
+      statePayload: JSON.stringify({version:4, serial:1, lineage:"initial", resources:[]}),
+    });
     await db.insert(runs).values({
       id: "run",
       workspaceId: "workspace",
@@ -699,22 +599,50 @@ test("restores configuration into the working directory without double-nesting",
       status: "pending",
       autoApply: false,
       savePlan: true,
+      variables: [{ key: "pool", value: "storage" }],
       createdAt: Date.now(),
     });
 
+    const { assembleRunProvenance, provenanceInsert } = await import("./src/lib/run-provenance-capture.ts");
+    const { runProvenanceCapsules } = await import("./src/db/schema.ts");
+    const created = Date.now();
+    const { provenance } = await assembleRunProvenance(
+      await db.query.workspaces.findFirst(), "configuration", await db.query.configurationVersions.findFirst(),
+      "tofu", "1.2.3", "run", created, null,
+    );
+    await db.insert(runProvenanceCapsules).values(provenanceInsert("run", created, provenance));
     await executeRun("run");
+    // A later edit applies to the next plan. Neither saved-plan apply nor
+    // assessment should try to run in the newly selected directory.
+    globalThis.fetch = async () => new Response(null, {status:404});
+    await db.update(workspaces).set({ iacBinary: "terraform", terraformVersion: "1.9.8", workingDirectory: "future" });
     await executeApply("run");
     const applied = await db.query.runs.findFirst({ where: (run, { eq }) => eq(run.id, "run") });
+    await db.insert(assessmentResults).values({ id: "drift", workspaceId: "workspace", status: "pending" });
+    await pollAssessmentQueue();
+    let assessment;
+    const deadline = Date.now() + 5_000;
+    do {
+      assessment = await db.query.assessmentResults.findFirst();
+      if (assessment?.completedAt != null) break;
+      await Bun.sleep(10);
+    } while (Date.now() < deadline);
+    const plans = (await Bun.file(join(recordDir, "plans")).text()).trim().split("\\n");
     console.log(JSON.stringify({
       status: applied?.status,
+      assessment: assessment?.errorMessage ?? assessment?.status,
+      plans,
       applyInvoked: await exists(join(recordDir, "apply")),
     }));
   `,
     { NODE_ENV: "production", SIMULATED_RUNS: "false" },
   );
 
-  expect(result.status).toBe("applied");
-  expect(result.applyInvoked).toBe(true);
+  expect(result["status"]).toBe("applied");
+  expect(result["applyInvoked"]).toBe(true);
+  expect(result["assessment"]).toBe("completed");
+  expect(result["plans"]).toHaveLength(2);
+  for (const args of result["plans"] as string[]) expect(args).toContain("-var-file=terrence.run.tfvars");
 }, 30_000);
 
 test("fails an apply explicitly when saved-plan metadata is corrupt", async () => {
@@ -803,6 +731,7 @@ test("fails an apply explicitly when saved-plan metadata is corrupt", async () =
   });
 }, 30_000);
 
+// Regression: c48a7c7 7537387 75dc58f
 test("runs signed pre-plan and post-plan tasks around cost and policy stages", async () => {
   const result = await runWorkerScript(
     `\n    process.env.TERRENCE_ALLOW_PRIVATE_URLS = "true";
@@ -819,8 +748,10 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
     const { app } = await import("./src/app.ts");
     const { executeRun } = await import("./src/worker.ts");
     const { encryptSecret } = await import("./src/lib/secrets.ts");
+    const { validSignedApiURL } = await import("./src/lib/capabilities.ts");
 
     const received = [];
+    const started = Math.floor(Date.now() / 1000);
     let planJsonAccessStatus;
     let planJsonApiUrl;
     const server = Bun.serve({
@@ -888,7 +819,7 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
         name: "overlap",
         url: endpoint + "/overlap",
         hmacKey: encryptedHmacKey,
-        globalConfiguration: { enabled: true, stages: ["pre_apply"], enforcementLevel: "advisory" },
+        globalConfiguration: { enabled: true, stages: ["pre_apply", "post_apply"], enforcementLevel: "advisory" },
       },
       {
         id: "disabled-global-task",
@@ -911,7 +842,7 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
       { id: "post-binding", workspaceId: "workspace", runTaskId: "post-task", stage: "post_plan", enforcementLevel: "mandatory" },
       { id: "pre-apply-binding", workspaceId: "workspace", runTaskId: "pre-apply-task", stage: "pre_apply", enforcementLevel: "mandatory" },
       { id: "post-apply-binding", workspaceId: "workspace", runTaskId: "post-apply-task", stage: "post_apply", enforcementLevel: "mandatory" },
-      { id: "overlap-binding", workspaceId: "workspace", runTaskId: "overlap-task", stage: "pre_apply", enforcementLevel: "mandatory" },
+      { id: "overlap-binding", workspaceId: "workspace", runTaskId: "overlap-task", stage: "pre_plan", stages: ["pre_plan", "pre_apply"], enforcementLevel: "mandatory" },
     ]);
     await db.insert(runs).values({
       id: "run",
@@ -929,12 +860,40 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
     const taskResults = await db.query.runTaskResults.findMany({
       where: (row, { eq }) => eq(row.runId, "run"),
     });
+    const finished = Math.floor(Date.now() / 1000);
+    const postPlan = received.map(({ body }) => JSON.parse(body)).find(task => task.stage === "post_plan");
+    const retries = [];
+    for (const status of ["passed", "failed", "running"]) {
+      const res = await app.handle(new Request(postPlan.task_result_callback_url, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/vnd.api+json" },
+        body: JSON.stringify({ data: { type: "task-results", attributes: { status } } }),
+      }));
+      retries.push(res.status);
+    }
+    const scoped = (url, path, method, otherMethod) => {
+      const parsed = new URL(url);
+      const expiry = Number(parsed.searchParams.get("expires"));
+      // The one-second task timeout plus the callback's 60-second grace.
+      return parsed.pathname === path &&
+        expiry >= started + 61 && expiry <= finished + 61 &&
+        validSignedApiURL({ url }, path, method) &&
+        !validSignedApiURL({ url }, path, otherMethod) &&
+        !validSignedApiURL({ url }, path + "-other", method);
+    };
     console.log(JSON.stringify({
       status: completed?.status,
       planJsonAccessStatus,
+      retries,
+      scopedCapabilities: received.every(({ body }) => {
+        const payload = JSON.parse(body);
+        const callback = "/api/v2/task-results/" + payload.task_result_id + "/callback";
+        return scoped(payload.plan_json_api_url, "/api/v2/plans/plan-run/json-output", "GET", "PATCH") &&
+          scoped(payload.task_result_callback_url, callback, "PATCH", "GET");
+      }),
       planJsonApiUrlIsAbsolute: typeof planJsonApiUrl === "string" && new URL(planJsonApiUrl).origin !== "",
       taskPayloadsOmitAccessToken: received.every(({ body }) => !("access_token" in JSON.parse(body))),
-      statusKeys: Object.keys(completed?.statusTimestamps ?? {}),
+      timestamps: completed?.statusTimestamps,
       tasks: received.map(({ body, path, signature }) => ({
         path,
         stage: JSON.parse(body).stage,
@@ -954,14 +913,18 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
     },
   );
 
-  expect(result.status).toBe("applied");
-  expect(result.planJsonAccessStatus).toBe(200);
-  expect(result.planJsonApiUrlIsAbsolute).toBe(true);
-  expect(result.taskPayloadsOmitAccessToken).toBe(true);
-  expect(result.tasks).toEqual([
+  expect(result["status"]).toBe("applied");
+  expect(result["planJsonAccessStatus"]).toBe(200);
+  expect(result["retries"]).toEqual([200, 409, 409]);
+  expect(result["scopedCapabilities"]).toBe(true);
+  expect(result["planJsonApiUrlIsAbsolute"]).toBe(true);
+  expect(result["taskPayloadsOmitAccessToken"]).toBe(true);
+  expect(result["tasks"]).toEqual([
     { path: "/global", stage: "pre_apply", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
     { path: "/global", stage: "post_apply", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
+    { path: "/overlap", stage: "pre_plan", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
     { path: "/overlap", stage: "pre_apply", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
+    { path: "/overlap", stage: "post_apply", enforcementLevel: "advisory", hasCallback: true, signatureValid: true },
     { path: "/post", stage: "post_plan", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
     {
       path: "/post-apply",
@@ -973,8 +936,8 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
     { path: "/pre", stage: "pre_plan", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
     { path: "/pre-apply", stage: "pre_apply", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
   ]);
-  expect(result.resultStatuses).toEqual(["passed", "passed", "passed", "passed", "passed", "passed", "passed"]);
-  expect(result.statusKeys).toEqual([
+  expect(result["resultStatuses"]).toEqual(Array(9).fill("passed"));
+  const stages = [
     "pending-at",
     "fetching-at",
     "fetching-completed-at",
@@ -984,7 +947,6 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
     "plan-queued-at",
     "planning-at",
     "planned-at",
-    "input-state-serial",
     "cost-estimating-at",
     "cost-estimated-at",
     "policy-checking-at",
@@ -995,7 +957,9 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
     "apply-queued-at",
     "applying-at",
     "applied-at",
-  ]);
+  ];
+  expectPhaseOrder(result["timestamps"], stages);
+  expect(Object.keys(result["timestamps"] as object).sort()).toEqual([...stages, "input-state-serial"].sort());
 });
 
 test("blocks apply on mandatory pre-apply failure and preserves applied after post-apply failure", async () => {
@@ -1031,7 +995,7 @@ test("blocks apply on mandatory pre-apply failure and preserves applied after po
       { id: "post-failing-task", orgId: "org", name: "post-failing", url: endpoint + "/post-failing" },
     ]);
     await db.insert(workspaceRunTasks).values([
-      { id: "pre-failing-binding", workspaceId: "pre-workspace", runTaskId: "pre-failing-task", stage: "pre_apply", enforcementLevel: "mandatory" },
+      { id: "pre-failing-binding", workspaceId: "pre-workspace", runTaskId: "pre-failing-task", stage: "post_plan", stages: ["post_plan", "pre_apply"], enforcementLevel: "mandatory" },
       { id: "post-failing-binding", workspaceId: "post-workspace", runTaskId: "post-failing-task", stage: "post_apply", enforcementLevel: "mandatory" },
     ]);
     await db.insert(runs).values([
@@ -1051,7 +1015,7 @@ test("blocks apply on mandatory pre-apply failure and preserves applied after po
     console.log(JSON.stringify({
       preStatus: preRun?.status,
       postStatus: postRun?.status,
-      preResults: preResults.map((entry) => entry.status),
+      preResults: preResults.map((entry) => entry.status).sort(),
       postResults: postResults.map((entry) => entry.status),
       preAppliedLog: preLogs.some((entry) => entry.outputText.includes("Simulated apply completed successfully")),
       prePartialStateLog: preLogs.some((entry) => entry.outputText.includes("partial state was journaled")),
@@ -1066,7 +1030,7 @@ test("blocks apply on mandatory pre-apply failure and preserves applied after po
   expect(result).toEqual({
     preStatus: "errored",
     postStatus: "applied",
-    preResults: ["failed"],
+    preResults: ["failed", "passed"],
     postResults: ["failed"],
     preAppliedLog: false,
     prePartialStateLog: false,
@@ -1165,17 +1129,21 @@ test("evaluates project policy sets after cost estimation and honors workspace e
     });
     console.log(JSON.stringify({
       status: completed?.status,
-      statusKeys: Object.keys(completed?.statusTimestamps ?? {}),
+      timestamps: completed?.statusTimestamps,
       checks: checks.filter(check => !isPolicyEvaluationCheckpoint(check)).map(check => ({ policyId: check.policyId, status: check.status })),
     }));
   `,
     { NODE_ENV: "test", SIMULATED_RUNS: "true" },
   );
 
-  expect(result.status).toBe("policy_soft_failed");
-  expect(result.checks).toEqual([{ policyId: "soft-policy", status: "soft_failed" }]);
-  expect(result.statusKeys.indexOf("cost-estimated-at")).toBeLessThan(result.statusKeys.indexOf("policy-checking-at"));
-  expect(result.statusKeys.slice(-2)).toEqual(["policy-override-at", "policy-soft-failed-at"]);
+  expect(result["status"]).toBe("policy_soft_failed");
+  expect(result["checks"]).toEqual([{ policyId: "soft-policy", status: "soft_failed" }]);
+  expectPhaseOrder(result["timestamps"], [
+    "cost-estimated-at",
+    "policy-checking-at",
+    "policy-override-at",
+    "policy-soft-failed-at",
+  ]);
 }, 30_000);
 
 test("fails closed when plan JSON is unavailable instead of evaluating against state (kanban t_282cf10b)", async () => {
@@ -1229,8 +1197,8 @@ test("fails closed when plan JSON is unavailable instead of evaluating against s
     { NODE_ENV: "test" },
   );
 
-  expect(result.verdict).toEqual({ proceed: false, hardFailed: true, softFailed: false });
-  expect(result.checks).toEqual([
+  expect(result["verdict"]).toEqual({ proceed: false, hardFailed: true, softFailed: false });
+  expect(result["checks"]).toEqual([
     { status: "errored", error: "Plan JSON is unavailable; policy evaluation failed closed" },
   ]);
 }, 30_000);
@@ -1317,9 +1285,9 @@ test("evaluates Sentinel policies and persists structured results", async () => 
     { NODE_ENV: "test", SIMULATED_RUNS: "true" },
   );
 
-  expect(result.status).toBe("errored");
-  expect(result.checkStatus).toBe("failed");
-  expect(result.result).toMatchObject({
+  expect(result["status"]).toBe("errored");
+  expect(result["checkStatus"]).toBe("failed");
+  expect(result["result"]).toMatchObject({
     result: false,
     passed: 0,
     "total-failed": 1,
@@ -1327,10 +1295,10 @@ test("evaluates Sentinel policies and persists structured results", async () => 
     "duration-ms": 7,
     sentinel: { result: false, trace: { main: false } },
   });
-  expect(result.args).toContain("-config=");
-  expect(result.args).not.toContain("-global tfplan=");
-  expect(result.args).not.toContain("terraform_data.example");
-  expect(JSON.parse(result.config)).toEqual({
+  expect(result["args"]).toContain("-config=");
+  expect(result["args"]).not.toContain("-global tfplan=");
+  expect(result["args"]).not.toContain("terraform_data.example");
+  expect(JSON.parse(String(result["config"]))).toEqual({
     global: {
       tfplan: {
         value: {
@@ -1340,7 +1308,7 @@ test("evaluates Sentinel policies and persists structured results", async () => 
       },
     },
   });
-  expect(result.args).toContain('-param environment="production"');
+  expect(result["args"]).toContain('-param environment="production"');
 }, 30_000);
 
 test("evaluates OPA policies through the required sandbox", async () => {
@@ -1413,10 +1381,10 @@ test("evaluates OPA policies through the required sandbox", async () => {
     { NODE_ENV: "test", SIMULATED_RUNS: "false", TERRENCE_RUN_SANDBOX: "true" },
   );
 
-  expect(result.verdict).toEqual({ proceed: true, hardFailed: false, softFailed: false });
-  expect(result.checkStatus).toBe("passed");
-  expect(result.runnerArgs).toContain("--");
-  expect(result.runnerArgs).toContain("/opa ");
+  expect(result["verdict"]).toEqual({ proceed: true, hardFailed: false, softFailed: false });
+  expect(result["checkStatus"]).toBe("passed");
+  expect(result["runnerArgs"]).toContain("--");
+  expect(result["runnerArgs"]).toContain("/opa ");
 }, 30_000);
 
 test("rejects configuration archives containing traversal paths or links", async () => {
@@ -1495,11 +1463,11 @@ test("rejects configuration archives containing traversal paths or links", async
     { NODE_ENV: "production", SIMULATED_RUNS: "false" },
   );
 
-  expect(result.statuses).toEqual({
+  expect(result["statuses"]).toEqual({
     "traversal-run": "errored",
     "link-run": "errored",
   });
-  expect(Object.keys(result.errors).sort()).toEqual(["link-run", "traversal-run"]);
+  expect(Object.keys(result["errors"] as object).sort()).toEqual(["link-run", "traversal-run"]);
 }, 30_000);
 
 test("queues one run per unlocked idle workspace without resolving a binary in simulated mode", async () => {
@@ -1508,14 +1476,21 @@ test("queues one run per unlocked idle workspace without resolving a binary in s
     const { exists } = await import("fs/promises");
     const { join } = await import("path");
     const { db } = await import("./src/db/index.ts");
-    const { organizations, runs, workspaces } = await import("./src/db/schema.ts");
+    const { organizations, projects, runs, workspaces } = await import("./src/db/schema.ts");
     const { pollWorkerQueue } = await import("./src/worker.ts");
 
-    await db.insert(organizations).values({ id: "org", name: "org" });
+    await db.insert(organizations).values([
+      { id: "org", name: "org" },
+      { id: "isolated", name: "isolated", requireHardIsolation: true },
+    ]);
+    await db.insert(projects).values({ id: "agent-only", orgId: "org", name: "agent-only", allowedExecutionModes: "agent" });
     await db.insert(workspaces).values([
       { id: "queue-workspace", name: "queue", orgId: "org", autoApply: true },
       { id: "locked-workspace", name: "locked", orgId: "org", autoApply: true, locked: true },
       { id: "active-workspace", name: "active", orgId: "org", autoApply: true },
+      { id: "untrusted-workspace", name: "untrusted", orgId: "org", trustedExecution: false },
+      { id: "restricted-workspace", name: "restricted", orgId: "org", projectId: "agent-only" },
+      { id: "isolated-workspace", name: "isolated", orgId: "isolated" },
     ]);
     await db.insert(runs).values([
       { id: "first", workspaceId: "queue-workspace", status: "pending", autoApply: true, createdAt: 1 },
@@ -1523,6 +1498,9 @@ test("queues one run per unlocked idle workspace without resolving a binary in s
       { id: "locked", workspaceId: "locked-workspace", status: "pending", createdAt: 3 },
       { id: "active", workspaceId: "active-workspace", status: "planned", createdAt: 4 },
       { id: "blocked", workspaceId: "active-workspace", status: "pending", createdAt: 5 },
+      { id: "untrusted", workspaceId: "untrusted-workspace", status: "pending", createdAt: 6 },
+      { id: "restricted", workspaceId: "restricted-workspace", status: "pending", createdAt: 7 },
+      { id: "isolated", workspaceId: "isolated-workspace", status: "pending", createdAt: 8 },
     ]);
 
     const claimed = await pollWorkerQueue();
@@ -1547,6 +1525,9 @@ test("queues one run per unlocked idle workspace without resolving a binary in s
       locked: "pending",
       active: "planned",
       blocked: "pending",
+      untrusted: "errored",
+      restricted: "errored",
+      isolated: "errored",
     },
     binaryCacheCreated: false,
   });
@@ -1591,10 +1572,11 @@ test("scans past ineligible pending runs to reach newer eligible ones (kanban 1.
     { NODE_ENV: "test", SIMULATED_RUNS: "true" },
   );
 
-  expect(result.claimed).toContain("eligible-run");
-  expect(result.eligibleStatus).toBe("applied");
+  expect(result["claimed"]).toContain("eligible-run");
+  expect(result["eligibleStatus"]).toBe("applied");
 }, 30_000);
 
+// Regression: 4c8ba0f
 test("cancel during a run-task wait stops promptly with a canceled result (issue #584)", async () => {
   const result = await runWorkerScript(
     `
@@ -1603,23 +1585,31 @@ test("cancel during a run-task wait stops promptly with a canceled result (issue
     const { and, eq } = await import("drizzle-orm");
     const { logs, organizations, runs, runTaskResults, runTasks, workspaceRunTasks, workspaces } = await import("./src/db/schema.ts");
     const { executeRun } = await import("./src/worker.ts");
+    const { app } = await import("./src/app.ts");
 
-    // A task endpoint that accepts the run but never settles: without a
-    // cancel check the worker would sit in the wait for RUN_TASK_TIMEOUT_MS.
+    // Cancel during the second task. The first verdict must survive and
+    // the remaining requests must never leave the worker.
+    const delivered = [];
+    let callback;
     const server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       async fetch(request) {
-        await request.text();
+        const payload = await request.json();
+        delivered.push(new URL(request.url).pathname);
+        if (delivered.length === 1) return Response.json({ status: "passed" });
+        callback = payload.task_result_callback_url;
         return Response.json({ data: { attributes: { status: "running", message: "working" } } });
       },
     });
     const endpoint = server.url.toString().replace(/\\/$/, "");
     await db.insert(organizations).values({ id: "org", name: "org" });
     await db.insert(workspaces).values({ id: "workspace", name: "workspace", orgId: "org", autoApply: false });
-    await db.insert(runTasks).values([{ id: "task", orgId: "org", name: "task", url: endpoint + "/hook" }]);
-    await db.insert(workspaceRunTasks).values([
-      { id: "binding", workspaceId: "workspace", runTaskId: "task", stage: "pre_plan", enforcementLevel: "advisory" },
-    ]);
+    const tasks = ["finished", "task", "later", "last"];
+    await db.insert(runTasks).values(tasks.map(id => ({ id, orgId: "org", name: id, url: endpoint + "/" + id })));
+    await db.insert(workspaceRunTasks).values(tasks.map((runTaskId, i) => ({
+      id: "binding-" + i, workspaceId: "workspace", runTaskId, stage: "pre_plan", enforcementLevel: "advisory",
+    })));
     await db.insert(runs).values({ id: "run", workspaceId: "workspace", status: "pending", autoApply: false, createdAt: Date.now() });
 
     const started = Date.now();
@@ -1639,6 +1629,11 @@ test("cancel during a run-task wait stops promptly with a canceled result (issue
     const elapsed = Date.now() - started;
     server.stop(true);
 
+    const late = await app.handle(new Request(callback, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/vnd.api+json" },
+      body: JSON.stringify({ data: { type: "task-results", attributes: { status: "passed" } } }),
+    }));
     const final = await db.query.runs.findFirst({ where: eq(runs.id, "run") });
     const results = await db.query.runTaskResults.findMany({ where: eq(runTaskResults.runId, "run") });
     const planLogs = await db.query.logs.findMany({
@@ -1649,7 +1644,9 @@ test("cancel during a run-task wait stops promptly with a canceled result (issue
     console.log(JSON.stringify({
       elapsed,
       status: final?.status,
-      resultStatuses: results.map((row) => row.status),
+      delivered,
+      lateStatus: late.status,
+      resultStatuses: Object.fromEntries(results.map((row) => [row.runTaskId, row.status])),
       taskCanceledLine: text.includes('run task "task" canceled.'),
       stateMachineLeak: text.includes("Illegal run status transition"),
       errorLeak: text.includes("[terrence ERROR]"),
@@ -1665,10 +1662,17 @@ test("cancel during a run-task wait stops promptly with a canceled result (issue
   );
 
   // The 20s task timeout must not be waited out: cancellation ends the wait.
-  expect(result.elapsed).toBeLessThan(15000);
-  expect(result.status).toBe("canceled");
-  expect(result.resultStatuses).toEqual(["canceled"]);
-  expect(result.taskCanceledLine).toBe(true);
-  expect(result.stateMachineLeak).toBe(false);
-  expect(result.errorLeak).toBe(false);
+  expect(result["elapsed"]).toBeLessThan(15000);
+  expect(result["status"]).toBe("canceled");
+  expect(result["delivered"]).toEqual(["/finished", "/task"]);
+  expect(result["resultStatuses"]).toEqual({
+    finished: "passed",
+    task: "canceled",
+    later: "canceled",
+    last: "canceled",
+  });
+  expect(result["lateStatus"]).toBe(409);
+  expect(result["taskCanceledLine"]).toBe(true);
+  expect(result["stateMachineLeak"]).toBe(false);
+  expect(result["errorLeak"]).toBe(false);
 }, 60_000);

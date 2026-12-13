@@ -1,135 +1,69 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { eq, inArray } from "drizzle-orm";
-import { app } from "../../src/app";
 import { db } from "../../src/db";
-import { apiTokens, organizationMemberships, organizations, users, workspaces } from "../../src/db/schema";
+import { workspaces } from "../../src/db/schema";
+import { cleanupSeed, jsonHeaders, persistSeed, request, seedOrg } from "./compat_contract_helpers";
 
-/**
- * NOT-013: Optional pagination semantics parity.
- *
- * the reference format list endpoints treat absent pagination params as "first page, default
- * size" rather than "return every row". Terrence mirrors this via
- * pageRequest (src/lib/utils.ts:1127): absent -> { number: 1, size: 20 },
- * with `page[size]` clamped to a maximum of 100. These tests pin that
- * contract through the real workspace-list endpoint so a refactor that
- * silently changes the default size or drops the cap is caught.
- */
-describe("Workspace list pagination semantics (NOT-013)", () => {
-  const suffix = crypto.randomUUID();
-  const userId = `usr-${suffix}`;
-  const orgId = `org-${suffix}`;
-  const orgName = `pagsem-${suffix}`;
-  const token = `token-${suffix}`;
-  const workspaceIds: string[] = [];
+describe("workspace list pagination", () => {
+  const seed = seedOrg("pages");
+  const collection = `/api/v2/organizations/${seed.orgName}/workspaces`;
+  const rows = Array.from({ length: 101 }, (_, index) => ({
+    id: crypto.randomUUID(),
+    name: `workspace-${String(index).padStart(3, "0")}`,
+    orgId: seed.orgId,
+  }));
+  const names = rows.map(({ name }) => name);
 
-  const request = (path: string) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      }),
-    );
-
-  const createdNames = Array.from({ length: 45 }, (_, i) => `ws-${String(i).padStart(2, "0")}-${suffix}`);
+  const page = async (path: string) => {
+    const response = await request(path, { headers: jsonHeaders(seed.token) });
+    expect(response.status).toBe(200);
+    const { data, meta, links } = await response.json();
+    return {
+      names: data.map((item: { attributes: { name: string } }) => item.attributes.name),
+      pagination: meta.pagination,
+      links,
+    };
+  };
 
   beforeAll(async () => {
-    await db.insert(users).values({ id: userId, username: userId, passwordHash: "unused" });
-    await db.insert(organizations).values({ id: orgId, name: orgName });
-    await db.insert(organizationMemberships).values({
-      id: `mem-${suffix}`,
-      userId,
-      orgId,
-      role: "owner",
-      status: "active",
-    });
-    await db.insert(apiTokens).values({ id: `tok-${suffix}`, token: hashAuthenticationToken(token), userId });
-    for (const name of createdNames) {
-      const id = `ws-${suffix}-${name}`;
-      workspaceIds.push(id);
-      await db.insert(workspaces).values({ id, name, orgId });
+    await persistSeed(seed);
+    // Insert out of order to distinguish name sorting from insertion order.
+    await db.insert(workspaces).values([...rows].reverse());
+  });
+  afterAll(() => cleanupSeed(seed));
+
+  it("defaults missing or invalid pagination parameters to the first 20 rows", async () => {
+    for (const query of ["", "?page[number]=0&page[size]=-5", "?page[number]=abc&page[size]=xyz"]) {
+      const first = await page(collection + query);
+      expect(first.names).toEqual(names.slice(0, 20));
+      expect(first.pagination).toMatchObject({
+        "current-page": 1,
+        "page-size": 20,
+        "total-count": 101,
+        "total-pages": 6,
+        "next-page": 2,
+        "prev-page": null,
+      });
     }
   });
 
-  afterAll(async () => {
-    await db.delete(workspaces).where(inArray(workspaces.id, workspaceIds));
-    await db.delete(apiTokens).where(eq(apiTokens.token, token));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.id, `mem-${suffix}`));
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(users).where(eq(users.id, userId));
+  it("follows next and previous links with a custom page size and returns no rows past the last page", async () => {
+    const first = await page(`${collection}?page%5Bsize%5D=10`);
+    expect(first.names).toEqual(names.slice(0, 10));
+    const second = await page(first.links.next);
+    expect(second.names).toEqual(names.slice(10, 20));
+    expect(second.pagination).toMatchObject({ "page-size": 10, "current-page": 2, "total-pages": 11 });
+    expect((await page(second.links.prev)).names).toEqual(first.names);
+    const past = await page(`${collection}?page[number]=12&page[size]=10`);
+    expect(past.names).toEqual([]);
+    expect(past.pagination).toMatchObject({ "current-page": 12, "total-pages": 11, "next-page": null });
   });
 
-  it("absent pagination params return the default first page of 20 (not all rows)", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/workspaces`);
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.data).toHaveLength(20);
-    expect(body.meta.pagination).toMatchObject({
-      "current-page": 1,
-      "page-size": 20,
-      "total-count": 45,
-      "total-pages": 3,
-    });
-    // next-page must be present (more pages exist); prev must be null on page 1.
-    expect(body.meta.pagination["next-page"]).toBe(2);
-    expect(body.meta.pagination["prev-page"]).toBe(null);
-  });
-
-  it("honors an explicit page[size] and returns the matching slice", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/workspaces?page%5Bnumber%5D=1&page%5Bsize%5D=10`);
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.data).toHaveLength(10);
-    expect(body.meta.pagination["page-size"]).toBe(10);
-    expect(body.meta.pagination["total-pages"]).toBe(5);
-
-    // Page 2 must return a disjoint slice and report the requested page in meta.
-    const page2 = await request(`/api/v2/organizations/${orgName}/workspaces?page%5Bnumber%5D=2&page%5Bsize%5D=10`);
-    expect(page2.status).toBe(200);
-    const page2Body = await page2.json();
-    const page1Ids = body.data.map((w: { id: string }) => w.id);
-    const page2Ids = page2Body.data.map((w: { id: string }) => w.id);
-    expect(page2Body.data).toHaveLength(10);
-    expect(page2Body.meta.pagination["current-page"]).toBe(2);
-    expect(page2Ids).not.toEqual(page1Ids);
-    expect(page2Ids.some((id: string) => page1Ids.includes(id))).toBe(false);
-  });
-
-  it("clamps page[size] to the 100 maximum", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/workspaces?page%5Bsize%5D=500`);
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    // 45 rows total, requested 500 -> clamped to 100 but capped by total count.
-    expect(body.meta.pagination["page-size"]).toBe(100);
-    expect(body.data).toHaveLength(45);
-  });
-
-  it("returns an empty page with correct meta when page[number] exceeds total pages", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/workspaces?page%5Bnumber%5D=99&page%5Bsize%5D=10`);
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.data).toHaveLength(0);
-    expect(body.meta.pagination["current-page"]).toBe(99);
-    expect(body.meta.pagination["total-pages"]).toBe(5);
-    expect(body.meta.pagination["next-page"]).toBe(null);
-  });
-
-  it("falls back to defaults for non-positive / non-numeric pagination values", async () => {
-    const nonPositive = await request(
-      `/api/v2/organizations/${orgName}/workspaces?page%5Bnumber%5D=0&page%5Bsize%5D=-5`,
-    );
-    expect(nonPositive.status).toBe(200);
-    const body = await nonPositive.json();
-    expect(body.data).toHaveLength(20);
-    expect(body.meta.pagination["current-page"]).toBe(1);
-    expect(body.meta.pagination["page-size"]).toBe(20);
-
-    // Non-numeric values must also fall back to the defaults rather than 5xx.
-    const nonNumeric = await request(
-      `/api/v2/organizations/${orgName}/workspaces?page%5Bnumber%5D=abc&page%5Bsize%5D=xyz`,
-    );
-    expect(nonNumeric.status).toBe(200);
-    const body2 = await nonNumeric.json();
-    expect(body2.meta.pagination["current-page"]).toBe(1);
-    expect(body2.meta.pagination["page-size"]).toBe(20);
+  it("caps oversized pages at 100 and serves the remaining workspace on the next page", async () => {
+    const first = await page(`${collection}?page[size]=500`);
+    expect(first.pagination).toMatchObject({ "page-size": 100, "total-pages": 2, "total-count": 101 });
+    expect(first.names).toEqual(names.slice(0, 100));
+    const last = await page(first.links.next);
+    expect(last.names).toEqual(names.slice(100));
+    expect(last.links.next).toBeNull();
   });
 });

@@ -1,237 +1,217 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
+import { ArrowUpRight, Database, Fingerprint, History, ShieldCheck, Users, type LucideIcon } from "lucide-react";
+import { Card, CardContent, CardHeader } from "../../components/ui/card";
+import { Callout } from "../../components/ui/callout";
+import { ErrorPanel } from "../../components/ui/error-panel";
+import { Spinner } from "../../components/ui/spinner";
 import { fetchApi } from "../../lib/api";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/card";
-import { Button } from "../../components/ui/button";
-import { type DataItem, type SecuritySummary } from "./types";
-function ProviderStatusRow(props: Readonly<{ label: string; enabled: boolean }>): React.JSX.Element {
-  const { label, enabled } = props;
-  return (
-    <div className="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
-      <span>{label}</span>
-      <span className={enabled ? "font-medium text-success" : "text-muted-foreground"}>
-        {enabled ? "Enabled" : "Disabled"}
-      </span>
-    </div>
-  );
-}
-type DatabaseMetrics = Readonly<{
-  sizeBytes: number;
-  walSizeBytes: number | null;
-  journalMode: string;
-  pageSize: number;
-  pageCount: number;
-  path: string;
+import { formatDateTime } from "../../lib/utils";
+
+type Overview = Readonly<{
+  signIn: { local: boolean; saml: boolean; oidc: boolean; ldap: boolean; signup: boolean };
+  accounts: { total: number; admins: number; suspended: number };
+  sandbox: {
+    enabled: boolean;
+    available: boolean;
+    reason: string | null;
+    "extra-rw-allowed": boolean;
+    "net-policy": "allow" | "deny" | "invalid";
+  };
+  database: {
+    driver: "sqlite" | "postgres";
+    sizeBytes: number;
+    walSizeBytes: number | null;
+    journalMode: string;
+  } | null;
+  events: { id: string; action: string; resource: string; createdAt: number }[];
 }>;
-function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || bytes < 0) return "—";
+
+function formatBytes(bytes: number | null): string {
+  if (bytes === null || bytes < 0) return "—";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
-function DatabaseStorageCard(): React.JSX.Element {
-  const [metrics, setMetrics] = useState<DatabaseMetrics | null>(null);
-  useEffect((): (() => void) => {
-    let cancelled = false;
-    void fetchApi<{ data?: DatabaseMetrics | null }>("/api/v2/admin/database-metrics")
-      .then((body): void => {
-        if (!cancelled) {
-          setMetrics(body.data ?? null);
-        }
-      })
-      .catch((): void => {
-        // Admin-only page; a failed metrics fetch leaves the card empty.
-      });
-    return (): void => {
-      cancelled = true;
-    };
-  }, []);
-  const totalBytes = metrics === null ? null : metrics.sizeBytes + (metrics.walSizeBytes ?? 0);
-  const renderRow = (label: string, value: string): React.JSX.Element => (
-    <div className="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
-      <span>{label}</span>
-      <span className="font-mono text-xs text-foreground/85">{value}</span>
-    </div>
-  );
-  return (
-    <Card>
-      <CardHeader variant="section">
-        <CardTitle className="text-base">Database storage</CardTitle>
-        <CardDescription>On-disk footprint of the SQLite store.</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-3">
-        {metrics === null ? (
-          renderRow("Total on disk", "—")
-        ) : (
-          <>
-            {renderRow("Total on disk", formatBytes(totalBytes))}
-            {renderRow("Database file", formatBytes(metrics.sizeBytes))}
-            {renderRow("WAL sidecar", formatBytes(metrics.walSizeBytes))}
-            {renderRow("Journal mode", metrics.journalMode)}
-          </>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
 
-function ExecutionIsolationCard({ summary }: Readonly<{ summary: SecuritySummary }>): React.JSX.Element {
-  return (
-    <Card>
-      <CardHeader variant="section">
-        <CardTitle className="text-base">Execution isolation</CardTitle>
-        <CardDescription>Whether Terraform runs are required and supported by the host.</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-3">
-        <div className="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
-          <span>Sandbox required</span>
-          <span className={summary.sandboxEnabled ? "font-medium text-success" : "font-medium text-warning"}>
-            {summary.sandboxEnabled ? "Yes" : "No"}
-          </span>
-        </div>
-        <div className="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
-          <span>Sandbox available</span>
-          <span className={summary.sandboxAvailable ? "font-medium text-success" : "font-medium text-destructive"}>
-            {summary.sandboxAvailable ? "Available" : "Unavailable"}
-          </span>
-        </div>
-        <div className="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
-          <span>Run network policy</span>
-          <span
-            className={
-              summary.sandboxNetPolicy === "invalid"
-                ? "font-medium text-destructive"
-                : summary.sandboxNetPolicy === "deny"
-                  ? "font-medium text-success"
-                  : "text-muted-foreground"
-            }
-          >
-            {summary.sandboxNetPolicy === "deny"
-              ? "Deny (TCP bind/connect only)"
-              : summary.sandboxNetPolicy === "invalid"
-                ? "Invalid"
-                : "Allow"}
-          </span>
-        </div>
-        {summary.sandboxReason !== null && <p className="text-xs text-muted-foreground">{summary.sandboxReason}</p>}
-        {summary.sandboxExtraRwAllowed && (
-          <div className="rounded-md border border-warning/50 bg-warning/10 px-3 py-2 text-sm text-warning">
-            Warning: extra sandbox read-write paths are enabled (TERRENCE_SANDBOX_EXTRA_RW_ALLOWED). The sandbox
-            allow-list is widened beyond the default.
-          </div>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
-function AuditEventsCard({
-  auditLogs,
-  onOpenAuditLog,
+function OverviewCard({
+  icon,
+  title,
+  to,
+  action,
+  children,
 }: Readonly<{
-  auditLogs: DataItem[];
-  onOpenAuditLog: () => void;
+  icon: LucideIcon;
+  title: string;
+  to?: string;
+  action?: string;
+  children: ReactNode;
+}>): React.JSX.Element {
+  const Icon = icon;
+  return (
+    <Card className="min-w-0 gap-2">
+      <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="flex items-center gap-2 text-base font-semibold">
+          <Icon className="size-4.5 text-muted-foreground" aria-hidden="true" />
+          {title}
+        </h2>
+        {to !== undefined && (
+          <Link
+            className="inline-flex min-h-8 items-center gap-1 rounded text-sm font-medium text-primary hover:underline"
+            to={to}
+          >
+            {action}
+            <ArrowUpRight className="size-3.5" aria-hidden="true" />
+          </Link>
+        )}
+      </CardHeader>
+      <CardContent>{children}</CardContent>
+    </Card>
+  );
+}
+
+function Metric({
+  label,
+  tone = "",
+  children,
+}: Readonly<{
+  label: string;
+  tone?: string;
+  children: ReactNode;
 }>): React.JSX.Element {
   return (
-    <Card>
-      <CardHeader variant="section">
-        <CardTitle className="text-base">Latest audit events</CardTitle>
-        <CardDescription>Most recent administrative events returned by the instance.</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-3">
-        <p className="text-2xl font-semibold text-foreground">{auditLogs.length}</p>
-        <p className="text-sm text-muted-foreground">
-          {auditLogs.length === 0
-            ? "No recent events returned"
-            : `Showing ${auditLogs.length} latest event${auditLogs.length === 1 ? "" : "s"}`}
-        </p>
-        {auditLogs[0]?.attributes.action !== undefined && (
-          <p className="truncate text-sm text-foreground/85">Latest: {auditLogs[0].attributes.action}</p>
-        )}
-        <Button variant="outline" size="sm" onClick={onOpenAuditLog}>
-          Open audit log
-        </Button>
-      </CardContent>
-    </Card>
+    <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 py-2.5 last:pb-0">
+      <dt className="text-muted-foreground">{label}</dt>
+      <dd className={`font-medium tabular-nums ${tone}`}>{children}</dd>
+    </div>
   );
 }
 
-export function SecurityOverview(
-  props: Readonly<{
-    navigate: (path: string) => void;
-    samlEnabled: boolean;
-    oidcEnabled: boolean;
-    ldapEnabled: boolean;
-    securitySummary: SecuritySummary;
-    users: DataItem[];
-    auditLogs: DataItem[];
-  }>,
-): React.JSX.Element {
-  const { navigate, samlEnabled, oidcEnabled, ldapEnabled, securitySummary, users, auditLogs } = props;
+function Provider({ label, enabled }: Readonly<{ label: string; enabled: boolean }>): React.JSX.Element {
   return (
-    <div className="space-y-6">
-      <div>
-        <h2 className="text-lg font-semibold text-foreground">Site overview</h2>
-        <p className="text-sm text-muted-foreground">
-          A quick read of the instance-wide controls that protect access and runs.
-        </p>
+    <Metric label={label} tone={enabled ? "text-success-text" : "text-muted-foreground"}>
+      {enabled ? "Enabled" : "Disabled"}
+    </Metric>
+  );
+}
+
+function ExecutionIsolation({ sandbox }: Readonly<{ sandbox: Overview["sandbox"] }>): React.JSX.Element {
+  const policy = sandbox["net-policy"];
+  return (
+    <OverviewCard title="Execution isolation" icon={ShieldCheck} to="/app/admin/runs" action="Run queue">
+      <dl className="divide-y">
+        <Metric label="Sandbox required" tone={sandbox.enabled ? "" : "text-warning-text"}>
+          {sandbox.enabled ? "Yes" : "No"}
+        </Metric>
+        <Metric label="Sandbox available" tone={sandbox.available ? "text-success-text" : "text-destructive"}>
+          {sandbox.available ? "Available" : "Unavailable"}
+        </Metric>
+        <Metric label="Run network policy" tone={policy === "invalid" ? "text-destructive" : ""}>
+          {policy === "deny" ? "Deny (TCP bind/connect only)" : policy === "invalid" ? "Invalid" : "Allow"}
+        </Metric>
+      </dl>
+      {sandbox.reason !== null && <p className="mt-3 break-words text-sm text-muted-foreground">{sandbox.reason}</p>}
+      {sandbox["extra-rw-allowed"] && (
+        <Callout tone="warning" className="mt-3">
+          Runs can write to additional paths. Review{" "}
+          <code className="break-all">TERRENCE_SANDBOX_EXTRA_RW_ALLOWED</code>.
+        </Callout>
+      )}
+    </OverviewCard>
+  );
+}
+
+function OverviewContent({ summary }: Readonly<{ summary: Overview }>): React.JSX.Element {
+  const { signIn, accounts, database, sandbox, events } = summary;
+  return (
+    <div className="@container space-y-5">
+      <div className="grid gap-5 @2xl:grid-cols-2">
+        <OverviewCard title="Account safeguards" icon={Users} to="/app/admin/users" action="Manage users">
+          <dl className="divide-y">
+            <Metric label="Accounts">{accounts.total}</Metric>
+            <Metric label="Site administrators">{accounts.admins}</Metric>
+            <Metric label="Suspended users">{accounts.suspended}</Metric>
+            <Metric label="Local account signup" tone={signIn.signup ? "text-warning-text" : ""}>
+              {signIn.signup ? "Enabled" : "Disabled"}
+            </Metric>
+          </dl>
+        </OverviewCard>
+        <OverviewCard title="Identity providers" icon={Fingerprint} to="/app/admin/auth" action="Configure">
+          <dl className="divide-y">
+            <Provider label="Local password" enabled={signIn.local} />
+            <Provider label="SAML SSO" enabled={signIn.saml} />
+            <Provider label="OpenID Connect" enabled={signIn.oidc} />
+            <Provider label="LDAP" enabled={signIn.ldap} />
+          </dl>
+        </OverviewCard>
+        <ExecutionIsolation sandbox={sandbox} />
+        <OverviewCard title="Database storage" icon={Database} to="/app/admin/operations" action="Operations">
+          {database === null ? (
+            <p className="py-3 text-muted-foreground">Storage metrics are unavailable. Refresh to try again.</p>
+          ) : (
+            <dl className="divide-y">
+              <Metric label={database.driver === "postgres" ? "PostgreSQL database" : "Total on disk"}>
+                {formatBytes(database.sizeBytes + (database.walSizeBytes ?? 0))}
+              </Metric>
+              {database.driver === "sqlite" && (
+                <>
+                  <Metric label="SQLite database file">{formatBytes(database.sizeBytes)}</Metric>
+                  <Metric label="WAL sidecar">{formatBytes(database.walSizeBytes)}</Metric>
+                </>
+              )}
+              <Metric label="Journal mode">{database.journalMode.toUpperCase()}</Metric>
+            </dl>
+          )}
+        </OverviewCard>
       </div>
-      <div className="grid gap-4 md:grid-cols-2">
-        <Card>
-          <CardHeader variant="section">
-            <CardTitle className="text-base">Identity providers</CardTitle>
-            <CardDescription>Configured sign-in paths for this instance.</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <ProviderStatusRow label="SAML SSO" enabled={samlEnabled} />
-            <ProviderStatusRow label="OpenID Connect" enabled={oidcEnabled} />
-            <ProviderStatusRow label="LDAP" enabled={ldapEnabled} />
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={(): void => {
-                navigate("/app/admin/auth");
-              }}
-            >
-              Open authentication settings
-            </Button>
-          </CardContent>
-        </Card>
-        <DatabaseStorageCard />
-        <Card>
-          <CardHeader variant="section">
-            <CardTitle className="text-base">Account safeguards</CardTitle>
-            <CardDescription>Local access and privileged-account posture.</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <div className="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
-              <span>Local account signup</span>
-              <span className={securitySummary.signupEnabled ? "font-medium text-warning" : "font-medium text-success"}>
-                {securitySummary.signupEnabled ? "Enabled" : "Disabled"}
-              </span>
-            </div>
-            <div className="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
-              <span>Site administrators</span>
-              <span className="font-medium text-foreground">
-                {users.filter((item): boolean => item.attributes["is-site-admin"] === true).length}
-              </span>
-            </div>
-            <div className="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
-              <span>Suspended users</span>
-              <span className="font-medium text-foreground">
-                {users.filter((item): boolean => item.attributes["is-suspended"] === true).length}
-              </span>
-            </div>
-          </CardContent>
-        </Card>
-        <ExecutionIsolationCard summary={securitySummary} />
-        <AuditEventsCard
-          auditLogs={auditLogs}
-          onOpenAuditLog={(): void => {
-            navigate("/app/admin/audit");
-          }}
-        />
-      </div>
+      <OverviewCard title="Latest audit events" icon={History} action="Open audit log" to="/app/admin/audit">
+        {events.length === 0 ? (
+          <p className="py-3 text-muted-foreground">No recent events returned</p>
+        ) : (
+          <ol className="divide-y">
+            {events.map(
+              (event): React.JSX.Element => (
+                <li
+                  key={event.id}
+                  className="grid gap-x-5 gap-y-1 py-3 last:pb-0 @2xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"
+                >
+                  <span className="break-words font-medium">{event.action}</span>
+                  <span className="break-words text-muted-foreground">{event.resource}</span>
+                  <span className="tabular-nums text-muted-foreground">{formatDateTime(event.createdAt)}</span>
+                </li>
+              ),
+            )}
+          </ol>
+        )}
+      </OverviewCard>
     </div>
   );
+}
+
+export function SecurityOverview({ onRetry }: Readonly<{ onRetry: () => void }>): React.JSX.Element {
+  const [summary, setSummary] = useState<Overview | null>(null);
+  const [error, setError] = useState<Error | null>(null);
+  useEffect((): (() => void) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    void fetchApi<{ data: Overview }>("/api/v2/admin/overview", { signal })
+      .then(({ data }): void => {
+        if (!signal.aborted) setSummary(data);
+      })
+      .catch((cause: unknown): void => {
+        if (!signal.aborted) setError(cause instanceof Error ? cause : new Error("Please try again."));
+      });
+    return (): void => {
+      controller.abort();
+    };
+  }, []);
+  if (error !== null) return <ErrorPanel title="Could not load the site overview" error={error} onRetry={onRetry} />;
+  if (summary === null)
+    return (
+      <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+        <Spinner /> Loading site overview…
+      </p>
+    );
+  return <OverviewContent summary={summary} />;
 }

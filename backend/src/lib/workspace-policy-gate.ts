@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import type { db } from "../db";
 import type { DeepReadonly } from "./types";
-import { logs, policies, policyChecks, policySetParameters, policySets } from "../db/schema";
-import { resolveWorkspacePolicySetIds } from "./policy-set-scope";
+import { logs, type policies, policyChecks, policySetParameters, type policySets } from "../db/schema";
+import { resolveWorkspacePolicySets } from "./policy-set-scope";
+import { policiesForSets } from "./policy-membership";
 import { getPolicyEnforcementSettings, type PolicyEnforcementSettings } from "./policy-enforcement";
 import { newResourceId } from "./resource-id";
 import { nativePolicySnapshotInfo, nativeAdmissionError, type NativeSnapshotInfo } from "./tfpolicy-native";
@@ -51,21 +52,19 @@ export async function loadWorkspacePolicySnapshot(
   database: Database,
   workspace: Workspace,
 ): Promise<WorkspacePolicySnapshot> {
-  const ids = await resolveWorkspacePolicySetIds(database, workspace.id, workspace.orgId);
-  const [sets, policyRows, parameters, enforcement] = await Promise.all([
-    ids.length === 0
-      ? []
-      : database.query.policySets.findMany({
-          where: and(inArray(policySets.id, ids), eq(policySets.orgId, workspace.orgId)),
-        }),
-    ids.length === 0 ? [] : database.query.policies.findMany({ where: inArray(policies.policySetId, ids) }),
+  const sets = await resolveWorkspacePolicySets(database, workspace.id, workspace.orgId);
+  const ids = sets.map((set) => set.id);
+  const [policyRows, parameters, enforcement] = await Promise.all([
+    policiesForSets(database, ids, workspace.orgId),
     ids.length === 0
       ? []
       : database.query.policySetParameters.findMany({ where: inArray(policySetParameters.policySetId, ids) }),
     getPolicyEnforcementSettings(database),
   ]);
   sets.sort((a, b) => a.id.localeCompare(b.id));
-  policyRows.sort((a, b) => a.id.localeCompare(b.id));
+  // Preserve the order of old single-set snapshots. Each additional membership
+  // contributes its own set ID to the fingerprint, even with identical source.
+  policyRows.sort((a, b) => a.id.localeCompare(b.id) || a.policySetId.localeCompare(b.policySetId));
   parameters.sort((a, b) => a.id.localeCompare(b.id));
   const enabledSets = sets.filter((set) =>
     set.kind === "opa" ? enforcement.opa : set.kind === "sentinel" ? enforcement.sentinel : true,
@@ -88,7 +87,7 @@ export async function loadWorkspacePolicySnapshot(
   return {
     fingerprint,
     sets: enabledSets,
-    policies: policyRows.filter((policy) => policy.policySetId !== null && enabledIds.has(policy.policySetId)),
+    policies: policyRows.filter((policy) => enabledIds.has(policy.policySetId)),
     parameters,
     enforcement,
     disabledSets: sets.filter((set) => !enabledIds.has(set.id)),
@@ -161,16 +160,30 @@ export async function captureWorkspacePolicyEvaluation(
   return { id, snapshot };
 }
 
+async function runChecks(
+  // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- Drizzle clients are stateful.
+  database: Database,
+  runId: string,
+  checkpointsOnly = false,
+): Promise<readonly Check[]> {
+  return await database.query.policyChecks.findMany({
+    where: and(
+      eq(policyChecks.runId, runId),
+      checkpointsOnly ? isNull(policyChecks.policyId) : undefined,
+      checkpointsOnly ? isNull(policyChecks.policySetId) : undefined,
+    ),
+    orderBy: [desc(policyChecks.createdAt), desc(policyChecks.id)],
+  });
+}
+
 export async function latestWorkspacePolicyEvaluation(
   // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- Drizzle clients are stateful.
   database: Database,
   runId: string,
 ): Promise<Check | undefined> {
-  const checks = await database.query.policyChecks.findMany({
-    where: eq(policyChecks.runId, runId),
-    orderBy: [desc(policyChecks.createdAt), desc(policyChecks.id)],
-  });
-  return checks.find(isPolicyEvaluationCheckpoint);
+  // Skip engine output when only the checkpoint is needed. Rows with deleted
+  // foreign keys can also have two null IDs, so still require the marker.
+  return (await runChecks(database, runId, true)).find(isPolicyEvaluationCheckpoint);
 }
 
 export async function completeWorkspacePolicyEvaluation(
@@ -188,18 +201,56 @@ export async function completeWorkspacePolicyEvaluation(
   return unchanged;
 }
 
-function policyCheckAllowsApply(
+function policyCheckDecision(
   policy: Readonly<{ enforcementLevel: string }>,
   set: Readonly<{ kind: string; overridable: boolean | null }> | undefined,
   check: Check,
   checkpointId: string,
+): "pass" | "override" | "block" {
+  if (check.status === "passed" || (check.status === "failed" && policy.enforcementLevel === "advisory")) return "pass";
+  if (!policyFailureIsOverridable(policy, set)) return "block";
+  if (check.status === "overridden" && check.result?.["overrideEvaluationId"] === checkpointId) return "pass";
+  return ["failed", "soft_failed"].includes(check.status) ? "override" : "block";
+}
+
+// The same policy can be checked with different parameters and override rules.
+// Validate and select override targets from the same snapshot of both tables.
+function verifiedChecks(
+  snapshot: DeepReadonly<WorkspacePolicySnapshot>,
+  checks: readonly Check[],
+  checkpointId: string,
   allowOverride: boolean,
-): boolean {
-  if (check.status === "passed") return true;
-  if (check.status === "failed" && policy.enforcementLevel === "advisory") return true;
-  if (!policyFailureIsOverridable(policy, set)) return false;
-  if (check.status === "overridden") return check.result?.["overrideEvaluationId"] === checkpointId;
-  return allowOverride && ["failed", "soft_failed"].includes(check.status);
+): string | readonly Check[] {
+  const sets = new Map(snapshot.sets.map((set) => [set.id, set]));
+  const byMembership = new Map<string, Check>();
+  const overrides: Check[] = [];
+  const incomplete = "Apply blocked: a policy evaluation is missing or duplicated; create a new plan";
+  const nativeCheck = (check: Check): boolean =>
+    check.result?.["native"] === true &&
+    check.policyId === null &&
+    sets.get(check.policySetId ?? "")?.kind === "tfpolicy";
+  for (const check of checks) {
+    if (check.result?.["policyEvaluationId"] !== checkpointId) continue;
+    if (nativeCheck(check)) {
+      if (check.status === "soft_failed" && check.result["nativeEnforcement"] === "mandatory_overridable")
+        overrides.push(check);
+      continue;
+    }
+    const key = JSON.stringify([check.policyId, check.policySetId]);
+    if (byMembership.has(key)) return incomplete;
+    byMembership.set(key, check);
+  }
+  if (byMembership.size !== snapshot.policies.length) return incomplete;
+  for (const policy of snapshot.policies) {
+    const check = byMembership.get(JSON.stringify([policy.id, policy.policySetId]));
+    if (check === undefined) return incomplete;
+    const decision = policyCheckDecision(policy, sets.get(policy.policySetId ?? ""), check, checkpointId);
+    if (decision === "pass") continue;
+    if (decision === "block" || !allowOverride)
+      return `Apply blocked: policy ${policy.name} ${check.status}; a successful evaluation or authorized override is required`;
+    overrides.push(check);
+  }
+  return overrides;
 }
 
 /** Invalid persisted settings or a failed read must deny admission, rather than
@@ -212,7 +263,8 @@ export async function workspacePolicyExecutionError(
   allowOverride = false,
 ): Promise<string | null> {
   try {
-    return await workspacePolicyExecutionErrorImpl(database, workspace, runId, allowOverride);
+    const outcome = await workspacePolicyAdmission(database, workspace, runId, allowOverride);
+    return typeof outcome === "string" ? outcome : null;
   } catch (error: unknown) {
     return `Apply blocked: policy configuration could not be verified: ${error instanceof Error ? error.message : "unknown error"}`;
   }
@@ -223,23 +275,24 @@ function nativeRuntimeConfigured(snapshot: DeepReadonly<WorkspacePolicySnapshot>
 }
 
 /** Recheck the exact generation at override and immediately before apply. */
-async function workspacePolicyExecutionErrorImpl(
+async function workspacePolicyAdmission(
   // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- Drizzle clients are stateful.
   database: Database,
   workspace: Workspace,
   runId?: string,
   allowOverride = false,
-): Promise<string | null> {
+): Promise<string | readonly Check[]> {
   const snapshot = await loadWorkspacePolicySnapshot(database, workspace);
   const hasNative = snapshot.sets.some((set) => set.kind === "tfpolicy");
   const unsupported = unsupportedRuntimeError(snapshot, nativeRuntimeConfigured(snapshot, runId));
   if (unsupported !== null) return `Apply blocked: ${unsupported}`;
-  if (runId === undefined) return null;
-  const checkpoint = await latestWorkspacePolicyEvaluation(database, runId);
+  if (runId === undefined) return [];
+  const checks = await runChecks(database, runId);
+  const checkpoint = checks.find(isPolicyEvaluationCheckpoint);
   // Historical runs without policy requirements remain usable. Newly attached
   // policies must never inherit a historical plan's implicit approval.
   if (checkpoint === undefined)
-    return snapshot.sets.length === 0 ? null : "Apply blocked: policy evaluation is missing; create a new plan";
+    return snapshot.sets.length === 0 ? [] : "Apply blocked: policy evaluation is missing; create a new plan";
   if (checkpoint.result?.["fingerprint"] !== snapshot.fingerprint)
     return "Apply blocked: policies or enforcement settings changed after evaluation; create a new plan";
   if (checkpoint.status !== "passed")
@@ -248,18 +301,7 @@ async function workspacePolicyExecutionErrorImpl(
     const reason = await nativeAdmissionError(database, workspace, runId, checkpoint, snapshot, allowOverride);
     if (reason !== null) return `Apply blocked: ${reason}`;
   }
-  const checks = await database.query.policyChecks.findMany({ where: eq(policyChecks.runId, runId) });
-  const currentChecks = checks.filter((check) => check.result?.["policyEvaluationId"] === checkpoint.id);
-  for (const policy of snapshot.policies) {
-    const matches = currentChecks.filter((check) => check.policyId === policy.id);
-    if (matches.length !== 1) return "Apply blocked: a policy evaluation is missing or duplicated; create a new plan";
-    const check = matches[0];
-    if (check === undefined) return "Apply blocked: policy evaluation is missing";
-    const set = snapshot.sets.find((item) => item.id === policy.policySetId);
-    if (policyCheckAllowsApply(policy, set, check, checkpoint.id, allowOverride)) continue;
-    return `Apply blocked: policy ${policy.name} ${check.status}; a successful evaluation or authorized override is required`;
-  }
-  return null;
+  return verifiedChecks(snapshot, checks, checkpoint.id, allowOverride);
 }
 
 /** Validated override targets from this evaluation only. Call in the transaction
@@ -271,25 +313,11 @@ export async function overridableWorkspacePolicyChecks(
   runId: string,
   checkId?: string,
 ): Promise<readonly Check[]> {
-  if ((await workspacePolicyExecutionError(database, workspace, runId, true)) !== null) return [];
-  const checkpoint = await latestWorkspacePolicyEvaluation(database, runId);
-  if (checkpoint === undefined) return [];
-  const snapshot = await loadWorkspacePolicySnapshot(database, workspace);
-  const checks = await database.query.policyChecks.findMany({ where: eq(policyChecks.runId, runId) });
-  return checks.filter((check) => {
-    if (checkId !== undefined && check.id !== checkId) return false;
-    if (check.result?.["policyEvaluationId"] !== checkpoint.id || !["failed", "soft_failed"].includes(check.status))
-      return false;
-    if (check.result["native"] === true) {
-      const set = snapshot.sets.find((item) => item.id === check.policySetId);
-      return (
-        set?.kind === "tfpolicy" &&
-        check.status === "soft_failed" &&
-        check.result["nativeEnforcement"] === "mandatory_overridable"
-      );
-    }
-    const policy = snapshot.policies.find((item) => item.id === check.policyId);
-    const set = snapshot.sets.find((item) => item.id === policy?.policySetId);
-    return policy !== undefined && policyFailureIsOverridable(policy, set);
-  });
+  try {
+    const outcome = await workspacePolicyAdmission(database, workspace, runId, true);
+    if (typeof outcome === "string") return [];
+    return checkId === undefined ? outcome : outcome.filter((check) => check.id === checkId);
+  } catch {
+    return [];
+  }
 }

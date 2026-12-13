@@ -5,6 +5,8 @@ import {
   agentPools,
   agentPoolTokens,
   apiTokens,
+  configurationVersions,
+  projects,
   organizationMemberships,
   runs,
   runTokens,
@@ -31,6 +33,7 @@ const runId = id("run");
 const stateId = id("state");
 const teamId = id("team");
 const scopedId = id("scoped-token");
+const memberNames = ["ordinary", "suspended", "site-admin", "scoped"];
 type Surface = "state" | "raw-plan" | "public-plan" | "state-link" | "variables";
 type Principal = {
   name: string;
@@ -108,7 +111,7 @@ beforeAll(async () => {
       ],
     });
   }
-  for (const name of ["ordinary", "suspended", "site-admin"]) {
+  for (const name of memberNames) {
     await db.insert(users).values({
       id: id(name),
       username: id(name),
@@ -120,8 +123,9 @@ beforeAll(async () => {
       id: id(`${name}-membership`),
       userId: id(name),
       orgId: seed.orgId,
-      role: name === "suspended" ? "owner" : "member",
+      role: name === "suspended" || name === "scoped" ? "owner" : "member",
     });
+    if (name === "scoped") continue;
     await db
       .insert(apiTokens)
       .values({ id: id(`${name}-token`), userId: id(name), token: hashAuthenticationToken(id(`${name}-credential`)) });
@@ -139,7 +143,7 @@ beforeAll(async () => {
     { id: id("org-token"), orgId: seed.orgId, token: hashAuthenticationToken(id("org-credential")) },
     {
       id: scopedId,
-      userId: seed.userId,
+      userId: id("scoped"),
       token: hashAuthenticationToken(id("scoped-credential")),
       scopes: JSON.stringify({
         version: 1,
@@ -185,12 +189,7 @@ afterAll(async () => {
   await db
     .delete(apiTokens)
     .where(
-      inArray(apiTokens.id, [
-        id("team-token"),
-        id("org-token"),
-        scopedId,
-        ...["ordinary", "suspended", "site-admin"].map((name) => id(`${name}-token`)),
-      ]),
+      inArray(apiTokens.id, [id("team-token"), id("org-token"), ...memberNames.map((name) => id(`${name}-token`))]),
     );
   await db.delete(teamWorkspaces).where(eq(teamWorkspaces.teamId, teamId));
   await db.delete(teams).where(eq(teams.id, teamId));
@@ -198,10 +197,8 @@ afterAll(async () => {
   await db.delete(stateVersions).where(inArray(stateVersions.workspaceId, [ws, otherWs, foreignWs]));
   await db.delete(runs).where(inArray(runs.workspaceId, [ws, otherWs, foreignWs]));
   await db.delete(workspaces).where(inArray(workspaces.id, [ws, otherWs, foreignWs]));
-  await db
-    .delete(organizationMemberships)
-    .where(inArray(organizationMemberships.userId, [id("ordinary"), id("suspended"), id("site-admin")]));
-  await db.delete(users).where(inArray(users.id, [id("ordinary"), id("suspended"), id("site-admin")]));
+  await db.delete(organizationMemberships).where(inArray(organizationMemberships.userId, memberNames.map(id)));
+  await db.delete(users).where(inArray(users.id, memberNames.map(id)));
   await cleanupSeed(seed);
   await cleanupSeed(foreign);
 });
@@ -232,6 +229,38 @@ test("credential classes cannot exchange run-read for state-read or escape their
       }
     }
   }
+});
+
+test("organization owners can plan in their own project but cannot discover or use another owner's", async () => {
+  const projectId = id("prj-local");
+  const workspaceId = id("ws-local");
+  await db.insert(projects).values({ id: projectId, orgId: seed.orgId, name: "local" });
+  await db.insert(workspaces).values({ id: workspaceId, orgId: seed.orgId, projectId, name: "local" });
+  await db
+    .insert(configurationVersions)
+    .values({ id: id("cv-local"), workspaceId, status: "uploaded", archivePath: "test-only/plan.tar.gz" });
+  const local = jsonHeaders(seed.token);
+  const outsider = jsonHeaders(foreign.token);
+  const org = "/api/v2/organizations/" + seed.orgName;
+  for (const path of [org, org + "/projects", "/api/v2/workspaces/" + workspaceId]) {
+    expect((await request(path, { headers: local })).status, path).toBe(200);
+    expect([403, 404], path).toContain((await request(path, { headers: outsider })).status);
+  }
+  const plan = (headers: Record<string, string>) =>
+    request("/api/v2/runs", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        data: {
+          type: "runs",
+          attributes: { "plan-only": true },
+          relationships: { workspace: { data: { type: "workspaces", id: workspaceId } } },
+        },
+      }),
+    });
+  expect([403, 404]).toContain((await plan(outsider)).status);
+  expect((await plan(local)).status).toBe(201);
+  expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).toHaveLength(1);
 });
 
 test("read-only and non-user credentials cannot plan, apply or write variables", async () => {

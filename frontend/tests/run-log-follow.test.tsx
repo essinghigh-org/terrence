@@ -1,5 +1,6 @@
 import { afterEach, expect, mock, test } from "bun:test";
 import { cleanup, fireEvent, render } from "@testing-library/react";
+import { MAX_LOG_DISPLAY_CHARS } from "../src/lib/log-display";
 import { RunLogOutput } from "../src/components/RunLogOutput";
 
 afterEach(cleanup);
@@ -101,4 +102,54 @@ test("operational log controls expose phase navigation, search counts, safe down
   expect(view.getByText("May contain secrets")).toBeTruthy();
   fireEvent.click(view.getByRole("button", { name: /Wrap/ }));
   expect(toggleWrap).toHaveBeenCalledTimes(1);
+});
+
+// Regression: 2f2b55a 742b959
+test("pausing a long log counts a partial line once and retains the latest failure", () => {
+  const output = (log: string): React.JSX.Element => (
+    <RunLogOutput active phase="apply" className="">
+      {log}
+    </RunLogOutput>
+  );
+  const progress = "aws_instance.web: Still creating... [10s elapsed]\r\n";
+  const log = "Initializing…\r\n" + progress.repeat(Math.ceil(MAX_LOG_DISPLAY_CHARS / progress.length));
+  const view = render(output(log));
+  const pane = view.getByRole("region");
+  expect(pane.textContent).not.toContain("Initializing…");
+  expect(pane.textContent).toContain("truncated");
+  fireEvent.click(view.getByRole("button", { name: "Pause following log" }));
+  view.rerender(output(log + "Error: Instance creation failed\r\n  on main."));
+  expect(view.getByText(/2 new lines/)).toBeTruthy();
+  view.rerender(output(log + "Error: Instance creation failed\r\n  on main.tf line 8\r\n"));
+  expect(view.getByText(/2 new lines/)).toBeTruthy();
+  expect(pane.textContent).toContain("Error: Instance creation failed");
+  fireEvent.click(view.getByRole("button", { name: "Follow log output" }));
+  expect(view.queryByText(/new lines/)).toBeNull();
+});
+
+test("search moves through literal matches without changing the log or following the stream", () => {
+  const text = "İnfo: [a.1]*\nERROR: [A.1]*\n[aX1]";
+  const view = render(
+    <RunLogOutput active phase="apply" className="">
+      {text}
+    </RunLogOutput>,
+  );
+  const input = view.getByRole("searchbox");
+  const pane = view.getByRole("region");
+  input.focus();
+  fireEvent.input(input, { target: { value: "[a.1]*" } });
+  expect(view.getByText("2 matches")).toBeTruthy();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(pane.querySelector("mark")?.textContent).toBe("[a.1]*");
+  expect(view.getByText("1 of 2")).toBeTruthy();
+  expect(view.getByRole("button", { name: "Follow log output" })).toBeTruthy();
+  fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+  expect(pane.querySelector("mark")?.textContent).toBe("[A.1]*");
+  expect(view.getByText("2 of 2")).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Next match" }));
+  expect(view.getByText("1 of 2")).toBeTruthy();
+  expect(pane.textContent).toBe(text);
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(pane.querySelector("mark")).toBeNull();
+  expect(pane.textContent).toBe(text);
 });

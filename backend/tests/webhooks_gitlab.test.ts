@@ -1,16 +1,16 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import * as fc from "fast-check";
+import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { eq } from "drizzle-orm";
 import { db } from "../src/db";
 import { setExternalUrlTransportForTests } from "../src/lib/url-safety";
-import { handleGitlabWebhook, gitlabPushCommitListTruncated } from "../src/lib/webhooks";
+import { handleGitlabWebhook, gitlabPushCommitListTruncated, waitForVcsStatusReports } from "../src/lib/webhooks";
 import { configurationVersions, oauthClients, oauthTokens, organizations, runs, workspaces } from "../src/db/schema";
 
-describe("GitLab merge-request file trigger filtering (kanban 1.6)", () => {
+describe("GitLab merge-request file trigger filtering", () => {
   const orgId = "org-gitlab-filter-test";
   const workspaceId = "ws-gitlab-filter-test";
   const oauthClientId = "oauthc-gitlab-filter-test";
   const oauthTokenId = "oautht-gitlab-filter-test";
-  const originalFetch = globalThis.fetch;
   let mergeRequestDiffs: unknown = [{ old_path: "docs/readme.md", new_path: "docs/readme.md" }];
   let mergeRequestDiffPageTwo: unknown;
   let mergeRequestNextPage: string | null = null;
@@ -79,8 +79,7 @@ describe("GitLab merge-request file trigger filtering (kanban 1.6)", () => {
       queueAllRuns: true,
     });
 
-    const mockFetch = async (input: string | URL | Request): Promise<Response> => {
-      const url = input instanceof Request ? input.url : input.toString();
+    setExternalUrlTransportForTests(async ({ url }) => {
       mergeRequestUrls.push(url);
       if (url.includes("/merge_requests/7/diffs")) {
         const page = new URL(url).searchParams.get("page");
@@ -96,9 +95,11 @@ describe("GitLab merge-request file trigger filtering (kanban 1.6)", () => {
       }
       if (url.includes("/statuses/")) return Response.json({});
       throw new Error(`Unexpected outbound request: ${url}`);
-    };
-    setExternalUrlTransportForTests(async (target): Promise<Response> => mockFetch(target.url));
-    globalThis.fetch = Object.assign(mockFetch, { preconnect: originalFetch.preconnect });
+    });
+  });
+
+  afterEach(async () => {
+    expect(await waitForVcsStatusReports(2000)).toBeTrue();
   });
 
   beforeEach(async () => {
@@ -113,7 +114,6 @@ describe("GitLab merge-request file trigger filtering (kanban 1.6)", () => {
 
   afterAll(async () => {
     setExternalUrlTransportForTests(undefined);
-    globalThis.fetch = originalFetch;
     await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
     await db.delete(oauthTokens).where(eq(oauthTokens.id, oauthTokenId));
     await db.delete(oauthClients).where(eq(oauthClients.id, oauthClientId));
@@ -135,6 +135,7 @@ describe("GitLab merge-request file trigger filtering (kanban 1.6)", () => {
       (payload["object_attributes"] as Record<string, unknown>)["source_project_id"] = sourceProject;
       await handleGitlabWebhook("Merge Request Hook", payload);
       expect(await db.query.runs.findMany({ where: eq(runs.workspaceId, workspaceId) })).toHaveLength(0);
+      expect(mergeRequestUrls).toHaveLength(0);
       expect(tarballFetches).toBe(0);
     }
   });
@@ -163,20 +164,40 @@ describe("GitLab merge-request file trigger filtering (kanban 1.6)", () => {
     expect(tarballFetches).toBe(1);
   });
 
-  it("combines paginated diffs and includes renamed/deleted paths", async () => {
-    mergeRequestDiffs = [{ old_path: "docs/readme.md", new_path: "docs/readme.md" }];
-    mergeRequestDiffPageTwo = [
-      { old_path: "src/old.tf", new_path: "src/new.tf", renamed_file: true },
-      { old_path: "src/removed.tf", new_path: "", deleted_file: true },
-    ];
+  // Regression: 7d77af8
+  it("matches either side of a rename or deletion on a later diff page", async () => {
     mergeRequestNextPage = "2";
-    const handled = await handleGitlabWebhook("Merge Request Hook", mrPayload());
-    expect(handled).toBe(true);
-    expect(await runCount()).toBe(1);
-    expect(mergeRequestUrls.filter((url): boolean => url.includes("/merge_requests/7/diffs"))).toEqual([
-      "https://gitlab.example.com/api/v4/projects/acme%2Finfra/merge_requests/7/diffs?per_page=100&page=1",
-      "https://gitlab.example.com/api/v4/projects/acme%2Finfra/merge_requests/7/diffs?per_page=100&page=2",
-    ]);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.stringMatching(/^[a-z]{1,10}$/),
+        fc.constantFrom("move-out", "move-in", "delete", "unrelated"),
+        async (name, kind) => {
+          mergeRequestUrls.length = 0;
+          const old_path = kind === "move-in" || kind === "unrelated" ? "docs/old.md" : `src/${name}.tf`;
+          const new_path = kind === "delete" ? "" : kind === "move-in" ? `src/${name}.tf` : "docs/new.md";
+          mergeRequestDiffPageTwo = [
+            { old_path, new_path, deleted_file: kind === "delete", renamed_file: kind !== "delete" },
+          ];
+          const before = await runCount();
+          expect(await handleGitlabWebhook("Merge Request Hook", mrPayload())).toBe(true);
+          expect(await runCount()).toBe(before + (kind === "unrelated" ? 0 : 1));
+          expect(mergeRequestUrls.filter((url): boolean => url.includes("/merge_requests/7/diffs"))).toEqual([
+            "https://gitlab.example.com/api/v4/projects/acme%2Finfra/merge_requests/7/diffs?per_page=100&page=1",
+            "https://gitlab.example.com/api/v4/projects/acme%2Finfra/merge_requests/7/diffs?per_page=100&page=2",
+          ]);
+        },
+      ),
+      {
+        seed: 197,
+        numRuns: 10,
+        examples: [
+          ["first", "move-out"],
+          ["second", "move-in"],
+          ["third", "delete"],
+          ["last", "unrelated"],
+        ],
+      },
+    );
   });
 
   it("fails open when GitLab reports an incomplete diff", async () => {

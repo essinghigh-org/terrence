@@ -1,6 +1,6 @@
 import { Select } from "./ui/select";
 import { useEffect, useMemo, useState } from "react";
-import { fetchApi } from "../lib/api";
+import { fetchAllApiPages, fetchApi } from "../lib/api";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Checkbox } from "../components/ui/checkbox";
@@ -187,7 +187,8 @@ const APPLY_PRESET_KEYS = [
 ] as const;
 
 type TokenPreset = Readonly<{
-  id: "read-only" | "plan" | "apply";
+  id: "read-only" | "plan" | "apply" | "assistant";
+  action: string;
   label: string;
   description: string;
   grants: readonly string[];
@@ -196,23 +197,81 @@ type TokenPreset = Readonly<{
 const TOKEN_PRESETS: readonly TokenPreset[] = [
   {
     id: "read-only",
+    action: "Select read-only permissions",
     label: "Read-only inspection",
     description: "Inspect workspaces, runs, variables, state, and organization metadata.",
     grants: READ_ONLY_PRESET_KEYS,
   },
   {
     id: "plan",
+    action: "Select plan automation permissions",
     label: "Plan automation",
     description: "Read the inputs and queue plans without applying infrastructure changes.",
     grants: PLAN_PRESET_KEYS,
   },
   {
     id: "apply",
+    action: "Select apply automation permissions",
     label: "Apply automation",
     description: "Queue and apply plans, with state write access for the apply workflow.",
     grants: APPLY_PRESET_KEYS,
   },
 ];
+
+const PERSONAL_PRESETS: readonly TokenPreset[] = [
+  {
+    id: "assistant",
+    action: "Select AI assistant permissions",
+    label: "AI assistant",
+    description: "Read workspace settings and run history, including plans and logs.",
+    grants: ["workspaces:read", "runs:read"],
+  },
+  ...TOKEN_PRESETS,
+];
+
+function PermissionPresets({
+  personal,
+  granted,
+  count,
+  onSelect,
+}: Readonly<{
+  personal: boolean;
+  granted: Readonly<Record<string, boolean>>;
+  count: number;
+  onSelect: (preset: TokenPreset) => void;
+}>): React.JSX.Element {
+  return (
+    <div className="space-y-2 rounded-md border border-border bg-card p-3">
+      <div>
+        <p className="text-xs font-semibold text-foreground">Start from a task</p>
+        <p className="mt-0.5 text-2xs text-muted-foreground">
+          A preset replaces your permissions and keeps your resource filters.
+        </p>
+      </div>
+      <div className={`grid grid-cols-1 gap-2 ${personal ? "sm:grid-cols-2" : "md:grid-cols-3"}`}>
+        {(personal ? PERSONAL_PRESETS : TOKEN_PRESETS).map(
+          (preset): React.JSX.Element => (
+            <button
+              key={preset.id}
+              type="button"
+              aria-label={preset.action}
+              aria-pressed={
+                preset.grants.length === count && preset.grants.every((key): boolean => granted[key] === true)
+              }
+              onClick={(): void => {
+                onSelect(preset);
+              }}
+              className="rounded-md border border-border bg-background px-3 py-2.5 text-left transition-colors hover:border-primary/50 hover:bg-primary/5 aria-pressed:border-primary aria-pressed:bg-accent"
+            >
+              <span className="block text-xs font-semibold text-foreground">{preset.label}</span>
+              <span className="mt-0.5 block text-xs leading-4 text-muted-foreground">{preset.description}</span>
+            </button>
+          ),
+        )}
+      </div>
+    </div>
+  );
+}
 
 function summarizeTokenExpiry(value: unknown): string {
   if (value === null) return "expires: never";
@@ -243,26 +302,21 @@ export function summarizeTokenScopes(value: unknown, expiresAt?: unknown): strin
   const expiryLabel = summarizeTokenExpiry(expiresAt);
   if (!isRecord(value)) return `Legacy token · full access to all organizations and resources · ${expiryLabel}`;
   const orgLabel = countLabel(arrayCount(value["orgs"]), "organization", "organizations", "no organizations");
-  const projectLabel = countLabel(
-    arrayCount(value["projects"]),
-    "selected project",
-    "selected projects",
-    "all projects",
-  );
-  const workspaceLabel = countLabel(
-    arrayCount(value["workspaces"]),
-    "selected workspace",
-    "selected workspaces",
-    "all workspaces",
-  );
+  const projects = value["projects"];
+  const workspaces = value["workspaces"];
+  // The server unions selectors. null removes one selector, [] restricts
+  // that selector to no matches, and no selectors grants all workspaces.
+  const selectors = [
+    countLabel(arrayCount(projects), "selected project", "selected projects", ""),
+    countLabel(arrayCount(workspaces), "selected workspace", "selected workspaces", ""),
+  ].filter(Boolean);
   const grants = grantedPermissionKeys(value["permissions"]);
   const grantLabel = grants.length === 0 ? "none" : grants.join(", ");
   const tags = value["tags"];
-  const tagLabel =
-    isRecord(tags) && Array.isArray(tags["rules"]) && tags["rules"].length > 0
-      ? "tag filters included"
-      : "no tag filters";
-  return `${orgLabel} · ${projectLabel} · ${workspaceLabel} · actions: ${grantLabel} · ${tagLabel} · ${expiryLabel}`;
+  if (isRecord(tags) && arrayCount(tags["rules"]) > 0) selectors.push("tag matches");
+  const fallback = Array.isArray(projects) || Array.isArray(workspaces) ? "no workspaces" : "all workspaces";
+  const scope = selectors.length === 0 ? fallback : selectors.join(" + ");
+  return `${orgLabel} · ${scope} · actions: ${grantLabel} · ${expiryLabel}`;
 }
 
 /** A single key=value tag filter. */
@@ -361,8 +415,6 @@ function ResourceScopePicker({
   filterPlaceholder,
   emptyLabel,
   noMatchLabel,
-  noneSelectedHint,
-  scopedHint,
 }: Readonly<{
   title: string;
   icon: React.JSX.Element;
@@ -379,17 +431,15 @@ function ResourceScopePicker({
   filterPlaceholder: string;
   emptyLabel: string;
   noMatchLabel: string;
-  noneSelectedHint: string;
-  scopedHint: string;
 }>): React.JSX.Element {
   return (
     <div className="space-y-2 rounded-md border border-border bg-card p-3">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-1">
         <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
           {icon}
           {title}
           <Badge variant="secondary" className="px-1.5 py-0 text-2xs">
-            {selected.size === 0 ? "All" : `${selected.size}/${items.length}`}
+            {selected.size} selected
           </Badge>
         </span>
         {items.length > 0 && (
@@ -456,7 +506,6 @@ function ResourceScopePicker({
           )}
         </div>
       )}
-      <p className="text-2xs text-muted-foreground">{selected.size === 0 ? noneSelectedHint : scopedHint}</p>
     </div>
   );
 }
@@ -520,43 +569,29 @@ export function TokenScopeDialog({
       });
   }, [open, fixedOrganization?.id, fixedOrganization?.name]);
 
-  // Load projects + workspaces for the selected org.
+  // Resource pickers are needed only for scoped credentials.
   useEffect((): (() => void) | undefined => {
-    if (!open || orgId === "") {
-      setProjects([]);
-      setWorkspaces([]);
-      return;
-    }
+    if (!open || !fineGrained || orgId === "") return;
+    const controller = new AbortController();
     const orgName = orgs.find((o): boolean => o.id === orgId)?.name ?? orgId;
-    let cancelled = false;
-    setProjects([]);
-    setWorkspaces([]);
-    void fetchApi<{ data?: { id: string; attributes?: JsonObject }[] }>(
-      `/organizations/${encodeURIComponent(orgName)}/projects?page[size]=100`,
-    )
-      .then((response): void => {
-        if (cancelled) return;
-        const data = response.data ?? [];
-        setProjects(resourceOptions(data));
-      })
-      .catch((): void => {
-        /* org may not expose projects */
-      });
-    void fetchApi<{ data?: { id: string; attributes?: JsonObject }[] }>(
-      `/organizations/${encodeURIComponent(orgName)}/workspaces?page[size]=100`,
-    )
-      .then((response): void => {
-        if (cancelled) return;
-        const data = response.data ?? [];
-        setWorkspaces(resourceOptions(data));
-      })
-      .catch((): void => {
-        /* workspaces may not be listable */
-      });
-    return (): void => {
-      cancelled = true;
+    const base = `/organizations/${encodeURIComponent(orgName)}`;
+    const load = (path: string, update: (items: ScopeResource[]) => void): void => {
+      update([]);
+      void fetchAllApiPages<{ id: string; attributes?: JsonObject }>(base + path, controller.signal)
+        .then((data): void => {
+          if (!controller.signal.aborted) update(resourceOptions(data));
+        })
+        .catch((): void => {
+          if (!controller.signal.aborted)
+            setError("Some resource filters could not load. Check the access summary before creating this token.");
+        });
     };
-  }, [open, orgId, orgs]);
+    load("/projects?page[size]=100", setProjects);
+    load("/workspaces?page[size]=100&fields[workspaces]=name", setWorkspaces);
+    return (): void => {
+      controller.abort();
+    };
+  }, [open, fineGrained, orgId, orgs]);
 
   const toggleProject = (id: string): void => {
     setSelectedProjects((prev): Set<string> => {
@@ -806,8 +841,8 @@ export function TokenScopeDialog({
   const renderRuleRow = (node: TagRuleNode, path: readonly number[]): React.JSX.Element => {
     if (node.kind === "filter") {
       return (
-        <div className="flex flex-wrap items-center gap-2 rounded-md border border-border/80 bg-background/90 p-2 shadow-xs transition-colors hover:border-primary/40 sm:flex-nowrap">
-          <div className="relative min-w-[140px] flex-1">
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-border/80 bg-background/90 p-2 shadow-xs transition-colors hover:border-primary/40">
+          <div className="min-w-0 flex-[1_1_140px]">
             <Input
               name={`tag-key-${path.join("-")}`}
               aria-label="Tag key"
@@ -821,10 +856,10 @@ export function TokenScopeDialog({
               className="h-8 font-mono text-xs"
             />
           </div>
-          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-xs font-bold text-muted-foreground">
+          <span className="hidden sm:inline shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-xs font-bold text-muted-foreground">
             =
           </span>
-          <div className="relative min-w-[140px] flex-1">
+          <div className="min-w-0 flex-[1_1_140px]">
             <Input
               name={`tag-value-${path.join("-")}`}
               aria-label="Tag value"
@@ -879,7 +914,7 @@ export function TokenScopeDialog({
         data-testid="tag-group"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 pb-2">
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             {!isRoot && (
               <span aria-hidden="true" className="text-sm font-semibold text-primary">
                 (
@@ -887,7 +922,8 @@ export function TokenScopeDialog({
             )}
             <Select
               aria-label="Combine with"
-              className="h-7 font-mono font-semibold w-auto text-xs"
+              wrapperClassName="w-auto"
+              className="h-7 py-1 font-semibold text-xs sm:text-xs"
               value={node.combinator}
               onChange={(e): void => {
                 setCombinator(path, e.target.value as "AND" | "OR");
@@ -896,12 +932,12 @@ export function TokenScopeDialog({
               <option value="AND">AND (match all)</option>
               <option value="OR">OR (match any)</option>
             </Select>
-            <span className="text-xs text-muted-foreground">
+            <span className="hidden sm:inline text-xs text-muted-foreground">
               {isRoot ? "of the conditions match" : "conditions match"}
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <Button
               type="button"
               variant="outline"
@@ -968,7 +1004,7 @@ export function TokenScopeDialog({
         onOpenChange(next);
       }}
     >
-      <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-3xl">
+      <DialogContent className="grid-cols-1 p-3 sm:max-h-[85dvh] sm:max-w-3xl sm:p-6">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Shield className="size-5 text-primary" />
@@ -976,7 +1012,7 @@ export function TokenScopeDialog({
           </DialogTitle>
           <DialogDescription>
             {fixedOrganization === undefined
-              ? "Fine-grained tokens restrict access to specific organizations, projects, workspaces, and tag rules, with customizable per-action permission grants."
+              ? "Choose what this token can access. You can revoke it from your account."
               : `Create a service credential owned by ${fixedOrganization.name}. Fine-grained mode can further restrict it to specific projects, workspaces, tag rules, and actions.`}
           </DialogDescription>
         </DialogHeader>
@@ -995,7 +1031,7 @@ export function TokenScopeDialog({
               onInput={(e: React.SyntheticEvent<HTMLInputElement>): void => {
                 setDescription(e.currentTarget.value);
               }}
-              placeholder="e.g. CI/CD deploy token (GitHub Actions)"
+              placeholder="e.g. Home lab CI"
             />
           </div>
 
@@ -1025,54 +1061,13 @@ export function TokenScopeDialog({
           )}
 
           {fineGrained && (
-            <div className="space-y-5 rounded-lg border border-border/80 bg-background/50 p-4">
-              <div
-                className="space-y-3 rounded-md border border-primary/30 bg-primary/5 p-3"
-                data-testid="token-scope-summary"
-                aria-live="polite"
-              >
-                <div>
-                  <p className="text-xs font-semibold text-foreground">Access summary</p>
-                  <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                    This summary is generated from the scope that will be stored with the token. A new permission will
-                    not be added to a preset automatically.
-                  </p>
-                </div>
-                <p className="break-words font-mono text-xs leading-relaxed text-foreground">{currentScopeSummary}</p>
-              </div>
-
-              <div className="space-y-2 rounded-md border border-border bg-card p-3">
-                <div>
-                  <p className="text-xs font-semibold text-foreground">Start from a task</p>
-                  <p className="mt-0.5 text-2xs text-muted-foreground">
-                    Presets are explicit permission lists. Review the summary before creating the token.
-                  </p>
-                </div>
-                <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
-                  {TOKEN_PRESETS.map(
-                    (preset): React.JSX.Element => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        aria-label={
-                          preset.id === "read-only"
-                            ? "Select read-only permissions"
-                            : `Select ${preset.id} automation permissions`
-                        }
-                        onClick={(): void => {
-                          grantPreset(preset);
-                        }}
-                        className="rounded-md border border-border bg-background px-2.5 py-2 text-left transition-colors hover:border-primary/50 hover:bg-primary/5"
-                      >
-                        <span className="block text-xs font-semibold text-foreground">{preset.label}</span>
-                        <span className="mt-0.5 block text-2xs leading-4 text-muted-foreground">
-                          {preset.description}
-                        </span>
-                      </button>
-                    ),
-                  )}
-                </div>
-              </div>
+            <div className="space-y-4">
+              <PermissionPresets
+                personal={fixedOrganization === undefined}
+                granted={granted}
+                count={totalGrantedCount}
+                onSelect={grantPreset}
+              />
 
               {/* Organization */}
               <div className="space-y-1.5">
@@ -1109,7 +1104,10 @@ export function TokenScopeDialog({
                 )}
               </div>
 
-              {/* Projects & Workspaces Grid */}
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                Leave all filters empty for every workspace. Selecting a project includes every workspace in it, plus
+                any individual workspaces or tag matches you choose.
+              </p>
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <ResourceScopePicker
                   title="Projects"
@@ -1133,8 +1131,6 @@ export function TokenScopeDialog({
                   filterPlaceholder="Filter projects…"
                   emptyLabel="No projects in this organization."
                   noMatchLabel="No matching projects."
-                  noneSelectedHint="No project selected: all projects in org are included."
-                  scopedHint="Scoped to selected projects."
                 />
 
                 <ResourceScopePicker
@@ -1159,18 +1155,16 @@ export function TokenScopeDialog({
                   filterPlaceholder="Filter workspaces…"
                   emptyLabel="No workspaces in this organization."
                   noMatchLabel="No matching workspaces."
-                  noneSelectedHint="No workspace selected: all workspaces in projects are included."
-                  scopedHint="Scoped to selected workspaces."
                 />
               </div>
 
               {/* Tag Rule Policy Builder */}
               <div className="space-y-2 rounded-md border border-border bg-card p-3">
-                <div className="flex items-center justify-between">
-                  <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <span className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-foreground">
                     <Tag className="size-3.5 text-muted-foreground" />
                     Workspace tag rule
-                    <span className="font-normal text-muted-foreground">(optional dynamic scoping)</span>
+                    <span className="font-normal text-muted-foreground">(optional)</span>
                   </span>
                 </div>
 
@@ -1179,7 +1173,9 @@ export function TokenScopeDialog({
                 {rootLabel(tagTree) !== null && (
                   <div className="flex items-center gap-2 rounded-md border border-primary/30 bg-primary/10 px-3 py-2 text-xs">
                     <span className="font-semibold text-primary">Matches:</span>
-                    <span className="font-mono font-medium text-foreground">{rootLabel(tagTree)}</span>
+                    <span className="min-w-0 font-mono font-medium text-foreground [overflow-wrap:anywhere]">
+                      {rootLabel(tagTree)}
+                    </span>
                   </div>
                 )}
 
@@ -1243,7 +1239,7 @@ export function TokenScopeDialog({
                     const activeInGroup = group.grants.filter((g): boolean => granted[g.key] === true).length;
                     return (
                       <div key={group.id} className="rounded-md border border-border/70 bg-background p-2.5 shadow-xs">
-                        <div className="mb-1.5 flex items-center justify-between">
+                        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1">
                           <span className="text-xs font-semibold text-foreground">{group.label}</span>
                           <div className="flex items-center gap-1">
                             <Badge variant="outline" className="px-1 py-0 text-2xs text-muted-foreground font-mono">
@@ -1283,6 +1279,16 @@ export function TokenScopeDialog({
                     );
                   })}
                 </div>
+              </div>
+              <div
+                className="space-y-1.5 rounded-md border border-primary/30 bg-primary/5 p-3"
+                data-testid="token-scope-summary"
+                aria-live="polite"
+              >
+                <p className="text-xs font-semibold text-foreground">Access summary</p>
+                <p className="font-mono text-xs leading-relaxed text-foreground [overflow-wrap:anywhere]">
+                  {currentScopeSummary}
+                </p>
               </div>
             </div>
           )}

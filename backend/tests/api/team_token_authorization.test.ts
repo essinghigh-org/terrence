@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { createHash } from "node:crypto";
+import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq } from "drizzle-orm";
-import { app } from "../../src/app";
+import { jsonHeaders, request as send } from "./compat_contract_helpers";
 import { db } from "../../src/db";
 import {
+  agentJobs,
+  agentPools,
   apiTokens,
   assessmentResults,
   configurationVersions,
@@ -44,25 +46,16 @@ describe("team token workspace authorization", () => {
     Object.keys(teamIds).map((role): [string, string] => [role, `team-${role}-token-${suffix}`]),
   ) as Record<keyof typeof teamIds, string>;
   const orgToken = `organization-token-${suffix}`;
+  const agentWorkspace = `ws-agent-${suffix}`;
+  const poolId = `pool-${suffix}`;
   const applyRunIds = {
     plan: `run-plan-role-${suffix}`,
     write: `run-write-role-${suffix}`,
     custom: `run-custom-role-${suffix}`,
     organization: `run-org-role-${suffix}`,
   };
-  const terminalStatuses = new Set(["applied", "errored", "canceled", "discarded", "force_canceled"]);
-
-  const request = (path: string, auth: string, method = "GET", body?: unknown) => {
-    const init: RequestInit = {
-      method,
-      headers: {
-        Authorization: `Bearer ${auth}`,
-        ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-      },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    };
-    return app.handle(new Request(`http://terrence.test${path}`, init));
-  };
+  const request = (path: string, auth: string, method = "GET", body?: unknown) =>
+    send(path, { method, headers: jsonHeaders(auth), body: body === undefined ? null : JSON.stringify(body) });
 
   const runBody = (attributes: Record<string, unknown> = {}) => ({
     data: {
@@ -74,26 +67,6 @@ describe("team token workspace authorization", () => {
     },
   });
 
-  const waitForTerminalRun = async (runId: string): Promise<void> => {
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      const run = await db.query.runs.findFirst({ where: eq(runs.id, runId) });
-      if (run === undefined || terminalStatuses.has(run.status)) return;
-      await Bun.sleep(10);
-    }
-  };
-
-  const waitForWorkspaceUnlock = async (): Promise<void> => {
-    for (let attempt = 0; attempt < 500; attempt += 1) {
-      if (
-        (await db.query.workspaces.findFirst({ where: eq(workspaces.id, workspaceId), columns: { locked: true } }))
-          ?.locked !== true
-      )
-        return;
-      await Bun.sleep(10);
-    }
-    throw new Error("Workspace remained locked after waiting for worker completion");
-  };
-
   const responseData = async <T>(response: Readonly<Response>): Promise<T> => {
     const document = (await response.json()) as Readonly<{ data: T }>;
     return document.data;
@@ -101,7 +74,9 @@ describe("team token workspace authorization", () => {
 
   beforeAll(async () => {
     await db.insert(organizations).values({ id: orgId, name: orgName });
+    await db.insert(agentPools).values({ id: poolId, orgId, name: "Deploy", organizationScoped: true });
     await db.insert(workspaces).values([
+      { id: agentWorkspace, name: "agent-deploy", orgId, executionMode: "agent", agentPoolId: poolId },
       { id: workspaceId, name: workspaceName, orgId, autoApply: true },
       { id: unassignedWorkspaceId, name: `unassigned-${suffix}`, orgId },
     ]);
@@ -136,6 +111,14 @@ describe("team token workspace authorization", () => {
       },
     ]);
     await db.insert(teamWorkspaces).values([
+      { id: `tw-deploy-write-${suffix}`, teamId: teamIds.write, workspaceId: agentWorkspace, access: "write" },
+      {
+        id: `tw-deploy-custom-${suffix}`,
+        teamId: teamIds.custom,
+        workspaceId: agentWorkspace,
+        access: "custom",
+        permissions: { runs: "apply" },
+      },
       { id: `tw-read-${suffix}`, teamId: teamIds.read, workspaceId, access: "read" },
       { id: `tw-plan-${suffix}`, teamId: teamIds.plan, workspaceId, access: "plan" },
       { id: `tw-write-${suffix}`, teamId: teamIds.write, workspaceId, access: "write" },
@@ -168,14 +151,12 @@ describe("team token workspace authorization", () => {
     await db.insert(apiTokens).values([
       ...Object.entries(teamIds).map(([role, teamId]) => ({
         id: `token-${role}-${suffix}`,
-        token: createHash("sha256")
-          .update(tokens[role as keyof typeof teamIds])
-          .digest("hex"),
+        token: hashAuthenticationToken(tokens[role as keyof typeof teamIds]),
         teamId,
       })),
       {
         id: `token-org-${suffix}`,
-        token: createHash("sha256").update(orgToken).digest("hex"),
+        token: hashAuthenticationToken(orgToken),
         orgId,
       },
     ]);
@@ -188,34 +169,28 @@ describe("team token workspace authorization", () => {
     await db.insert(runs).values(
       Object.values(applyRunIds).map((id, index) => ({
         id,
-        workspaceId,
+        workspaceId: id === applyRunIds.write || id === applyRunIds.custom ? agentWorkspace : workspaceId,
         status: "planned",
         createdAt: Date.now() + index,
       })),
     );
+    const state = JSON.stringify({
+      version: 4,
+      serial: 1,
+      lineage: "team-auth",
+      resources: [],
+      outputs: {
+        probe_output: { type: "string", value: "visible-to-readers" },
+        deploy_key: { type: "string", value: "private-deploy-key", sensitive: true },
+      },
+    });
     await db.insert(stateVersions).values({
       id: `sv-outputs-${suffix}`,
       workspaceId,
       serial: 1,
       status: "finalized",
-      statePayload: JSON.stringify({
-        version: 4,
-        serial: 1,
-        lineage: "team-auth",
-        resources: [],
-        outputs: {
-          probe_output: { type: "string", value: "visible-to-readers" },
-        },
-      }),
-      jsonState: JSON.stringify({
-        version: 4,
-        serial: 1,
-        lineage: "team-auth",
-        resources: [],
-        outputs: {
-          probe_output: { type: "string", value: "visible-to-readers" },
-        },
-      }),
+      statePayload: state,
+      jsonState: state,
       createdAt: Date.now(),
     });
     await db.insert(assessmentResults).values([
@@ -237,7 +212,6 @@ describe("team token workspace authorization", () => {
   });
 
   afterAll(async () => {
-    await Promise.all(Object.values(applyRunIds).map(waitForTerminalRun));
     await db.delete(configurationVersions).where(eq(configurationVersions.workspaceId, workspaceId));
     await db.delete(configurationVersions).where(eq(configurationVersions.workspaceId, unassignedWorkspaceId));
     await db.delete(organizations).where(eq(organizations.id, orgId));
@@ -295,9 +269,10 @@ describe("team token workspace authorization", () => {
       autoApply: false,
       createdBy: null,
     });
+    // Use the test worker’s simulated plan to verify the saved auto-apply decision.
     await executeRun(planRunId);
     expect((await db.query.runs.findFirst({ where: eq(runs.id, planRunId) }))?.status).toBe("planned");
-    expect((await request(`/api/v2/runs/${applyRunIds.plan}/actions/apply`, tokens.plan, "POST")).status).toBe(403);
+    expect((await request(`/api/v2/runs/${planRunId}/actions/apply`, tokens.plan, "POST")).status).toBe(403);
     expect((await request(`/api/v2/workspaces/${workspaceId}/actions/lock`, tokens.plan, "POST")).status).toBe(403);
   });
 
@@ -382,100 +357,92 @@ describe("team token workspace authorization", () => {
   });
 
   it("encrypts run-task HMAC keys on API create and update", async () => {
-    const forgedHmacKey = `enc:v1:${Buffer.alloc(12).toString("base64")}:${Buffer.alloc(16).toString("base64")}:plaintext-task-secret`;
+    const envelopeLike = (suffix: string) =>
+      `enc:v1:${Buffer.alloc(12).toString("base64")}:${Buffer.alloc(16).toString("base64")}:${suffix}`;
+    const initial = envelopeLike("original");
     const createResponse = await request(`/api/v2/organizations/${orgName}/tasks`, tokens.plan, "POST", {
       data: {
         type: "tasks",
         attributes: {
           name: `encrypted-task-${suffix}`,
           url: "https://example.test/encrypted-run-task",
-          "hmac-key": forgedHmacKey,
+          "hmac-key": initial,
         },
       },
     });
     expect(createResponse.status).toBe(201);
-    const created = await responseData<{ id: string }>(createResponse);
-    let rawTask = await db.query.runTasks.findFirst({ where: eq(runTasks.id, created.id) });
-    expect(rawTask?.hmacKey).toBeString();
-    expect(isEncryptedSecret(rawTask?.hmacKey ?? "")).toBeTrue();
-    expect(await decryptSecret(rawTask?.hmacKey ?? "")).toBe(forgedHmacKey);
-
-    const updateResponse = await request(`/api/v2/tasks/${created.id}`, tokens.plan, "PATCH", {
-      data: { type: "tasks", attributes: { "hmac-key": forgedHmacKey } },
-    });
-    expect(updateResponse.status).toBe(200);
-    rawTask = await db.query.runTasks.findFirst({ where: eq(runTasks.id, created.id) });
-    expect(isEncryptedSecret(rawTask?.hmacKey ?? "")).toBeTrue();
-    expect(await decryptSecret(rawTask?.hmacKey ?? "")).toBe(forgedHmacKey);
-
-    const normalUpdateResponse = await request(`/api/v2/tasks/${created.id}`, tokens.plan, "PATCH", {
-      data: { type: "tasks", attributes: { "hmac-key": "updated-run-task-secret" } },
-    });
-    expect(normalUpdateResponse.status).toBe(200);
-    rawTask = await db.query.runTasks.findFirst({ where: eq(runTasks.id, created.id) });
-    expect(isEncryptedSecret(rawTask?.hmacKey ?? "")).toBeTrue();
-    expect(await decryptSecret(rawTask?.hmacKey ?? "")).toBe("updated-run-task-secret");
-
-    expect((await request(`/api/v2/tasks/${created.id}`, tokens.plan)).status).toBe(200);
-    expect((await request(`/api/v2/tasks/${created.id}`, tokens.plan, "DELETE")).status).toBe(204);
+    const created = (await createResponse.json()).data;
+    expect(created.attributes["hmac-key"]).toBeNull();
+    const path = `/api/v2/tasks/${created.id}`;
+    const checkStoredKey = async (expected: string) => {
+      const task = await db.query.runTasks.findFirst({ where: eq(runTasks.id, created.id) });
+      const ciphertext = task?.hmacKey ?? "";
+      expect(isEncryptedSecret(ciphertext)).toBeTrue();
+      expect(await decryptSecret(ciphertext)).toBe(expected);
+    };
+    await checkStoredKey(initial);
+    for (const replacement of [envelopeLike("rotated"), "updated-run-task-secret"]) {
+      const update = await request(path, tokens.plan, "PATCH", {
+        data: { type: "tasks", attributes: { "hmac-key": replacement } },
+      });
+      expect(update.status).toBe(200);
+      expect((await update.json()).data.attributes["hmac-key"]).toBeNull();
+      await checkStoredKey(replacement);
+    }
+    const shown = await request(path, tokens.plan);
+    expect(shown.status).toBe(200);
+    expect((await shown.json()).data.attributes["hmac-key"]).toBeNull();
+    expect((await request(path, tokens.plan, "DELETE")).status).toBe(204);
   });
 
-  it("returns included workspace outputs to readers without state-read access", async () => {
+  it("shares public outputs but redacts secrets even when the team cannot read state", async () => {
     for (const token of [tokens.read, tokens.noState]) {
       const response = await request(`/api/v2/workspaces/${workspaceId}?include=outputs`, token);
       expect(response.status).toBe(200);
       const body = await response.json();
-      const data = (body as { data: { id: string } }).data;
-      expect(data.id).toBe(workspaceId);
-      const relationships = (body as { data: { relationships: Record<string, unknown> } }).data.relationships;
-      expect(relationships["outputs"]).toMatchObject({
-        data: [{ id: expect.any(String), type: "workspace-outputs" }],
+      expect(body.data.id).toBe(workspaceId);
+      expect(JSON.stringify(body)).not.toContain("private-deploy-key");
+      expect(body.included).toHaveLength(2);
+      for (const output of body.included) expect(output.type).toBe("workspace-outputs");
+      expect(body.data.relationships.outputs).toEqual({
+        data: body.included.map(({ id }: { id: string }) => ({ id, type: "workspace-outputs" })),
         links: { related: `/api/v2/workspaces/${workspaceId}/current-state-version-outputs` },
       });
-      const included =
-        (body as { included?: { id: string; type: string; attributes: Record<string, unknown> }[] }).included ?? [];
-      expect(included.length).toBe(1);
-      expect(included[0]?.type).toBe("workspace-outputs");
-      expect(included[0]?.attributes).toMatchObject({
-        name: "probe_output",
-        value: "visible-to-readers",
-        sensitive: false,
-        "output-type": "string",
-      });
+      const outputs = body.included.map((item: { attributes: unknown }) => item.attributes);
+      expect(outputs).toContainEqual(
+        expect.objectContaining({
+          name: "probe_output",
+          value: "visible-to-readers",
+          sensitive: false,
+          "output-type": "string",
+        }),
+      );
+      expect(outputs).toContainEqual(expect.objectContaining({ name: "deploy_key", sensitive: true, value: null }));
     }
   });
 
-  it("allows write and custom roles to plan/apply and lock, but not administer", async () => {
-    const writeRunResponse = await request("/api/v2/runs", tokens.write, "POST", runBody({ message: "write access" }));
-    expect(writeRunResponse.status).toBe(201);
-    const writeRunId = (await responseData<{ id: string }>(writeRunResponse)).id;
-    expect((await db.query.runs.findFirst({ where: eq(runs.id, writeRunId) }))?.autoApply).toBe(true);
+  it("allows write and custom teams to queue applies and lock without workspace administration", async () => {
+    const path = `/api/v2/workspaces/${workspaceId}`;
+    for (const role of ["write", "custom"] as const) {
+      const token = tokens[role];
+      const planned = await request("/api/v2/runs", token, "POST", runBody({ message: `${role} access` }));
+      expect(planned.status).toBe(201);
+      const queued = (await planned.json()).data;
+      expect(queued.attributes["auto-apply"]).toBe(true);
+      expect((await db.query.runs.findFirst({ where: eq(runs.id, queued.id) }))?.autoApply).toBe(true);
 
-    expect((await request(`/api/v2/runs/${applyRunIds.write}/actions/apply`, tokens.write, "POST")).status).toBe(202);
-    await waitForTerminalRun(applyRunIds.write);
-    await waitForWorkspaceUnlock();
-    expect((await request(`/api/v2/workspaces/${workspaceId}/actions/lock`, tokens.write, "POST")).status).toBe(200);
-    expect((await request(`/api/v2/workspaces/${workspaceId}/actions/unlock`, tokens.write, "POST")).status).toBe(200);
-    expect(
-      (
-        await request(`/api/v2/workspaces/${workspaceId}`, tokens.write, "PATCH", {
-          data: { type: "workspaces", attributes: { description: "forbidden" } },
-        })
-      ).status,
-    ).toBe(403);
-
-    expect((await request(`/api/v2/runs/${applyRunIds.custom}/actions/apply`, tokens.custom, "POST")).status).toBe(202);
-    await waitForTerminalRun(applyRunIds.custom);
-    await waitForWorkspaceUnlock();
-    expect((await request(`/api/v2/workspaces/${workspaceId}/actions/lock`, tokens.custom, "POST")).status).toBe(200);
-    expect((await request(`/api/v2/workspaces/${workspaceId}/actions/unlock`, tokens.custom, "POST")).status).toBe(200);
-    expect(
-      (
-        await request(`/api/v2/workspaces/${workspaceId}`, tokens.custom, "PATCH", {
-          data: { type: "workspaces", attributes: { description: "forbidden" } },
-        })
-      ).status,
-    ).toBe(403);
+      // Stop at the agent queue. No agent claims or executes this job.
+      const id = applyRunIds[role];
+      expect((await request(`/api/v2/runs/${id}/actions/apply`, token, "POST")).status).toBe(202);
+      const job = await db.query.agentJobs.findFirst({ where: eq(agentJobs.runId, id) });
+      expect(job).toMatchObject({ phase: "apply", status: "queued", agentPoolId: poolId });
+      expect((await request(`${path}/actions/lock`, token, "POST")).status).toBe(200);
+      expect((await request(`${path}/actions/unlock`, token, "POST")).status).toBe(200);
+      const denied = await request(path, token, "PATCH", {
+        data: { type: "workspaces", attributes: { description: "forbidden" } },
+      });
+      expect(denied.status).toBe(403);
+    }
     expect((await request(`/api/v2/workspaces/${workspaceId}/vars`, tokens.custom)).status).toBe(200);
     expect(
       (

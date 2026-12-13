@@ -1,50 +1,18 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { probeLandlockAbi } from "../../src/lib/sandbox";
+import { workerFixture } from "../isolated-process";
 
-const TEST_RUN_SANDBOX = probeLandlockAbi() >= 1 ? "true" : "false";
-
-async function runWorkerScript(script: string): Promise<Record<string, unknown>> {
-  const testDir = await mkdtemp(join(tmpdir(), "terrence-apply-exception-"));
-  try {
-    const child = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: {
-        ...Bun.env,
-        TEST_DIR: testDir,
-        DATABASE_URL: "file:" + join(testDir, "terrence.db"),
-        STORAGE_DIR: join(testDir, "storage"),
-        TERRENCE_BINARY_CACHE_DIR: join(testDir, "storage", "binaries"),
-        TERRENCE_SANDBOX_EXTRA_RW_PATHS: join(testDir, "record"),
-        TERRENCE_SANDBOX_EXTRA_RW_ALLOWED: "true",
-        TERRENCE_RUN_SANDBOX: TEST_RUN_SANDBOX,
-        NODE_ENV: "production",
-        SIMULATED_RUNS: "false",
-        TERRENCE_TEST_APPLY_TIMEOUT_MS: "50",
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
-    if (exitCode !== 0) throw new Error(stderr || stdout);
-    return JSON.parse(stdout.trim().split("\n").at(-1)!) as Record<string, unknown>;
-  } finally {
-    await rm(testDir, { recursive: true, force: true });
-  }
-}
+const runWorkerScript = workerFixture({
+  NODE_ENV: "production",
+  SIMULATED_RUNS: "false",
+  TERRENCE_TEST_APPLY_TIMEOUT_MS: "50",
+});
 
 test("exceptional local apply preserves the only state copy when persistence and recovery capture fail (#925)", async () => {
   const result = await runWorkerScript(`
     const { chmod, exists, mkdir, readFile, writeFile } = await import("node:fs/promises");
     const { join } = await import("node:path");
     const { sql } = await import("drizzle-orm");
-    const { db } = await import("./src/db/index.ts");
+    const { db, isPostgres } = await import("./src/db/index.ts");
     const { configurationVersions, organizations, projects, runs, stateVersions, workspaces } =
       await import("./src/db/schema.ts");
     const { executeRun, runWorkDir } = await import("./src/worker.ts");
@@ -122,7 +90,9 @@ test("exceptional local apply preserves the only state copy when persistence and
       createdAt: Date.now(),
     });
 
-    await db.run(sql.raw(
+    // Fail the real write at the database boundary, after the worker has captured state.
+    if (isPostgres) await db.execute(sql.raw("ALTER TABLE state_versions ADD CONSTRAINT fail_run_state CHECK (run_id <> 'run')"));
+    else await db.run(sql.raw(
       "CREATE TRIGGER fail_run_state BEFORE INSERT ON state_versions " +
       "WHEN NEW.run_id = 'run' BEGIN SELECT RAISE(FAIL, 'forced state persistence failure'); END"
     ));

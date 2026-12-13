@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { and, eq, inArray } from "drizzle-orm";
+import * as fc from "fast-check";
 import { app } from "../../src/app";
 import { db, isPostgres } from "../../src/db";
 import {
@@ -19,7 +20,7 @@ import {
   users,
 } from "../../src/db/schema";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { reconcileScimSiteAdmins } from "../../src/routes/scim-admin";
+import { lockScimSiteRoleReconciliation, reconcileScimSiteAdmins } from "../../src/routes/scim-admin";
 
 const DAY_MS = 86_400_000;
 const postgresTest = isPostgres ? test : test.skip;
@@ -229,20 +230,21 @@ test("implements the documented admin SCIM lifecycle and linked-team restriction
     groupId: auditorGroupId,
     scimUserId: `scim-user-${suffix}`,
   });
-  const linkedAuditor = await request("PATCH", "/api/v2/admin/scim-settings", adminToken, {
-    data: {
-      type: "scim-settings",
-      attributes: { "site-auditor-group-scim-id": auditorGroupId },
-    },
-  });
-  expect(linkedAuditor.status).toBe(200);
-  expect((await linkedAuditor.json()).data.attributes).toMatchObject({
-    "site-auditor-group-scim-id": auditorGroupId,
-    "site-auditor-group-display-name": `Terrence Auditors ${suffix}`,
-  });
-  const grantedScimAuditor = await db.query.users.findFirst({ where: eq(users.id, groupUserId) });
-  expect(grantedScimAuditor?.isSiteAuditor).toBeTrue();
-  expect(grantedScimAuditor?.scimSiteAuditor).toBeTrue();
+  // Regression: 61143aa
+  // Changing the auditor group must leave the admin link intact.
+  for (const linked of [true, false, true]) {
+    const auditor = await request("PATCH", "/api/v2/admin/scim-settings", adminToken, {
+      data: { type: "scim-settings", attributes: { "site-auditor-group-scim-id": linked ? auditorGroupId : "" } },
+    });
+    expect(auditor.status).toBe(200);
+    expect((await auditor.json()).data.attributes).toMatchObject({
+      "site-admin-group-scim-id": adminGroupId,
+      "site-auditor-group-scim-id": linked ? auditorGroupId : null,
+      "site-auditor-group-display-name": linked ? `Terrence Auditors ${suffix}` : null,
+    });
+    const user = await db.query.users.findFirst({ where: eq(users.id, groupUserId) });
+    expect(user).toMatchObject({ isSiteAuditor: linked, scimSiteAuditor: linked, scimSiteAdmin: true });
+  }
   expect(
     (await request("POST", `/api/v2/admin/users/${groupUserId}/actions/revoke_site_auditor`, adminToken)).status,
   ).toBe(409);
@@ -431,37 +433,59 @@ test("implements the documented admin SCIM lifecycle and linked-team restriction
     }),
   ).toBeDefined();
 
-  // Simulate an upgrade from a release that did not record SCIM provenance.
-  await db
-    .update(teamMemberships)
-    .set({ ssoSource: null })
-    .where(and(eq(teamMemberships.teamId, teamId), eq(teamMemberships.userId, groupUserId)));
-  const removeLegacyMember = await request(
-    "PATCH",
-    `/scim/v2/Groups/${engineeringGroupId}`,
-    secondToken.attributes.token,
+  // Regression: 767876f
+  // Legacy rows lack provenance. Only rows created at or after the mapping
+  // were directory-managed. Older manual grants must survive a group removal.
+  const mapping = await db.query.teamScimGroupMappings.findFirst({ where: eq(teamScimGroupMappings.teamId, teamId) });
+  if (!mapping) throw new Error("missing SCIM team mapping");
+  const linked = and(eq(teamMemberships.teamId, teamId), eq(teamMemberships.userId, groupUserId));
+  const patch = async (operation: unknown) => {
+    const response = await request("PATCH", `/scim/v2/Groups/${engineeringGroupId}`, secondToken.attributes.token, {
+      Operations: [operation],
+    });
+    expect(response.status).toBe(200);
+  };
+  const memberValue = [{ value: `scim-user-${suffix}` }];
+  await patch({ op: "add", path: "members", value: memberValue });
+  const unchanged = await db.query.teamMemberships.findMany({ where: eq(teamMemberships.teamId, teamId) });
+  expect(unchanged).toHaveLength(syncedMembers.length);
+  expect(unchanged).toEqual(expect.arrayContaining(syncedMembers));
+  await fc.assert(
+    fc.asyncProperty(
+      fc.integer({ min: -60_000, max: 60_000 }),
+      fc.boolean(),
+      fc.boolean(),
+      async (offset, byFilter, saml) => {
+        await db
+          .update(teamMemberships)
+          .set({ ssoSource: saml ? "saml" : null, createdAt: mapping.updatedAt + offset })
+          .where(linked);
+        const value = memberValue;
+        await patch(
+          byFilter
+            ? { op: "remove", path: `members[value eq "scim-user-${suffix}"]` }
+            : { op: "remove", path: "members", value },
+        );
+        const remaining = await db.query.teamMemberships.findMany({ where: eq(teamMemberships.teamId, teamId) });
+        expect(remaining.map((member) => member.userId).sort()).toEqual(
+          saml || offset < 0 ? [groupUserId, replacedUserId].sort() : [replacedUserId],
+        );
+        if (saml || offset < 0) await db.delete(teamMemberships).where(linked);
+        await patch({ op: "add", path: "members", value });
+        expect(await db.query.teamMemberships.findFirst({ where: linked })).toMatchObject({ ssoSource: "scim" });
+      },
+    ),
     {
-      Operations: [{ op: "remove", path: `members[value eq "scim-user-${suffix}"]` }],
+      seed: 964,
+      numRuns: 8,
+      examples: [
+        [0, true, false],
+        [-1, false, false],
+        [1, false, false],
+        [1, false, true],
+      ],
     },
   );
-  expect(removeLegacyMember.status).toBe(200);
-  expect(
-    await db.query.teamMemberships.findFirst({
-      where: and(eq(teamMemberships.teamId, teamId), eq(teamMemberships.userId, groupUserId)),
-    }),
-  ).toBeUndefined();
-  expect(
-    await db.query.teamMemberships.findFirst({
-      where: and(eq(teamMemberships.teamId, teamId), eq(teamMemberships.userId, replacedUserId)),
-    }),
-  ).toBeDefined();
-  expect(
-    (
-      await request("PATCH", `/scim/v2/Groups/${engineeringGroupId}`, secondToken.attributes.token, {
-        Operations: [{ op: "add", path: "members", value: [{ value: `scim-user-${suffix}` }] }],
-      })
-    ).status,
-  ).toBe(200);
 
   let shownTeam = await request("GET", `/api/v2/teams/${teamId}`, ownerToken);
   expect((await shownTeam.json()).data.attributes).toMatchObject({
@@ -470,13 +494,35 @@ test("implements the documented admin SCIM lifecycle and linked-team restriction
     "scim-group-name": `Engineering ${suffix}`,
     "scim-sync-paused": false,
   });
-  expect(
-    (
-      await request("PATCH", `/api/v2/teams/${teamId}`, ownerToken, {
-        data: { type: "teams", attributes: { name: "blocked" } },
-      })
-    ).status,
-  ).toBe(422);
+  // Regression: 3134834
+  // Keep the mapping intact while toggling enforcement. The settings DELETE
+  // endpoint also removes all mappings, which would hide a stale-link bug.
+  const teamFields = () =>
+    db.query.teams.findFirst({ where: eq(teams.id, teamId), columns: { name: true, description: true } });
+  const original = await teamFields();
+  if (!original) throw new Error("missing mapped team");
+  try {
+    for (const enforced of [true, false]) {
+      await db.update(scimSettings).set({ enabled: enforced }).where(eq(scimSettings.id, "scim"));
+      for (const rename of [false, true]) {
+        const before = await teamFields();
+        const name = rename ? `renamed-${suffix}` : original.name;
+        const description = `SCIM ${enforced}, rename ${rename}`;
+        const response = await request("PATCH", `/api/v2/teams/${teamId}`, ownerToken, {
+          data: { type: "teams", attributes: { name, description } },
+        });
+        const blocked = enforced && rename;
+        expect(response.status).toBe(blocked ? 422 : 200);
+        expect(await teamFields()).toEqual(blocked ? before : { name, description });
+        expect(
+          await db.query.teamScimGroupMappings.findFirst({ where: eq(teamScimGroupMappings.teamId, teamId) }),
+        ).toEqual(mapping);
+      }
+    }
+  } finally {
+    await db.update(scimSettings).set({ enabled: true }).where(eq(scimSettings.id, "scim"));
+    await db.update(teams).set(original).where(eq(teams.id, teamId));
+  }
   const ignoredSsoChange = await request("PATCH", `/api/v2/teams/${teamId}`, ownerToken, {
     data: { type: "teams", attributes: { "sso-team-id": "ignored", visibility: "secret" } },
   });
@@ -525,7 +571,18 @@ test("implements the documented admin SCIM lifecycle and linked-team restriction
     groupId: engineeringGroupId,
     scimUserId: `scim-user-${suffix}`,
   });
-  expect((await request("DELETE", `/api/v2/admin/teams/${teamId}/scim-group-mapping`, adminToken)).status).toBe(204);
+  // Regression: 55298ae
+  // A destroy may delete the team before the mapping, or replay either request.
+  for (const id of [teamId, `team-removed-${suffix}`]) {
+    const path = `/api/v2/admin/teams/${id}/scim-group-mapping`;
+    expect((await request("DELETE", path, ownerToken)).status).toBe(404);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect((await request("DELETE", path, adminToken)).status).toBe(204);
+      expect(
+        await db.query.teamScimGroupMappings.findFirst({ where: eq(teamScimGroupMappings.teamId, id) }),
+      ).toBeUndefined();
+    }
+  }
   expect(
     (
       await request("POST", `/api/v2/teams/${teamId}/relationships/users`, ownerToken, {
@@ -598,7 +655,7 @@ test("implements the documented admin SCIM lifecycle and linked-team restriction
   expect(await db.query.apiTokens.findFirst({ where: eq(apiTokens.id, teamTokenId) })).toBeDefined();
 });
 
-postgresTest("serializes site-role reconciliation across PostgreSQL transactions", async () => {
+async function expectReconciliationToBlock(contender: typeof reconcileScimSiteAdmins): Promise<void> {
   let releaseFirst!: () => void;
   const holdFirst = new Promise<void>((resolve): void => {
     releaseFirst = resolve;
@@ -622,7 +679,7 @@ postgresTest("serializes site-role reconciliation across PostgreSQL transactions
   let secondFinished = false;
   const second = db.transaction(async (tx): Promise<void> => {
     markSecondStarted();
-    await reconcileScimSiteAdmins(tx);
+    await contender(tx);
     secondFinished = true;
   });
   await secondStarted;
@@ -636,4 +693,10 @@ postgresTest("serializes site-role reconciliation across PostgreSQL transactions
 
   await Promise.all([first, second]);
   expect(secondFinished).toBeTrue();
+}
+
+// Regression: 0b114b8
+postgresTest("serializes site-role reconciliation and mutation locks across PostgreSQL transactions", async () => {
+  await expectReconciliationToBlock(reconcileScimSiteAdmins);
+  await expectReconciliationToBlock(lockScimSiteRoleReconciliation);
 });

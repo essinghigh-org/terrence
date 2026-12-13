@@ -1,12 +1,13 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { desc, eq } from "drizzle-orm";
 import { db } from "../../src/db";
-import { auditLogs, runs, stateVersions, workspaces } from "../../src/db/schema";
+import { auditLogs, stateVersions, workspaces } from "../../src/db/schema";
 import {
   cleanupSeed,
   expectSuccessResponse,
   jsonHeaders,
+  type OrgSeed,
   persistSeed,
   request,
   seedOrg,
@@ -18,11 +19,9 @@ import {
 // listings while pending, and always leave the workspace recoverable through
 // expiry, unlock or discard with an audit tombstone.
 describe("state upload reservation lifecycle", () => {
-  const seed = seedOrg("state-reservation");
-  const workspaceId = `workspace-${seed.suffix}`;
-  const importWorkspaceId = `workspace-import-${seed.suffix}`;
-  const runId = `run-${seed.suffix}`;
-  const headers = jsonHeaders(seed.token);
+  let seed: OrgSeed;
+  let workspaceId: string;
+  let headers: Record<string, string>;
   const lineage = "reservation-lineage";
 
   const stateForSerial = (serial: number, body = "resource"): string =>
@@ -36,13 +35,13 @@ describe("state upload reservation lifecycle", () => {
     });
   const sha256 = (raw: string): string => createHash("sha256").update(raw).digest("hex");
 
-  const reserve = async (ws: string, serial: number, raw?: string): Promise<Response> => {
+  const reserve = async (serial: number, raw?: string): Promise<Response> => {
     const attributes: Record<string, unknown> = { serial, lineage };
     if (raw !== undefined) {
       attributes["state"] = raw;
       attributes["md5"] = createHash("md5").update(raw).digest("hex");
     }
-    return request(`/api/v2/workspaces/${ws}/state-versions`, {
+    return request(`/api/v2/workspaces/${workspaceId}/state-versions`, {
       method: "POST",
       headers,
       body: JSON.stringify({ data: { type: "state-versions", attributes } }),
@@ -55,37 +54,30 @@ describe("state upload reservation lifecycle", () => {
       body,
     });
 
-  beforeAll(async () => {
+  beforeEach(async () => {
+    seed = seedOrg("state-reservation");
+    workspaceId = `workspace-${seed.suffix}`;
+    headers = jsonHeaders(seed.token);
     await persistSeed(seed);
     await db.insert(workspaces).values({ id: workspaceId, name: "state-reservation", orgId: seed.orgId });
-    await db.insert(workspaces).values({ id: importWorkspaceId, name: "state-reservation-import", orgId: seed.orgId });
-    await db.insert(runs).values({ id: runId, workspaceId, status: "planned", createdAt: Date.now() });
     expect((await request(`/api/v2/workspaces/${workspaceId}/actions/lock`, { method: "POST", headers })).status).toBe(
       200,
     );
-    expect(
-      (await request(`/api/v2/workspaces/${importWorkspaceId}/actions/lock`, { method: "POST", headers })).status,
-    ).toBe(200);
   });
 
-  afterAll(async () => {
-    for (const ws of [workspaceId, importWorkspaceId]) {
-      await db.delete(stateVersions).where(eq(stateVersions.workspaceId, ws));
-      await db.delete(workspaces).where(eq(workspaces.id, ws));
-    }
-    await db.delete(runs).where(eq(runs.id, runId));
+  afterEach(async () => {
     await cleanupSeed(seed);
   });
 
-  it("records the sha256 artifact identity on deferred, inline and import writes", async () => {
+  it("records the SHA-256 of inline, deferred and imported state and accepts only identical retries", async () => {
     const inlineRaw = stateForSerial(1);
-    const inline = await expectSuccessResponse(await reserve(workspaceId, 1, inlineRaw), 201, "state-versions");
+    const inline = await expectSuccessResponse(await reserve(1, inlineRaw), 201, "state-versions");
     expect((await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, inline.id) }))?.uploadSha256).toBe(
       sha256(inlineRaw),
     );
 
     const deferredRaw = stateForSerial(2);
-    const deferred = await expectSuccessResponse(await reserve(workspaceId, 2), 201, "state-versions");
+    const deferred = await expectSuccessResponse(await reserve(2), 201, "state-versions");
     expect(
       (await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, deferred.id) }))?.uploadSha256,
     ).toBeNull();
@@ -94,8 +86,8 @@ describe("state upload reservation lifecycle", () => {
       sha256(deferredRaw),
     );
 
-    const importedRaw = stateForSerial(1);
-    const imported = await request(`/api/v2/workspaces/${importWorkspaceId}/state-versions/upload`, {
+    const importedRaw = stateForSerial(3);
+    const imported = await request(`/api/v2/workspaces/${workspaceId}/state-versions/upload`, {
       method: "POST",
       headers,
       body: importedRaw,
@@ -105,76 +97,63 @@ describe("state upload reservation lifecycle", () => {
     expect((await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, importedId) }))?.uploadSha256).toBe(
       sha256(importedRaw),
     );
-  });
 
-  it("replays an identical upload from the stored digest, backfills legacy rows and rejects replacement bytes", async () => {
-    const raw = stateForSerial(3);
-    const reserved = await expectSuccessResponse(await reserve(workspaceId, 3), 201, "state-versions");
-    expect((await put(reserved.id, raw)).status).toBe(200);
-
+    expect((await put(deferred.id, deferredRaw)).status).toBe(200);
     // Legacy row simulation: the digest column did not exist at finalize time.
-    await db.update(stateVersions).set({ uploadSha256: null }).where(eq(stateVersions.id, reserved.id));
-    expect((await put(reserved.id, raw)).status).toBe(200);
-    expect((await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, reserved.id) }))?.uploadSha256).toBe(
-      sha256(raw),
+    await db.update(stateVersions).set({ uploadSha256: null }).where(eq(stateVersions.id, deferred.id));
+    expect((await put(deferred.id, deferredRaw)).status).toBe(200);
+    expect((await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, deferred.id) }))?.uploadSha256).toBe(
+      sha256(deferredRaw),
     );
 
-    expect((await put(reserved.id, `${raw} `)).status).toBe(409);
-    expect((await put(reserved.id, stateForSerial(3, "different"))).status).toBe(409);
-    const download = await request(`/api/v2/state-versions/${reserved.id}/download`, { headers });
-    expect(await download.text()).toBe(raw);
-    const serialThree = (
+    expect((await put(deferred.id, `${deferredRaw} `)).status).toBe(409);
+    expect((await put(deferred.id, stateForSerial(2, "different"))).status).toBe(409);
+    const download = await request(`/api/v2/state-versions/${deferred.id}/download`, { headers });
+    expect(await download.text()).toBe(deferredRaw);
+    const serialTwo = (
       await db.query.stateVersions.findMany({ where: eq(stateVersions.workspaceId, workspaceId) })
-    ).filter((row) => row.serial === 3 && row.status === "finalized");
-    expect(serialThree).toHaveLength(1);
+    ).filter((row) => row.serial === 2 && row.status === "finalized");
+    expect(serialTwo).toHaveLength(1);
   });
 
-  it("keeps pending reservations out of history listings but reachable for the uploader", async () => {
-    const raw = stateForSerial(4);
-    const reserved = await expectSuccessResponse(await reserve(workspaceId, 4), 201, "state-versions");
-    for (const path of [
-      `/api/v2/workspaces/${workspaceId}/state-versions`,
-      `/api/v2/state-versions?filter[workspace][id]=${workspaceId}`,
-    ]) {
-      const listed = await request(path, { headers });
-      expect(listed.status).toBe(200);
-      const body = (await listed.json()) as { data: { id: string }[]; meta: { pagination: { "total-count": number } } };
-      expect(body.data.map((entry) => entry.id)).not.toContain(reserved.id);
-      expect(body.data.map((entry) => entry.id)).toHaveLength(body.meta.pagination["total-count"]);
-    }
-    expect((await request(`/api/v2/state-versions/${reserved.id}`, { headers })).status).toBe(200);
-    expect((await put(reserved.id, raw)).status).toBe(200);
-    const listed = await request(`/api/v2/workspaces/${workspaceId}/state-versions`, { headers });
-    expect(((await listed.json()) as { data: { id: string }[] }).data.map((entry) => entry.id)).toContain(reserved.id);
-  });
-
-  it("keeps legacy NULL-status rows listed while pending stays out", async () => {
-    const legacyId = `sv-legacy-${crypto.randomUUID()}`;
+  it("lists legacy and finalized states while keeping pending uploads private to their direct URL", async () => {
+    const legacyId = `sv-legacy-${seed.suffix}`;
     await db.insert(stateVersions).values({
       id: legacyId,
       workspaceId,
-      serial: 100,
+      serial: 1,
       status: null,
       statePayload: null,
       createdAt: Date.now(),
     });
-    try {
+    const reserved = await expectSuccessResponse(await reserve(2), 201, "state-versions");
+    const expectHistory = async (ids: string[]) => {
       for (const path of [
         `/api/v2/workspaces/${workspaceId}/state-versions`,
         `/api/v2/state-versions?filter[workspace][id]=${workspaceId}`,
       ]) {
         const listed = await request(path, { headers });
         expect(listed.status).toBe(200);
-        expect(((await listed.json()) as { data: { id: string }[] }).data.map((entry) => entry.id)).toContain(legacyId);
+        const body = await listed.json();
+        expect(body.data.map((entry: { id: string }) => entry.id)).toEqual(ids);
+        expect(body.meta.pagination["total-count"]).toBe(ids.length);
       }
-    } finally {
-      await db.delete(stateVersions).where(eq(stateVersions.id, legacyId));
-    }
+    };
+    await expectHistory([legacyId]);
+    const pending = await expectSuccessResponse(
+      await request(`/api/v2/state-versions/${reserved.id}`, { headers }),
+      200,
+      "state-versions",
+    );
+    expect(pending.attributes).toMatchObject({ md5: null, size: null });
+    expect((await put(reserved.id, stateForSerial(2))).status).toBe(200);
+    await expectHistory([reserved.id, legacyId]);
   });
 
   it("recovers a killed client through unlock and re-reserve without moving the current serial", async () => {
-    const raw = stateForSerial(5);
-    const abandoned = await expectSuccessResponse(await reserve(workspaceId, 5), 201, "state-versions");
+    const original = await expectSuccessResponse(await reserve(1, stateForSerial(1)), 201, "state-versions");
+    const raw = stateForSerial(2);
+    const abandoned = await expectSuccessResponse(await reserve(2), 201, "state-versions");
     // The client dies here: no PUT ever arrives for the reservation.
     expect(
       (await request(`/api/v2/workspaces/${workspaceId}/actions/unlock`, { method: "POST", headers })).status,
@@ -186,35 +165,38 @@ describe("state upload reservation lifecycle", () => {
       where: eq(auditLogs.resourceId, abandoned.id),
       orderBy: [desc(auditLogs.createdAt), desc(auditLogs.id)],
     });
-    expect(tombstone?.details).toMatchObject({ workspaceId, serial: 5, reason: "lock-changed" });
+    expect(tombstone?.details).toMatchObject({ workspaceId, serial: 2, reason: "lock-changed" });
 
-    const retry = await expectSuccessResponse(await reserve(workspaceId, 5), 201, "state-versions");
+    const unchanged = await request(`/api/v2/workspaces/${workspaceId}/current-state-version`, { headers });
+    expect((await expectSuccessResponse(unchanged, 200, "state-versions")).id).toBe(original.id);
+
+    const retry = await expectSuccessResponse(await reserve(2), 201, "state-versions");
     expect(retry.id).not.toBe(abandoned.id);
     expect((await put(retry.id, raw)).status).toBe(200);
     const finalized = await db.query.stateVersions.findMany({ where: eq(stateVersions.workspaceId, workspaceId) });
-    expect(finalized.filter((row) => row.serial === 5 && row.status === "finalized")).toHaveLength(1);
+    expect(finalized.filter((row) => row.serial === 2 && row.status === "finalized")).toHaveLength(1);
     const current = await request(`/api/v2/workspaces/${workspaceId}/current-state-version`, { headers });
     expect(
       ((await current.json()) as { data: { attributes: Record<string, unknown> } }).data.attributes["serial"],
-    ).toBe(5);
+    ).toBe(2);
   });
 
   it("rejects a PUT that arrives after expiry and lets the serial be reserved fresh", async () => {
-    const raw = stateForSerial(6);
-    const stale = await expectSuccessResponse(await reserve(workspaceId, 6), 201, "state-versions");
+    const raw = stateForSerial(1);
+    const stale = await expectSuccessResponse(await reserve(1), 201, "state-versions");
     await db
       .update(stateVersions)
       .set({ uploadExpiresAt: Date.now() - 1 })
       .where(eq(stateVersions.id, stale.id));
     expect((await put(stale.id, raw)).status).toBe(409);
-    const fresh = await expectSuccessResponse(await reserve(workspaceId, 6), 201, "state-versions");
+    const fresh = await expectSuccessResponse(await reserve(1), 201, "state-versions");
     expect((await put(fresh.id, raw)).status).toBe(200);
     expect((await put(stale.id, raw)).status).toBe(404);
     const latest = await db.query.stateVersions.findFirst({
       where: eq(stateVersions.workspaceId, workspaceId),
       orderBy: [desc(stateVersions.serial)],
     });
-    expect(latest?.serial).toBe(6);
+    expect(latest?.serial).toBe(1);
     expect(latest?.status).toBe("finalized");
   });
 });

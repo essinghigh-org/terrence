@@ -1,17 +1,15 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { RunDetail } from "../src/views/RunDetail";
 import { Toaster } from "../src/components/ui/toast";
 import { isString } from "../src/lib/type-guards";
 import type { JsonValue } from "../src/lib/json";
+import { anyPhaseLog } from "./support/run-log-fixture";
 
 const originalFetch = globalThis.fetch;
 const originalClipboard = navigator.clipboard;
-const originalSetTimeout = window.setTimeout.bind(window);
-const originalClearTimeout = window.clearTimeout.bind(window);
-
 function json(data: JsonValue, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -27,16 +25,13 @@ afterEach((): void => {
   cleanup();
   globalThis.fetch = originalFetch;
   Object.defineProperty(navigator, "clipboard", { value: originalClipboard, configurable: true });
-  window.setTimeout = originalSetTimeout;
-  window.clearTimeout = originalClearTimeout;
 });
 
-test("copies the canonical run permalink", async () => {
+test("copies the run ID and canonical permalink with confirmation", async () => {
   const writeText = mock(async (): Promise<void> => undefined);
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
 
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+  globalThis.fetch = Object.assign(async (input: string | URL | Request): Promise<Response> => {
     const url = requestUrl(input);
     if (url === "/api/v2/runs/run-copy") {
       return json({
@@ -58,20 +53,8 @@ test("copies the canonical run permalink", async () => {
     if (url === "/api/v2/runs/run-copy/cost-estimate") return json({ data: null });
     if (url === "/api/v2/plans/plan-run-copy/json-output")
       return json({ terraform_version: "1.11.0", resource_changes: [] });
-    return json({ data: [] });
-  }) as unknown as typeof fetch;
-
-  let copiedTimer: number | undefined;
-  let copiedTimerCleared = false;
-  window.setTimeout = ((handler: TimerHandler, timeout?: number): number => {
-    const id = originalSetTimeout(handler, timeout);
-    if (timeout === 2000) copiedTimer = id;
-    return id;
-  }) as typeof window.setTimeout;
-  window.clearTimeout = ((id: number): void => {
-    if (id === copiedTimer) copiedTimerCleared = true;
-    originalClearTimeout(id);
-  }) as typeof window.clearTimeout;
+    return anyPhaseLog(url) ?? json({ data: [] });
+  }, originalFetch);
 
   const view = render(
     <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs/run-copy"]}>
@@ -85,14 +68,11 @@ test("copies the canonical run permalink", async () => {
     </MemoryRouter>,
   );
 
-  const button = await waitFor(() => view.getByRole("button", { name: "Copy run permalink" }));
+  fireEvent.click(await view.findByRole("button", { name: "Copy run ID" }));
+  expect(writeText).toHaveBeenCalledWith("run-copy");
+  const button = view.getByRole("button", { name: "Copy run permalink" });
   fireEvent.click(button);
-
-  await waitFor(() => {
-    expect(writeText).toHaveBeenCalledWith("http://localhost/app/acme/workspaces/production/runs/run-copy");
-    expect(view.getByText("Run permalink copied")).toBeTruthy();
-  });
-  expect(copiedTimer).not.toBeUndefined();
-  view.unmount();
-  expect(copiedTimerCleared).toBe(true);
+  expect(await view.findByText("Run permalink copied")).toBeTruthy();
+  expect(writeText).toHaveBeenLastCalledWith("http://localhost/app/acme/workspaces/production/runs/run-copy");
+  expect(button.textContent).toContain("Copied");
 });

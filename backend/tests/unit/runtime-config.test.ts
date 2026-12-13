@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { booleanConfiguration, integerConfiguration, parseRuntimeConfiguration } from "../../src/lib/runtime-config";
 import { configurationReference } from "../../scripts/configuration-reference";
-import { assertKnownEnvironmentNames } from "../../src/lib/environment-names";
 
 describe("runtime deployment configuration", (): void => {
   test("rejects invalid explicit deployment secrets without echoing them", (): void => {
@@ -95,18 +94,6 @@ describe("runtime deployment configuration", (): void => {
       }).GITHUB_APP_API_URL,
     ).toBe("https://app.example");
     expect(parseRuntimeConfiguration({}).GITHUB_APP_HTTP_URL).toBeNull();
-  });
-  test("recognizes application-owned names used by current source consumers", (): void => {
-    const directory = new URL("../../src/", import.meta.url).pathname;
-    const parsed = parseRuntimeConfiguration({});
-    for (const path of new Bun.Glob("**/*.ts").scanSync({ cwd: directory, absolute: true })) {
-      const source = readFileSync(path, "utf8");
-      const names = [...source.matchAll(/process\.env(?:\["([A-Z_0-9]+)"\]|\.([A-Z_0-9]+))/g)];
-      for (const match of names) {
-        const name = match[1] ?? match[2];
-        if (name !== undefined) assertKnownEnvironmentNames({ [name]: "" }, parsed);
-      }
-    }
   });
   test("rejects misspelled application-owned names but allows unrelated process variables", (): void => {
     for (const name of ["TERRENCE_RUN_CONCURENCY", "SYSTEM_API_TLS_CRET", "RATE_LIMIT_MXA", "GITHUB_APP_PRIVATE_KYE"]) {

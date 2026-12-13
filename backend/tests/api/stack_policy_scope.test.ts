@@ -20,11 +20,18 @@ describe("provider stack policy scope persistence", () => {
     orgId = `org-${suffix}`,
     otherOrg = `other-${suffix}`,
     token = `token-${suffix}`;
-  const stackId = `st-${suffix}`,
-    otherStack = `other-st-${suffix}`;
-  const included = `ps-inc-${suffix}`,
-    excluded = `ps-exc-${suffix}`,
-    sentinel = `ps-sentinel-${suffix}`;
+  const otherStack = `other-st-${suffix}`;
+  const createScope = async (name: string) => {
+    const stackId = `st-${name}-${suffix}`;
+    const included = `ps-inc-${name}-${suffix}`;
+    const excluded = `ps-exc-${name}-${suffix}`;
+    await db.insert(stacks).values({ id: stackId, orgId, name });
+    await db.insert(policySets).values([
+      { id: included, orgId, name: `${name}-include`, kind: "tfpolicy" },
+      { id: excluded, orgId, name: `${name}-exclude`, kind: "tfpolicy", global: true },
+    ]);
+    return { stackId, included, excluded };
+  };
   const request = (path: string, method = "GET", body?: unknown, auth = true) =>
     app.handle(
       new Request(`http://terrence.test${path}`, {
@@ -46,22 +53,15 @@ describe("provider stack policy scope persistence", () => {
       .insert(organizationMemberships)
       .values({ id: `mem-${suffix}`, orgId, userId, role: "owner", status: "active" });
     await db.insert(apiTokens).values({ id: `tok-${suffix}`, userId, token: hashAuthenticationToken(token) });
-    await db.insert(stacks).values([
-      { id: stackId, orgId, name: "included" },
-      { id: otherStack, orgId: otherOrg, name: "foreign" },
-    ]);
-    await db.insert(policySets).values([
-      { id: included, orgId, name: "included", kind: "tfpolicy" },
-      { id: excluded, orgId, name: "excluded", kind: "tfpolicy", global: true },
-      { id: sentinel, orgId, name: "sentinel", kind: "sentinel" },
-    ]);
+    await db.insert(stacks).values({ id: otherStack, orgId: otherOrg, name: "foreign" });
   });
   afterAll(async () => {
     await db.delete(organizations).where(eq(organizations.id, orgId));
     await db.delete(organizations).where(eq(organizations.id, otherOrg));
     await db.delete(users).where(eq(users.id, userId));
   });
-  it("persists inclusion and exclusion, is idempotent and reads provider relationship shape", async () => {
+  it("lists scoped links, handles retries, and cascades stack deletion", async () => {
+    const { stackId, included, excluded } = await createScope("lifecycle");
     for (const [ps, exclude] of [
       [included, false],
       [excluded, true],
@@ -79,24 +79,13 @@ describe("provider stack policy scope persistence", () => {
       ]);
       expect(data.relationships[exclude ? "stacks" : "stack-exclusions"].data).toEqual([]);
     }
-  });
-  it("enforces kind, global scope, foreign/missing stacks and malformed payloads", async () => {
-    expect((await request(scope(sentinel), "POST", payload(stackId))).status).toBe(422);
-    expect((await request(scope(excluded), "POST", payload(stackId))).status).toBe(422);
-    expect((await request(scope(included, true), "POST", payload(stackId))).status).toBe(422);
-    expect((await request(scope(included), "POST", payload(stackId, otherStack))).status).toBe(404);
-    expect((await request(scope(included), "POST", payload("missing"))).status).toBe(404);
-    expect((await request(scope(included), "POST", { data: [{ id: stackId, type: "projects" }] })).status).toBe(422);
-    expect((await request(scope(included), "POST", {})).status).toBe(422);
-  });
-  it("does not let unauthenticated callers mutate links", async () => {
-    const response = await request(scope(included), "DELETE", payload(stackId), false);
-    expect([401, 404]).toContain(response.status);
+
+    const unauthorized = await request(scope(included), "DELETE", payload(stackId), false);
+    expect([401, 404]).toContain(unauthorized.status);
     expect(
       await db.query.policySetStacks.findFirst({ where: eq(policySetStacks.policySetId, included) }),
     ).toBeDefined();
-  });
-  it("lists stack relationships and removes exclusions idempotently", async () => {
+
     const response = await request(`/api/v2/organizations/${orgId}/policy-sets`);
     expect(response.status).toBe(200);
     const document = await response.json();
@@ -108,8 +97,31 @@ describe("provider stack policy scope persistence", () => {
       await db.query.policySetStacks.findFirst({ where: eq(policySetStacks.policySetId, excluded) }),
     ).toBeUndefined();
     expect((await request(scope(excluded, true), "POST", payload(stackId))).status).toBe(204);
+
+    await db.delete(stacks).where(eq(stacks.id, stackId));
+    expect(
+      await db.query.policySetStacks.findFirst({ where: eq(policySetStacks.policySetId, excluded) }),
+    ).toBeUndefined();
+    const doc = await (await request(`/api/v2/policy-sets/${excluded}`)).json();
+    expect(doc.data.relationships["stack-exclusions"].data).toEqual([]);
   });
-  it("rejects conflicting legacy scope and atomically rejects mixed-organization batches", async () => {
+
+  it("rejects invalid scope and malformed links, including mixed-organization batches", async () => {
+    const { stackId, included, excluded } = await createScope("validation");
+    const sentinel = `ps-sentinel-${suffix}`;
+    await db.insert(policySets).values({ id: sentinel, orgId, name: "sentinel", kind: "sentinel" });
+    expect((await request(scope(sentinel), "POST", payload(stackId))).status).toBe(422);
+    expect((await request(scope(excluded), "POST", payload(stackId))).status).toBe(422);
+    expect((await request(scope(included, true), "POST", payload(stackId))).status).toBe(422);
+    expect((await request(scope(included), "POST", payload(stackId, otherStack))).status).toBe(404);
+    expect((await request(scope(included), "POST", payload("missing"))).status).toBe(404);
+    expect((await request(scope(included), "POST", { data: [{ id: stackId, type: "projects" }] })).status).toBe(422);
+    expect((await request(scope(included), "POST", {})).status).toBe(422);
+    expect(
+      await db.query.policySetStacks.findFirst({ where: eq(policySetStacks.policySetId, included) }),
+    ).toBeUndefined();
+
+    expect((await request(scope(included), "POST", payload(stackId))).status).toBe(204);
     await db.update(policySets).set({ global: true }).where(eq(policySets.id, included));
     expect((await request(scope(included, true), "POST", payload(stackId))).status).toBe(422);
     await db.update(policySets).set({ global: false }).where(eq(policySets.id, included));
@@ -121,7 +133,11 @@ describe("provider stack policy scope persistence", () => {
     await db.insert(policySets).values({ id: foreignSet, orgId: otherOrg, name: "foreign", kind: "tfpolicy" });
     expect((await request(scope(foreignSet), "POST", payload(otherStack))).status).toBe(404);
   });
-  it("rejects incompatible policy-set updates and reverse tag scope changes", async () => {
+
+  it("rejects conflicting policy updates and permits unlinking after a legacy kind change", async () => {
+    const { stackId, included, excluded } = await createScope("update");
+    expect((await request(scope(included), "POST", payload(stackId))).status).toBe(204);
+    expect((await request(scope(excluded, true), "POST", payload(stackId))).status).toBe(204);
     for (const [ps, attributes] of [
       [included, { global: true }],
       [excluded, { global: false }],
@@ -141,8 +157,7 @@ describe("provider stack policy scope persistence", () => {
     expect(
       await db.query.policySetTagSelectors.findFirst({ where: eq(policySetTagSelectors.policySetId, included) }),
     ).toBeUndefined();
-  });
-  it("rejects tag selector scope and permits removal even after a policy kind changes", async () => {
+
     await db
       .insert(policySetTagSelectors)
       .values({ id: `tag-${suffix}`, policySetId: included, key: "env", value: "prod" });
@@ -152,13 +167,5 @@ describe("provider stack policy scope persistence", () => {
     expect(
       await db.query.policySetStacks.findFirst({ where: eq(policySetStacks.policySetId, included) }),
     ).toBeUndefined();
-  });
-  it("cascades stack deletion and returns empty relationship arrays", async () => {
-    await db.delete(stacks).where(eq(stacks.id, stackId));
-    expect(
-      await db.query.policySetStacks.findFirst({ where: eq(policySetStacks.policySetId, excluded) }),
-    ).toBeUndefined();
-    const doc = await (await request(`/api/v2/policy-sets/${excluded}`)).json();
-    expect(doc.data.relationships["stack-exclusions"].data).toEqual([]);
   });
 });

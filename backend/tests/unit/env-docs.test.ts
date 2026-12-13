@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { assertKnownEnvironmentNames } from "../../src/lib/environment-names";
+import { parseRuntimeConfiguration } from "../../src/lib/runtime-config";
 
 // Issues #389/#390: every environment variable the server reads must be
 // documented in backend/docs/configuration.md or .env.example, so the two
@@ -20,7 +22,6 @@ const ALLOWLIST = new Set([
   "USER", // OS user (diagnostics only).
   "GH_TOKEN", // CI-provided token for the provider-surface refresh PR.
   "GITHUB_TOKEN", // CI-provided token for tofu release lookups.
-  "TEST_TERRENCE_SETUP_RAN", // Test setup sentinel, not server configuration.
   "TERRENCE_E2E_CLI", // E2E harness CLI selector (terraform|tofu).
   "TERRENCE_LANDLOCK_RECORD_PATH", // Sandbox test hook recording runner args.
   "TERRENCE_QUERY_LOG_SLOW", // Set only by tests alongside TERRENCE_QUERY_LOG.
@@ -45,16 +46,13 @@ function sourceFiles(): string[] {
 }
 
 function referencedEnvVars(): Set<string> {
+  const parsed = parseRuntimeConfiguration({});
   const pattern =
-    /(?:process\.env|Bun\.env)\.([A-Z][A-Z0-9_]+)|(?:process\.env|Bun\.env)\[["']([A-Z][A-Z0-9_]+)["']\]|(?:readEnv|envFlag)\(["']([A-Z][A-Z0-9_]+)["']\)/g;
+    /(?:process\.env|Bun\.env)\.([A-Z][A-Z0-9_]+)|(?:env|environment)\[["'](TERRENCE_[A-Z0-9_]+)["']\]|(?:process\.env|Bun\.env)\[["']([A-Z][A-Z0-9_]+)["']\]|(?:readEnv|envFlag)\(["']([A-Z][A-Z0-9_]+)["']\)/g;
   const vars = new Set<string>();
   for (const file of sourceFiles()) {
-    let source: string;
-    try {
-      source = readFileSync(file, "utf8");
-    } catch {
-      continue;
-    }
+    const source = readFileSync(file, "utf8");
+    const server = file.startsWith(join(REPO_ROOT, "backend/src")) || file === join(REPO_ROOT, "backend/index.ts");
     // Dynamic computed lookups (prefix scans, reflective access) are not
     // static configuration names; they are covered by the INFRACOST_* family
     // documentation instead.
@@ -63,7 +61,8 @@ function referencedEnvVars(): Set<string> {
       pattern.lastIndex = 0;
       let match: RegExpExecArray | null;
       while ((match = pattern.exec(line)) !== null) {
-        const name = match[1] ?? match[2] ?? match[3];
+        const name = match[1] ?? match[2] ?? match[3] ?? match[4];
+        if (server && name !== undefined) assertKnownEnvironmentNames({ [name]: "" }, parsed);
         if (name !== undefined && !ALLOWLIST.has(name)) vars.add(name);
       }
     }
@@ -72,10 +71,11 @@ function referencedEnvVars(): Set<string> {
 }
 
 describe("env documentation coverage (389/390)", () => {
-  it("every referenced env var is documented in configuration.md or .env.example", () => {
+  it("the server accepts its own configuration names and operators can look them up", () => {
     const config = readFileSync(CONFIG_DOC, "utf8");
     const example = readFileSync(ENV_EXAMPLE, "utf8");
-    const undocumented = [...referencedEnvVars()].filter((name) => !config.includes(name) && !example.includes(name));
-    expect(`undocumented env vars: ${undocumented.sort().join(", ")}`).toBe("undocumented env vars: ");
+    // A documented NAME_SUFFIX cannot stand in for NAME.
+    const documented = new Set(`${config}\n${example}`.match(/\b[A-Z][A-Z0-9_]+\b/g));
+    expect([...referencedEnvVars()].filter((name) => !documented.has(name)).sort()).toEqual([]);
   });
 });

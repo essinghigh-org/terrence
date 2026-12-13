@@ -123,7 +123,7 @@ function comparePrerelease(left: readonly string[], right: readonly string[]): n
     const rightNumeric = isNumericIdentifier(rightPart);
     if (leftNumeric && rightNumeric) return compareNumericIdentifiers(leftPart, rightPart);
     if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
-    return leftPart.localeCompare(rightPart);
+    return leftPart < rightPart ? -1 : 1;
   }
   return 0;
 }
@@ -151,9 +151,12 @@ export function compareRegistryVersions(left: string, right: string): number {
 export function highestUsableRegistryVersion<T extends Readonly<{ version: string; status: string; revoked: boolean }>>(
   versions: readonly T[],
 ): T | undefined {
-  return [...versions]
-    .filter((version): boolean => version.status === "ok" && !version.revoked)
-    .sort((left, right): number => compareRegistryVersions(right.version, left.version))[0];
+  let highest: T | undefined;
+  for (const candidate of versions) {
+    if (candidate.status !== "ok" || candidate.revoked) continue;
+    if (highest === undefined || compareRegistryVersions(candidate.version, highest.version) > 0) highest = candidate;
+  }
+  return highest;
 }
 
 /** View an unknown value as a record, or {} when it is not an object. */
@@ -200,12 +203,12 @@ function registryVersionFrom(entry: unknown): RegistryModule["versions"][number]
 }
 
 function parseRegistryVersions(rawVersions: readonly unknown[]): RegistryModule["versions"] {
-  return rawVersions
-    .flatMap((entry): RegistryModule["versions"][number][] => {
-      const version = registryVersionFrom(entry);
-      return version === null ? [] : [version];
-    })
-    .sort((left, right): number => compareRegistryVersions(right.version, left.version));
+  const versions: RegistryModule["versions"][number][] = [];
+  for (const entry of rawVersions) {
+    const version = registryVersionFrom(entry);
+    if (version !== null) versions.push(version);
+  }
+  return versions;
 }
 
 function registryVcsRepoFrom(value: FieldMap): RegistryModule["vcsRepo"] {
@@ -268,7 +271,9 @@ function sectionFrom(value: unknown): RegistryModuleSection | null {
         name,
         type,
         description,
-        defaultValue: entry["default-value"],
+        // The inspector stores camelCase metadata inside the JSON:API envelope.
+        // Explicit defaults (including null) must survive either spelling.
+        defaultValue: Object.hasOwn(entry, "defaultValue") ? entry["defaultValue"] : entry["default-value"],
         required: entry["required"] === true,
         sensitive: entry["sensitive"] === true,
         nullable: entry["nullable"] === true,
@@ -295,7 +300,7 @@ function sectionFrom(value: unknown): RegistryModuleSection | null {
       {
         name,
         source: isString(entry["source"]) ? entry["source"] : null,
-        versionConstraint: isString(entry["version-constraint"]) ? entry["version-constraint"] : null,
+        versionConstraint: optionalText(entry, "versionConstraint") ?? optionalText(entry, "version-constraint"),
       },
     ];
   };

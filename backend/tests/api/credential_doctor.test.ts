@@ -126,14 +126,22 @@ describe("credential doctor API", () => {
     expect(response.status).toBe(404);
   });
 
-  test("rejects a caller-selected workload identity subject", async () => {
+  // Regression: cc96f1d
+  test.each([
+    "organization:victim:project:production:workspace:payments:run_phase:apply",
+    "organization:victim:credential-doctor",
+    `organization:${orgName}:credential-doctor:apply`,
+    `organization:${orgName.toUpperCase()}:credential-doctor`,
+    `organization:${orgName}:credential-doctor `,
+    "",
+  ])("rejects a caller-selected workload identity subject %s", async (subject) => {
     const response = await request(
       `/api/v2/organizations/${orgName}/oidc-configurations/${configId}/credential-doctor`,
       "POST",
       {
         data: {
           type: "credential-doctor-runs",
-          attributes: { subject: "organization:victim:project:production:workspace:payments:run_phase:apply" },
+          attributes: { subject },
         },
       },
     );

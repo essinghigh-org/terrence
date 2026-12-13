@@ -30,7 +30,7 @@ A repository can publish through the registry-tag webhook:
 2. Tag the repository with a version.
 3. The webhook tells Terrence to fetch and publish the version.
 
-See [Webhooks](webhooks) for the webhook configuration.
+See [Webhooks](webhooks.md) for the webhook configuration.
 
 ### Module structure
 
@@ -56,7 +56,9 @@ Prefer publishing a new version over deleting a bad one; delete only to remove s
 
 ### Provider-managed no-code resource
 
-The backend retains the `tfe_no_code_module` provider resource and its schema/API behavior. It is managed through provider configuration rather than a Terrence provisioning UI.
+Manage `tfe_no_code_module` through the provider. Publish a private registry module version first. New entries default to enabled. A partial edit keeps the selected version until you change the pin.
+
+The provider sends a complete list of variable choices with its registry module reference. Numeric and Boolean choices can arrive as strings. An empty choice list allows free text. API clients can also patch individual choices by ID. Changes to the module and its choices commit together.
 
 ## Providers
 
@@ -67,7 +69,7 @@ Providers follow the same registry model. Publish provider versions with metadat
 - Platform-specific archives.
 - Signing key.
 
-Provider versions are verified with the organization's GPG keys when configured.
+For a signed release, register the public key in the provider's namespace and save its key ID, checksum file URL and detached signature URL on the version. Each platform needs its archive URL, SHA-256 and the exact filename listed in the checksum file. Terrence returns these fields to the [provider registry client](https://developer.hashicorp.com/terraform/internals/provider-registry-protocol#find-a-provider-package) for verification. The publisher hosts the files and signs the checksum list. A legacy record missing the signing material can still appear in the catalog but may fail during installation.
 
 ## Artifact tags
 
@@ -82,6 +84,17 @@ The same bindings are available through `tfe_registry_artifact_tag` and `tfe_reg
 During a run, Terraform resolves registry references against the instance hostname. The run token authenticates the resolution. Private modules and providers are available only to runs and users with access.
 
 Local `terraform init` resolves the same way, using the credentials from `terraform login`.
+
+### Sharing between organizations
+
+An instance administrator can let other organizations install from a producer's registry. Choose sharing for modules and providers independently. For example, you can share network modules across your lab and reserve a provider for just one other organization.
+
+- Use a partnership for named consumers. The admin API accepts `PUT /api/v2/admin/organizations/:org_name/registry-partnerships` with `module_consumers` and `provider_consumers` in `data.attributes`. Each list contains organization names.
+- Global sharing covers the organizations on this instance. Enabling it clears named partnerships for that artifact type. Anonymous visitors cannot browse or install global releases.
+
+Runs use their workspace's organization for installation. A team token uses the team's organization. Personal credentials need active membership or site administration rights. For a scoped user token, include the producer in its organizations and grant `registry:read`. Sharing allows installs without granting publication rights, access to no-code settings or access to private registry components.
+
+Removing a partnership prevents new downloads through that grant. An already issued signed module URL can still be used until its short expiration. Revoke the release to stop downloads through outstanding links as well.
 
 ## Registry compatibility
 

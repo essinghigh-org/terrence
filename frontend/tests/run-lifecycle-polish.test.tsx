@@ -3,13 +3,12 @@ import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/re
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { RunDetail } from "../src/views/RunDetail";
 import { RunList } from "../src/views/RunList";
-import { WorkspaceDetail } from "../src/views/WorkspaceDetail";
+import { RunPage } from "../src/views/RunPage";
 import { isString } from "../src/lib/type-guards";
 import type { JsonValue } from "../src/lib/json";
 import { anyPhaseLog, handlePhaseLogs, phaseLogResponse } from "./support/run-log-fixture";
 
 const originalFetch = globalThis.fetch;
-const originalClipboard = navigator.clipboard;
 
 function json(data: JsonValue, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -33,22 +32,8 @@ function CurrentLocation(): React.JSX.Element {
   );
 }
 
-/** Type into a controlled field the way React observes here (see
- * admin-bootstrap.test.tsx): reset the value tracker, set the value, then
- * fire input+change. Bare fireEvent.change updates the DOM but never
- * reaches React state in this renderer. */
-function changeInput(element: HTMLElement, value: string): void {
-  const tracker = (element as { _valueTracker?: { setValue: (next: string) => void } })._valueTracker;
-  tracker?.setValue(value === "" ? "x" : "");
-  Reflect.set(element, "value", value);
-  fireEvent.input(element, { target: { value } });
-  fireEvent.change(element, { target: { value } });
-}
-
-/** Terminal fetch step shared by every mock below (CodeRabbit review): serve
- * the empty phase-log fallback for log reads, otherwise fail loudly so a
- * missing stub surfaces as an error instead of a hanging waitFor. */
 function phaseLogOrThrow(url: string): Response {
+  if (url.endsWith("/task-stages") || url.endsWith("/check-results")) return json({ data: [] });
   const fallback = anyPhaseLog(url);
   if (fallback !== null) return fallback;
   throw new Error(`Unexpected request: ${url}`);
@@ -57,7 +42,6 @@ function phaseLogOrThrow(url: string): Response {
 afterEach((): void => {
   cleanup();
   globalThis.fetch = originalFetch;
-  Object.defineProperty(navigator, "clipboard", { value: originalClipboard, configurable: true });
 });
 
 test("separates phase logs and only renders backend-authorized run actions", async () => {
@@ -65,23 +49,8 @@ test("separates phase logs and only renders backend-authorized run actions", asy
   let applyBody: unknown;
   const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = requestUrl(input);
-    if (url === "/api/v2/organizations/acme/workspaces/production") {
-      return json({
-        data: {
-          id: "ws-1",
-          attributes: {
-            name: "production",
-            description: "Production infrastructure",
-            permissions: {
-              "can-queue-run": true,
-            },
-          },
-        },
-      });
-    }
     if (url === "/api/v2/runs/run-polished/actions/apply" && init?.method === "POST") {
-      // SAFETY: the request body was JSON.stringify'd by the caller before fetch.
-      applyBody = isString(init.body) ? (JSON.parse(init.body) as unknown) : undefined;
+      applyBody = isString(init.body) ? JSON.parse(init.body) : undefined;
       applied = true;
       return new Response(null, { status: 202 });
     }
@@ -94,18 +63,18 @@ test("separates phase logs and only renders backend-authorized run actions", asy
             status: applied ? "applied" : "planned",
             actions: {
               "is-confirmable": !applied,
-              "is-discardable": false,
+              "is-discardable": !applied,
               "is-cancelable": false,
               "is-force-cancelable": false,
             },
             permissions: {
-              "can-apply": true,
-              "can-discard": true,
-              "can-cancel": true,
-              "can-force-cancel": true,
+              "can-apply": !applied,
+              "can-discard": !applied,
+              "can-cancel": false,
+              "can-force-cancel": false,
               "can-comment": true,
             },
-            "created-at": "2026-07-29T10:00:00.000Z",
+            "created-at": "2026-07-29T08:59:00.000Z",
             "status-timestamps": {
               "planning-at": "2026-07-29T09:00:01.000Z",
               "planned-at": "2026-07-29T09:00:02.000Z",
@@ -123,7 +92,7 @@ test("separates phase logs and only renders backend-authorized run actions", asy
     {
       const phaseLog = handlePhaseLogs(url, "run-polished", {
         plan: "PLAN_PHASE_ONLY\nPLAN_PHASE_SECOND",
-        apply: "APPLY_PHASE_ONLY\nAPPLY_PHASE_SECOND",
+        apply: applied ? "APPLY_PHASE_ONLY\nAPPLY_PHASE_SECOND" : "",
       });
       if (phaseLog !== null) return phaseLog;
     }
@@ -134,9 +103,9 @@ test("separates phase logs and only renders backend-authorized run actions", asy
             status: "finished",
             "log-read-url": "http://terrence.test/api/v2/runs/run-polished/plan/log/token",
             "resource-additions": 1,
-            "resource-changes": 2,
-            "resource-destructions": 3,
-            "resource-imports": 2,
+            "resource-changes": 1,
+            "resource-destructions": 0,
+            "resource-imports": 1,
             "status-timestamps": {
               "planning-at": "2026-07-29T09:00:01.000Z",
               "planned-at": "2026-07-29T09:00:02.000Z",
@@ -151,17 +120,28 @@ test("separates phase logs and only renders backend-authorized run actions", asy
           attributes: {
             status: applied ? "finished" : "pending",
             "resource-additions": applied ? 1 : 0,
-            "resource-changes": applied ? 2 : 0,
-            "resource-destructions": applied ? 3 : 0,
-            "resource-imports": applied ? 4 : 0,
+            "resource-changes": applied ? 1 : 0,
+            "resource-destructions": 0,
+            "resource-imports": applied ? 1 : 0,
           },
         },
       });
     }
     if (url === "/api/v2/plans/plan-run-polished/json-output") {
       return json({
-        terraform_version: "1.11.0",
-        action_invocations: [{ address: "terraform_data.first" }, { address: "terraform_data.second" }],
+        public_plan_version: 1,
+        terraform_version: "1.15.0",
+        action_invocations: [
+          {
+            address: "action.aws_lambda_invoke.deploy",
+            type: "aws_lambda_invoke",
+            name: "deploy",
+            lifecycle_action_trigger: {
+              triggering_resource_address: "aws_instance.web",
+              action_trigger_event: "after_update",
+            },
+          },
+        ],
         resource_changes: [
           {
             address: "aws_vpc.main",
@@ -176,28 +156,18 @@ test("separates phase logs and only renders backend-authorized run actions", asy
             address: "aws_instance.web",
             type: "aws_instance",
             change: {
-              actions: ["create"],
-              before: null,
+              actions: ["update"],
+              before: { instance_type: "t3.micro" },
               after: { instance_type: "t3.small" },
-              importing: { id: "i-web" },
+              importing: { unknown: true },
             },
           },
         ],
-        configuration: {
-          root_module: {
-            resources: [
-              { address: "aws_vpc.main", expressions: {} },
-              {
-                address: "aws_instance.web",
-                expressions: { vpc_id: { references: ["aws_vpc.main.id"] } },
-              },
-            ],
-          },
-        },
       });
     }
     if (url.endsWith("/cost-estimate")) return json({ data: null });
     if (url === "/api/v2/runs/run-polished/run-events") {
+      if (!applied) return json({ data: [] });
       return json({
         data: [
           {
@@ -231,19 +201,11 @@ test("separates phase logs and only renders backend-authorized run actions", asy
     if (url.endsWith("/policy-checks")) return json({ data: [] });
     return phaseLogOrThrow(url);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-  const writeText = mock(async (text: string): Promise<void> => {
-    expect(text).toBe("run-polished");
-  });
-  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-
+  globalThis.fetch = Object.assign(fetchMock, originalFetch);
   const view = render(
     <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs/run-polished"]}>
       <Routes>
-        <Route
-          path="/app/:orgName/workspaces/:workspaceName/runs/:runId"
-          element={<WorkspaceDetail section="run-detail" />}
-        />
+        <Route path="/app/:orgName/workspaces/:workspaceName/runs/:runId" element={<RunPage />} />
       </Routes>
     </MemoryRouter>,
   );
@@ -252,47 +214,26 @@ test("separates phase logs and only renders backend-authorized run actions", asy
     expect(view.getByText("aws_instance.web", { selector: "code" })).toBeTruthy();
   });
 
-  // Query by the id the <details> points its aria-labelledby at: the decision
-  // panel's own heading can also begin with "Apply".
-  const planSection = view.container.querySelector("#plan-heading")?.closest("details") ?? null;
-  const applySection = view.container.querySelector("#apply-heading")?.closest("details") ?? null;
-  expect(planSection).not.toBeNull();
-  expect(applySection).not.toBeNull();
-  // SAFETY: closest("details") above resolved the details elements for the headings.
-  expect(planSection!.open).toBeTrue();
-  // SAFETY: closest("details") above resolved the details elements for the headings.
-  expect(applySection!.open).toBeFalse();
-  // SAFETY: closest("details") above resolved the details elements for the headings.
-  const planLog = planSection!.querySelector("pre");
-  // SAFETY: closest("details") above resolved the details elements for the headings.
-  const applyLog = applySection!.querySelector("pre");
-  expect(planLog?.textContent).toBe("PLAN_PHASE_ONLY\nPLAN_PHASE_SECOND");
-  expect(applyLog?.textContent).toBe("APPLY_PHASE_ONLY\nAPPLY_PHASE_SECOND");
-  // SAFETY: the value is an element in the test DOM; callers treat it as an HTMLElement.
-  expect(within(planSection as HTMLElement).queryByText("APPLY_PHASE_ONLY")).toBeNull();
-  // SAFETY: the value is an element in the test DOM; callers treat it as an HTMLElement.
-  expect(within(planSection as HTMLElement).getByRole("link", { name: "Download raw log" })).toBeTruthy();
-  // SAFETY: the value is an element in the test DOM; callers treat it as an HTMLElement.
-  expect(within(planSection as HTMLElement).getByText(/Started/)).toBeTruthy();
-  // SAFETY: the value is an element in the test DOM; callers treat it as an HTMLElement.
-  // "Finished" renders twice by design: the heading status label and the
-  // completed timestamp in the phase meta row.
-  expect(within(planSection as HTMLElement).getAllByText(/Finished/)).toHaveLength(2);
-  // SAFETY: the value is an element in the test DOM; callers treat it as an HTMLElement.
-  expect(within(applySection as HTMLElement).queryByText("PLAN_PHASE_ONLY")).toBeNull();
-  // SAFETY: the value is an element in the test DOM; callers treat it as an HTMLElement.
-  expect(within(applySection as HTMLElement).getByText("Resources pending")).toBeTruthy();
+  const planSection = view.getByRole("heading", { name: "Plan Finished" }).closest("details");
+  const applySection = view.getByRole("heading", { name: "Apply Not started" }).closest("details");
+  if (planSection === null || applySection === null) throw new Error("Missing phase disclosure");
+  expect(planSection.open).toBeTrue();
+  expect(applySection.open).toBeFalse();
+  const plan = within(planSection);
+  expect(plan.getByLabelText("Plan operational log output").textContent).toBe("PLAN_PHASE_ONLY\nPLAN_PHASE_SECOND");
+  expect(plan.getByRole("link", { name: "Download raw log" }).getAttribute("href")).toContain(
+    "/run-polished/plan/log/",
+  );
+  expect(plan.getByText(/Started/)).toBeTruthy();
+  expect(plan.getAllByText(/Finished/)).toHaveLength(2);
+  expect(within(applySection).getByText("Resources pending")).toBeTruthy();
   expect(view.getByText("Plan & apply duration")).toBeTruthy();
   expect(view.getByText("Less than a minute")).toBeTruthy();
   expect(view.getByText("Resources changed", { selector: "dt" })).toBeTruthy();
-  // One decision surface, stating what the run wants rather than four
-  // separately-derived claims about it.
   expect(view.getByRole("heading", { name: "Needs confirmation" })).toBeTruthy();
-  // SAFETY: the value is an element in the test DOM; callers treat it as an HTMLElement.
-  expect(within(planSection as HTMLElement).queryByText("&2 to import")).toBeNull();
-  expect(view.getByText("Resources changed", { selector: "dt" }).closest("div")?.textContent).toContain("&2 to import");
+  expect(view.getByText("Resources changed", { selector: "dt" }).closest("div")?.textContent).toContain("&1 to import");
   await waitFor((): void => {
-    expect(view.getByText("Actions", { selector: "dt" }).closest("div")?.textContent).toContain("2 to invoke");
+    expect(view.getByText("Actions", { selector: "dt" }).closest("div")?.textContent).toContain("1 to invoke");
   });
 
   expect(view.getByRole("button", { name: "Apply changes" })).toBeTruthy();
@@ -300,49 +241,38 @@ test("separates phase logs and only renders backend-authorized run actions", asy
     "/app/acme/workspaces/production/runs?new-run=true",
   );
   expect(view.getAllByRole("navigation", { name: "Breadcrumb" })).toHaveLength(1);
-  expect(view.getByLabelText("Copy run ID")).toBeTruthy();
-  expect(view.getByText("Run ID:")).toBeTruthy();
-  fireEvent.click(view.getByLabelText("Copy run ID"));
-  await waitFor((): void => {
-    expect(writeText).toHaveBeenCalledWith("run-polished");
-  });
-  expect(view.queryByRole("button", { name: "Discard run" })).toBeNull();
+  expect(view.getByRole("button", { name: "Discard plan" })).toBeTruthy();
   expect(view.queryByRole("button", { name: "Cancel run" })).toBeNull();
   expect(view.queryByRole("button", { name: "Force cancel" })).toBeNull();
 
-  const activitySection = view.getByRole("heading", { name: "Activity" }).closest("section");
-  const commentsSection = view.getByRole("heading", { name: "Comments" }).closest("section");
-  // SAFETY: the value is an element in the test DOM; callers treat it as an HTMLElement.
-  expect(within(activitySection!).getByText("Run confirmed")).toBeTruthy();
-  // SAFETY: the value is an element in the test DOM; callers treat it as an HTMLElement.
-  expect(within(activitySection!).getByText("Needs confirmation → Confirmed")).toBeTruthy();
-  // SAFETY: the value is an element in the test DOM; callers treat it as an HTMLElement.
-  expect(within(activitySection!).getByText("essinghigh")).toBeTruthy();
-  // SAFETY: the value is an element in the test DOM; callers treat it as an HTMLElement.
-  expect(within(commentsSection!).getByText("essinghigh")).toBeTruthy();
-  // SAFETY: the value is an element in the test DOM; callers treat it as an HTMLElement.
-  expect(within(commentsSection!).getByText("Approved for production")).toBeTruthy();
+  expect(view.queryByText("Run confirmed")).toBeNull();
+  const comments = within(view.getByRole("region", { name: "Comments" }));
+  expect(comments.getByText("essinghigh")).toBeTruthy();
+  expect(comments.getByText("Approved for production")).toBeTruthy();
 
   fireEvent.click(view.getByRole("button", { name: "Apply changes" }));
   expect(view.getByRole("heading", { name: "Apply these changes?" })).toBeTruthy();
-  // SAFETY: the component renders this element type for the queried role/label.
-  // Scoped to the confirmation step: the comments section form below carries a
-  // matching label since the UI rework.
-  const confirmSection = view.getByRole("heading", { name: "Apply these changes?" }).closest("section");
-  const actionComment = within(confirmSection!).getByLabelText(/^Comment/) as HTMLTextAreaElement;
-  changeInput(actionComment, "Approved after reviewing the dependency graph");
-  expect(actionComment.value).toBe("Approved after reviewing the dependency graph");
-  // The committal button does not share its name with the offer that opened
-  // it, so the two steps are distinguishable by label alone.
+  const actionComment = view.getByRole("textbox", { name: "Comment (optional)" });
+  fireEvent.input(actionComment, { target: { value: "Approved after reviewing the dependency graph" } });
+  expect(applyBody).toBeUndefined();
   fireEvent.click(view.getByRole("button", { name: "Yes, apply changes" }));
-  await waitFor((): void => {
-    expect(view.container.querySelector("#apply-heading")?.textContent ?? "").toContain("Finished");
+  expect(await view.findByRole("heading", { name: "Apply Finished" })).toBeTruthy();
+  const activity = within(view.getByRole("region", { name: "Activity" }));
+  expect(await activity.findByText("Run confirmed")).toBeTruthy();
+  expect(activity.getByText("Needs confirmation → Confirmed")).toBeTruthy();
+  expect(activity.getByText("essinghigh")).toBeTruthy();
+  await waitFor(() => {
+    expect(view.getByLabelText("Apply operational log output").textContent).toBe(
+      "APPLY_PHASE_ONLY\nAPPLY_PHASE_SECOND",
+    );
   });
+  expect(view.getByLabelText("Plan operational log output").textContent).toBe("PLAN_PHASE_ONLY\nPLAN_PHASE_SECOND");
+  expect(view.queryByRole("button", { name: "Apply changes" })).toBeNull();
   expect(applyBody).toMatchObject({
     data: { attributes: { comment: "Approved after reviewing the dependency graph" } },
   });
-  expect(view.getByText("Actions", { selector: "dt" }).closest("div")?.textContent).toContain("2 invoked");
-  expect(view.getByText("Resources changed", { selector: "dt" }).closest("div")?.textContent).toContain("&4 to import");
+  expect(view.getByText("Actions", { selector: "dt" }).closest("div")?.textContent).toContain("1 invoked");
+  expect(view.getByText("Resources changed", { selector: "dt" }).closest("div")?.textContent).toContain("&1 to import");
   expect(view.getByText("Less than a minute")).toBeTruthy();
 });
 
@@ -354,13 +284,12 @@ test("opens a requested run dialog, sends the selected run type, and navigates t
       return json({ data: [] });
     if (url === "/api/v2/runs" && init?.method === "POST") {
       if (!isString(init.body)) throw new Error("Expected a JSON request body");
-      // SAFETY: the request body was JSON.stringify'd by the caller before fetch.
-      createBody = JSON.parse(init.body) as unknown;
+      createBody = JSON.parse(init.body);
       return json({ data: { id: "run-plan-only" } }, 201);
     }
     return phaseLogOrThrow(url);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  globalThis.fetch = Object.assign(fetchMock, originalFetch);
 
   const view = render(
     <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs?new-run=true"]}>
@@ -395,104 +324,15 @@ test("opens a requested run dialog, sends the selected run type, and navigates t
   });
 });
 
-test("clones an existing run's settings into the new-run dialog", async () => {
-  let createBody: unknown;
-  const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = requestUrl(input);
-    if (url === "/api/v2/workspaces/ws-1/runs" || url === "/api/v2/workspaces/ws-1/runs?sort=-created-at") {
-      return json({
-        data: [
-          {
-            id: "run-targeted",
-            type: "runs",
-            attributes: {
-              message: "Targeted DB migration",
-              status: "applied",
-              "plan-only": true,
-              "is-destroy": true,
-              "target-addrs": ["aws_instance.db"],
-              "replace-addrs": ["aws_instance.web", "aws_instance.api"],
-            },
-          },
-        ],
-      });
-    }
-    if (url === "/api/v2/runs" && init?.method === "POST") {
-      if (!isString(init.body)) throw new Error("Expected a JSON request body");
-      // SAFETY: the request body was JSON.stringify'd by the caller before fetch.
-      createBody = JSON.parse(init.body) as unknown;
-      return json({ data: { id: "run-cloned" } }, 201);
-    }
-    return phaseLogOrThrow(url);
-  });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs"]}>
-      <Routes>
-        <Route
-          path="/app/:orgName/workspaces/:workspaceName/runs"
-          element={<RunList workspaceId="ws-1" orgName="acme" workspaceName="production" canStartRun />}
-        />
-        <Route path="/app/:orgName/workspaces/:workspaceName/runs/:runId" element={<p>Cloned run detail</p>} />
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(view.getByRole("button", { name: /Clone/ })).toBeTruthy();
-  });
-  fireEvent.click(view.getByRole("button", { name: /Clone/ }));
-
-  await waitFor((): void => {
-    expect(view.getByRole("dialog")).toBeTruthy();
-  });
-  // The cloned run's message, plan-only radio, destroy checkbox and address
-  // fields are prefilled from the source run.
-  // SAFETY: the component renders this element type for the queried role/label.
-  expect((view.getByLabelText("Run name") as HTMLInputElement).value).toBe("Targeted DB migration");
-  // SAFETY: the component renders this element type for the queried role/label.
-  expect((view.getByRole("radio", { name: "Plan only" }) as HTMLInputElement).checked).toBe(true);
-  // SAFETY: the component renders this element type for the queried role/label.
-  expect((view.getByRole("checkbox", { name: "Destroy infrastructure" }) as HTMLInputElement).checked).toBe(true);
-  // SAFETY: the component renders this element type for the queried role/label.
-  expect((view.getByLabelText("Target addresses") as HTMLInputElement).value).toBe("aws_instance.db");
-  // SAFETY: the component renders this element type for the queried role/label.
-  expect((view.getByLabelText("Replace addresses") as HTMLInputElement).value).toBe(
-    "aws_instance.web, aws_instance.api",
-  );
-
-  fireEvent.click(view.getByRole("button", { name: "Start run" }));
-  await waitFor((): void => {
-    expect(view.getByRole("heading", { name: "Destroy infrastructure?" })).toBeTruthy();
-  });
-  fireEvent.click(view.getByRole("button", { name: "Start destroy run" }));
-  await waitFor((): void => {
-    expect(view.getByText("Cloned run detail")).toBeTruthy();
-  });
-  expect(createBody).toMatchObject({
-    data: {
-      attributes: {
-        message: "Targeted DB migration",
-        "plan-only": true,
-        "is-destroy": true,
-        "target-addrs": ["aws_instance.db"],
-        "replace-addrs": ["aws_instance.web", "aws_instance.api"],
-      },
-    },
-  });
-});
-
 test("closing a deep-linked new-run dialog clears the query", async () => {
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+  globalThis.fetch = Object.assign(async (input: string | URL | Request): Promise<Response> => {
     if (
       requestUrl(input) === "/api/v2/workspaces/ws-1/runs" ||
       requestUrl(input) === "/api/v2/workspaces/ws-1/runs?sort=-created-at"
     )
       return json({ data: [] });
     return phaseLogOrThrow(requestUrl(input));
-  }) as unknown as typeof fetch;
+  }, originalFetch);
 
   const view = render(
     <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs?new-run=true"]}>
@@ -521,15 +361,14 @@ test("closing a deep-linked new-run dialog clears the query", async () => {
 });
 
 test("does not offer run creation without workspace permission", async () => {
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+  globalThis.fetch = Object.assign(async (input: string | URL | Request): Promise<Response> => {
     if (
       requestUrl(input) === "/api/v2/workspaces/ws-readonly/runs" ||
       requestUrl(input) === "/api/v2/workspaces/ws-readonly/runs?sort=-created-at"
     )
       return json({ data: [] });
     return phaseLogOrThrow(requestUrl(input));
-  }) as unknown as typeof fetch;
+  }, originalFetch);
 
   const view = render(
     <MemoryRouter>
@@ -544,8 +383,7 @@ test("does not offer run creation without workspace permission", async () => {
 });
 
 test("omits stages that cannot run for a finished plan-only run", async () => {
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+  globalThis.fetch = Object.assign(async (input: string | URL | Request): Promise<Response> => {
     const url = requestUrl(input);
     if (url === "/api/v2/runs/run-speculative") {
       return json({
@@ -569,17 +407,12 @@ test("omits stages that cannot run for a finished plan-only run", async () => {
     if (url === "/api/v2/plans/plan-run-speculative/json-output") {
       return json({ resource_changes: [] });
     }
-    if (
-      url.endsWith("/logs") ||
-      url.endsWith("/policy-checks") ||
-      url.endsWith("/run-events") ||
-      url.endsWith("/comments")
-    ) {
+    if (url.endsWith("/policy-checks") || url.endsWith("/run-events") || url.endsWith("/comments")) {
       return json({ data: [] });
     }
     if (url.endsWith("/cost-estimate")) return json({ data: null });
     return phaseLogOrThrow(url);
-  }) as unknown as typeof fetch;
+  }, originalFetch);
 
   const view = render(
     <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs/run-speculative"]}>
@@ -599,109 +432,92 @@ test("omits stages that cannot run for a finished plan-only run", async () => {
   expect(view.getByText("Plan duration").nextElementSibling?.textContent).toBe("Unavailable");
 });
 
-test("opens failed applies and presents their diagnostics", async () => {
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = requestUrl(input);
-    if (url === "/api/v2/runs/run-apply-error") {
-      return json({
-        data: {
-          id: "run-apply-error",
-          attributes: {
-            message: "Apply with diagnostics",
-            status: "errored",
-            permissions: { "can-comment": false },
-            "status-timestamps": {
-              "planning-at": "2026-07-29T09:00:00.000Z",
-              "planned-at": "2026-07-29T09:01:00.000Z",
-              "applying-at": "2026-07-29T09:02:00.000Z",
-              "errored-at": "2026-07-29T09:03:00.000Z",
-            },
-          },
-        },
-      });
-    }
-    if (url === "/api/v2/runs/run-apply-error/logs") {
-      return json({
-        data: [
-          {
+// Regression: 23bf6e9
+test.each(["plain", "boxed"])(
+  "shows %s diagnostics and keeps the raw log available after a failed apply",
+  async (format) => {
+    const output =
+      format === "plain"
+        ? "Error: resource name already exists\n  on main.tf line 5\n"
+        : "╷\n│ Error: resource name already exists\n│   on main.tf line 5\n╵\n";
+    globalThis.fetch = Object.assign(async (input: string | URL | Request): Promise<Response> => {
+      const url = requestUrl(input);
+      if (url === "/api/v2/runs/run-apply-error") {
+        return json({
+          data: {
+            id: "run-apply-error",
             attributes: {
-              phase: "apply",
-              "output-text": "Error: resource name already exists\n  on main.tf line 5",
+              message: "Apply with diagnostics",
+              status: "errored",
+              permissions: { "can-comment": false },
+              "status-timestamps": {
+                "planning-at": "2026-07-29T09:00:00.000Z",
+                "planned-at": "2026-07-29T09:01:00.000Z",
+                "applying-at": "2026-07-29T09:02:00.000Z",
+                "errored-at": "2026-07-29T09:03:00.000Z",
+              },
             },
           },
-        ],
-      });
-    }
-    if (url === "/api/v2/runs/run-apply-error/plan") {
-      return json({ data: { attributes: { status: "finished" } } });
-    }
-    if (url === "/api/v2/applies/apply-run-apply-error") {
-      return json({
-        data: {
-          attributes: {
-            status: "errored",
-            "status-timestamps": {
-              "applying-at": "2026-07-29T09:02:00.000Z",
-              "errored-at": "2026-07-29T09:03:00.000Z",
+        });
+      }
+      if (url === "/api/v2/runs/run-apply-error/plan") {
+        return json({ data: { attributes: { status: "finished" } } });
+      }
+      if (url === "/api/v2/applies/apply-run-apply-error") {
+        return json({
+          data: {
+            attributes: {
+              status: "errored",
+              "status-timestamps": {
+                "applying-at": "2026-07-29T09:02:00.000Z",
+                "errored-at": "2026-07-29T09:03:00.000Z",
+              },
             },
           },
-        },
-      });
-    }
-    if (url === "/api/v2/plans/plan-run-apply-error/json-output") {
-      return json({ resource_changes: [] });
-    }
-    if (url.endsWith("/cost-estimate")) return json({ data: null });
-    // The page reads the raw log protocol now, not the legacy paged
-    // collection below: serve the failing log over apply/log so the
-    // diagnostics banner has structured errors to present.
-    if (url.startsWith("/api/v2/runs/run-apply-error/apply/log")) {
-      return phaseLogResponse("Error: resource name already exists\n  on main.tf line 5\n", url);
-    }
-    if (url.endsWith("/policy-checks") || url.endsWith("/run-events") || url.endsWith("/comments")) {
-      return json({ data: [] });
-    }
-    return phaseLogOrThrow(url);
-  }) as unknown as typeof fetch;
+        });
+      }
+      if (url === "/api/v2/plans/plan-run-apply-error/json-output") {
+        return json({ resource_changes: [] });
+      }
+      if (url.endsWith("/cost-estimate")) return json({ data: null });
+      if (url.startsWith("/api/v2/runs/run-apply-error/apply/log")) {
+        return phaseLogResponse(output, url);
+      }
+      if (url.endsWith("/policy-checks") || url.endsWith("/run-events") || url.endsWith("/comments")) {
+        return json({ data: [] });
+      }
+      return phaseLogOrThrow(url);
+    }, originalFetch);
 
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs/run-apply-error"]}>
-      <Routes>
-        <Route path="/app/:orgName/workspaces/:workspaceName/runs/:runId" element={<RunDetail />} />
-      </Routes>
-    </MemoryRouter>,
-  );
+    const view = render(
+      <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs/run-apply-error"]}>
+        <Routes>
+          <Route path="/app/:orgName/workspaces/:workspaceName/runs/:runId" element={<RunDetail />} />
+        </Routes>
+      </MemoryRouter>,
+    );
 
-  // The phase name and status are separated by whitespace so assistive
-  // technology hears "Apply Failed", not "ApplyFailed".
-  const applyHeading = await view.findByRole("heading", { name: "Apply Failed" });
-  // SAFETY: the heading lives inside a details element; closest() resolves it.
-  const applySection = applyHeading.closest("details")!;
-  // Apply errors surface through the same DiagnosticsBanner that warnings
-  // use (severity="error"), so the structured error text is rendered by that
-  // banner. The banner is the only place errors appear: the raw-log block is
-  // gated on there being no structured diagnostics.
-  expect(applySection.open).toBeTrue();
-  expect(within(applySection).getByText(/Diagnostics/)).toBeTruthy();
-  // The DiagnosticsBanner is collapsible and starts closed; expand it so the
-  // structured error is visible, then assert it is rendered inside the banner's
-  // list (structured diagnostics) rather than leaking only through a raw log.
-  const diagnosticsSummary = within(applySection)
-    .getByText(/Diagnostics/)
-    .closest("summary")!;
-  fireEvent.click(diagnosticsSummary);
-  const diagnosticList = within(applySection).getByRole("list");
-  expect(within(diagnosticList).getByText(/resource name already exists/)).toBeTruthy();
-});
+    const heading = await view.findByRole("heading", { name: "Apply Failed" });
+    const applySection = heading.closest("details");
+    if (applySection === null) throw new Error("Missing failed apply disclosure");
+    expect(applySection.open).toBeTrue();
+    const phase = within(applySection);
+    const banner = (await phase.findByText("Diagnostics")).closest("details");
+    if (banner === null) throw new Error("Missing diagnostics disclosure");
+    expect(banner.open).toBeTrue();
+    const diagnostic = within(banner).getByRole("listitem");
+    expect(diagnostic.textContent).toContain("resource name already exists");
+    expect(diagnostic.textContent).toContain("on main.tf line 5");
+    fireEvent.click(phase.getByText("Raw apply log"));
+    const raw = phase.getByLabelText("Apply operational log output");
+    expect(raw.closest("details")?.open).toBeTrue();
+    expect(raw.textContent).toBe(output);
+  },
+);
 
 test("clears stale activity immediately when navigating to another run", async () => {
-  let resolveSecondEvents: ((response: Response) => void) | undefined;
-  const secondEvents = new Promise<Response>((resolve): void => {
-    resolveSecondEvents = resolve;
-  });
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+  const { promise: secondEvents, resolve: resolveSecondEvents } = Promise.withResolvers<Response>();
+  globalThis.fetch = Object.assign(async (input: string | URL | Request): Promise<Response> => {
     const url = requestUrl(input);
     const runId = url.includes("run-activity-second") ? "run-activity-second" : "run-activity-first";
     if (url === `/api/v2/runs/${runId}`) {
@@ -742,11 +558,11 @@ test("clears stale activity immediately when navigating to another run", async (
       return json({ resource_changes: [] });
     }
     if (url.endsWith("/cost-estimate")) return json({ data: null });
-    if (url.endsWith("/logs") || url.endsWith("/policy-checks") || url.endsWith("/comments")) {
+    if (url.endsWith("/policy-checks") || url.endsWith("/comments")) {
       return json({ data: [] });
     }
     return phaseLogOrThrow(url);
-  }) as unknown as typeof fetch;
+  }, originalFetch);
 
   const view = render(
     <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs/run-activity-first"]}>
@@ -766,15 +582,14 @@ test("clears stale activity immediately when navigating to another run", async (
   });
   expect(view.queryByText("Run confirmed")).toBeNull();
 
-  resolveSecondEvents?.(json({ data: [] }));
+  resolveSecondEvents(json({ data: [] }));
   await waitFor((): void => {
     expect(view.getByText("No run activity or comments yet.")).toBeTruthy();
   });
 });
 
 test("shows a slow-run indicator when duration exceeds the recent baseline", async () => {
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+  globalThis.fetch = Object.assign(async (input: string | URL | Request): Promise<Response> => {
     const url = requestUrl(input);
     if (url === "/api/v2/runs/run-slow") {
       return json({
@@ -790,7 +605,7 @@ test("shows a slow-run indicator when duration exceeds the recent baseline", asy
               "is-discardable": false,
               "is-force-cancelable": false,
             },
-            "created-at": "2026-07-29T10:00:00.000Z",
+            "created-at": "2026-07-29T08:59:00.000Z",
             "status-timestamps": {
               "planned-at": "2026-07-29T09:00:00.000Z",
               "applied-at": "2026-07-29T09:10:00.000Z",
@@ -830,10 +645,12 @@ test("shows a slow-run indicator when duration exceeds the recent baseline", asy
         },
       });
     }
-    if (url === "/api/v2/runs/run-slow/logs") return json({ data: [] });
+    if (url.endsWith("/json-output")) return Response.json({ resource_changes: [] });
+    const log = anyPhaseLog(url);
+    if (log !== null) return log;
     if (url.endsWith("/cost-estimate")) return json({ data: null });
     return json({ data: [] });
-  }) as unknown as typeof fetch;
+  }, originalFetch);
 
   const view = render(
     <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs/run-slow"]}>

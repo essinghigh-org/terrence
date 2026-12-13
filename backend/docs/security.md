@@ -2,7 +2,7 @@
 title: Security
 category: Administration
 order: 70
-description: The security model: authentication, sandboxing, request limits, and network hardening.
+description: Authentication, sandboxing, request limits and network hardening.
 ---
 
 # Security
@@ -28,7 +28,7 @@ When `TERRENCE_RUN_SANDBOX` is enabled (the default), runs and private-registry 
 
 Module tests reject an unavailable required sandbox before issuing workload credentials. Saved-plan reads and restoration use descriptor-relative file access on Linux and require `/proc/self/fd`; linked directories and linked/nonregular input plans are rejected. Restoration replaces the destination entry without opening its existing target.
 
-When `TERRENCE_RUN_SANDBOX=false`, those filesystem boundaries do not apply: the run executes as the service identity and may be able to read the storage and key files. Use that setting only for trusted development or on hosts with an equivalent isolation boundary. See [Execution](execution).
+When `TERRENCE_RUN_SANDBOX=false`, those filesystem boundaries do not apply: the run executes as the service identity and may be able to read the storage and key files. Use that setting only for trusted development or on hosts with an equivalent isolation boundary. See [Execution](execution.md).
 
 ## Credential isolation
 
@@ -90,12 +90,12 @@ Outbound requests (notifications, avatars, VCS fetches) follow safe URL rules:
 - Sensitive variable values are masked in API responses.
 - Environment secrets are never written to run logs.
 - The secrets module centralizes encryption keys and access.
-- Audit strict mode records sensitive reads. See [Audit trail](audit-trail).
+- Audit strict mode records sensitive reads. See [Audit trail](audit-trail.md).
 
 Encryption is artifact-specific. State payloads, sensitive variable values, and
 recovery captures use authenticated encryption. Saved binary plans use encrypted
 envelopes; raw and agent plan JSON, logs, configuration archives, generated
-configuration, and AI explanations remain plaintext private artifacts. See the [operations storage table](operations#storage-layout) before
+configuration, and AI explanations remain plaintext private artifacts. See the [operations storage table](operations.md#storage-layout) before
 designing backup or access controls.
 
 ## IP allowlists
@@ -134,4 +134,4 @@ SSE connections resolve permissions at connect time. Revocations (membership rem
 
 Run exactly one control-plane instance. The event bus and the worker are in-process. Remote agents may scale independently.
 
-See [Operations](operations).
+See [Operations](operations.md).

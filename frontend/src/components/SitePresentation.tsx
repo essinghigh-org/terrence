@@ -32,6 +32,12 @@ export function useSitePresentation(): Presentation {
   return useContext(context);
 }
 
+// Wait for the site setting before loading a photo, including one already in
+// the browser cache. VCS profile images have their own source and policy.
+export function useGravatarEnabled(): boolean {
+  return useSitePresentation()["gravatar-enabled"] === true;
+}
+
 export function SitePresentationProvider({ children }: Readonly<{ children: ReactNode }>): React.JSX.Element {
   const [settings, setSettings] = useState<Presentation>({});
   useEffect(() => {

@@ -14,38 +14,38 @@ describe("resource bounds #351", (): void => {
     clearScheduledBlockReasonsForTests();
   });
 
-  test("warnedRunLogFailures is bounded to 1000 entries", (): void => {
-    expect(warnedRunLogFailuresSizeForTests()).toBe(0);
-    // Fill beyond the bound
-    for (let i = 0; i < 1500; i++) {
-      addWarnedRunLogFailureForTests(`run-${i}:plan`);
+  // Regression: 48ebb4a
+  test("warning deduplication keeps the newest keys through repeated eviction", (): void => {
+    for (let i = 0; i < 2500; i++) {
+      const key = `run-${Math.floor(i / 2)}:${i % 2 === 0 ? "plan" : "apply"}`;
+      const before = warnedRunLogFailuresSizeForTests();
+      addWarnedRunLogFailureForTests(key);
+      const after = warnedRunLogFailuresSizeForTests();
+      expect(after).toBe(before === 1000 ? 500 : before + 1);
+      addWarnedRunLogFailureForTests(key);
+      expect(warnedRunLogFailuresSizeForTests()).toBe(after);
     }
-    const size = warnedRunLogFailuresSizeForTests();
-    // After 1500 inserts with MAX=1000, prune evicts to ~500, then grows to ~1000
-    // So size should be <=1000 and >500
-    expect(size).toBeGreaterThan(500);
-    expect(size).toBeLessThanOrEqual(1000);
-    // Adding more should keep it bounded
-    for (let i = 1500; i < 2500; i++) {
-      addWarnedRunLogFailureForTests(`run-${i}:apply`);
-    }
-    expect(warnedRunLogFailuresSizeForTests()).toBeLessThanOrEqual(1000);
-    expect(warnedRunLogFailuresSizeForTests()).toBeGreaterThan(500);
   });
 
-  test("scheduledBlockReasons prunes workspace-lock entries when run leaves due set", (): void => {
+  // Regression: 48ebb4a
+  test("pruning preserves exactly the due runs across all known gate reasons", (): void => {
     const map = scheduledBlockReasonsForTests() as Map<string, string>;
-    map.set("workspace-lock:run-1", "workspace-locked");
-    map.set("scheduled:run-2", "maintenance");
-    map.set("agent-pool:run-3", "pool-unreachable");
-    map.set("other:run-4", "ignored");
-    expect(map.size).toBe(4);
-    // Prune with only run-2 still due -> workspace-lock and agent-pool should be removed, other ignored
-    pruneScheduledBlockReasonsForTests(new Set(["run-2"]));
-    expect(map.has("workspace-lock:run-1")).toBe(false);
-    expect(map.has("scheduled:run-2")).toBe(true);
-    expect(map.has("agent-pool:run-3")).toBe(false);
-    expect(map.has("other:run-4")).toBe(true); // non-prefixed keys are ignored by prune
-    expect(map.size).toBe(2);
+    const ids = ["run-1", "run-10", "run-2"];
+    for (let mask = 0; mask < 1 << ids.length; mask++) {
+      const due = new Set(ids.filter((_, i) => (mask & (1 << i)) !== 0));
+      const expected = new Map<string, string>();
+      map.clear();
+      for (const prefix of ["workspace-lock", "scheduled", "agent-pool", "other"]) {
+        for (const id of ids) {
+          const key = `${prefix}:${id}`;
+          map.set(key, prefix);
+          if (prefix === "other" || due.has(id)) expected.set(key, prefix);
+        }
+      }
+      pruneScheduledBlockReasonsForTests(due);
+      expect(map).toEqual(expected);
+      pruneScheduledBlockReasonsForTests(due);
+      expect(map).toEqual(expected);
+    }
   });
 });

@@ -7,7 +7,7 @@ import { collectExplainSecrets, redactKnownSecrets } from "./explain-secrets";
 import { auditLog, strictAuditEnabled } from "./utils";
 import { auditLogValues } from "./audit-trail";
 import type { DeepReadonly } from "./types";
-import { readRunLogs } from "./run-logs";
+import { readRunLogs, type StoredRunLog } from "./run-logs";
 import { log } from "./log";
 
 /**
@@ -59,6 +59,21 @@ export type StoredExplanation = Readonly<{
   createdAt: number;
 }>;
 
+// Agent v1 sends arbitrary chunks. Inserting a newline between adjacent
+// chunks would hide a split secret from the literal redactor. The final ID
+// field is the sequence, everything before it identifies the leased stream.
+function applyLogText(rows: readonly StoredRunLog[]): string {
+  const parts: string[] = [];
+  let previous: string | undefined;
+  for (const row of rows) {
+    const stream = row.id.startsWith("agent:") ? row.id.slice(0, row.id.lastIndexOf(":")) : undefined;
+    if (parts.length > 0 && (stream === undefined || stream !== previous)) parts.push("\n");
+    parts.push(row.outputText);
+    previous = stream;
+  }
+  return parts.join("");
+}
+
 /**
  * Build the prompt for a run kind. Returns undefined
  * when the run has no artifact to explain (callers map that to 409).
@@ -88,8 +103,7 @@ export async function buildExplainSource(runId: string, kind: ExplainKind): Prom
   }
   const logEntries = await readRunLogs(runId, "apply");
   if (logEntries.length === 0) return undefined;
-  const fullLog = logEntries.map((entry) => entry.outputText).join("\n");
-  const redactedLog = redactKnownSecrets(fullLog, secrets);
+  const redactedLog = redactKnownSecrets(applyLogText(logEntries), secrets);
   const tail =
     redactedLog.text.length > EXPLAIN_APPLY_LOG_TAIL_CHARS
       ? `... (earlier output omitted)\n${redactedLog.text.slice(-EXPLAIN_APPLY_LOG_TAIL_CHARS)}`

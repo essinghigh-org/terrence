@@ -1,1 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none" class="size-8 shrink-0" aria-hidden="true" focusable="false"><rect width="40" height="40" rx="12" fill="#233654"></rect><path d="M10 18V10h7v5h6v-5h7v8l-2 10q-8 6-16 0Z" fill="#96B9F6"></path><path d="M16 21v3m8-3v3" stroke="#233654" stroke-width="3" stroke-linecap="round"></path></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#EA472E" stroke-width="2.25">
+  <clipPath id="orb"><circle cx="8" cy="8" r="7.75"/></clipPath>
+  <g clip-path="url(#orb)">
+    <path d="M0 4.3C4 7.5 5 1.4 8.4 2.3S12 7.5 16 4.3"/>
+    <path d="M0 8.3C4 11.5 5 5.4 8.4 6.3S12 11.5 16 8.3"/>
+    <path d="M0 12.3C4 15.5 5 9.4 8.4 10.3S12 15.5 16 12.3"/>
+  </g>
+</svg>

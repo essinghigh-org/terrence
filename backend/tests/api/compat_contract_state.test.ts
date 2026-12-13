@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { db } from "../../src/db";
@@ -20,139 +20,30 @@ describe("remote-workflow state versions contract", () => {
   const seed = seedOrg("sv");
   const headers = jsonHeaders(seed.token);
   const workspaceId = `workspace-${seed.suffix}`;
-  let stateVersionId = "";
-  const stateJson = (serial: number) =>
-    JSON.stringify({ version: 4, serial, lineage: "test-lineage", resources: [], outputs: {} });
-  const stateMd5 = (serial: number) => createHash("md5").update(stateJson(serial)).digest("base64");
 
-  const statePayload = {
-    data: {
-      type: "state-versions",
-      attributes: {
-        serial: 1,
-        md5: stateMd5(1),
-        lineage: "test-lineage",
-        state: stateJson(1),
-        "json-state-outputs": '{"outputs":{}}',
-      },
-    },
-  };
-
-  beforeAll(async () => {
-    await persistSeed(seed);
-    await db.insert(workspaces).values({ id: workspaceId, name: `state-${seed.suffix}`, orgId: seed.orgId });
-    const lock = await request(`/api/v2/workspaces/${workspaceId}/actions/lock`, { method: "POST", headers });
-    expect(lock.status).toBe(200);
+  const workspace = `/api/v2/workspaces/${workspaceId}`;
+  const state = (serial: number) => ({
+    version: 4,
+    serial,
+    lineage: "test-lineage",
+    resources: [],
+    outputs: { release: { type: "string", sensitive: false, value: `release-${serial}` } },
   });
-
-  afterAll(async () => {
-    await db.delete(stateVersions).where(eq(stateVersions.workspaceId, workspaceId));
-    await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
-    await cleanupSeed(seed);
-  });
-
-  it("creates a state version with the documented shape", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/workspaces/${workspaceId}/state-versions`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(statePayload),
-      }),
-      201,
-      "state-versions",
-    );
-    stateVersionId = resource.id;
-    // the reference format emits ids prefixed with "sv-"; Terrence uses bare UUIDs (opaque to clients).
-    expect(stateVersionId).toBeTypeOf("string");
-    expect(stateVersionId).not.toBe("");
-    expect(resource.attributes["serial"]).toBe(1);
-    // the reference format returns the MD5 digest of the state payload.
-    expect(resource.attributes["md5"]).toBe(createHash("md5").update(stateJson(1)).digest("hex"));
-    expect(resource.attributes["lineage"]).toBe("test-lineage");
-    expect(resource.attributes["status"]).toBe("finalized");
-    expect(resource.attributes["created-at"]).toBeTypeOf("string");
-    expect(resource.attributes["hosted-state-download-url"]).toBeTypeOf("string");
-    expect(resource.relationships?.["workspace"]).toMatchObject({
-      data: { id: workspaceId, type: "workspaces" },
-    });
-    expect(resource.relationships?.["created-by"]).toMatchObject({
-      data: { id: seed.userId, type: "users" },
-    });
-    expectSelfLink(resource, "/api/v2/state-versions/");
-  });
-
-  it("shows a state version", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/state-versions/${stateVersionId}`, { headers }),
-      200,
-      "state-versions",
-    );
-    expect(resource.attributes["serial"]).toBe(1);
-    expect(resource.attributes["status"]).toBe("finalized");
-    expect(resource.attributes["created-at"]).toBeTypeOf("string");
-    expectSelfLink(resource, "/api/v2/state-versions/");
-  });
-
-  it("lists state versions for a workspace with pagination metadata", async () => {
-    const response = await request(`/api/v2/workspaces/${workspaceId}/state-versions?page[number]=1&page[size]=10`, {
-      headers,
-    });
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    const items = expectCollection(body, "state-versions");
-    expect(items.map((s) => s.id)).toContain(stateVersionId);
-    expectPaginationMeta(body);
-  });
-
-  it("shows the current state version", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/workspaces/${workspaceId}/current-state-version`, { headers }),
-      200,
-      "state-versions",
-    );
-    expect(resource.attributes["serial"]).toBe(1);
-  });
-
-  it("lists state version outputs", async () => {
-    const response = await request(`/api/v2/state-versions/${stateVersionId}/outputs`, { headers });
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    const items = expectCollection(body, "state-version-outputs");
-    for (const item of items) {
-      expect(item.attributes).toMatchObject({
-        name: expect.any(String),
-        sensitive: expect.any(Boolean),
-        type: expect.any(String),
-      });
-      expect(item).toHaveProperty("attributes.value");
-    }
-  });
-
-  it("shows current state version outputs for a workspace", async () => {
-    const response = await request(`/api/v2/workspaces/${workspaceId}/current-state-version-outputs`, { headers });
-    expect(response.status).toBe(200);
-    expectCollection(await response.json(), "state-version-outputs");
-  });
-
-  it("shows the json state download", async () => {
-    const response = await request(`/api/v2/state-versions/${stateVersionId}/json-download`, { headers });
-    expect(response.status).toBe(200);
-  });
-
-  it("soft deletes, restores, and permanently deletes a state version", async () => {
-    const newer = await expectSuccessResponse(
-      await request(`/api/v2/workspaces/${workspaceId}/state-versions`, {
+  const create = async (serial: number) => {
+    const payload = JSON.stringify(state(serial));
+    return expectSuccessResponse(
+      await request(`${workspace}/state-versions`, {
         method: "POST",
         headers,
         body: JSON.stringify({
           data: {
             type: "state-versions",
             attributes: {
-              serial: 2,
-              md5: stateMd5(2),
+              serial,
               lineage: "test-lineage",
-              state: stateJson(2),
-              "json-state-outputs": '{"outputs":{}}',
+              md5: createHash("md5").update(payload).digest("base64"),
+              state: payload,
+              "json-state-outputs": JSON.stringify({ outputs: state(serial).outputs }),
             },
           },
         }),
@@ -160,43 +51,98 @@ describe("remote-workflow state versions contract", () => {
       201,
       "state-versions",
     );
-    expect(newer.attributes["serial"]).toBe(2);
+  };
+  const show = async (path: string) => expectSuccessResponse(await request(path, { headers }), 200, "state-versions");
 
-    const softDeleted = await expectSuccessResponse(
-      await request(`/api/v2/state-versions/${stateVersionId}/actions/soft_delete_backing_data`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ data: { type: "state-versions", attributes: { "delete-older-than-n-days": 23 } } }),
-      }),
-      200,
-      "state-versions",
-    );
-    expect(softDeleted.attributes["status"]).toBe("backing_data_soft_deleted");
-    await expectErrorResponse(await request(`/api/v2/state-versions/${stateVersionId}`, { headers }), 404);
+  beforeEach(async () => {
+    await persistSeed(seed);
+    await db.insert(workspaces).values({ id: workspaceId, name: `state-${seed.suffix}`, orgId: seed.orgId });
+    const lock = await request(`${workspace}/actions/lock`, { method: "POST", headers });
+    expect(lock.status).toBe(200);
+  });
 
-    const restored = await expectSuccessResponse(
-      await request(`/api/v2/state-versions/${stateVersionId}/actions/restore_backing_data`, {
-        method: "POST",
-        headers,
-      }),
-      200,
-      "state-versions",
-    );
-    expect(restored.attributes["status"]).toBe("finalized");
+  afterEach(async () => {
+    await db.delete(stateVersions).where(eq(stateVersions.workspaceId, workspaceId));
+    await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
+    await cleanupSeed(seed);
+  });
 
-    await request(`/api/v2/state-versions/${stateVersionId}/actions/soft_delete_backing_data`, {
-      method: "POST",
-      headers,
+  it("finalizes inline state and serves the same version in detail, history and downloads", async () => {
+    const created = await create(1);
+    const path = `/api/v2/state-versions/${created.id}`;
+    const payload = JSON.stringify(state(1));
+    expect(created.attributes).toMatchObject({
+      serial: 1,
+      md5: createHash("md5").update(payload).digest("hex"),
+      lineage: "test-lineage",
+      status: "finalized",
+      "created-at": expect.any(String),
+      "hosted-state-download-url": expect.any(String),
     });
-    const permanentlyDeleted = await expectSuccessResponse(
-      await request(`/api/v2/state-versions/${stateVersionId}/actions/permanently_delete_backing_data`, {
-        method: "POST",
-        headers,
-      }),
-      200,
-      "state-versions",
-    );
-    expect(permanentlyDeleted.attributes["status"]).toBe("backing_data_permanently_deleted");
-    await expectErrorResponse(await request(`/api/v2/state-versions/${stateVersionId}`, { headers }), 404);
+    expect(created.relationships).toMatchObject({
+      workspace: { data: { id: workspaceId, type: "workspaces" } },
+      "created-by": { data: { id: seed.userId, type: "users" } },
+    });
+    expectSelfLink(created, path);
+    const shown = await show(path);
+    expect(shown).toMatchObject({
+      id: created.id,
+      attributes: { serial: 1, status: "finalized", "created-at": created.attributes["created-at"] },
+    });
+    expectSelfLink(shown, path);
+    const history = await request(`${workspace}/state-versions?page[number]=1&page[size]=10`, { headers });
+    expect(history.status).toBe(200);
+    const body = await history.json();
+    expect(expectCollection(body, "state-versions")).toMatchObject([{ id: created.id, attributes: { serial: 1 } }]);
+    expectPaginationMeta(body);
+    expect(body.meta.pagination).toMatchObject({ "total-count": 1, "page-size": 10 });
+    const download = await request(`${path}/json-download`, { headers });
+    expect(download.status).toBe(200);
+    expect(await download.text()).toBe(payload);
+  });
+
+  it("keeps version outputs distinct from the workspace's latest outputs", async () => {
+    const first = await create(1);
+    const second = await create(2);
+    expect(await show(`${workspace}/current-state-version`)).toMatchObject({
+      id: second.id,
+      attributes: { serial: 2 },
+    });
+    for (const [path, value] of [
+      [`/api/v2/state-versions/${first.id}/outputs`, "release-1"],
+      [`${workspace}/current-state-version-outputs`, "release-2"],
+    ] as const) {
+      const response = await request(path, { headers });
+      expect(response.status).toBe(200);
+      const items = expectCollection(await response.json(), "state-version-outputs");
+      expect(items).toMatchObject([{ attributes: { name: "release", type: "string", sensitive: false, value } }]);
+    }
+  });
+
+  it("soft deletes, restores, and permanently deletes an older version without replacing current state", async () => {
+    const first = await create(1);
+    const second = await create(2);
+    expect(second.attributes["serial"]).toBe(2);
+    const path = `/api/v2/state-versions/${first.id}`;
+    const action = async (name: string, status: string, attributes?: object) => {
+      const result = await expectSuccessResponse(
+        await request(`${path}/actions/${name}_backing_data`, {
+          method: "POST",
+          headers,
+          body: attributes === undefined ? null : JSON.stringify({ data: { type: "state-versions", attributes } }),
+        }),
+        200,
+        "state-versions",
+      );
+      expect(result).toMatchObject({ id: first.id, attributes: { status } });
+    };
+    await action("soft_delete", "backing_data_soft_deleted", { "delete-older-than-n-days": 23 });
+    await expectErrorResponse(await request(path, { headers }), 404);
+    await action("restore", "finalized");
+    expect((await show(path)).attributes["state"]).toBe(JSON.stringify(state(1)));
+    await action("soft_delete", "backing_data_soft_deleted");
+    await action("permanently_delete", "backing_data_permanently_deleted");
+    await expectErrorResponse(await request(path, { headers }), 404);
+    expect((await show(`${workspace}/current-state-version`)).id).toBe(second.id);
   });
 });

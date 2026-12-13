@@ -266,7 +266,7 @@ function agentJobResource(details: DeepReadonly<ClaimedAgentJob>): Record<string
         name: workspace.name,
         "organization-id": workspace.orgId,
         "working-directory": workspace.workingDirectory,
-        "iac-binary": workspace.iacBinary,
+        "iac-binary": job.iacBinary,
       },
       configuration:
         configuration === null
@@ -299,7 +299,7 @@ function agentJobResource(details: DeepReadonly<ClaimedAgentJob>): Record<string
                   overridable: policySet.overridable,
                   policies: policySet.policies.map(
                     (policy): Record<string, unknown> => ({
-                      id: policy.id,
+                      id: policy.reportId,
                       name: policy.name,
                       description: policy.description,
                       "enforcement-level": policy.enforcementLevel,

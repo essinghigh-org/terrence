@@ -1,104 +1,92 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { fetchApi } from "../lib/api";
+import { useEffect, useMemo, useState } from "react";
+import { DEFAULT_CAPABILITIES, type Capabilities } from "../lib/capabilities";
+import { fetchNavigationData, useNavigationSession } from "../lib/navigation-data";
 
-export const orgPermissionsCache = new Map<
-  string,
-  { permissions: Readonly<Record<string, boolean>> | undefined; expires: number }
->();
-export const ORG_CACHE_TTL_MS = 30_000;
+type Grants = Readonly<Record<string, boolean>>;
+type Access = Readonly<{
+  orgName: string;
+  session: number;
+  permissions: Grants | undefined;
+  capabilities: Capabilities;
+  error: string | null;
+}>;
 
-/**
- * Centralized organization-permission lookup (kanban 14.6).
- *
- * Every screen used to re-fetch the organization and interpret its
- * `attributes.permissions.*` flags inline. This hook centralizes that so a
- * screen asks "can this user manage agent pools here?" instead of reading
- * raw attribute keys.
- *
- * The hook fetches once per (orgName) mount and exposes a boolean accessor
- * `has(...)`. Permission names are the snake_case keys returned by the API,
- * e.g. "can-manage-workspaces".
- */
+const ORG_CACHE_TTL_MS = 30_000;
+export const orgPermissionsCache = new Map<string, Access & { expires: number }>();
+
+function cachedAccess(orgName: string | undefined, session: number): Access | undefined {
+  if (orgName === undefined || orgName === "") return undefined;
+  const entry = orgPermissionsCache.get(orgName);
+  return entry?.session === session && entry.expires > Date.now() ? entry : undefined;
+}
+
 export type OrganizationPermissionName = string;
-
 export type OrganizationPermissions = Readonly<{
-  permissions: Readonly<Record<string, boolean>> | undefined;
-  /** True when the org object has loaded; false while loading or on error. */
+  permissions: Grants | undefined;
+  capabilities: Capabilities;
   loaded: boolean;
   error: string | null;
-  /** Read one permission by snake_case key. */
   has: (name: OrganizationPermissionName) => boolean;
 }>;
 
+/** Permissions and feature capabilities come from the same organization snapshot. */
 export function useOrganizationPermissions(orgName: string | undefined): OrganizationPermissions {
-  const [permissions, setPermissions] = useState<Readonly<Record<string, boolean>> | undefined>(
-    (): Readonly<Record<string, boolean>> | undefined => {
-      if (orgName !== undefined && orgName !== "") {
-        const cached = orgPermissionsCache.get(orgName);
-        if (cached !== undefined && cached.expires > Date.now()) return cached.permissions;
-      }
-      return undefined;
-    },
-  );
-  const [loaded, setLoaded] = useState((): boolean => {
-    if (orgName !== undefined && orgName !== "") {
-      const cached = orgPermissionsCache.get(orgName);
-      if (cached !== undefined && cached.expires > Date.now()) return true;
-    }
-    return false;
-  });
-  const [error, setError] = useState<string | null>(null);
+  const session = useNavigationSession();
+  const [access, setAccess] = useState((): Access | undefined => cachedAccess(orgName, session));
 
   useEffect((): (() => void) | undefined => {
-    if (orgName === undefined || orgName === "") {
-      setPermissions(undefined);
-      setLoaded(false);
-      setError(null);
-      return undefined;
-    }
-    const cached = orgName !== "" ? orgPermissionsCache.get(orgName) : undefined;
-    if (cached !== undefined && cached.expires > Date.now()) {
-      setPermissions(cached.permissions);
-      setLoaded(true);
-      setError(null);
-      return undefined;
-    }
+    const cached = cachedAccess(orgName, session);
+    setAccess(cached);
+    if (cached !== undefined || orgName === undefined || orgName === "") return undefined;
 
     const controller = new AbortController();
-    setError(null);
-    setLoaded(false);
-    setPermissions(undefined);
-
-    void fetchApi(`/organizations/${encodeURIComponent(orgName)}`, { signal: controller.signal })
-      .then((result): void => {
+    void fetchNavigationData<{ data?: { attributes?: { permissions?: Grants; capabilities?: Capabilities } } }>(
+      `/organizations/${encodeURIComponent(orgName)}`,
+      { signal: controller.signal },
+    )
+      .then(({ data }): void => {
         if (controller.signal.aborted) return;
-        // SAFETY: the endpoint contract returns the JSON:API envelope with this data shape.
-        const attributes = (
-          result as {
-            data?: { attributes?: { permissions?: Record<string, boolean> } };
-          }
-        ).data?.attributes;
-        const perms = attributes?.permissions;
-        orgPermissionsCache.set(orgName, { permissions: perms, expires: Date.now() + ORG_CACHE_TTL_MS });
-        setPermissions(perms);
-        setLoaded(true);
+        const snapshot = {
+          orgName,
+          session,
+          permissions: data?.attributes?.permissions,
+          capabilities: data?.attributes?.capabilities ?? DEFAULT_CAPABILITIES,
+          error: null,
+        };
+        const now = Date.now();
+        for (const [name, entry] of orgPermissionsCache) {
+          if (entry.expires <= now || entry.session !== session) orgPermissionsCache.delete(name);
+        }
+        orgPermissionsCache.set(orgName, { ...snapshot, expires: now + ORG_CACHE_TTL_MS });
+        setAccess(snapshot);
       })
       .catch((caught: unknown): void => {
         if (controller.signal.aborted) return;
-        setPermissions(undefined);
-        setLoaded(false);
-        setError(caught instanceof Error ? caught.message : "Failed to load organization permissions.");
+        setAccess({
+          orgName,
+          session,
+          permissions: undefined,
+          capabilities: DEFAULT_CAPABILITIES,
+          error: caught instanceof Error ? caught.message : "Failed to load organization permissions.",
+        });
       });
 
     return (): void => {
       controller.abort();
     };
-  }, [orgName]);
+  }, [orgName, session]);
 
-  const has = useCallback((name: OrganizationPermissionName): boolean => permissions?.[name] === true, [permissions]);
-
+  // Gate during render. Waiting for effect cleanup would expose the previous
+  // organization's grants on the first render of the next route.
+  const current = access?.session === session && access.orgName === orgName ? access : undefined;
   return useMemo(
-    (): OrganizationPermissions => ({ permissions, loaded, error, has }),
-    [permissions, loaded, error, has],
+    (): OrganizationPermissions => ({
+      permissions: current?.permissions,
+      capabilities: current?.capabilities ?? DEFAULT_CAPABILITIES,
+      loaded: current?.error === null,
+      error: current?.error ?? null,
+      has: (name): boolean => current?.permissions?.[name] === true,
+    }),
+    [current],
   );
 }

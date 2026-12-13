@@ -14,8 +14,6 @@ import {
   policySets,
   projects,
   runs,
-  teamMemberships,
-  teamWorkspaces,
   teams,
   variableSetWorkspaces,
   variableSets,
@@ -26,15 +24,17 @@ import {
   apiError,
   auditLog,
   checkOrganizationPermission,
-  checkWorkspacePermission,
+  reviewWorkspaceAccess,
+  workspacePermissionResolver,
   findAuthorizedRun,
   findAuthorizedWorkspace,
   notFound,
   pageRequest,
   pagination,
-  workspaceIdsForPermission,
+  workspaceFilterSql,
 } from "../lib/utils";
 import { currentTokenScopes } from "../lib/request-scope";
+import { RUN_STATUSES } from "../lib/run-status";
 import { getSettings } from "../lib/settings";
 import { maintenanceSchedule } from "../lib/operations";
 import {
@@ -238,12 +238,9 @@ async function visibleWorkspaces(
     const organizationIds = await searchOrganizationIds(user, orgId, teamId);
     const conditions: SQL[] = [];
     for (const organizationId of new Set(organizationIds)) {
-      const ids = await workspaceIdsForPermission(organizationId, user?.id, orgId, teamId, "read");
-      if (ids === null) conditions.push(eq(workspaces.orgId, organizationId));
-      else if (ids.length > 0) {
-        const condition = and(eq(workspaces.orgId, organizationId), inArray(workspaces.id, ids));
-        if (condition !== undefined) conditions.push(condition);
-      }
+      const resolve = await workspacePermissionResolver(organizationId, user?.id, orgId, teamId);
+      const condition = and(eq(workspaces.orgId, organizationId), workspaceFilterSql(resolve("read")));
+      if (condition !== undefined) conditions.push(condition);
     }
     if (conditions.length === 0) return [];
     where = or(...conditions);
@@ -452,12 +449,26 @@ function timelineEvent(
   });
 }
 
+// JSONB can return "planned-at" before "planning-at". Seed the stable time
+// sort with lifecycle order so simultaneous events stay ordered across pages.
+const runTimestampOrder = new Map<string, number>(
+  RUN_STATUSES.flatMap((status) => (status === "canceled" ? ["cancel_requested", status] : [status])).map(
+    (status, index) => [`${status.replaceAll("_", "-")}-at`, index],
+  ),
+);
+
 function runStatusEvents(
   statusTimestamps: (typeof runs.$inferSelect)["statusTimestamps"],
   runId: string,
 ): Record<string, unknown>[] {
   const events: Record<string, unknown>[] = [];
-  for (const [status, timestamp] of Object.entries(statusTimestamps ?? {})) {
+  const stamps = Object.entries(statusTimestamps ?? {}).filter(([status]) => status.endsWith("-at"));
+  stamps.sort(([a], [b]): number => {
+    const order =
+      (runTimestampOrder.get(a) ?? runTimestampOrder.size) - (runTimestampOrder.get(b) ?? runTimestampOrder.size);
+    return order === 0 ? a.localeCompare(b) : order;
+  });
+  for (const [status, timestamp] of stamps) {
     const occurredAt = safeIso(timestamp);
     if (occurredAt !== null)
       events.push(
@@ -702,93 +713,58 @@ async function workspaceAdoptionExport(workspace: SafeWorkspace): Promise<
   };
 }
 
-async function accessReviewForWorkspace(
-  workspace: SafeWorkspace,
-  subjectId: string | null,
-  tokenOrgId: string | null,
-  tokenTeamId: string | null,
-): Promise<Record<string, unknown>> {
-  const permissions = [
-    "read",
-    "run-read",
-    "plan",
-    "apply",
-    "cancel",
-    "discard",
-    "lock",
-    "admin",
-    "variables-read",
-    "variables-write",
-    "state-read",
-    "state-write",
-  ] as const;
-  const permissionValues = Object.fromEntries(
-    await Promise.all(
-      permissions.map(
-        async (permission): Promise<[string, boolean]> => [
-          permission,
-          subjectId === null
-            ? false
-            : await checkWorkspacePermission(workspace, subjectId, tokenOrgId, tokenTeamId, permission),
-        ],
+const issuedCapabilityNote =
+  "Access is checked on each request. Previously signed links remain valid until they expire.";
+
+function reviewGrants(grants: Awaited<ReturnType<typeof reviewWorkspaceAccess>>["grants"]): Record<string, unknown>[] {
+  const { membership } = grants;
+  return [
+    ...(membership === undefined
+      ? []
+      : [{ source: "organization-membership", id: membership.id, role: membership.role, status: membership.status }]),
+    ...grants.roles.map((role) => ({
+      source: "organization-role",
+      id: role.id,
+      name: role.name,
+      permissions: role.permissions,
+    })),
+    ...grants.teams.map((team) => ({
+      source: "team",
+      id: team.id,
+      name: team.name,
+      "organization-access": Object.keys(team.organizationAccess).filter(
+        (key) => team.organizationAccess[key] === true,
       ),
-    ),
+    })),
+    ...grants.direct.map((row) => ({
+      source: "team-workspace",
+      id: row.id,
+      "team-id": row.teamId,
+      access: row.access,
+      permissions: row.permissions ?? {},
+    })),
+    ...grants.projects.map((row) => ({
+      source: "team-project",
+      id: row.id,
+      "team-id": row.teamId,
+      "project-id": row.projectId,
+      access: row.access,
+      permissions: row.workspaceAccess ?? {},
+    })),
+  ];
+}
+
+function removedGrants(
+  sources: Awaited<ReturnType<typeof reviewWorkspaceAccess>>["grants"],
+  membershipId: string | null,
+  teamId: string | null,
+): Record<string, unknown>[] {
+  const grants = reviewGrants(sources);
+  if (sources.membership?.id === membershipId) return grants;
+  if (teamId === null) return [];
+  return grants.filter(
+    (grant) => (grant["source"] === "team" && grant["id"] === teamId) || grant["team-id"] === teamId,
   );
-  const [membership, teamMembershipRows] =
-    subjectId === null
-      ? [undefined, [] as (typeof teamMemberships.$inferSelect)[]]
-      : await Promise.all([
-          db.query.organizationMemberships.findFirst({
-            where: and(
-              eq(organizationMemberships.orgId, workspace.orgId),
-              eq(organizationMemberships.userId, subjectId),
-            ),
-          }),
-          db.query.teamMemberships.findMany({ where: eq(teamMemberships.userId, subjectId) }),
-        ]);
-  const teamIds = teamMembershipRows.map((row): string => row.teamId);
-  const [teamRows, workspaceGrants] = await Promise.all([
-    teamIds.length === 0
-      ? Promise.resolve([] as (typeof teams.$inferSelect)[])
-      : db.query.teams.findMany({ where: and(eq(teams.orgId, workspace.orgId), inArray(teams.id, teamIds)) }),
-    teamIds.length === 0
-      ? Promise.resolve([] as (typeof teamWorkspaces.$inferSelect)[])
-      : db.query.teamWorkspaces.findMany({
-          where: and(eq(teamWorkspaces.workspaceId, workspace.id), inArray(teamWorkspaces.teamId, teamIds)),
-        }),
-  ]);
-  return {
-    workspace: { id: workspace.id, name: workspace.name },
-    subject: subjectId === null ? null : { id: subjectId },
-    permissions: permissionValues,
-    grants: [
-      ...(membership === undefined
-        ? []
-        : [{ source: "organization-membership", id: membership.id, role: membership.role, status: membership.status }]),
-      ...teamRows.map(
-        (team): Record<string, unknown> => ({
-          source: "team",
-          id: team.id,
-          name: team.name,
-          "organization-access": Object.keys(team.organizationAccess).filter(
-            (key): boolean => team.organizationAccess[key] === true,
-          ),
-        }),
-      ),
-      ...workspaceGrants.map(
-        (grant): Record<string, unknown> => ({
-          source: "team-workspace",
-          id: grant.id,
-          "team-id": grant.teamId,
-          access: grant.access,
-          permissions: grant.permissions ?? {},
-        }),
-      ),
-    ],
-    "credential-types": ["interactive-session-or-token"],
-    "pre-issued-capability-note":
-      "Fresh authorization is checked on every request; existing signed capabilities expire according to their endpoint TTL.",
-  };
 }
 
 async function notificationOrgId(
@@ -880,39 +856,6 @@ async function notificationSnoozeResponse(
       "max-duration-ms": MAX_NOTIFICATION_SNOOZE_MS,
     }),
   };
-}
-
-function affectedReviewGrants(
-  grants: readonly Record<string, unknown>[],
-  removeMembershipId: string | null,
-  removeTeamId: string | null,
-): Record<string, unknown>[] {
-  return grants.filter(
-    (grant): boolean =>
-      (removeMembershipId !== null &&
-        grant["source"] === "organization-membership" &&
-        grant["id"] === removeMembershipId) ||
-      (removeTeamId !== null &&
-        ((grant["source"] === "team" && grant["id"] === removeTeamId) ||
-          (grant["source"] === "team-workspace" && grant["team-id"] === removeTeamId))),
-  );
-}
-
-function reviewRemovalPreview(
-  current: Record<string, unknown>,
-  removeMembershipId: string | null,
-  removeTeamId: string | null,
-): {
-  currentPermissions: Record<string, boolean>;
-  afterPermissions: Record<string, boolean>;
-  affected: Record<string, unknown>[];
-} {
-  const grants = Array.isArray(current["grants"]) ? (current["grants"] as readonly Record<string, unknown>[]) : [];
-  const affected = affectedReviewGrants(grants, removeMembershipId, removeTeamId);
-  const currentPermissions = current["permissions"] as Record<string, boolean>;
-  const afterPermissions = { ...currentPermissions };
-  if (affected.length > 0) for (const permission of Object.keys(afterPermissions)) afterPermissions[permission] = false;
-  return { currentPermissions, afterPermissions, affected };
 }
 
 export const operationsIntelligenceRoutes = new Elysia({ name: "operations-intelligence" })
@@ -1138,12 +1081,16 @@ export const operationsIntelligenceRoutes = new Elysia({ name: "operations-intel
         "read",
       );
       if (workspace === undefined) return hidden(set);
+      const review = await reviewWorkspaceAccess(workspace, user?.id, tokenOrgId ?? null, tokenTeamId ?? null);
       return {
-        data: resource(
-          workspace.id,
-          "workspace-access-reviews",
-          await accessReviewForWorkspace(workspace, user?.id ?? null, tokenOrgId ?? null, tokenTeamId ?? null),
-        ),
+        data: resource(workspace.id, "workspace-access-reviews", {
+          workspace: { id: workspace.id, name: workspace.name },
+          subject: user == null ? null : { id: user.id },
+          permissions: review.permissions,
+          grants: reviewGrants(review.grants),
+          "credential-types": ["interactive-session-or-token"],
+          "pre-issued-capability-note": issuedCapabilityNote,
+        }),
       };
     },
   )
@@ -1161,26 +1108,29 @@ export const operationsIntelligenceRoutes = new Elysia({ name: "operations-intel
       if (workspace === undefined) return hidden(set);
       const attributes = attributesFrom(body);
       const targetUserId = typeof attributes["user-id"] === "string" ? attributes["user-id"] : (user?.id ?? null);
-      const current = await accessReviewForWorkspace(workspace, targetUserId, null, null);
       const removeMembershipId =
         typeof attributes["remove-membership-id"] === "string" ? attributes["remove-membership-id"] : null;
       const removeTeamId = typeof attributes["remove-team-id"] === "string" ? attributes["remove-team-id"] : null;
-      const preview = reviewRemovalPreview(current, removeMembershipId, removeTeamId);
+      const preview = await reviewWorkspaceAccess(workspace, targetUserId ?? undefined, null, null, {
+        membershipId: removeMembershipId,
+        teamId: removeTeamId,
+      });
+      const affected = removedGrants(preview.grants, removeMembershipId, removeTeamId);
       await auditLog("access-review", "workspaces", workspace.id, user?.id ?? null, workspace.orgId, {
         targetUserId,
         removeMembershipId,
         removeTeamId,
-        affectedGrantCount: preview.affected.length,
+        affectedGrantCount: affected.length,
       });
       return {
         data: resource(workspace.id, "workspace-access-review-previews", {
           target: targetUserId,
-          "current-permissions": preview.currentPermissions,
+          "current-permissions": preview.permissions,
           "after-removal-permissions": preview.afterPermissions,
-          "affected-grants": preview.affected,
+          "affected-grants": affected,
           "automatic-revocation": false,
           "fresh-capabilities-rechecked": true,
-          "pre-issued-capability-note": current["pre-issued-capability-note"],
+          "pre-issued-capability-note": issuedCapabilityNote,
         }),
       };
     },

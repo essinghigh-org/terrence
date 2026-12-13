@@ -68,6 +68,19 @@ test("renders bare-relative doc links as anchors and blocks dangerous schemes", 
   expect(view.container.querySelector("a[href^='javascript']")).toBeNull();
 });
 
+// Regression: 1f44d18
+test("markdown scheme filtering is stable under browser whitespace normalization", () => {
+  const links = ["file", "DaTa", "JaVaScRiPt", "blob"].flatMap((scheme) =>
+    Array.from({ length: scheme.length }, (_, i) => scheme.slice(0, i) + "\t" + scheme.slice(i) + ":example"),
+  );
+  const blocked = links.map((href, i) => "[label" + i + "]( " + href + ")").join(" ");
+  const view = render(
+    <MarkdownContent markdown={blocked + " [site](HtTpS://example.org) [mail](mailto:a@example.org)"} />,
+  );
+  expect([...view.container.querySelectorAll("a")].map((a) => a.textContent)).toEqual(["site", "mail"]);
+  for (let i = 0; i < links.length; i++) expect(view.container.textContent).toContain("label" + i);
+});
+
 test("renders malformed and streamed table prefixes without hanging", () => {
   const malformed = "| not followed by a table separator";
   const view = render(<MarkdownContent markdown={malformed} />);

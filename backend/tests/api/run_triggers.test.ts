@@ -40,24 +40,42 @@ describe("Workspace Run Triggers & Cost Estimates API contract", () => {
   afterAll(async () => {
     await db.delete(workspaces).where(eq(workspaces.id, targetWsId));
     await db.delete(workspaces).where(eq(workspaces.id, sourceWsId));
-    await db.delete(apiTokens).where(eq(apiTokens.token, token));
+    await db.delete(apiTokens).where(eq(apiTokens.token, hashAuthenticationToken(token)));
     await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, orgId));
     await db.delete(organizations).where(eq(organizations.id, orgId));
     await db.delete(users).where(eq(users.username, userId));
   });
 
-  it("attaches, lists, and detaches run triggers on a workspace", async () => {
+  // Regression: beab468b
+  it("lists a trigger only on its inbound target and outbound source until detached", async () => {
     // 1. Attach run trigger
     const attachRes = await request(`/api/v2/workspaces/${targetWsId}/relationships/run-triggers`, "POST", {
       data: [{ id: sourceWsId, type: "workspaces" }],
     });
     expect(attachRes.status).toBe(204);
 
-    // 2. List run triggers
-    const listRes = await request(`/api/v2/workspaces/${targetWsId}/run-triggers`);
-    expect(listRes.status).toBe(200);
-    const listBody = await listRes.json();
-    expect(listBody.data.some((t: any) => t.relationships["sourceable-workspace"].data.id === sourceWsId)).toBeTrue();
+    for (const workspace of [targetWsId, sourceWsId]) {
+      const path = `/api/v2/workspaces/${workspace}/run-triggers`;
+      for (const direction of [undefined, "", "inbound", "outbound"]) {
+        const query = direction === undefined ? "" : `?filter[run-trigger][type]=${direction}`;
+        const response = await request(path + query);
+        expect(response.status).toBe(200);
+        const { data } = await response.json();
+        const visible = direction === "outbound" ? workspace === sourceWsId : workspace === targetWsId;
+        expect(data).toHaveLength(visible ? 1 : 0);
+        if (visible) {
+          expect(data[0].relationships).toMatchObject({
+            "sourceable-workspace": { data: { id: sourceWsId } },
+            workspace: { data: { id: targetWsId } },
+          });
+        }
+      }
+      for (const invalid of ["INBOUND", " outbound", "both"]) {
+        const response = await request(`${path}?filter[run-trigger][type]=${encodeURIComponent(invalid)}`);
+        expect(response.status).toBe(422);
+        expect((await response.json()).errors[0].detail).toContain("filter[run-trigger][type]");
+      }
+    }
 
     // 3. Detach run trigger
     const detachRes = await request(`/api/v2/workspaces/${targetWsId}/relationships/run-triggers`, "DELETE", {
@@ -68,11 +86,6 @@ describe("Workspace Run Triggers & Cost Estimates API contract", () => {
     const listAfterRes = await request(`/api/v2/workspaces/${targetWsId}/run-triggers`);
     const listAfterBody = await listAfterRes.json();
     expect(listAfterBody.data.length).toBe(0);
-
-    const invalidFilterRes = await request(
-      `/api/v2/workspaces/${targetWsId}/run-triggers?filter[run-trigger][type]=invalid`,
-    );
-    expect(invalidFilterRes.status).toBe(422);
   });
 
   it("returns cost estimates for a run", async () => {

@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { inArray } from "drizzle-orm";
+import { db } from "../../src/db";
+import { notificationDeliveryState } from "../../src/db/schema";
 import {
-  resetSharedDeliveryStateForTests,
-  sharedDeliveryStateRowsForTests,
   sharedBreakerRefuses,
   sharedBreakerRecordFailure,
   sharedBreakerRecordSuccess,
@@ -10,60 +11,66 @@ import {
   sharedDedupSuppressed,
 } from "../../src/lib/notification-state";
 
-// The suite preload (tests/setup.ts) boots a fresh temp DB per file, so the
-// shared-state module operates against a real database with migrations
-// applied. This exercises the actual SQLite path; schema parity tests cover
-// Postgres.
+const configuration = `cfg-${crypto.randomUUID()}`;
+const delivery = `run-${crypto.randomUUID()}:run:completed`;
+const ownRows = inArray(notificationDeliveryState.stateKey, [configuration, `run:${delivery}`]);
 
-afterEach(async (): Promise<void> => {
-  await resetSharedDeliveryStateForTests();
+afterEach(async () => {
+  await db.delete(notificationDeliveryState).where(ownRows);
 });
 
-describe("shared notification delivery state (kanban 15/16)", () => {
-  it("breaker starts closed and accumulates failures until the limit", async (): Promise<void> => {
-    expect(await sharedBreakerRefuses("cfg-1")).toBeFalse();
-    await sharedBreakerRecordFailure("cfg-1");
-    await sharedBreakerRecordFailure("cfg-1");
-    expect(await sharedBreakerRefuses("cfg-1")).toBeFalse();
-    const state = await sharedBreakerState("cfg-1");
-    expect(state.failures).toBe(2);
-    expect(state.open).toBeFalse();
+describe("shared notification delivery state", () => {
+  it("opens on the third consecutive failure and starts fresh after the one-minute cooldown", async () => {
+    const start = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    try {
+      expect(await sharedBreakerRefuses(configuration)).toBe(false);
+      await sharedBreakerRecordFailure(configuration);
+      await sharedBreakerRecordFailure(configuration);
+      expect(await sharedBreakerState(configuration)).toEqual({ open: false, failures: 2, remainingMs: 0 });
+
+      await sharedBreakerRecordFailure(configuration);
+      expect(await sharedBreakerRefuses(configuration)).toBe(true);
+      clock.mockReturnValue(start + 59_999);
+      expect(await sharedBreakerState(configuration)).toEqual({ open: true, failures: 3, remainingMs: 1 });
+      clock.mockReturnValue(start + 60_000);
+      expect(await sharedBreakerRefuses(configuration)).toBe(false);
+      await sharedBreakerRecordFailure(configuration);
+      expect(await sharedBreakerState(configuration)).toEqual({ open: false, failures: 1, remainingMs: 0 });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
-  it("opens after three consecutive failures", async (): Promise<void> => {
-    for (let i = 0; i < 3; i++) await sharedBreakerRecordFailure("cfg-2");
-    expect(await sharedBreakerRefuses("cfg-2")).toBeTrue();
-    const state = await sharedBreakerState("cfg-2");
-    expect(state.open).toBeTrue();
-    expect(state.remainingMs).toBeGreaterThan(0);
+  it("persists breaker and delivery records independently and clears only failures on success", async () => {
+    await sharedBreakerRecordFailure(configuration);
+    await sharedDedupRecord("run", delivery);
+    const records = () =>
+      db
+        .select({ kind: notificationDeliveryState.kind, key: notificationDeliveryState.stateKey })
+        .from(notificationDeliveryState)
+        .where(ownRows)
+        .orderBy(notificationDeliveryState.kind);
+    const dedup = { kind: "dedup", key: `run:${delivery}` };
+    expect(await records()).toEqual([{ kind: "breaker", key: configuration }, dedup]);
+    await sharedBreakerRecordSuccess(configuration);
+    expect(await records()).toEqual([dedup]);
+    expect(await sharedBreakerState(configuration)).toEqual({ open: false, failures: 0, remainingMs: 0 });
   });
 
-  it("a success clears the breaker entirely", async (): Promise<void> => {
-    await sharedBreakerRecordFailure("cfg-3");
-    await sharedBreakerRecordFailure("cfg-3");
-    await sharedBreakerRecordSuccess("cfg-3");
-    const state = await sharedBreakerState("cfg-3");
-    expect(state.failures).toBe(0);
-    expect(await sharedBreakerRefuses("cfg-3")).toBeFalse();
-  });
-
-  it("dedup suppresses within the window across callers, then expires", async (): Promise<void> => {
-    await sharedDedupRecord("run", "run-1:run:completed");
-    expect(await sharedDedupSuppressed("run", "run-1:run:completed")).toBeTrue();
-    // A different key is not suppressed.
-    expect(await sharedDedupSuppressed("run", "run-1:run:errored")).toBeFalse();
-  });
-
-  it("scopes are isolated: run dedup does not affect assessment", async (): Promise<void> => {
-    await sharedDedupRecord("run", "shared-key");
-    expect(await sharedDedupSuppressed("assessment", "shared-key")).toBeFalse();
-  });
-
-  it("persists rows in the database (replica-shared by construction)", async (): Promise<void> => {
-    await sharedBreakerRecordFailure("cfg-persist");
-    await sharedDedupRecord("run", "run-persist:key");
-    const rows = await sharedDeliveryStateRowsForTests();
-    expect(rows.length).toBe(2);
-    expect(rows.map((r) => r.kind).sort()).toEqual(["breaker", "dedup"]);
+  it("suppresses only the matching event and scope for five seconds", async () => {
+    const start = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    try {
+      await sharedDedupRecord("run", delivery);
+      expect(await sharedDedupSuppressed("assessment", delivery)).toBe(false);
+      expect(await sharedDedupSuppressed("run", delivery.replace("completed", "errored"))).toBe(false);
+      clock.mockReturnValue(start + 4_999);
+      expect(await sharedDedupSuppressed("run", delivery)).toBe(true);
+      clock.mockReturnValue(start + 5_000);
+      expect(await sharedDedupSuppressed("run", delivery)).toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

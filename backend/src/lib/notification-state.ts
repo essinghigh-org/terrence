@@ -223,28 +223,3 @@ export async function sweepSharedDeliveryState(): Promise<void> {
   const horizon = Date.now() - SWEEP_HORIZON_MS;
   await db.delete(notificationDeliveryState).where(lt(notificationDeliveryState.updatedAt, horizon));
 }
-
-/** Only exported for tests: full shared state dump. */
-export async function sharedDeliveryStateRowsForTests(): Promise<
-  readonly {
-    kind: string;
-    stateKey: string;
-    value: number;
-    windowStart: number | null;
-  }[]
-> {
-  return db
-    .select({
-      kind: notificationDeliveryState.kind,
-      stateKey: notificationDeliveryState.stateKey,
-      value: notificationDeliveryState.value,
-      windowStart: notificationDeliveryState.windowStart,
-    })
-    .from(notificationDeliveryState)
-    .orderBy(notificationDeliveryState.kind, notificationDeliveryState.stateKey);
-}
-
-/** Only exported for tests: clear all shared delivery state. */
-export async function resetSharedDeliveryStateForTests(): Promise<void> {
-  await db.delete(notificationDeliveryState);
-}

@@ -16,6 +16,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
+import * as fc from "fast-check";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import { durableJobs, githubWebhookDeliveries } from "../../src/db/schema";
@@ -96,68 +97,76 @@ describe("vcs webhook durability", () => {
       ),
     ).toBe(bitbucketDedupeKey);
 
-    const gitlabRelease = { ...gitlabPayload, ref: "refs/heads/release" };
-    expect(vcsWebhookDeliveryId("gitlab", "Push Hook", gitlabRelease, null)).not.toBe(gitlabDedupeKey);
-    expect(vcsWebhookDeliveryId("gitlab", "Push Hook", gitlabPayload, null)).toBe(
-      vcsWebhookDeliveryId("gitlab", "Push Hook", gitlabPayload, null),
-    );
-
-    const bitbucketBranch = {
-      new: {
-        type: "branch",
-        name: "main",
-        target: { hash: "feedfacefeedfacefeedfacefeedfacefeedface", message: "x" },
-      },
-    };
-    const bitbucketTag = {
-      new: {
-        type: "tag",
-        name: "v1.0.0",
-        target: { hash: "feedfacefeedfacefeedfacefeedfacefeedface", message: "x" },
-      },
-    };
-    const bitbucketMultiChange = {
-      repository: { full_name: "durability/repo" },
-      push: { changes: [bitbucketBranch, bitbucketTag] },
-    };
-    const bitbucketMultiChangeReversed = {
-      repository: { full_name: "durability/repo" },
-      push: { changes: [bitbucketTag, bitbucketBranch] },
-    };
-    const bitbucketBranchKey = vcsWebhookDeliveryId(
-      "bitbucket",
-      "repo:push",
-      {
-        repository: { full_name: "durability/repo" },
-        push: { changes: [bitbucketBranch] },
-      },
-      null,
-    );
-    const bitbucketTagKey = vcsWebhookDeliveryId(
-      "bitbucket",
-      "repo:push",
-      {
-        repository: { full_name: "durability/repo" },
-        push: { changes: [bitbucketTag] },
-      },
-      null,
-    );
-    expect(bitbucketBranchKey).toBe(bitbucketDedupeKey);
-    expect(bitbucketTagKey).not.toBe(bitbucketBranchKey);
-    expect(vcsWebhookDeliveryId("bitbucket", "repo:push", bitbucketMultiChange, null)).toBe(
-      vcsWebhookDeliveryId("bitbucket", "repo:push", bitbucketMultiChangeReversed, null),
-    );
-    expect(vcsWebhookDeliveryId("bitbucket", "repo:push", bitbucketMultiChange, null)).not.toBe(bitbucketBranchKey);
     expect(vcsWebhookDeliveryId("gitlab", "Push Hook", gitlabPayload, "gitlab-request-uuid")).toBe(
       "gitlab:gitlab-request-uuid",
     );
-    expect(vcsWebhookDeliveryId("bitbucket", "repo:push", bitbucketMultiChange, "bitbucket-request-uuid")).toBe(
+    expect(vcsWebhookDeliveryId("bitbucket", "repo:push", {}, "bitbucket-request-uuid")).toBe(
       "bitbucket:bitbucket-request-uuid",
     );
 
     // Unparseable payloads fall back to no dedupe rather than collapsing distinct events.
     expect(vcsWebhookDeliveryId("gitlab", "Push Hook", {}, null)).toBeNull();
     expect(vcsWebhookDeliveryId("bitbucket", "repo:push", {}, null)).toBeNull();
+  });
+
+  // Regression: 9f8d7e3
+  test("a push identity ignores ref order but distinguishes each ref at the same commit", () => {
+    const component = fc.stringMatching(/^[a-zA-Z0-9_%+-]{1,12}$/);
+    const refs = fc.uniqueArray(component, { minLength: 2, maxLength: 8 });
+    fc.assert(
+      fc.property(refs, fc.nat(), (names, offset) => {
+        const gitlabKeys = names.map((name) =>
+          vcsWebhookDeliveryId("gitlab", "Push Hook", { ...gitlabPayload, ref: `refs/heads/feature/${name}` }, null),
+        );
+        expect(gitlabKeys).not.toContain(null);
+        expect(new Set(gitlabKeys).size).toBe(names.length);
+        const changes = names.map((name) => ({
+          new: { type: "branch", name, target: { hash: gitlabPayload.checkout_sha } },
+        }));
+        const identity = (values: readonly unknown[]) =>
+          vcsWebhookDeliveryId(
+            "bitbucket",
+            "repo:push",
+            {
+              repository: { full_name: "durability/repo" },
+              push: { changes: values },
+            },
+            null,
+          );
+        const index = offset % names.length;
+        const key = identity(changes);
+        expect(key).not.toBeNull();
+        expect(identity([...changes.slice(index), ...changes.slice(0, index)])).toBe(key);
+        expect(identity(changes.toSpliced(index, 1))).not.toBe(key);
+        expect(
+          identity(
+            changes.with(index, {
+              new: { type: "tag", name: names[index]!, target: { hash: gitlabPayload.checkout_sha } },
+            }),
+          ),
+        ).not.toBe(key);
+        expect(identity([...changes, {}])).toBeNull();
+      }),
+      { seed: 196 },
+    );
+  });
+
+  // Regression: 9f8d7e3
+  test("malformed Unicode in a ref disables fallback dedupe without losing provider IDs", () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 0xd800, max: 0xdfff }), (unit) => {
+        const name = `release/${String.fromCharCode(unit)}`;
+        const gitlab = { ...gitlabPayload, ref: `refs/heads/${name}` };
+        const bitbucket = {
+          repository: { full_name: "durability/repo" },
+          push: { changes: [{ new: { type: "branch", name, target: { hash: gitlabPayload.checkout_sha } } }] },
+        };
+        expect(vcsWebhookDeliveryId("gitlab", "Push Hook", gitlab, null)).toBeNull();
+        expect(vcsWebhookDeliveryId("bitbucket", "repo:push", bitbucket, null)).toBeNull();
+        expect(vcsWebhookDeliveryId("bitbucket", "repo:push", bitbucket, "provider-id")).toBe("bitbucket:provider-id");
+      }),
+      { seed: 196 },
+    );
   });
 
   test("duplicate delivery while first copy is still processing is deduped (todo 199)", async () => {

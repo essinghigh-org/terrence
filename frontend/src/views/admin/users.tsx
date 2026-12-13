@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { fetchApi } from "../../lib/api";
 import { MoreHorizontal, Plus, Search } from "lucide-react";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/card";
+import { Card, CardContent, CardHeader } from "../../components/ui/card";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Spinner } from "../../components/ui/spinner";
@@ -165,16 +165,55 @@ function UserEditDialog({
   );
 }
 
+type RemoteSearch = Readonly<{ query: string; onQuery: (value: string) => void; loading: boolean }>;
+
+function useDirectorySearch(
+  users: DataItem[],
+  remote: RemoteSearch | undefined,
+): Readonly<{
+  search: string;
+  setSearch: (value: string) => void;
+  pending: boolean;
+  visibleUsers: DataItem[];
+  needle: string;
+}> {
+  const [search, setSearch] = useState(remote?.query ?? "");
+  const needle = search.trim().toLowerCase();
+  // A complete page can be searched immediately. Larger installations
+  // search the entire directory on the server, never only the visible page.
+  const onQuery = remote?.onQuery;
+  const query = remote?.query;
+  const pending = remote?.loading === true || (query !== undefined && query !== search.trim());
+  useEffect((): (() => void) | undefined => {
+    const next = search.trim();
+    if (onQuery === undefined || query === next) return;
+    const timer = window.setTimeout((): void => {
+      onQuery(next);
+    }, 180);
+    return (): void => {
+      window.clearTimeout(timer);
+    };
+  }, [onQuery, query, search]);
+  const visibleUsers =
+    remote !== undefined
+      ? users
+      : users.filter((user): boolean =>
+          `${user.attributes.username ?? ""} ${user.attributes.email ?? ""}`.toLowerCase().includes(needle),
+        );
+
+  return { search, setSearch, pending, visibleUsers, needle };
+}
+
 export function UsersAdmin(
   props: Readonly<{
     users: DataItem[];
     setCreateDialogOpen: React.Dispatch<React.SetStateAction<boolean>>;
     setDeleteUserId: React.Dispatch<React.SetStateAction<{ id: string; label: string } | null>>;
-    loadAdminData: () => Promise<void>;
+    loadAdminData: () => void | Promise<void>;
+    remote?: RemoteSearch | undefined;
   }>,
 ): React.JSX.Element {
-  const { users, setCreateDialogOpen, setDeleteUserId, loadAdminData } = props;
-  const [search, setSearch] = useState("");
+  const { users, setCreateDialogOpen, setDeleteUserId, loadAdminData, remote } = props;
   const [editingUser, setEditingUser] = useState<DataItem | null>(null);
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
@@ -184,10 +223,7 @@ export function UsersAdmin(
   const [pendingAction, setPendingAction] = useState<UserAction | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const needle = search.trim().toLowerCase();
-  const visibleUsers = users.filter((user): boolean =>
-    `${user.attributes.username ?? ""} ${user.attributes.email ?? ""}`.toLowerCase().includes(needle),
-  );
+  const { search, setSearch, pending, visibleUsers, needle } = useDirectorySearch(users, remote);
 
   const closeForm = (): void => {
     setEditingUser(null);
@@ -257,28 +293,9 @@ export function UsersAdmin(
 
   return (
     <div className="space-y-6">
-      <Card>
-        <CardHeader variant="section">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <CardTitle className="text-lg">Registered Users</CardTitle>
-              <CardDescription>
-                Manage accounts, recover access, and choose who can administer this instance.
-              </CardDescription>
-            </div>
-            <Button
-              size="sm"
-              onClick={(): void => {
-                setCreateDialogOpen(true);
-              }}
-            >
-              <Plus data-icon="inline-start" />
-              Create user
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="relative max-w-md">
+      <Card className="@container">
+        <CardHeader className="flex flex-wrap items-center justify-between gap-3">
+          <div className="relative min-w-0 max-w-md flex-1 basis-56">
             <Search
               aria-hidden="true"
               className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
@@ -296,9 +313,20 @@ export function UsersAdmin(
               }}
             />
           </div>
-          <div className="overflow-x-auto rounded-md border">
-            <Table>
-              <TableHeader>
+          <Button
+            size="sm"
+            onClick={(): void => {
+              setCreateDialogOpen(true);
+            }}
+          >
+            <Plus data-icon="inline-start" />
+            Create user
+          </Button>
+        </CardHeader>
+        <CardContent className="space-y-4 px-0">
+          <div className="border-y">
+            <Table scrollLabel="User directory" className="@max-2xl:block">
+              <TableHeader className="@max-2xl:sr-only">
                 <TableRow>
                   <TableHead>User</TableHead>
                   <TableHead>Role</TableHead>
@@ -306,11 +334,17 @@ export function UsersAdmin(
                   <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody>
-                {visibleUsers.length === 0 ? (
+              <TableBody className="@max-2xl:block">
+                {pending ? (
+                  <TableRow>
+                    <TableCell colSpan={4} className="py-8 text-center">
+                      <span role="status">Loading accounts…</span>
+                    </TableCell>
+                  </TableRow>
+                ) : visibleUsers.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={4} className="py-8 text-center text-muted-foreground">
-                      {users.length === 0 ? "No users found." : "No users match your search."}
+                      {needle === "" ? "No users found." : "No users match your search."}
                       {needle !== "" && (
                         <Button
                           variant="link"
@@ -329,10 +363,13 @@ export function UsersAdmin(
                     const admin = user.attributes["is-site-admin"] === true;
                     const suspended = user.attributes["is-suspended"] === true;
                     return (
-                      <TableRow key={user.id}>
-                        <TableCell>
-                          <div className="font-medium break-all">{label}</div>
-                          <div className="text-xs text-muted-foreground break-all">
+                      <TableRow
+                        key={user.id}
+                        className="@max-2xl:grid @max-2xl:grid-cols-[minmax(0,1fr)_auto] @max-2xl:items-center @max-2xl:gap-2 @max-2xl:p-4 @max-2xl:*:p-0"
+                      >
+                        <TableCell className="@2xl:min-w-40 @max-2xl:col-span-2">
+                          <div className="font-medium break-all whitespace-normal">{label}</div>
+                          <div className="text-xs text-muted-foreground break-all whitespace-normal">
                             {user.attributes.email ?? "No email address"}
                           </div>
                         </TableCell>
@@ -344,11 +381,13 @@ export function UsersAdmin(
                             {suspended ? "Suspended" : "Active"}
                           </span>
                           {user.attributes["must-change-password"] === true && (
-                            <p className="mt-1 text-xs text-muted-foreground">Password change required</p>
+                            <p className="mt-1 whitespace-normal text-xs text-muted-foreground">
+                              Password change required
+                            </p>
                           )}
                         </TableCell>
-                        <TableCell>
-                          <div className="flex flex-wrap items-center justify-end gap-1">
+                        <TableCell className="@max-2xl:col-span-2">
+                          <div className="flex flex-wrap items-center justify-end gap-1 @max-2xl:justify-start">
                             <Button
                               size="sm"
                               variant="ghost"
@@ -454,8 +493,8 @@ export function UsersAdmin(
               </TableBody>
             </Table>
           </div>
-          <p className="text-xs text-muted-foreground">
-            Users need organization membership to work with infrastructure. Site admins can manage the whole instance.
+          <p className="px-(--card-spacing) text-sm text-muted-foreground">
+            Add users to an organization to grant workspace access. Site admins can manage every organization.
           </p>
         </CardContent>
       </Card>

@@ -190,9 +190,7 @@ function effectiveSettings(
 }
 
 async function readPersistedSettings(group: string): Promise<Settings> {
-  // Initialization writes an empty map: unset keys keep inheriting the
-  // current defaults, so future default changes apply without a rewrite.
-  await db.insert(adminSettings).values({ id: group, values: {}, updatedAt: Date.now() }).onConflictDoNothing();
+  // An absent row inherits defaults. The first settings update upserts it.
   const row = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, group) });
   return decryptSettingsValues(group, row?.values ?? {});
 }

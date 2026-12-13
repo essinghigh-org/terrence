@@ -1,16 +1,11 @@
-import { newResourceId } from "../resource-id";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { confirmRunForApply, stopRun } from "../run-actions";
+import { desc, eq } from "drizzle-orm";
 import { db } from "../../db";
-import { agentPools, runs, runComments } from "../../db/schema";
+import { runs } from "../../db/schema";
 import type { users } from "../../db/schema";
-import { auditLog } from "../utils";
 import { checkWorkspacePermission } from "../authorization";
 import { findAuthorizedRun, findAuthorizedWorkspace } from "../authorized-resources";
-import { cancelAgentJobsForRun, insertAgentApplyJobTx } from "../agent-jobs";
-import { agentPoolAllowsWorkspace } from "../agent-pool-scope";
-import { queueRunNotification } from "../notifications";
 import { createRun } from "../../routes/runs";
-import type { DeepReadonly } from "../types";
 import { planStatusForRun } from "../response";
 import { readPlanJsonArtifact, readPlanJsonSideArtifact, sanitizePlanJson } from "../plan-json";
 import {
@@ -54,105 +49,27 @@ function requestedRunIncludes(
   return { plan: names.includes("plan"), workspace: names.includes("workspace") };
 }
 
-type AuthorizedRun = DeepReadonly<NonNullable<Awaited<ReturnType<typeof findAuthorizedRun>>>>;
-type ApplyRun = DeepReadonly<Pick<typeof runs.$inferSelect, "id" | "status" | "statusTimestamps">>;
-
-type AgentPoolSelection = Readonly<{ id: string | null; error: string | null }>;
-
-async function selectApplyAgentPool(authorized: AuthorizedRun): Promise<AgentPoolSelection> {
-  if (authorized.workspace.executionMode !== "agent") return { id: null, error: null };
-  const pool =
-    authorized.workspace.agentPoolId === null
-      ? undefined
-      : await db.query.agentPools.findFirst({ where: eq(agentPools.id, authorized.workspace.agentPoolId) });
-  if (
-    pool?.orgId !== authorized.workspace.orgId ||
-    !(await agentPoolAllowsWorkspace(pool, authorized.workspace.id, authorized.workspace.projectId))
-  ) {
-    return { id: null, error: "The workspace does not have an allowed agent pool" };
-  }
-  return { id: pool.id, error: null };
-}
-
-async function addRunComment(runId: string, comment: unknown, userId: string | null): Promise<void> {
-  if (typeof comment === "string" && comment.trim() !== "") {
-    await db
-      .insert(runComments)
-      .values({ id: newResourceId("rc"), runId, userId, body: comment.trim(), createdAt: Date.now() });
-  }
-}
-
-async function queueAgentApply(runId: string, agentPoolId: string, before: ApplyRun): Promise<unknown> {
-  return db.transaction(async (transaction) => {
-    const tx = transaction as unknown as typeof db;
-    const confirmedTimestamps = {
-      ...(before.statusTimestamps ?? {}),
-      "confirmed-at": new Date().toISOString(),
-    };
-    const confirmed = await tx
-      .update(runs)
-      .set({
-        status: "confirmed",
-        statusTimestamps: confirmedTimestamps,
-      })
-      .where(and(eq(runs.id, runId), eq(runs.status, before.status)))
-      .returning({ id: runs.id });
-    if (confirmed.length === 0) return undefined;
-    return insertAgentApplyJobTx(tx, runId, agentPoolId, confirmedTimestamps);
-  });
-}
-
-async function applyRunThroughAgent(
+async function performRunAction(
   session: McpSession,
   args: Readonly<Record<string, unknown>>,
-  authorized: AuthorizedRun,
-  before: ApplyRun,
-  runId: string,
-  agentPoolId: string,
+  action: "apply" | "discard" | "cancel",
 ): Promise<unknown> {
-  const job = await queueAgentApply(runId, agentPoolId, before);
-  if (job === undefined) return toolBadRequest("Run apply is already queued");
-  await auditLog("apply", "runs", runId, session.userId ?? null, authorized.workspace.orgId, {
-    workspaceId: authorized.workspace.id,
-    fromStatus: before.status,
-    toStatus: "apply_queued",
-    ...(session.teamId !== null ? { teamId: session.teamId } : {}),
-  });
-  await addRunComment(runId, args["comment"], session.userId ?? null);
-  return { id: authorized.run.id, status: "apply_queued" };
-}
-
-async function applyRunDirectly(
-  session: McpSession,
-  args: Readonly<Record<string, unknown>>,
-  authorized: AuthorizedRun,
-  before: ApplyRun,
-  runId: string,
-): Promise<unknown> {
-  const confirmed = await db
-    .update(runs)
-    .set({
-      status: "confirmed",
-      statusTimestamps: {
-        ...(before.statusTimestamps ?? {}),
-        "confirmed-at": new Date().toISOString(),
-      },
-    })
-    .where(and(eq(runs.id, runId), eq(runs.status, before.status)))
-    .returning({ id: runs.id });
-  if (confirmed.length === 0) return toolBadRequest("Run apply is already queued");
-  await auditLog("apply", "runs", runId, session.userId ?? null, authorized.workspace.orgId, {
-    workspaceId: authorized.workspace.id,
-    fromStatus: before.status,
-    toStatus: "confirmed",
-    ...(session.teamId !== null ? { teamId: session.teamId } : {}),
-  });
-  await addRunComment(runId, args["comment"], session.userId ?? null);
-  const { executeApply } = await import("../../worker");
-  executeApply(authorized.run.id).catch((err: unknown): void => {
-    if (err !== null && err !== undefined) console.error(err);
-  });
-  return { id: authorized.run.id, status: "applying" };
+  const id = String(args["run_id"]);
+  const { userId, orgId, teamId } = session;
+  const authorized = await findAuthorizedRun(id, userId ?? undefined, orgId, teamId);
+  if (authorized === undefined) return toolError("Run not found or not authorized");
+  const { run, workspace } = authorized;
+  if (!(await checkWorkspacePermission(workspace, userId ?? undefined, orgId, teamId, action))) {
+    return toolError(`Not authorized to ${action} this run`);
+  }
+  const comment = typeof args["comment"] === "string" ? args["comment"].trim() : "";
+  const actor = { source: "mcp", userId, teamId, comment } as const;
+  if (action === "apply") {
+    const result = await confirmRunForApply(id, { ...actor, workspaceId: workspace.id });
+    return result.ok ? { id, status: result.status } : toolBadRequest(result.reason);
+  }
+  if (!(await stopRun(run, workspace, action, actor))) return toolBadRequest(`Run is not ${action}able`);
+  return { id, status: action === "discard" ? "discarded" : "canceled" };
 }
 
 /**
@@ -170,6 +87,7 @@ export const runTools: readonly McpTool[] = [
       properties: {
         workspace_id: { type: "string", description: "Workspace ID" },
         run_id: { type: "string", description: "Specific run ID (if absent, returns list)" },
+        summary: { type: "boolean", description: "Omit free-form run messages", default: false },
         limit: { type: "number", description: "Max results (default 20)", default: 20 },
         offset: { type: "number", description: "Pagination offset", default: 0 },
         include: { type: "string", description: "Comma-separated related resources for a single run: plan,workspace" },
@@ -188,28 +106,31 @@ export const runTools: readonly McpTool[] = [
       );
       if (ws === undefined) return toolError("Workspace not found or not authorized");
       const runId = typeof args["run_id"] === "string" ? args["run_id"] : undefined;
+      const columns = {
+        id: true,
+        workspaceId: true,
+        status: true,
+        message: args["summary"] !== true,
+        createdAt: true,
+      } as const;
       if (runId !== undefined) {
         const run = await db.query.runs.findFirst({
           where: eq(runs.id, runId),
-          columns: {
-            id: true,
-            workspaceId: true,
-            status: true,
-            message: true,
-            createdAt: true,
-            statusTimestamps: true,
-          },
+          columns: { ...columns, statusTimestamps: true },
         });
         if (run === undefined) return toolBadRequest(`Run "${runId}" not found`);
         if (run.workspaceId !== wsId) return toolError("Run does not belong to the specified workspace");
-        const { id, workspaceId, status, message, createdAt } = run;
-        const result: Record<string, unknown> = { id, workspaceId, status, message, createdAt };
+        const { statusTimestamps, ...result } = run;
         const includes = requestedRunIncludes(args);
         if (includes.plan || includes.workspace) {
           const included: Record<string, unknown> = {};
-          if (includes.plan) included["plan"] = { id: `plan-${run.id}`, status: planStatusForRun(run) };
+          if (includes.plan)
+            included["plan"] = {
+              id: `plan-${run.id}`,
+              status: planStatusForRun({ status: run.status, statusTimestamps }),
+            };
           if (includes.workspace) included["workspace"] = { id: ws.id, name: ws.name, locked: ws.locked };
-          result["included"] = included;
+          return { ...result, included };
         }
         return result;
       }
@@ -220,7 +141,7 @@ export const runTools: readonly McpTool[] = [
         orderBy: [desc(runs.createdAt)],
         limit,
         offset,
-        columns: { id: true, workspaceId: true, status: true, message: true, createdAt: true },
+        columns,
       });
       return rows;
     },
@@ -286,30 +207,7 @@ export const runTools: readonly McpTool[] = [
       required: ["run_id"],
     },
     requires: ["runs:apply"],
-    handler: async (session: McpSession, args: Readonly<Record<string, unknown>>): Promise<unknown> => {
-      const runId = String(args["run_id"]);
-      const authorized = await findAuthorizedRun(runId, session.userId ?? undefined, session.orgId, session.teamId);
-      if (authorized === undefined) return toolError("Run not found or not authorized");
-      if (
-        !(await checkWorkspacePermission(
-          authorized.workspace,
-          session.userId ?? undefined,
-          null,
-          session.teamId,
-          "apply",
-        ))
-      ) {
-        return toolError("Not authorized to apply this run");
-      }
-      const before = await db.query.runs.findFirst({
-        where: and(eq(runs.id, runId), inArray(runs.status, ["planned", "planned_and_saved"])),
-      });
-      if (before === undefined) return toolBadRequest("Run must have a completed saved plan before apply");
-      const pool = await selectApplyAgentPool(authorized);
-      if (pool.error !== null) return toolBadRequest(pool.error);
-      if (pool.id !== null) return applyRunThroughAgent(session, args, authorized, before, runId, pool.id);
-      return applyRunDirectly(session, args, authorized, before, runId);
-    },
+    handler: async (session, args) => performRunAction(session, args, "apply"),
   },
   {
     name: "discard_run",
@@ -324,51 +222,7 @@ export const runTools: readonly McpTool[] = [
       required: ["run_id"],
     },
     requires: ["runs:discard"],
-    handler: async (session: McpSession, args: Readonly<Record<string, unknown>>): Promise<unknown> => {
-      const runId = String(args["run_id"]);
-      const authorized = await findAuthorizedRun(runId, session.userId ?? undefined, session.orgId, session.teamId);
-      if (authorized === undefined) return toolError("Run not found or not authorized");
-      if (
-        !(await checkWorkspacePermission(
-          authorized.workspace,
-          session.userId ?? undefined,
-          session.orgId,
-          session.teamId,
-          "discard",
-        ))
-      ) {
-        return toolError("Not authorized to discard this run");
-      }
-      const updated = await db
-        .update(runs)
-        .set({ status: "discarded" })
-        .where(
-          and(
-            eq(runs.id, runId),
-            eq(runs.status, authorized.run.status),
-            inArray(runs.status, ["pending", "planned", "planned_and_saved", "policy_soft_failed", "unreachable"]),
-          ),
-        )
-        .returning();
-      if (updated.length === 0) return toolBadRequest("Run is not discardable");
-      if (typeof args["comment"] === "string" && args["comment"].trim() !== "") {
-        await db.insert(runComments).values({
-          id: newResourceId("rc"),
-          runId,
-          userId: session.userId ?? null,
-          body: args["comment"].trim(),
-          createdAt: Date.now(),
-        });
-      }
-      await auditLog("discard", "runs", runId, session.userId ?? null, authorized.workspace.orgId, {
-        workspaceId: authorized.workspace.id,
-        fromStatus: authorized.run.status,
-        toStatus: "discarded",
-        ...(session.teamId !== null ? { teamId: session.teamId } : {}),
-      });
-      queueRunNotification(runId, "run:errored", "discarded");
-      return { id: runId, status: "discarded" };
-    },
+    handler: async (session, args) => performRunAction(session, args, "discard"),
   },
   {
     name: "cancel_run",
@@ -376,75 +230,14 @@ export const runTools: readonly McpTool[] = [
     annotations: OPEN_WORLD_DESTRUCTIVE_TOOL,
     inputSchema: {
       type: "object",
-      properties: { run_id: { type: "string", description: "Run ID" } },
+      properties: {
+        run_id: { type: "string", description: "Run ID" },
+        comment: { type: "string", description: "Optional comment recorded on the run" },
+      },
       required: ["run_id"],
     },
     requires: ["runs:cancel"],
-    handler: async (session: McpSession, args: Readonly<Record<string, unknown>>): Promise<unknown> => {
-      const runId = String(args["run_id"]);
-      const authorized = await findAuthorizedRun(runId, session.userId ?? undefined, session.orgId, session.teamId);
-      if (authorized === undefined) return toolError("Run not found or not authorized");
-      if (
-        !(await checkWorkspacePermission(
-          authorized.workspace,
-          session.userId ?? undefined,
-          session.orgId,
-          session.teamId,
-          "cancel",
-        ))
-      ) {
-        return toolError("Not authorized to cancel this run");
-      }
-      const updated = await db
-        .update(runs)
-        .set({
-          status: "canceled",
-          statusTimestamps: {
-            ...(authorized.run.statusTimestamps ?? {}),
-            "cancel-requested-at": new Date().toISOString(),
-          },
-        })
-        .where(
-          and(
-            eq(runs.id, runId),
-            eq(runs.status, authorized.run.status),
-            inArray(runs.status, [
-              "pending",
-              "fetching",
-              "fetching_completed",
-              "pre_plan_running",
-              "pre_plan_completed",
-              "queuing",
-              "plan_queued",
-              "planning",
-              "cost_estimating",
-              "cost_estimated",
-              "policy_checking",
-              "policy_override",
-              "policy_checked",
-              "post_plan_running",
-              "post_plan_completed",
-              "confirmed",
-              "apply_queued",
-              "applying",
-            ]),
-          ),
-        )
-        .returning();
-      if (updated.length === 0) return toolBadRequest("Run is not cancelable");
-      const { cancelRunExecution, cleanupSavedPlan } = await import("../../worker");
-      cancelRunExecution(runId);
-      await cleanupSavedPlan(runId);
-      await cancelAgentJobsForRun(runId);
-      await auditLog("cancel", "runs", runId, session.userId ?? null, authorized.workspace.orgId, {
-        workspaceId: authorized.workspace.id,
-        fromStatus: authorized.run.status,
-        toStatus: "canceled",
-        ...(session.teamId !== null ? { teamId: session.teamId } : {}),
-      });
-      queueRunNotification(runId, "run:errored", "canceled");
-      return { id: runId, status: "canceled" };
-    },
+    handler: async (session, args) => performRunAction(session, args, "cancel"),
   },
   {
     name: "get_plan_json",
@@ -458,19 +251,14 @@ export const runTools: readonly McpTool[] = [
     requires: ["runs:read"],
     handler: async (session: McpSession, args: Readonly<Record<string, unknown>>): Promise<unknown> => {
       const runId = String(args["run_id"]);
-      const authorized = await findAuthorizedRun(runId, session.userId ?? undefined, session.orgId, session.teamId);
+      const authorized = await findAuthorizedRun(
+        runId,
+        session.userId ?? undefined,
+        session.orgId,
+        session.teamId,
+        "run-read",
+      );
       if (authorized === undefined) return toolError("Run not found or not authorized");
-      if (
-        !(await checkWorkspacePermission(
-          authorized.workspace,
-          session.userId ?? undefined,
-          session.orgId,
-          session.teamId,
-          "run-read",
-        ))
-      ) {
-        return toolError("Not authorized to read this run");
-      }
       const planJson = (await readPlanJsonSideArtifact(runId, "sanitized")) ?? (await readPlanJsonArtifact(runId));
       if (planJson === undefined) return toolBadRequest("Plan JSON output is unavailable for this run");
       return { run_id: runId, plan: sanitizePlanJson(planJson) };

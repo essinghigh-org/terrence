@@ -1,8 +1,5 @@
 import { Elysia } from "elysia";
-import { eq } from "drizzle-orm";
 import { authPlugin } from "../auth";
-import { db } from "../db";
-import { teams } from "../db/schema";
 import { allMcpTools } from "../lib/mcp";
 import { log } from "../lib/log";
 import {
@@ -23,46 +20,10 @@ import {
 import { isMcpToolFailure, type McpSession, type McpTool } from "../lib/mcp/types";
 import { executionSetting } from "../lib/runtime-config";
 import { setRequestTokenScopes } from "../lib/request-scope";
-import { parseTokenScopes, scopeGrants, type TokenScopes, type WorkspacePermissionGrant } from "../lib/token-scopes";
+import { parseTokenScopes, scopeGrants, type WorkspacePermissionGrant } from "../lib/token-scopes";
 import { requestBaseUrl } from "../lib/utils";
 
-class McpAuthError extends Error {}
-
-type McpToken = Readonly<{
-  id: string;
-  userId: string | null;
-  orgId: string | null;
-  teamId: string | null;
-  scopes?: string | null;
-}>;
-
 type DispatchResult = Readonly<{ status: number; body: unknown }>;
-
-/** Parse token scopes, rejecting malformed scope data rather than granting access. */
-function safeParseScopes(raw: string | null): TokenScopes | null {
-  try {
-    return parseTokenScopes(raw);
-  } catch {
-    throw new McpAuthError("Token scopes are malformed");
-  }
-}
-
-/** Build per-request authorization context, rejecting missing or deleted token principals. */
-async function authenticatedSession(token: McpToken | null, tokenError: string | null): Promise<McpSession | null> {
-  if (token === null || tokenError !== null) return null;
-  const team =
-    token.teamId === null
-      ? undefined
-      : await db.query.teams.findFirst({ where: eq(teams.id, token.teamId), columns: { id: true, orgId: true } });
-  if (token.teamId !== null && team === undefined) return null;
-  return {
-    userId: token.userId,
-    orgId: token.orgId ?? team?.orgId ?? null,
-    teamId: team?.id ?? null,
-    tokenId: token.id,
-    scopes: safeParseScopes(token.scopes ?? null),
-  };
-}
 
 /** Check every tool-level grant against the token ceiling before discovery or execution. */
 function toolPermittedTo(session: McpSession, tool: McpTool): boolean {
@@ -130,25 +91,27 @@ function transportValidation(request: Request, parsed: ParsedMcpRequest): McpReq
 export const mcpRoutes = new Elysia()
   .use(authPlugin)
   .get("/mcp", ({ set }): JsonRpcError => methodNotAllowed(set))
-  .post("/mcp", async ({ request, token, tokenError, body, set }): Promise<unknown> => {
+  .post("/mcp", async ({ request, token, tokenError, user, orgId, teamId, body, set }): Promise<unknown> => {
     if (!validOrigin(request)) {
       setHttpStatus(set, 403);
       return mcpError(null, -32001, "Forbidden: Origin is not allowed for this MCP endpoint");
     }
 
-    let session: McpSession | null;
-    try {
-      session = await authenticatedSession(token, tokenError);
-    } catch (error: unknown) {
-      if (!(error instanceof McpAuthError)) throw error;
-      setHttpStatus(set, 401);
-      return mcpError(null, -32001, error.message);
-    }
-    if (session === null) {
+    if (token === null || tokenError !== null) {
       setHttpStatus(set, 401);
       return mcpError(null, -32001, "Unauthorized — provide Authorization: Bearer ***");
     }
-    setRequestTokenScopes(session.scopes);
+    let scopes: McpSession["scopes"];
+    try {
+      scopes = parseTokenScopes(token.scopes ?? null);
+    } catch {
+      setHttpStatus(set, 401);
+      return mcpError(null, -32001, "Token scopes are malformed");
+    }
+    // Keep the principal resolved by authPlugin. Only organization credentials
+    // carry orgId here, even though each team belongs to an organization.
+    const session: McpSession = { userId: user?.id ?? null, orgId, teamId, tokenId: token.id, scopes };
+    setRequestTokenScopes(scopes);
 
     const parsed = parseModernMcpRequest(body);
     if ("response" in parsed) return protocolFailure(set, parsed);
@@ -225,12 +188,14 @@ async function callTool(
         }),
       };
     }
-    const serialized = JSON.stringify(result) ?? "null";
+    // MCP clients consume either representation. Keep both compact and let the
+    // HTTP serializer encode the structured value without cloning the graph.
+    const structuredContent = result ?? null;
     return {
       status: 200,
       body: mcpSuccess(id, {
-        content: [{ type: "text", text: JSON.stringify(result, null, 2) ?? "null" }],
-        structuredContent: JSON.parse(serialized) as unknown,
+        content: [{ type: "text", text: JSON.stringify(structuredContent) }],
+        structuredContent,
         isError: false,
       }),
     };

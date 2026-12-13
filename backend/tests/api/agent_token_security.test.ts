@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import * as fc from "fast-check";
+import { isAgentPoolTokenActive } from "../../src/lib/agent-token";
 import { and, eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
@@ -113,6 +115,32 @@ describe("agent pool token expiry and revocation", () => {
       token,
       body: { name },
     });
+
+  // Regression: 1d7ab1b
+  it("rejects the exact expiry instant and never revives a revoked token, including legacy rows", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 2_000_000_000_000 }),
+        fc.option(fc.integer({ min: 1, max: TWO_YEARS_MS }), { nil: null }),
+        (createdAt, lifetime) => {
+          const token = { createdAt, expiresAt: lifetime === null ? null : createdAt + lifetime, revokedAt: null };
+          const expiry = createdAt + (lifetime ?? TWO_YEARS_MS);
+          expect(isAgentPoolTokenActive(token, expiry - 1)).toBeTrue();
+          expect(isAgentPoolTokenActive(token, expiry)).toBeFalse();
+          expect(isAgentPoolTokenActive(token, expiry + 1)).toBeFalse();
+          expect(isAgentPoolTokenActive({ ...token, revokedAt: createdAt }, expiry - 1)).toBeFalse();
+        },
+      ),
+      {
+        seed: 0x545,
+        numRuns: 128,
+        examples: [
+          [0, 1],
+          [0, null],
+        ],
+      },
+    );
+  });
 
   it("assigns a default expiry and applies the agent TTL policy", async () => {
     await setPolicy();

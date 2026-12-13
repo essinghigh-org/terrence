@@ -1,13 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { and, eq, inArray } from "drizzle-orm";
-import { db } from "../../src/db";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { db, isPostgres, rawQueryAll } from "../../src/db";
 import { assessmentResults, logs, organizations, runs, runTokens, workspaces } from "../../src/db/schema";
 import { reconcileInterruptedLocalRuns } from "../../src/worker";
 
 // Startup-reconciliation suite (scratch review: local runs orphaned by a
 // restart keep transient statuses and block their workspace queue forever).
-// Each test FILE gets its own temp DB (tests/setup.ts), so seeding here is
-// isolated from the API suites.
+// Unique IDs keep these rows separate from other suites in the same process.
 const suffix = crypto.randomUUID().replace(/-/g, "").slice(0, 10);
 const orgId = `org-recon-${suffix}`;
 const localWsId = `ws-recon-local-${suffix}`;
@@ -170,5 +169,35 @@ describe("startup reconciliation of interrupted local runs", () => {
     expect(second.errored).toBe(0);
     expect(second.assessmentsErrored).toBe(0);
     expect(second.rearmed).toBe(0);
+  });
+
+  // Regression: 3cc96ec
+  it.skipIf(isPostgres)("isolates a failed SQLite transition and retries only that run on restart", async () => {
+    const statuses = ["fetching", "planning", "queuing"];
+    for (const [failed, status] of statuses.entries()) {
+      const batch = statuses.map((initial, i) => ({
+        id: `run-retry-${suffix}-${failed}-${i}`,
+        workspaceId: localWsId,
+        createdAt: Date.now() + i,
+        status: initial,
+        message: failed === i ? "reject-transition" : null,
+      }));
+      await db.insert(runs).values(batch);
+      RUN_IDS.push(...batch.map((row) => row.id));
+      await rawQueryAll(sql`CREATE TEMP TRIGGER fail_transition BEFORE UPDATE OF status ON runs
+        WHEN OLD.message = 'reject-transition' BEGIN SELECT RAISE(ABORT, 'transition unavailable'); END`);
+      try {
+        const pass = await reconcileInterruptedLocalRuns();
+        expect(pass.requeued + pass.errored).toBe(2);
+        for (const row of batch) {
+          const current = await db.query.runs.findFirst({ where: eq(runs.id, row.id) });
+          expect(current?.status).toBe(row.message ? row.status : row.status === "planning" ? "errored" : "pending");
+        }
+      } finally {
+        await rawQueryAll(sql`DROP TRIGGER fail_transition`);
+      }
+      const retry = await reconcileInterruptedLocalRuns();
+      expect([retry.requeued, retry.errored]).toEqual(status === "planning" ? [0, 1] : [1, 0]);
+    }
   });
 });

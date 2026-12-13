@@ -1,9 +1,15 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq, like } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
-import { apiTokens, organizationMemberships, organizations, users } from "../../src/db/schema";
+import {
+  apiTokens,
+  organizationDataRetentionPolicies,
+  organizationMemberships,
+  organizations,
+  users,
+} from "../../src/db/schema";
 
 describe("organization API contract", () => {
   const prefix = `org-contract-${crypto.randomUUID()}`;
@@ -43,8 +49,11 @@ describe("organization API contract", () => {
     });
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
     await db.delete(organizations).where(like(organizations.name, `${prefix}%`));
+  });
+
+  afterAll(async () => {
     await db.delete(users).where(eq(users.id, userId));
     await db.delete(users).where(eq(users.id, otherUserId));
   });
@@ -108,7 +117,6 @@ describe("organization API contract", () => {
   });
 
   it("scopes, searches, and paginates organization lists for users and organization tokens", async () => {
-    await db.delete(organizations).where(like(organizations.name, `${prefix}%`));
     const createdId = crypto.randomUUID();
     const betaId = crypto.randomUUID();
     const gammaId = crypto.randomUUID();
@@ -138,6 +146,10 @@ describe("organization API contract", () => {
       description: "organization principal",
     });
 
+    await db.insert(organizationDataRetentionPolicies).values([
+      { id: `keep-${gammaId}`, organizationId: gammaId },
+      { id: `older-${createdId}`, organizationId: createdId, deleteOlderThanNDays: 14 },
+    ]);
     const page = await request(`/api/v2/organizations?q=${prefix}&page[number]=1&page[size]=2`);
     expect(page.status).toBe(200);
     const pageBody = await page.json();
@@ -159,10 +171,12 @@ describe("organization API contract", () => {
     });
 
     const allActive = await request(`/api/v2/organizations?q=${prefix}&page[size]=100`);
-    expect((await allActive.json()).data.map((item: any) => item.attributes.name)).toEqual([
-      createdName,
-      betaName,
-      gammaName,
+    const activeData = (await allActive.json()).data;
+    expect(activeData.map((item: any) => item.attributes.name)).toEqual([createdName, betaName, gammaName]);
+    expect(activeData.map((item: any) => item.relationships["data-retention-policy"].data)).toEqual([
+      { id: `older-${createdId}`, type: "data-retention-policy-delete-olders" },
+      null,
+      { id: `keep-${gammaId}`, type: "data-retention-policy-dont-deletes" },
     ]);
 
     const byName = await request(`/api/v2/organizations?q[name]=${betaName}`);

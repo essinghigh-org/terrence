@@ -1,537 +1,329 @@
-import { describe, expect, it, beforeEach } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { app } from "../../src/app";
-import { db } from "../../src/db";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { eq } from "drizzle-orm";
-import {
-  users,
-  organizations,
-  organizationMemberships,
-  teams,
-  projects,
-  workspaces,
-  runs,
-  logs,
-  runComments,
-  runTasks,
-  runTaskResults,
-  workspaceRunTasks,
-  apiTokens,
-  auditLogs,
-} from "../../src/db/schema";
+import { db } from "../../src/db";
+import { auditLogs, logs, runComments, runs, runTaskResults, runTasks, teams, workspaces } from "../../src/db/schema";
 import { archiveRunLogs, deleteRunLogArchive } from "../../src/lib/run-logs";
-import { writePlanJsonArtifact } from "../../src/lib/plan-json";
-describe("Epics 9-14: Runs Comments, Tasks, Tokens, Entitlements & Audit Logs", () => {
-  let userToken: string;
-  let userId: string;
-  let orgName: string;
-  let orgId: string;
-  let teamId: string;
+import {
+  cleanupSeed,
+  expectErrorResponse,
+  expectNoContent,
+  expectSuccessResponse,
+  jsonHeaders,
+  type JsonApiResource,
+  type OrgSeed,
+  persistSeed,
+  request,
+  seedOrg,
+} from "./compat_contract_helpers";
+
+it("hides instance entitlements from anonymous clients", async () => {
+  await expectErrorResponse(await request("/api/v2/entitlements"), 401);
+});
+
+describe("Run comments, tasks and organization API", () => {
+  let seed: OrgSeed;
   let workspaceId: string;
   let runId: string;
-
+  let headers: Record<string, string>;
   beforeEach(async () => {
-    await db.delete(apiTokens);
-    await db.delete(auditLogs);
-    await db.delete(runTaskResults);
-    await db.delete(workspaceRunTasks);
-    await db.delete(runTasks);
-    await db.delete(runComments);
-    await db.delete(runs);
-    await db.delete(workspaces);
-    await db.delete(projects);
-    await db.delete(teams);
-    await db.delete(organizationMemberships);
-    await db.delete(organizations);
-    await db.delete(users);
+    seed = seedOrg("run-api");
+    workspaceId = `ws-${seed.suffix}`;
+    runId = `run-${seed.suffix}`;
+    headers = jsonHeaders(seed.token);
+    await persistSeed(seed);
+  });
+  afterEach(() => cleanupSeed(seed));
 
-    userId = `usr-${crypto.randomUUID()}`;
-    userToken = `test-user-token-${crypto.randomUUID()}`;
-    orgName = `epic914-org-${crypto.randomUUID().substring(0, 8)}`;
-    orgId = `org-${crypto.randomUUID()}`;
-    teamId = `team-${crypto.randomUUID()}`;
-    workspaceId = `ws-${crypto.randomUUID()}`;
-    runId = `run-${crypto.randomUUID()}`;
-
-    await db.insert(users).values({
-      id: userId,
-      username: "epic914_owner",
-      email: "owner@epic914.local",
-      passwordHash: "hashed",
-      isSiteAdmin: true,
+  const api = (path: string, method = "GET", data?: object) =>
+    request(`/api/v2/${path}`, {
+      method,
+      headers,
+      body: data === undefined ? null : JSON.stringify({ data }),
     });
+  const create = async (path: string, type: string, attributes: object) =>
+    expectSuccessResponse(await api(path, "POST", { type, attributes }), 201, type);
+  const read = async (path: string) => {
+    const response = await api(path);
+    expect(response.status).toBe(200);
+    return response.json();
+  };
 
-    await db.insert(apiTokens).values({
-      id: `tok-${crypto.randomUUID()}`,
-      token: hashAuthenticationToken(userToken),
-      userId,
-      createdAt: Date.now(),
-    });
+  // Follow the API links a client uses. Explicit page boundaries also check
+  // what happens when two writers commit in the same millisecond.
+  const pages = async (path: string, ...expected: [string[], ...string[][]]) => {
+    const size = expected[0].length;
+    const count = expected.flat().length;
+    let next = `/api/v2/${path}?page[size]=${size}`;
+    const items: JsonApiResource[] = [];
+    for (const [index, ids] of expected.entries()) {
+      const response = await request(next, { headers });
+      expect(response.status, next).toBe(200);
+      const { data, links, meta } = await response.json();
+      expect(data.map((row: { id: string }) => row.id)).toEqual(ids);
+      expect(meta.pagination).toMatchObject({
+        "current-page": index + 1,
+        "page-size": size,
+        "total-count": count,
+        "total-pages": expected.length,
+        "prev-page": index || null,
+        "next-page": index + 1 < expected.length ? index + 2 : null,
+      });
+      items.push(...data);
+      next = links.next;
+    }
+    expect(next).toBeNull();
+    return items;
+  };
 
-    await db.insert(organizations).values({
-      id: orgId,
-      name: orgName,
-    });
-
-    await db.insert(organizationMemberships).values({
-      id: `orgmem-owner`,
-      orgId,
-      userId,
-      role: "owner",
-      status: "active",
-    });
-
-    await db.insert(teams).values({
-      id: teamId,
-      orgId,
-      name: "DevOps Team",
-    });
-
-    await db.insert(workspaces).values({
+  const workspace = (agentPoolId?: string) =>
+    db.insert(workspaces).values({
       id: workspaceId,
       name: "cluster-core",
-      orgId,
-      autoApply: false,
-      terraformVersion: "latest",
+      orgId: seed.orgId,
+      ...(agentPoolId ? { executionMode: "agent", agentPoolId } : {}),
     });
 
-    await db.insert(runs).values({
-      id: runId,
-      workspaceId,
-      status: "planned",
-      message: "Deploy cluster core",
-      createdAt: Date.now(),
-    });
-    await writePlanJsonArtifact(runId, {
-      format_version: "1.2",
-      terraform_version: "1.9.8",
-      resource_changes: [{ address: "terraform_data.example" }],
-    });
+  it("resolves an approval and follow-up comment to the same events as the authorized timeline", async () => {
+    const pools = `organizations/${seed.orgName}/agent-pools`;
+    const pool = await create(pools, "agent-pools", { name: "homelab" });
+    expect((await read(pools)).data).toMatchObject([{ id: pool.id, attributes: { name: "homelab" } }]);
+    await workspace(pool.id);
+    await db.insert(runs).values({ id: runId, workspaceId, status: "planned", createdAt: Date.now() });
+    const other = seedOrg("observer");
+    await persistSeed(other);
+    try {
+      const approval = await request(`/api/v2/runs/${runId}/actions/apply`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ comment: "Approved by SRE on call" }),
+      });
+      expect(approval.status).toBe(202);
+      const path = `runs/${runId}/comments`;
+      const followup = await create(path, "comments", { body: "Ready to continue" });
+      const { data: comments } = await read(path);
+      expect(comments.map((c: JsonApiResource) => c.attributes["body"]).sort()).toEqual([
+        "Approved by SRE on call",
+        "Ready to continue",
+      ]);
+      const { data: events } = await read(`runs/${runId}/run-events`);
+      expect(events.map((event: JsonApiResource) => event.attributes["action"]).sort()).toEqual([
+        "apply",
+        "comment",
+        "comment",
+      ]);
+      const follow = async (linked: string) => {
+        const event = await expectSuccessResponse(await request(linked, { headers }), 200, "run-events");
+        expect(events).toContainEqual(event);
+        await expectErrorResponse(await request(linked, { headers: jsonHeaders(other.token) }), 404);
+        return event;
+      };
+      const apply = events.find((event: JsonApiResource) => event.attributes["action"] === "apply");
+      expect(await follow(`/api/v2/run-events/${apply.id}`)).toEqual(apply);
+      for (const comment of comments) {
+        const relation = comment.relationships["run-event"];
+        expect(relation.data).toEqual({ id: `re-${comment.id}`, type: "run-events" });
+        expect(JSON.stringify(events)).not.toContain(comment.attributes.body);
+        expect(await follow(relation.links.related)).toMatchObject({
+          ...relation.data,
+          attributes: { action: "comment", "actor-username": seed.username },
+          relationships: { comment: { data: { id: comment.id, type: "comments" } } },
+        });
+      }
+      await expectNoContent(await api(`comments/${followup.id}`, "DELETE"));
+      await expectErrorResponse(await api(`run-events/re-${followup.id}`), 404);
+    } finally {
+      await cleanupSeed(other);
+    }
   });
 
-  it("manages run apply comments, comments API, and plan JSON output", async () => {
-    // Post comment on run apply action
-    const applyRes = await app.handle(
-      new Request(`http://localhost/api/v2/runs/${runId}/actions/apply`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          comment: "Approved by SRE on call",
-        }),
-      }),
-    );
-    expect(applyRes.status).toBe(202);
-
-    // List run comments
-    const listRes = await app.handle(
-      new Request(`http://localhost/api/v2/runs/${runId}/comments`, {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(listRes.status).toBe(200);
-    const listBody = await listRes.json();
-    expect(listBody.data.length).toBe(1);
-    expect(listBody.data[0].attributes.body).toBe("Approved by SRE on call");
-    // Comment resources carry body + a run-event relationship (the reference format contract);
-    // actor attribution lives on the run-event resource, not the comment.
-    expect(listBody.data[0].relationships["run-event"]).toBeDefined();
-
-    const commentRes = await app.handle(
-      new Request(`http://localhost/api/v2/runs/${runId}/comments`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: { type: "comments", attributes: { body: "Ready to continue" } },
-        }),
-      }),
-    );
-    expect(commentRes.status).toBe(201);
-    expect((await commentRes.json()).data.attributes).toMatchObject({
-      body: "Ready to continue",
-    });
-
-    // Fetch plan JSON output
-    const planRes = await app.handle(
-      new Request(`http://localhost/api/v2/plans/${runId}/json-output`, {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(planRes.status).toBe(200);
-    const planBody = await planRes.json();
-    expect(planBody).toMatchObject({
-      format_version: "1.2",
-      terraform_version: "1.9.8",
-      resource_changes: [{ address: "terraform_data.example" }],
-    });
-  });
-
-  it("paginates merged run events, comments, and logs", async () => {
+  it("keeps event and comment pagination stable when an approval and its comment coincide", async () => {
+    await workspace();
+    const at = Date.now() - 5_000;
+    await db.insert(runs).values({ id: runId, workspaceId, status: "applied", createdAt: at });
+    const { orgId, userId } = seed;
+    const event = { orgId, userId, resourceType: "runs", resourceId: runId };
+    const start = crypto.randomUUID();
+    const apply = crypto.randomUUID();
+    const note = `rc-${crypto.randomUUID()}`;
+    const check = `rc-1${seed.suffix.slice(1)}`;
+    const finish = `rc-2${seed.suffix.slice(1)}`;
+    const explanation = crypto.randomUUID();
     await db.insert(auditLogs).values([
-      {
-        id: "event-1",
-        orgId,
-        userId,
-        action: "queued",
-        resourceType: "runs",
-        resourceId: runId,
-        details: { source: "test" },
-        createdAt: 1_000,
-      },
-      {
-        id: "event-2",
-        orgId,
-        userId,
-        action: "planned",
-        resourceType: "runs",
-        resourceId: runId,
-        details: { source: "test" },
-        createdAt: 3_000,
-      },
-      {
-        id: "event-3",
-        orgId,
-        userId,
-        action: "applied",
-        resourceType: "runs",
-        resourceId: runId,
-        details: { source: "test" },
-        createdAt: 5_000,
-      },
-      {
-        id: "event-4",
-        orgId,
-        userId,
-        action: "completed",
-        resourceType: "runs",
-        resourceId: runId,
-        details: { source: "test" },
-        createdAt: 7_000,
-      },
+      { ...event, id: start, action: "create", createdAt: at },
+      // Explanation egress audits use the run's ID too, but aren't timeline events.
+      { ...event, id: explanation, resourceType: "plan-explanation", action: "request", createdAt: at + 1000 },
+      { ...event, id: apply, action: "apply", createdAt: at + 2000 },
     ]);
     await db.insert(runComments).values([
-      { id: "comment-1", runId, userId, body: "first", createdAt: 2_000 },
-      { id: "comment-2", runId, userId, body: "second", createdAt: 4_000 },
-      { id: "comment-3", runId, userId, body: "third", createdAt: 6_000 },
+      { id: note, runId, userId, body: "Approved", createdAt: at + 2000 },
+      { id: finish, runId, userId, body: "Closed", createdAt: at + 3000 },
+      { id: check, runId, userId, body: "Verified", createdAt: at + 3000 },
     ]);
-    await db.insert(logs).values([
-      { id: "log-1", runId, phase: "plan", outputText: "one", createdAt: 1_000 },
-      { id: "log-2", runId, phase: "plan", outputText: "two", createdAt: 2_000 },
-      { id: "log-3", runId, phase: "plan", outputText: "three", createdAt: 3_000 },
-      { id: "log-4", runId, phase: "apply", outputText: "four", createdAt: 4_000 },
-      { id: "log-5", runId, phase: "apply", outputText: "five", createdAt: 5_000 },
-      { id: "log-6", runId, phase: "apply", outputText: "six", createdAt: 6_000 },
-    ]);
-
-    const get = (path: string): Promise<Response> =>
-      app.handle(
-        new Request(`http://localhost${path}`, {
-          headers: { Authorization: `Bearer ${userToken}` },
-        }),
-      );
-
-    const eventsPageOne = await get(`/api/v2/runs/${runId}/run-events?page[number]=1&page[size]=3`);
-    expect(eventsPageOne.status).toBe(200);
-    const eventsOneBody = await eventsPageOne.json();
-    expect(eventsOneBody.data.map((item: { id: string }): string => item.id)).toEqual([
-      "event-1",
-      "re-comment-1",
-      "event-2",
-    ]);
-    expect(eventsOneBody.meta.pagination).toMatchObject({
-      "current-page": 1,
-      "page-size": 3,
-      "next-page": 2,
-      "total-pages": 3,
-      "total-count": 7,
-    });
-
-    const eventsPageTwo = await get(`/api/v2/runs/${runId}/run-events?page[number]=2&page[size]=3`);
-    const eventsTwoBody = await eventsPageTwo.json();
-    expect(eventsTwoBody.data.map((item: { id: string }): string => item.id)).toEqual([
-      "re-comment-2",
-      "event-3",
-      "re-comment-3",
-    ]);
-
-    const commentsPage = await get(`/api/v2/runs/${runId}/comments?page[number]=2&page[size]=2`);
-    expect(commentsPage.status).toBe(200);
-    const commentsBody = await commentsPage.json();
-    expect(commentsBody.data.map((item: { id: string }): string => item.id)).toEqual(["comment-3"]);
-    expect(commentsBody.meta.pagination).toMatchObject({
-      "current-page": 2,
-      "page-size": 2,
-      "prev-page": 1,
-      "next-page": null,
-      "total-pages": 2,
-      "total-count": 3,
-    });
-
-    const logsPage = await get(`/api/v2/runs/${runId}/logs?page[number]=3&page[size]=2`);
-    expect(logsPage.status).toBe(200);
-    const logsBody = await logsPage.json();
-    expect(logsBody.data.map((item: { id: string }): string => item.id)).toEqual(["log-5", "log-6"]);
-    expect(logsBody.meta.pagination).toMatchObject({
-      "current-page": 3,
-      "page-size": 2,
-      "total-pages": 3,
-      "total-count": 6,
-    });
-
-    expect(await archiveRunLogs(runId)).toBe(true);
-    await db.delete(logs).where(eq(logs.runId, runId));
-    const archivedLogsPage = await get(`/api/v2/runs/${runId}/logs?page[number]=1&page[size]=2`);
-    expect(archivedLogsPage.status).toBe(200);
-    const archivedLogsBody = await archivedLogsPage.json();
-    expect(archivedLogsBody.data.map((item: { id: string }): string => item.id)).toEqual(["log-1", "log-2"]);
-    expect(archivedLogsBody.meta.pagination["total-count"]).toBe(6);
-    await deleteRunLogArchive(runId);
+    await pages(`runs/${runId}/run-events`, [start, apply], [`re-${note}`, `re-${check}`], [`re-${finish}`]);
+    await expectErrorResponse(await api(`run-events/${explanation}`), 404);
+    await pages(`runs/${runId}/comments`, [note, check], [finish]);
   });
 
-  it("manages Team and Organization Authentication Tokens", async () => {
-    const postTeamTok = await app.handle(
-      new Request(`http://localhost/api/v2/teams/${teamId}/authentication-token`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
+  it("keeps the plan and apply log pages intact after archival", async () => {
+    await workspace();
+    const at = Date.now() - 5_000;
+    await db.insert(runs).values({ id: runId, workspaceId, status: "applied", createdAt: at });
+    const id = `log-${seed.suffix}`;
+    await db.insert(logs).values(
+      ["Refreshing", "Plan complete", "Creating", "Apply complete"].map((outputText, i) => ({
+        id: `${id}-${i}`,
+        runId,
+        phase: i < 2 ? "plan" : "apply",
+        outputText,
+        createdAt: at + i * 1000,
+      })),
     );
-    expect(postTeamTok.status).toBe(201);
-    const teamTokBody = await postTeamTok.json();
-    expect(teamTokBody.data.attributes.token).toContain("team-tok-");
-    expect(
-      (
-        await app.handle(
-          new Request(`http://localhost/api/v2/organizations/${orgName}/authentication-token`, {
-            headers: { Authorization: `Bearer ${userToken}` },
-          }),
-        )
-      ).status,
-    ).toBe(404);
-
-    const postOrgTok = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/authentication-token`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(postOrgTok.status).toBe(201);
-    const orgTokBody = await postOrgTok.json();
-    expect(orgTokBody.data.attributes.token).toContain("org-");
-    expect(
-      (
-        await app.handle(
-          new Request(`http://localhost/api/v2/teams/${teamId}/authentication-token`, {
-            headers: { Authorization: `Bearer ${userToken}` },
-          }),
-        )
-      ).status,
-    ).toBe(200);
+    const readLogs = () => pages(`runs/${runId}/logs`, [`${id}-0`, `${id}-1`], [`${id}-2`, `${id}-3`]);
+    const live = await readLogs();
+    try {
+      expect(await archiveRunLogs(runId)).toBe(true);
+      await db.delete(logs).where(eq(logs.runId, runId));
+      expect(await readLogs()).toEqual(live);
+    } finally {
+      await deleteRunLogArchive(runId);
+    }
   });
 
-  it("manages Run Tasks and Workspace Task Bindings", async () => {
-    const createTask = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/run-tasks`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: {
-            type: "run-tasks",
-            attributes: {
-              name: "Security Vulnerability Scanner",
-              url: "https://security.internal/scan",
-            },
-          },
-        }),
-      }),
-    );
-    expect(createTask.status).toBe(201);
-    const taskBody = await createTask.json();
-    const taskId = taskBody.data.id;
+  it("records who issued and revoked each token without copying it to the audit log", async () => {
+    const teamId = `team-${seed.suffix}`;
+    await db.insert(teams).values({ id: teamId, orgId: seed.orgId, name: "Operators" });
+    for (const [scope, type] of [
+      [`teams/${teamId}`, "team-authentication-token"],
+      [`organizations/${seed.orgName}`, "organization-authentication-token"],
+    ] as const) {
+      const path = `${scope}/authentication-token`;
+      const { id, attributes } = await expectSuccessResponse(await api(path, "POST"), 201, "authentication-tokens");
+      const secret = attributes["token"];
+      if (typeof secret !== "string" || !secret) throw new Error("Missing credential");
+      await expectNoContent(await api(path, "DELETE"));
+      const audit = await read(`organizations/${seed.orgName}/audit-logs`);
+      const actions = audit.data.filter((entry: JsonApiResource) => entry.attributes["resource-id"] === id);
+      expect(actions.map((row: JsonApiResource) => row.attributes["action"]).sort()).toEqual(["create", "delete"]);
+      for (const row of actions)
+        expect(row).toMatchObject({
+          type: "audit-logs",
+          attributes: { "resource-type": type, "actor-username": seed.username },
+        });
+      expect(JSON.stringify(audit)).not.toContain(secret);
+    }
+  });
 
-    const insecureGlobal = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/run-tasks`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: {
-            type: "run-tasks",
-            attributes: {
-              name: "Insecure global task",
-              url: "http://scanner.internal/run",
-              "global-configuration": { enabled: true, stages: ["pre_apply"], "enforcement-level": "mandatory" },
-            },
-          },
-        }),
-      }),
-    );
-    expect(insecureGlobal.status).toBe(422);
+  it("round-trips ordered workspace task stages across provider and legacy routes", async () => {
+    await workspace();
+    const taskId = `task-${seed.suffix}`;
+    await db.insert(runTasks).values({ id: taskId, orgId: seed.orgId, name: "scan", url: "https://scanner.test/scan" });
+    const path = `workspaces/${workspaceId}/tasks`;
+    const task = { data: { id: taskId, type: "tasks" } };
+    const attach = (attributes: object) =>
+      api(path, "POST", { type: "workspace-tasks", attributes, relationships: { task } });
+    const invalid = [
+      { stages: [] },
+      { stages: ["pre_plan", "pre_plan"] },
+      { stages: ["post_plan", "unknown"] },
+      { stages: null },
+      { stage: "post_plan", stages: ["pre_apply"] },
+    ];
+    for (const attributes of invalid) await expectErrorResponse(await attach(attributes), 422);
 
-    const disabledGlobal = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/run-tasks`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: {
-            type: "run-tasks",
-            attributes: {
-              name: "Disabled global task",
-              url: "http://scanner.internal/run",
-              enabled: false,
-              "global-configuration": { enabled: true, stages: ["pre_apply"], "enforcement-level": "mandatory" },
-            },
-          },
-        }),
-      }),
-    );
-    expect(disabledGlobal.status).toBe(201);
-    const disabledGlobalId = (await disabledGlobal.json()).data.id;
-    const reenableDisabledGlobal = await app.handle(
-      new Request(`http://localhost/api/v2/run-tasks/${disabledGlobalId}`, {
-        method: "PATCH",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({ data: { attributes: { enabled: true } } }),
-      }),
-    );
-    expect(reenableDisabledGlobal.status).toBe(422);
+    const plan = { stages: ["post_plan", "pre_plan"], "enforcement-level": "advisory" };
+    const binding = await expectSuccessResponse(await attach(plan), 201, "workspace-tasks");
+    expect(binding).toMatchObject({
+      attributes: { ...plan, stage: "post_plan" },
+      relationships: { task, workspace: { data: { id: workspaceId, type: "workspaces" } } },
+    });
+    const { id } = binding;
+    const detail = `${path}/${id}`;
+    const patch = (attributes: object) => api(detail, "PATCH", { type: "workspace-tasks", id, attributes });
+    const apply = { stages: ["pre_apply", "post_apply"], "enforcement-level": "mandatory" };
+    const updated = await expectSuccessResponse(await patch(apply), 200, "workspace-tasks");
+    expect(updated).toMatchObject({ id, attributes: { ...apply, stage: "pre_apply" } });
+    for (const attributes of [
+      { stage: "invalid" },
+      { stages: "pre_plan" },
+      { stages: ["post_plan", 1] },
+      { stages: ["pre_apply", "pre_apply"] },
+    ])
+      await expectErrorResponse(await patch({ ...attributes, "enforcement-level": "advisory" }), 422);
+    expect((await read(detail)).data.attributes).toMatchObject({ ...apply, stage: "pre_apply" });
+    const level = await expectSuccessResponse(await patch({ "enforcement-level": "advisory" }), 200, "workspace-tasks");
+    expect(level.attributes).toMatchObject({ stages: apply.stages, "enforcement-level": "advisory" });
 
-    const bindTask = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/run-tasks`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: {
-            type: "workspace-run-tasks",
-            attributes: {
-              stage: "post_plan",
-              "enforcement-level": "advisory",
-            },
-            relationships: {
-              "run-task": { data: { id: taskId, type: "run-tasks" } },
-            },
-          },
-        }),
-      }),
-    );
-    expect(bindTask.status).toBe(201);
-    const reattachTask = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/run-tasks`, {
-        method: "POST",
-        headers: {
-          Authorization: ["Bearer", userToken].join(" "),
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: {
-            type: "workspace-run-tasks",
-            attributes: {
-              stage: "pre_apply",
-              "enforcement-level": "mandatory",
-            },
-            relationships: {
-              "run-task": { data: { id: taskId, type: "run-tasks" } },
-            },
-          },
-        }),
-      }),
-    );
-    expect(reattachTask.status).toBe(409);
-    expect((await reattachTask.json()).errors[0]).toMatchObject({ status: "409", title: "Conflict" });
-    const bindingsResponse = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/run-tasks`, {
-        headers: { Authorization: ["Bearer", userToken].join(" ") },
-      }),
-    );
-    expect(bindingsResponse.status).toBe(200);
-    expect((await bindingsResponse.json()).data[0].attributes).toMatchObject({
-      "run-task-name": "Security Vulnerability Scanner",
+    const legacy = `workspaces/${workspaceId}/run-tasks/${id}`;
+    const single = await api(legacy, "PATCH", { attributes: { stage: "pre_plan" } });
+    await expectSuccessResponse(single, 200, "workspace-tasks");
+    expect((await read(path)).data).toMatchObject([{ id, attributes: { stage: "pre_plan", stages: ["pre_plan"] } }]);
+    await expectSuccessResponse(await patch({ stages: ["post_apply"] }), 200, "workspace-tasks");
+    expect((await read(legacy)).data.attributes).toMatchObject({ stage: "post_apply", stages: ["post_apply"] });
+    await expectNoContent(await api(detail, "DELETE"));
+    await expectErrorResponse(await api(detail), 404);
+    const defaults = await expectSuccessResponse(await attach({}), 201, "workspace-tasks");
+    expect(defaults.attributes).toMatchObject({
+      stage: "post_plan",
+      stages: ["post_plan"],
+      "enforcement-level": "advisory",
+    });
+  });
+
+  it("lists results for just the requested run or task after attaching local and global checks", async () => {
+    await workspace();
+    const createTask = (attributes: object) =>
+      api(`organizations/${seed.orgName}/run-tasks`, "POST", { type: "run-tasks", attributes });
+    const name = "Image scan";
+    const scan = { name, url: "https://security.internal/scan" };
+    const task = await expectSuccessResponse(await createTask(scan), 201, "tasks");
+    const insecure = {
+      name: "Insecure global task",
+      url: "http://scanner.internal/run",
+      "global-configuration": { enabled: true, stages: ["pre_apply"], "enforcement-level": "mandatory" },
+    };
+    await expectErrorResponse(await createTask(insecure), 422);
+    const disabled = await expectSuccessResponse(await createTask({ ...insecure, enabled: false }), 201, "tasks");
+    const enable = (url?: string) => api(`run-tasks/${disabled.id}`, "PATCH", { attributes: { enabled: true, url } });
+    await expectErrorResponse(await enable(), 422);
+    const enabled = await expectSuccessResponse(await enable("https://scanner.internal/run"), 200, "tasks");
+    expect(enabled.attributes["global-configuration"]).toEqual(insecure["global-configuration"]);
+
+    const path = `workspaces/${workspaceId}/run-tasks`;
+    const attach = (stage: string, level: string) =>
+      api(path, "POST", {
+        type: "workspace-run-tasks",
+        attributes: { stage, "enforcement-level": level },
+        relationships: { "run-task": { data: { id: task.id, type: "run-tasks" } } },
+      });
+    const binding = await expectSuccessResponse(await attach("post_plan", "advisory"), 201, "workspace-tasks");
+    await expectErrorResponse(await attach("pre_apply", "mandatory"), 409);
+    const attributes = {
+      "run-task-name": name,
       "run-task-enabled": true,
       stage: "post_plan",
       "enforcement-level": "advisory",
-    });
-
-    await db.insert(runTaskResults).values({
-      id: `taskrs-${crypto.randomUUID()}`,
-      runId,
-      runTaskId: taskId,
-      status: "passed",
-      message: "Scan complete",
-    });
-    const headers = { Authorization: `Bearer ${userToken}` };
-    const [runResults, taskResults] = await Promise.all([
-      app.handle(new Request(`http://localhost/api/v2/runs/${runId}/run-tasks?page%5Bsize%5D=1`, { headers })),
-      app.handle(new Request(`http://localhost/api/v2/run-tasks/${taskId}/task-results?page%5Bsize%5D=1`, { headers })),
+    };
+    expect((await read(path)).data).toMatchObject([{ id: binding.id, attributes }]);
+    // The same workspace ran the scan twice. Only the newer run reached the global pre-apply gate.
+    const at = Date.now() - 5000;
+    const prior = `prior-${runId}`;
+    await db.insert(runs).values([
+      { id: prior, workspaceId, status: "discarded", createdAt: at },
+      { id: runId, workspaceId, status: "applied", createdAt: at + 3000 },
     ]);
-    expect(runResults.status).toBe(200);
-    expect(taskResults.status).toBe(200);
-    expect((await runResults.json()).data[0].attributes).toMatchObject({
-      status: "passed",
-      message: "Scan complete",
+    const id = `taskrs-${seed.suffix}`;
+    await db.insert(runTaskResults).values([
+      { id: `${id}-old`, runId: prior, runTaskId: task.id, status: "failed", createdAt: at + 1000 },
+      { id, runId, runTaskId: task.id, status: "passed", message: "Scan complete", createdAt: at + 3500 },
+      { id: `${id}-gate`, runId, runTaskId: enabled.id, status: "passed", createdAt: at + 4000 },
+    ]);
+    const runResults = await pages(`runs/${runId}/run-tasks`, [id], [`${id}-gate`]);
+    const taskResults = await pages(`run-tasks/${task.id}/task-results`, [`${id}-old`], [id]);
+    expect(runResults[0]).toEqual(taskResults[1]);
+    expect(runResults[0]).toMatchObject({
+      type: "task-results",
+      attributes: { status: "passed", message: "Scan complete" },
+      relationships: { run: { data: { id: runId } }, task: { data: { id: task.id } } },
     });
-    const taskResultsBody = await taskResults.json();
-    expect(taskResultsBody.data).toHaveLength(1);
-    expect(taskResultsBody.meta.pagination).toMatchObject({ "page-size": 1, "total-count": 1, "total-pages": 1 });
-  });
-
-  it("returns Entitlements and Organization Audit Logs", async () => {
-    const entRes = await app.handle(
-      new Request("http://localhost/api/v2/entitlements", {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(entRes.status).toBe(200);
-    const entBody = await entRes.json();
-    expect(entBody.data.attributes.state_storage).toBe(true);
-
-    const auditRes = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/audit-logs`, {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(auditRes.status).toBe(200);
-  });
-
-  it("manages Agent Pools and receives Webhook events", async () => {
-    const createPool = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/agent-pools`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: { type: "agent-pools", attributes: { name: "homelab-k8s-agents" } },
-        }),
-      }),
-    );
-    expect(createPool.status).toBe(201);
-
-    const ghWebhook = await app.handle(
-      new Request("http://localhost/api/webhooks/github", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ref: "refs/heads/main" }),
-      }),
-    );
-    expect(ghWebhook.status).toBe(401); // fail closed without configured secret
   });
 });

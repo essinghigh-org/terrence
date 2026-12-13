@@ -1,17 +1,7 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { and, eq, isNull } from "drizzle-orm";
 import { db } from "../../src/db";
-import {
-  apiTokens,
-  auditLogs,
-  logs,
-  runComments,
-  runs,
-  stateVersions,
-  teams,
-  teamWorkspaces,
-  workspaces,
-} from "../../src/db/schema";
+import { apiTokens, auditLogs, logs, runComments, runs, teams, teamWorkspaces } from "../../src/db/schema";
 import { readPlanJsonArtifact, writePlanJsonArtifact } from "../../src/lib/plan-json";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import {
@@ -57,28 +47,28 @@ afterAll(async () => {
   await db.delete(apiTokens).where(eq(apiTokens.teamId, teamId));
   await db.delete(teamWorkspaces).where(eq(teamWorkspaces.teamId, teamId));
   await db.delete(teams).where(eq(teams.id, teamId));
-  await db.delete(stateVersions).where(eq(stateVersions.workspaceId, workspaceId));
-  await db.delete(runs).where(eq(runs.id, runId));
-  await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
   await cleanupSeed(seed);
 });
 
 test("run-read alone cannot mint state capabilities; granting and revoking state-read takes effect immediately", async () => {
-  const paths = [`/api/v2/runs/${runId}/input-state-version`, `/api/v2/applies/apply-${runId}/errored-state`];
+  const paths = [
+    [`/api/v2/runs/${runId}/input-state-version`, 200],
+    [`/api/v2/applies/apply-${runId}/errored-state`, 307],
+  ] as const;
   expect((await request(`/api/v2/runs/${runId}`, { headers: jsonHeaders(token) })).status).toBe(200);
   for (const stateAccess of ["none", "read", "none"]) {
     await db
       .update(teamWorkspaces)
       .set({ permissions: { runs: "read", "state-versions": stateAccess } })
       .where(eq(teamWorkspaces.teamId, teamId));
-    for (const path of paths) {
+    for (const [path, grantedStatus] of paths) {
       const response = await request(path, { headers: jsonHeaders(token) });
       if (stateAccess === "none") {
         expect(response.status).toBe(404);
         expect(response.headers.get("location")).toBeNull();
         expect(await response.text()).not.toContain("signature");
       } else {
-        expect([200, 307]).toContain(response.status);
+        expect(response.status).toBe(grantedStatus);
         if (response.status === 307)
           expect(response.headers.get("location")).toContain(`/state-versions/${stateId}/download`);
         else
@@ -139,12 +129,24 @@ test("run-read cannot create comments or delete another author's comment", async
   expect(JSON.stringify(deleted?.details)).not.toContain("Review note");
 });
 
+// Each destructive workflow owns its run, so a completed deletion cannot
+// invalidate the capability, comment or execution fixtures.
+async function createDeletionRun() {
+  const id = `run-${crypto.randomUUID()}`;
+  await db.insert(runs).values({ id, workspaceId, status: "errored", createdAt: Date.now() });
+  await db.insert(logs).values({
+    id: `log-${id}`,
+    runId: id,
+    phase: "plan",
+    outputText: "keep this log",
+    createdAt: Date.now(),
+  });
+  await writePlanJsonArtifact(id, { marker: "keep this artifact" });
+  return id;
+}
+
 test("run deletion revalidates status and preserves logs and artifacts on database failure", async () => {
-  await db.update(runs).set({ status: "errored" }).where(eq(runs.id, runId));
-  await db
-    .insert(logs)
-    .values({ id: `log-${seed.suffix}`, runId, phase: "plan", outputText: "keep this log", createdAt: Date.now() });
-  await writePlanJsonArtifact(runId, { marker: "keep this artifact" });
+  const runId = await createDeletionRun();
   const transaction = db.transaction.bind(db);
   const handoff = spyOn(db, "transaction").mockImplementationOnce((async (callback, ...options) => {
     await db.update(runs).set({ status: "planning" }).where(eq(runs.id, runId));
@@ -181,6 +183,7 @@ test("run deletion revalidates status and preserves logs and artifacts on databa
 });
 
 test("run deletion waits for a local execution before it has spawned a CLI", async () => {
+  const runId = await createDeletionRun();
   const { executeRun, hasActiveRunExecution } = await import("../../src/worker");
   const find = db.query.runs.findFirst.bind(db.query.runs);
   let entered!: () => void;
@@ -213,6 +216,7 @@ test("run deletion waits for a local execution before it has spawned a CLI", asy
 });
 
 test("run deletion rejects every non-final status and preserves its tracking record", async () => {
+  const runId = await createDeletionRun();
   // Independently specified active/waiting states: changing production's
   // final-state list must not change what this test expects to preserve.
   const activeStates = [
@@ -249,6 +253,7 @@ test("run deletion rejects every non-final status and preserves its tracking rec
   expect((await request(`/api/v2/runs/${runId}`, { method: "DELETE", headers: jsonHeaders(seed.token) })).status).toBe(
     204,
   );
+  expect(await db.query.runs.findFirst({ where: eq(runs.id, runId) })).toBeUndefined();
   expect(await db.query.logs.findFirst({ where: eq(logs.runId, runId) })).toBeUndefined();
   expect(await readPlanJsonArtifact(runId)).toBeUndefined();
 });

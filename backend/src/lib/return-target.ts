@@ -6,8 +6,9 @@
  * different target.
  */
 export function resolveSsoReturnTarget(value: unknown): string | undefined {
-  if (typeof value !== "string" || (value !== "/app" && !value.startsWith("/app/"))) return undefined;
-  if (value.startsWith("//")) return undefined;
-  if (/[\r\n]/.test(value) || value.includes("/../")) return undefined;
-  return value;
+  if (typeof value !== "string" || !/^\/app(?:[/?#]|$)/.test(value) || /[\r\n\t]/.test(value)) return undefined;
+  // Use the browser's pathname rules, including encoded dot segments. Leave the
+  // query and fragment opaque so filters never influence path validation.
+  const path = value.split(/[?#]/, 1)[0];
+  return new URL(value, "https://terrence.invalid").pathname === path ? value : undefined;
 }

@@ -24,11 +24,13 @@ import { Database } from "bun:sqlite";
 import { count, eq, inArray } from "drizzle-orm";
 import { envFlag } from "../env";
 import { verifyArtifactReferences, type ArtifactReferenceCheck } from "./artifacts";
-import { db } from "../../db";
-import { checkpointWal } from "../../db";
+import { checkpointWal, db, setSqliteWritesPaused } from "../../db";
+import { nodeDrainSnapshot } from "../node-drain";
 import { readBundledMigrationJournalRows, type MigrationJournalRow } from "../../db/reconcile";
 import { agentJobs, assessmentResults, runs } from "../../db/schema";
-import { resolveDatabaseConfig, writeBootDatabaseConfig } from "../boot-config";
+import { parseBootConfig, writeBootDatabaseConfig, writeDatabaseUrlSecret } from "../boot-config";
+import { databaseUrl, isPostgres } from "../../db/driver";
+import { encryptSecret, decryptSecretSync } from "../secrets";
 import { enterMaintenance, exitMaintenance } from "../maintenance";
 import {
   collectDrizzleModes,
@@ -52,6 +54,7 @@ import {
   type CopyTable,
   type ForeignKeyViolation,
 } from "./copy";
+import type { DeepReadonly } from "../types";
 import * as schemaModule from "../../db/schema";
 
 export type WizardPhase =
@@ -104,12 +107,12 @@ export type CopyProgress = Readonly<{
   doneTables: number;
 }>;
 
-export type WizardState = Readonly<{
+type WizardState = Readonly<{
   id: string;
   phase: WizardPhase;
   createdAt: string;
   updatedAt: string;
-  targetUrl: string;
+  targetEncrypted: string;
   targetMasked: string;
   steps: readonly WizardStep[];
   verification: readonly TableVerifyResult[] | null;
@@ -173,15 +176,13 @@ const ACTIVE_RUN_STATUSES = new Set([
   "applying",
 ]);
 
-/** @public Intentional surface: benchmark/test hook or cross-module API. */
-export function storageDirectory(): string {
-  return storageDir;
-}
-
 export function maskPostgresUrl(url: string): string {
   try {
     const parsed = new URL(url);
-    if (parsed.password !== "") parsed.password = "********";
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
     return parsed.toString();
   } catch {
     return "(invalid URL)";
@@ -198,14 +199,52 @@ export function restartDisabled(): boolean {
 
 export function environmentDatabaseUrlWarning(): string | null {
   const envUrl = process.env["DATABASE_URL"];
-  if (envUrl === undefined || envUrl === "") return null;
-  return "DATABASE_URL is set in the environment (image ENV or compose) and overrides the boot configuration file at startup. The switch step will refuse to run until it is removed or set to an empty value.";
+  if (envUrl === undefined) return null;
+  return "DATABASE_URL is set in the environment (image ENV or compose) and overrides the boot configuration file at startup. The switch step will refuse to run until the variable is removed.";
+}
+
+// Keep a single encrypted connection inside the private job record. Legacy
+// jobs carry a plaintext targetUrl, which is replaced when the job resumes.
+export type PublicWizardState = Omit<WizardState, "targetEncrypted"> & Readonly<{ canResume: boolean }>;
+
+function visibleState(state: WizardState): PublicWizardState {
+  const { targetEncrypted, ...status } = state;
+  const canResume = targetEncrypted !== "" && ["aborted", "failed", "interrupted"].includes(state.phase);
+  return { ...status, canResume };
+}
+
+function readReport(raw: unknown): MigrationReport | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const report = raw as Partial<MigrationReport>;
+  return {
+    artifactReferences: Array.isArray(report.artifactReferences) ? report.artifactReferences : [],
+    triggersSkipped: typeof report.triggersSkipped === "number" ? report.triggersSkipped : 0,
+    defaultsDropped: Array.isArray(report.defaultsDropped) ? report.defaultsDropped : [],
+    checksSkipped: Array.isArray(report.checksSkipped) ? report.checksSkipped : [],
+    indexesSkipped: Array.isArray(report.indexesSkipped) ? report.indexesSkipped : [],
+    fkViolations: Array.isArray(report.fkViolations) ? report.fkViolations : [],
+    journalMatch: report.journalMatch === true,
+  };
+}
+
+function readProgress(value: unknown): CopyProgress | null {
+  if (value === null || typeof value !== "object") return null;
+  const p = value as Partial<CopyProgress>;
+  if (
+    typeof p.table !== "string" ||
+    typeof p.rows !== "number" ||
+    typeof p.totalTables !== "number" ||
+    typeof p.doneTables !== "number"
+  )
+    return null;
+  return { table: p.table, rows: p.rows, totalTables: p.totalTables, doneTables: p.doneTables };
 }
 
 function parseWizardState(raw: unknown): WizardState | null {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
   if (typeof record["id"] !== "string" || typeof record["phase"] !== "string") return null;
+  const connection = record["targetEncrypted"] ?? record["targetUrl"];
   const steps = Array.isArray(record["steps"])
     ? (record["steps"] as readonly unknown[])
         .filter((step): boolean => step !== null && typeof step === "object")
@@ -226,17 +265,17 @@ function parseWizardState(raw: unknown): WizardState | null {
     phase: record["phase"] as WizardPhase,
     createdAt: typeof record["createdAt"] === "string" ? record["createdAt"] : new Date().toISOString(),
     updatedAt: typeof record["updatedAt"] === "string" ? record["updatedAt"] : new Date().toISOString(),
-    targetUrl: typeof record["targetUrl"] === "string" ? record["targetUrl"] : "",
-    targetMasked: typeof record["targetMasked"] === "string" ? record["targetMasked"] : "",
+    targetEncrypted: typeof connection === "string" ? connection : "",
+    targetMasked: typeof record["targetMasked"] === "string" ? maskPostgresUrl(record["targetMasked"]) : "",
     steps,
-    verification: null,
-    report: null,
+    verification: Array.isArray(record["verification"]) ? (record["verification"] as TableVerifyResult[]) : null,
+    report: readReport(record["report"]),
     error: typeof record["error"] === "string" ? record["error"] : null,
-    copyProgress: null,
+    copyProgress: readProgress(record["copyProgress"]),
   };
 }
 
-export function loadWizardState(): WizardState | null {
+function loadWizardState(): WizardState | null {
   try {
     const text = readFileSync(wizardFilePath(), "utf8");
     return parseWizardState(JSON.parse(text));
@@ -277,7 +316,15 @@ type MigrationSql = {
   readonly end: (options?: { readonly timeout?: number }) => Promise<void>;
 };
 
-export async function openPostgres(url: string): Promise<MigrationSql> {
+function validateTarget(url: string): void {
+  try {
+    parseBootConfig({ database: { driver: "postgres", url } }, "migration target");
+  } catch {
+    throw new WizardError("Enter a valid PostgreSQL connection URL with a host.");
+  }
+}
+async function openPostgres(url: string): Promise<MigrationSql> {
+  validateTarget(url);
   return new Bun.SQL({ url, max: 1 });
 }
 
@@ -437,17 +484,17 @@ export async function checkCompatibility(url: string): Promise<CompatibilityResu
 
 /** Resolve the live SQLite source path (the wizard only runs from SQLite). */
 export function sourceSqlitePath(): { path: string; memory: boolean } {
-  const resolved = resolveDatabaseConfig(process.env, storageDir);
-  if (resolved.driver === "postgres") {
+  if (isPostgres) {
     throw new WizardError("The wizard migrates SQLite → PostgreSQL; the current backend is already PostgreSQL.");
   }
-  if (resolved.url === ":memory:") return { path: ":memory:", memory: true };
-  const path = resolved.url.replace(/^file:/, "");
+  if (databaseUrl === ":memory:") return { path: ":memory:", memory: true };
+  const path = databaseUrl.replace(/^file:/, "");
   return { path, memory: false };
 }
 
 type TablePlan = Readonly<{
   def: TableDef;
+  modes: ReadonlyMap<string, DrizzleColumnMode>;
   copy: CopyTable;
   fkNames: readonly string[];
 }>;
@@ -480,35 +527,63 @@ function copyMode(declaredType: string, drizzleMode: DrizzleColumnMode | undefin
   }
 }
 
-function buildTablePlan(table: TableDef, modes: Readonly<ReadonlyMap<string, DrizzleColumnMode>>): TablePlan {
+function buildTablePlan(
+  table: TableDef,
+  modes: Readonly<ReadonlyMap<string, DrizzleColumnMode>>,
+  indexes: readonly IndexDef[],
+): TablePlan {
   const pkColumns =
     table.compositePk !== null && table.compositePk.length > 0
       ? table.compositePk
       : table.columns.filter((column): boolean => column.primaryKey).map((column): string => column.name);
+  // A role assignment has a compound unique index but no primary key.
+  // A partial or nullable unique index cannot order every row unambiguously.
+  const orderKey =
+    pkColumns.length > 0
+      ? pkColumns
+      : (indexes
+          .find(
+            (index): boolean =>
+              index.table === table.name &&
+              index.unique &&
+              index.where === null &&
+              index.skipped === null &&
+              index.columns.every((name): boolean =>
+                table.columns.some((column): boolean => `"${column.name}"` === name && column.notNull),
+              ),
+          )
+          ?.columns.map((name): string => name.slice(1, -1)) ?? []);
   const copy: CopyTable = {
     name: table.name,
     columns: table.columns.map((column): { name: string; mode: ColumnStorageMode } => ({
       name: column.name,
       mode: copyMode(column.declaredType, modes.get(column.name)),
     })),
-    pkColumns,
+    pkColumns: orderKey,
   };
   const fkCount =
     table.columns.reduce((acc, column): number => acc + (column.references === null ? 0 : 1), 0) +
     table.tableForeignKeys.length;
   const fkNames = Array.from({ length: fkCount }, (_, index): string => `fk_${table.name}_${index}`);
-  return { def: table, copy, fkNames };
+  return { def: table, modes, copy, fkNames };
 }
 
 function planTables(schema: ReadonlySourceSchema): TablePlan[] {
   const modes = collectDrizzleModes(schemaModule);
   return schema.tables
     .filter((table): boolean => !METADATA_TABLES.has(table.name))
-    .map((table): TablePlan => buildTablePlan(table, modes.get(table.name) ?? new Map()));
+    .map((table): TablePlan => buildTablePlan(table, modes.get(table.name) ?? new Map(), schema.indexes));
 }
 
-function modesFor(table: TableDef): ReadonlyMap<string, DrizzleColumnMode> {
-  return collectDrizzleModes(schemaModule).get(table.name) ?? new Map();
+function booleanColumns(plans: DeepReadonly<TablePlan[]>): ReadonlyMap<string, Set<string>> {
+  const result = new Map<string, Set<string>>();
+  for (const { def, modes } of plans) {
+    const names = def.columns
+      .filter((column): boolean => modes.get(column.name) === "boolean")
+      .map((column): string => column.name);
+    if (names.length > 0) result.set(def.name, new Set(names));
+  }
+  return result;
 }
 
 function assertNoUnparsedColumns(table: TableDef): void {
@@ -524,19 +599,30 @@ function assertNoUnparsedColumns(table: TableDef): void {
 
 let runningJob: Promise<void> | null = null;
 let cancelRequested = false;
-let lastProgressPersist = 0;
-let cachedIndexes: readonly IndexDef[] = [];
+let changingTarget = false;
 
 export function wizardJobRunning(): boolean {
-  return runningJob !== null;
+  return changingTarget || runningJob !== null;
+}
+
+async function changeTarget(action: () => Promise<WizardState>): Promise<PublicWizardState> {
+  if (wizardJobRunning()) throw new WizardError("A migration is already running.");
+  changingTarget = true;
+  try {
+    return visibleState(await action());
+  } finally {
+    changingTarget = false;
+  }
 }
 
 export function requestCancel(): void {
-  cancelRequested = true;
+  if (changingTarget) throw new WizardError("The database selection is changing. Wait for the request to finish.");
+  if (runningJob !== null) cancelRequested = true;
+  else abortMigration();
 }
 
 /** Read current wizard state; a crash mid-flight surfaces as `interrupted`. */
-export function wizardStatus(): WizardState | null {
+export function wizardStatus(): PublicWizardState | null {
   const state = loadWizardState();
   if (state === null) return null;
   const midFlight = state.phase === "draining" || state.phase === "copying" || state.phase === "verifying";
@@ -547,50 +633,57 @@ export function wizardStatus(): WizardState | null {
           ? { ...step, status: "failed" as const, error: "Interrupted by process restart" }
           : step,
     );
-    return saveWizardState({
-      ...state,
-      phase: "interrupted",
-      steps,
-      error: "The migration was interrupted by a process restart.",
-    });
+    return visibleState(
+      saveWizardState({
+        ...state,
+        phase: "interrupted",
+        steps,
+        error: "The migration was interrupted by a process restart.",
+      }),
+    );
   }
-  return state;
+  return visibleState(state);
 }
 
-/** Start (or resume) the migration job for the given target URL. */
-export function startMigration(url: string): WizardState {
-  if (runningJob !== null) throw new WizardError("A migration is already running.");
-  const existing = loadWizardState();
-  if (existing !== null && existing.phase === "switched") {
-    throw new WizardError(
-      "The backend has already been switched; the wizard cannot run again until the process restarts.",
-    );
+function migrationTarget(url: string): Readonly<{ target: string; existing: WizardState | null }> {
+  const previous = loadWizardState();
+  if (previous?.phase === "switched") throw new WizardError("Restart to use the selected database.");
+  const saved = previous === null ? "" : decryptSecretSync(previous.targetEncrypted, storageDir);
+  if (url === "" && (!previous || !visibleState(previous).canResume))
+    throw new WizardError("There is no saved migration to resume.");
+  const target = url || saved;
+  validateTarget(target);
+  if (previous !== null && saved !== target && previous.phase !== "aborted") {
+    throw new WizardError("Cancel the previous attempt before choosing a different database.");
   }
-  if (existing !== null && existing.targetUrl !== url) {
-    throw new WizardError(
-      "A different target was used by the previous attempt. Abort it first, or reuse the same connection URL.",
-    );
-  }
-  const state: WizardState = saveWizardState({
-    id: existing?.id ?? newResourceId("mig"),
-    phase: "draining",
-    createdAt: existing?.createdAt ?? new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    targetUrl: url,
-    targetMasked: maskPostgresUrl(url),
-    steps: existing?.steps ?? freshSteps(),
-    verification: null,
-    report: null,
-    error: null,
-    copyProgress: null,
+  return { target, existing: saved === target ? previous : null };
+}
+
+/** Starting a different target requires abandoning the previous attempt. */
+export async function startMigration(url: string): Promise<PublicWizardState> {
+  return changeTarget(async () => {
+    sourceSqlitePath();
+    const { target, existing } = migrationTarget(url);
+    const state = saveWizardState({
+      id: existing?.id ?? newResourceId("mig"),
+      phase: "draining",
+      createdAt: existing?.createdAt ?? new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      targetEncrypted: await encryptSecret(target, { force: true }),
+      targetMasked: maskPostgresUrl(target),
+      steps: existing?.steps ?? freshSteps(),
+      verification: null,
+      report: null,
+      error: null,
+      copyProgress: null,
+    });
+    cancelRequested = false;
+    runningJob = runMigrationJob(state, target);
+    void runningJob.catch((): void => {
+      console.error("[terrence] Migration job failed unexpectedly. Check the wizard status.");
+    });
+    return state;
   });
-  cancelRequested = false;
-  runningJob = runMigrationJob(state);
-  void runningJob.catch((error: unknown): void => {
-    // The job persists its own failures; this catch keeps the promise chain clean.
-    console.error("[terrence] Migration job failed unexpectedly", error);
-  });
-  return state;
 }
 
 function stepIndex(state: WizardState, key: WizardStepKey): number {
@@ -604,10 +697,14 @@ type JobContext = Readonly<{
   setState: (next: WizardState) => void;
 }>;
 
-async function runMigrationJob(initial: WizardState): Promise<void> {
-  const target = await openPostgres(initial.targetUrl);
+async function runMigrationJob(initial: WizardState, url: string): Promise<void> {
+  let client: MigrationSql | null = null;
   let source: Database | null = null;
+  let cachedIndexes: readonly IndexDef[] = [];
+  let lastProgressPersist = 0;
   try {
+    const target = await openPostgres(url);
+    client = target;
     let state = initial;
     const run = async (stepKey: WizardStepKey, fn: (ctx: Readonly<JobContext>) => Promise<void>): Promise<void> => {
       if (cancelRequested) throw new WizardAbortError();
@@ -615,19 +712,23 @@ async function runMigrationJob(initial: WizardState): Promise<void> {
       const startedAt = new Date().toISOString();
       state = saveWizardState({
         ...state,
+        phase: stepKey === "copy" ? "copying" : stepKey === "verify" ? "verifying" : "draining",
         steps: state.steps.map(
           (step, i): WizardStep => (i === index ? { ...step, status: "running", startedAt, error: null } : step),
         ),
       });
       try {
         await fn({
-          state,
+          get state() {
+            return state;
+          },
           target,
           source,
           setState: (next): void => {
             state = next;
           },
         });
+        if (cancelRequested) throw new WizardAbortError();
         state = saveWizardState({
           ...state,
           steps: state.steps.map(
@@ -651,36 +752,16 @@ async function runMigrationJob(initial: WizardState): Promise<void> {
       }
     };
 
-    await run("compatibility", async (ctx): Promise<void> => {
+    await run("compatibility", async (): Promise<void> => {
       // Resume: when an interrupted run already built the target schema for
       // the SAME target, the target is no longer empty and the empty-target
       // check would wrongly block resumption. Every other compatibility check
       // still runs; only the emptiness requirement is lifted.
-      const prior = loadWizardState();
-      const schemaAlreadyPassed =
-        prior !== null &&
-        prior.targetUrl === initial.targetUrl &&
-        prior.steps.some((step): boolean => step.key === "schema" && step.status === "passed");
-      if (schemaAlreadyPassed) {
-        ctx.setState({
-          ...ctx.state,
-          steps: ctx.state.steps.map(
-            (step): WizardStep =>
-              step.key === "compatibility"
-                ? { ...step, status: "passed", detail: "Resuming: target schema already built by the previous attempt" }
-                : step,
-          ),
-        });
-        return;
-      }
-      const compat = await checkCompatibility(initial.targetUrl);
-      if (!compat.ok) {
-        const failed = compat.checks
-          .filter((check): boolean => !check.ok)
-          .map((check): string => `${check.name}: ${check.detail}`);
-        throw new WizardError(`Target compatibility check failed: ${failed.join("; ")}`);
-      }
-      ctx.setState({ ...ctx.state });
+      const resuming = initial.steps.some((step): boolean => step.key === "schema" && step.status === "passed");
+      const compat = await checkCompatibility(url);
+      const failed = compat.checks.filter((check): boolean => !check.ok && !(resuming && check.name === "empty"));
+      if (failed.length > 0)
+        throw new WizardError(`Target compatibility check failed: ${failed.map((check) => check.detail).join("; ")}`);
     });
     await run("maintenance", async (): Promise<void> => {
       enterMaintenance("Database migration in progress (SQLite → PostgreSQL)", "migration-wizard");
@@ -728,17 +809,9 @@ async function runMigrationJob(initial: WizardState): Promise<void> {
         .map((name): TablePlan | undefined => plans.find((plan): boolean => plan.def.name === name))
         .filter((plan): plan is TablePlan => plan !== undefined);
       for (const plan of orderedPlans) {
-        await target.unsafe(generateCreateTableSql(plan.def, modesFor(plan.def)));
+        await target.unsafe(generateCreateTableSql(plan.def, plan.modes));
       }
-      const booleanColumnsByTable = new Map<string, Set<string>>();
-      for (const plan of plans) {
-        const modes = modesFor(plan.def);
-        const columns = new Set<string>();
-        for (const column of plan.def.columns) {
-          if (modes.get(column.name) === "boolean") columns.add(column.name);
-        }
-        if (columns.size > 0) booleanColumnsByTable.set(plan.def.name, columns);
-      }
+      const booleanColumnsByTable = booleanColumns(plans);
       for (const index of cachedIndexes) {
         if (!index.unique || index.skipped !== null) continue;
         if (index.table === "" || !plans.some((plan): boolean => plan.def.name === index.table)) continue;
@@ -767,6 +840,7 @@ async function runMigrationJob(initial: WizardState): Promise<void> {
       try {
         let done = 0;
         for (const tableName of copyOrder) {
+          if (cancelRequested) throw new WizardAbortError();
           const plan = plans.find((p): boolean => p.def.name === tableName);
           if (plan === undefined) continue;
           const startedAt = Date.now();
@@ -777,15 +851,17 @@ async function runMigrationJob(initial: WizardState): Promise<void> {
                 const now = Date.now();
                 if (now - lastProgressPersist >= 2_000) {
                   lastProgressPersist = now;
-                  ctx.setState({
-                    ...ctx.state,
-                    copyProgress: {
-                      table: tableName,
-                      rows: batch.rowsCopied,
-                      totalTables: plans.length,
-                      doneTables: done,
-                    },
-                  });
+                  ctx.setState(
+                    saveWizardState({
+                      ...ctx.state,
+                      copyProgress: {
+                        table: tableName,
+                        rows: batch.rowsCopied,
+                        totalTables: plans.length,
+                        doneTables: done,
+                      },
+                    }),
+                  );
                 }
               },
             });
@@ -823,15 +899,7 @@ async function runMigrationJob(initial: WizardState): Promise<void> {
       // partial-index WHERE clauses need those literals rewritten for PG.
       // Scoped per table so an identically named non-boolean column in another
       // table is never rewritten.
-      const booleanColumnsByTable = new Map<string, Set<string>>();
-      for (const plan of plans) {
-        const modes = modesFor(plan.def);
-        const columns = new Set<string>();
-        for (const column of plan.def.columns) {
-          if (modes.get(column.name) === "boolean") columns.add(column.name);
-        }
-        if (columns.size > 0) booleanColumnsByTable.set(plan.def.name, columns);
-      }
+      const booleanColumnsByTable = booleanColumns(plans);
       for (const index of cachedIndexes) {
         if (index.skipped !== null) {
           skippedIndexes.push(index.name);
@@ -848,37 +916,11 @@ async function runMigrationJob(initial: WizardState): Promise<void> {
       ctx.setState({ ...ctx.state, report });
     });
     await run("verify", async (ctx): Promise<void> => {
-      const verification: TableVerifyResult[] = [];
+      const priorCopy = initial.steps.some((step) => step.key === "schema" && step.status === "passed");
+      await target.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const verification = await verifyTables(sourceSnapshot, target, plans, priorCopy);
+      await target.unsafe("COMMIT");
       const fkNames = new Map(plans.map((plan): [string, readonly string[]] => [plan.def.name, plan.fkNames]));
-      for (const plan of plans) {
-        const sourceCount = (
-          sourceSnapshot.query(`SELECT COUNT(*) AS n FROM "${plan.def.name}"`).get() as { n: number }
-        ).n;
-        const targetCountRow = await target.unsafe<PostgresCountRow>(
-          `SELECT count(*)::bigint AS n FROM "${plan.def.name}"`,
-        );
-        const targetCount = Number(targetCountRow[0]?.n ?? 0);
-        let digestMatch: boolean | null = null;
-        let digestSkipped: string | null = null;
-        if (plan.copy.pkColumns.length > 0) {
-          const sourceDigest = digestTableSource(sourceSnapshot, plan.copy);
-          const targetDigest = await digestTableTarget(target, plan.copy);
-          digestMatch = sourceDigest.digest === targetDigest.digest && sourceDigest.rows === targetDigest.rows;
-          if (!digestMatch) {
-            digestSkipped = `digest mismatch (source ${sourceDigest.digest.slice(0, 12)}… / target ${targetDigest.digest.slice(0, 12)}…)`;
-          }
-        } else {
-          digestSkipped = "no primary key; count + FK verification only";
-        }
-        verification.push({
-          table: plan.def.name,
-          sourceCount,
-          targetCount,
-          countMatch: sourceCount === targetCount,
-          digestMatch,
-          digestSkipped,
-        });
-      }
       const violations = await validateForeignKeys(
         target,
         plans.map((plan): CopyTable => plan.copy),
@@ -887,7 +929,7 @@ async function runMigrationJob(initial: WizardState): Promise<void> {
       const journalMatch = await verifyJournal(target);
       const artifactReferences = await verifyArtifactReferences(sourceSnapshot);
       report = { ...report, fkViolations: violations, journalMatch, artifactReferences };
-      ctx.setState({ ...ctx.state, report });
+      ctx.setState({ ...ctx.state, report, verification, copyProgress: null });
       if (artifactReferences.some((check) => check.unavailable > 0)) {
         throw new WizardError(
           "Artifact verification failed: restore the referenced files in shared storage before resuming migration. The database was not switched.",
@@ -920,8 +962,6 @@ async function runMigrationJob(initial: WizardState): Promise<void> {
         error: null,
       });
     });
-    const final = loadWizardState() ?? state;
-    saveWizardState({ ...final, phase: "ready_to_switch", error: null });
   } catch (error: unknown) {
     if (error instanceof WizardAbortError) {
       const current = loadWizardState();
@@ -948,7 +988,7 @@ async function runMigrationJob(initial: WizardState): Promise<void> {
     exitMaintenance();
     if (source !== null) closeSourceSnapshot(source);
     try {
-      await target.end();
+      await client?.end();
     } catch {
       /* best effort */
     }
@@ -957,15 +997,78 @@ async function runMigrationJob(initial: WizardState): Promise<void> {
   }
 }
 
-function openSourceSnapshot(): Database {
+// Polling the wizard refreshes the operator's last-use time and the
+// controller continues to report liveness during review. The initial copy
+// includes both timestamps. Rechecks still hash every credential and grant.
+function durableColumns(table: CopyTable): CopyTable {
+  const activity =
+    table.name === "api_tokens"
+      ? "last_used_at"
+      : table.name === "control_plane_nodes"
+        ? "last_heartbeat_at"
+        : undefined;
+  return activity === undefined
+    ? table
+    : { ...table, columns: table.columns.filter((column) => column.name !== activity) };
+}
+
+/** Ordered digests already count every row. Only keyless legacy tables
+ * need separate count queries. */
+async function verifyTables(
+  snapshot: Readonly<Database>,
+  target: MigrationSql,
+  plans: DeepReadonly<TablePlan[]>,
+  rechecking: boolean,
+): Promise<TableVerifyResult[]> {
+  const results: TableVerifyResult[] = [];
+  for (const { copy } of plans) {
+    const table = rechecking ? durableColumns(copy) : copy;
+    if (cancelRequested) throw new WizardAbortError();
+    if (table.pkColumns.length > 0) {
+      const source = digestTableSource(snapshot, table);
+      const destination = await digestTableTarget(target, table);
+      results.push({
+        table: table.name,
+        sourceCount: source.rows,
+        targetCount: destination.rows,
+        countMatch: source.rows === destination.rows,
+        digestMatch: source.digest === destination.digest,
+        digestSkipped: null,
+      });
+    } else {
+      const query = `SELECT count(*) AS n FROM "${table.name.replaceAll('"', '""')}"`;
+      const sourceCount = (snapshot.query(query).get() as { n: number }).n;
+      const targetCount = Number((await target.unsafe<PostgresCountRow>(query))[0]?.n ?? 0);
+      results.push({
+        table: table.name,
+        sourceCount,
+        targetCount,
+        countMatch: sourceCount === targetCount,
+        digestMatch: null,
+        digestSkipped: "No non-null unique key. Verified count and foreign keys.",
+      });
+    }
+  }
+  return results;
+}
+
+function openSourceSnapshot(reserve = false): Database {
   const { path, memory } = sourceSqlitePath();
   if (memory) throw new WizardError("Cannot migrate an in-memory source database.");
-  const client = new Database(path, { readonly: true, create: false });
-  // One long-lived read transaction = one consistent WAL snapshot across all
-  // tables for the whole copy+verify (SQLite readers never block writers).
-  client.run("BEGIN");
-  client.query("SELECT 1 FROM sqlite_master").get();
-  return client;
+  const client = new Database(path, { readonly: !reserve, create: false });
+  try {
+    // The copy is an ordinary WAL reader. At cutover, reserve the writer
+    // slot until the boot file is published so another connection cannot
+    // commit between the final snapshot and the switch. Never write data.
+    client.run(reserve ? "BEGIN IMMEDIATE" : "BEGIN");
+    if (reserve) client.run("PRAGMA query_only = ON");
+    client.query("SELECT 1 FROM sqlite_master").get();
+    return client;
+  } catch (error) {
+    closeSourceSnapshot(client);
+    if (reserve) throw new WizardError("Could not reserve SQLite for the switch. Pause writes and retry.");
+    throw error;
+  }
 }
 
 function closeSourceSnapshot(client: Readonly<Database>): void {
@@ -1021,7 +1124,8 @@ async function waitForDrain(ctx: Readonly<JobContext>): Promise<void> {
     const active = activeRuns[0]?.n ?? 0;
     const claimed = claimedAgentJobs[0]?.n ?? 0;
     const assessments = runningAssessments[0]?.n ?? 0;
-    if (active === 0 && claimed === 0 && assessments === 0) {
+    const jobs = nodeDrainSnapshot().activeDurableJobs;
+    if (active === 0 && claimed === 0 && assessments === 0 && jobs === 0) {
       ctx.setState({
         ...ctx.state,
         steps: ctx.state.steps.map(
@@ -1037,14 +1141,14 @@ async function waitForDrain(ctx: Readonly<JobContext>): Promise<void> {
           step.key === "drain"
             ? {
                 ...step,
-                detail: `Waiting: ${active} run(s), ${claimed} agent job(s), ${assessments} assessment(s) in progress`,
+                detail: `Waiting: ${active} run(s), ${claimed} agent job(s), ${assessments} assessment(s), ${jobs} background job(s) in progress`,
               }
             : step,
       ),
     });
     if (Date.now() > deadline) {
       throw new WizardError(
-        `Drain timed out after ${Math.round(timeoutMs / 60_000)} minutes: ${active} run(s), ${claimed} agent job(s), ${assessments} assessment(s) still active. ` +
+        `Drain timed out after ${Math.round(timeoutMs / 60_000)} minutes: ${active} run(s), ${claimed} agent job(s), ${assessments} assessment(s), ${jobs} background job(s) still active. ` +
           "The source database was not modified. Cancel the runs, then resume the migration.",
       );
     }
@@ -1133,8 +1237,7 @@ function writeMigrationManifest(
 }
 
 /** Abort a running or stalled migration; maintenance turns off immediately. */
-/** @public Intentional surface: benchmark/test hook or cross-module API. */
-export function abortMigration(): WizardState {
+function abortMigration(): WizardState {
   const state = loadWizardState();
   if (state === null) throw new WizardError("No migration is in progress.");
   if (state.phase === "switched") {
@@ -1142,26 +1245,82 @@ export function abortMigration(): WizardState {
       "The backend has already been switched to PostgreSQL. Roll back by editing or removing the boot configuration file (storage/terrence.json).",
     );
   }
-  cancelRequested = true;
   exitMaintenance();
   return saveWizardState({ ...state, phase: "aborted", error: "Migration aborted by the operator." });
 }
 
+/** The operator can spend time reviewing a completed copy. Recheck the
+ * live databases and files before changing the next boot, including when a
+ * previous controller wrote an incomplete report. */
+async function verifyAndSwitch(url: string, urlSecret: string): Promise<void> {
+  const target = await openPostgres(url);
+  let snapshot: Database | null = null;
+  try {
+    snapshot = openSourceSnapshot(true);
+    const plans = planTables(inspectSourceSchema(snapshot));
+    await target.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const verification = await verifyTables(snapshot, target, plans, true);
+    const changed = verification.filter((row) => !row.countMatch || row.digestMatch === false);
+    if (changed.length > 0)
+      throw new WizardError(
+        `The copy no longer matches ${changed.map((row) => row.table).join(", ")}. Cancel and copy into an empty database before switching.`,
+      );
+    if (!(await verifyJournal(target)))
+      throw new WizardError("The target migration journal changed. Copy again before switching.");
+    const references = await verifyArtifactReferences(snapshot);
+    if (references.some((check) => check.unavailable > 0))
+      throw new WizardError("Restore the missing archive files before switching.");
+    await target.unsafe("COMMIT");
+    try {
+      await writeDatabaseUrlSecret(storageDir, urlSecret, url);
+      writeBootDatabaseConfig(storageDir, { driver: "postgres", urlSecret });
+    } catch {
+      throw new WizardError("Could not save the PostgreSQL connection. Check the storage directory and retry.");
+    }
+  } catch (error) {
+    if (error instanceof WizardError) throw error;
+    throw new WizardError("Could not verify the copy. Check the target connection and schema before retrying.");
+  } finally {
+    if (snapshot !== null) closeSourceSnapshot(snapshot);
+    // A disconnect error must not undo a successful publication.
+    await target.end().catch(() => undefined);
+  }
+}
+
 /** Switch the active backend by writing the boot configuration file. */
-export function switchBackend(): WizardState {
-  const state = loadWizardState();
-  if (state === null) throw new WizardError("No migration is in progress.");
-  if (state.phase !== "ready_to_switch") {
-    throw new WizardError(`Cannot switch backends from phase "${state.phase}"; verification must pass first.`);
-  }
-  if (state.targetUrl === "") throw new WizardError("Missing target connection URL.");
-  const envWarning = environmentDatabaseUrlWarning();
-  if (envWarning !== null) {
-    throw new WizardError(envWarning);
-  }
-  writeBootDatabaseConfig(storageDir, { driver: "postgres", url: state.targetUrl });
-  exitMaintenance();
-  return saveWizardState({ ...state, phase: "switched", error: null });
+export async function switchBackend(): Promise<PublicWizardState> {
+  return changeTarget(async () => {
+    const state = loadWizardState();
+    if (state === null) throw new WizardError("No migration is in progress.");
+    if (state.phase !== "ready_to_switch") {
+      throw new WizardError(`Cannot switch backends from phase "${state.phase}"; verification must pass first.`);
+    }
+    if (state.targetEncrypted === "") throw new WizardError("Missing target connection URL.");
+    const envWarning = environmentDatabaseUrlWarning();
+    if (envWarning !== null) {
+      throw new WizardError(envWarning);
+    }
+    const url = decryptSecretSync(state.targetEncrypted, storageDir);
+    const urlSecret = "database-" + state.id;
+    sourceSqlitePath();
+    const activity = nodeDrainSnapshot();
+    if (
+      activity.activeRunExecutions ||
+      activity.activeAssessments ||
+      activity.activeDurableJobs ||
+      !setSqliteWritesPaused(true)
+    )
+      throw new WizardError("Work is still in progress. Wait for it to finish before switching.");
+    try {
+      await verifyAndSwitch(url, urlSecret);
+    } catch (error) {
+      setSqliteWritesPaused(false);
+      throw error;
+    }
+    // The boot config is authoritative. Keep this process read-only even
+    // if saving the last progress update fails after the atomic rename.
+    return saveWizardState({ ...state, phase: "switched", error: null, targetEncrypted: "" });
+  });
 }
 
 /** Restart the process in place so the new backend takes effect. */

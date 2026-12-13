@@ -38,8 +38,9 @@ export type TerraformDiagnostic = Readonly<{
 
 // CSI / OSC / FE escape sequences. Older stored logs and third-party
 // producers may still carry color codes around the box glyphs; strip them
-// so block detection sees plain text.
-const ANSI_ESCAPE_RE = /\u001b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\u0007]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
+// so block detection sees plain text. Stop at the first OSC terminator
+// to retain a hyperlink’s visible label between the opening and closing codes.
+const ANSI_ESCAPE_RE = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b\r\n]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
 
 const BLOCK_OPEN = "\u2577"; // ╷
 const BLOCK_CLOSE = "\u2575"; // ╵
@@ -74,6 +75,9 @@ function parseBoxedDiagnostic(
   const content: string[] = [];
   while (index < lines.length && (lines[index]?.trim() ?? "") !== BLOCK_CLOSE) {
     const inner = lines[index] ?? "";
+    // A second opener belongs to a new block. Stop here so repeated
+    // incomplete blocks cannot rescan the entire remaining log.
+    if (inner.trim() === BLOCK_OPEN) return null;
     content.push(inner.startsWith(LINE_MARK) ? inner.slice(LINE_MARK.length).replace(/^ /, "") : inner);
     index += 1;
   }
@@ -89,7 +93,7 @@ function parseBoxedDiagnostic(
   const body = content
     .slice(labelIndex + 1)
     .join("\n")
-    .replace(/\s+$/, "");
+    .trimEnd();
   return { diagnostic: { severity, title, body }, nextIndex: index };
 }
 
@@ -110,7 +114,11 @@ function consumeBodyParagraph(
   skippedBlanks: number,
 ): Readonly<{ text: string; nextIndex: number; leadingBlank: boolean }> {
   const paragraphStart = index;
-  while (index < lines.length && (lines[index]?.trim() ?? "") !== "") index += 1;
+  while (index < lines.length) {
+    const line = lines[index] ?? "";
+    if (line.trim() === "" || isDiagnosticBoundary(line)) break;
+    index += 1;
+  }
   return {
     text: lines.slice(paragraphStart, index).join("\n"),
     nextIndex: index,
@@ -120,7 +128,7 @@ function consumeBodyParagraph(
 
 function assembleDiagnosticBody(blankLineAfterHeader: boolean, bodyLines: readonly string[]): string {
   const prefix = blankLineAfterHeader && bodyLines.length > 0 ? "\n" : "";
-  return prefix + bodyLines.join("\n").replace(/\s+$/, "");
+  return prefix + bodyLines.join("\n").trimEnd();
 }
 
 /**
@@ -187,7 +195,18 @@ function parsePlainDiagnostic(
  * Returns diagnostics in log order with ANSI codes removed.
  */
 export function extractDiagnostics(logText: string): TerraformDiagnostic[] {
-  const lines = logText.replace(ANSI_ESCAPE_RE, "").split(/\r?\n/);
+  // A severity label is mandatory for both formats. Locate the first
+  // possible diagnostic before allocating an array for every refresh line.
+  // Keep the complete first line (indentation matters) and any earlier
+  // box opener. Strip ANSI first because an escape may split a label.
+  const log = logText.includes("\u001b") ? logText.replace(ANSI_ESCAPE_RE, "") : logText;
+  const error = log.indexOf("Error:");
+  const warning = log.indexOf("Warning:");
+  if (error < 0 && warning < 0) return [];
+  const firstLabel = Math.min(error < 0 ? log.length : error, warning < 0 ? log.length : warning);
+  const box = log.indexOf(BLOCK_OPEN);
+  const start = log.lastIndexOf("\n", box < 0 ? firstLabel : Math.min(firstLabel, box)) + 1;
+  const lines = log.slice(start).split(/\r?\n/);
   const diagnostics: TerraformDiagnostic[] = [];
   let index = 0;
   while (index < lines.length) {

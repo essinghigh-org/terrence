@@ -44,8 +44,6 @@ func TestMain(m *testing.M) {
 			}
 			if c.Mode == "hang" {
 				time.Sleep(30 * time.Second)
-			} else {
-				time.Sleep(200 * time.Millisecond)
 			}
 			j.Close()
 			os.Exit(0)
@@ -184,8 +182,8 @@ func TestServeLive(t *testing.T) {
 				if mode != "extra" && e != nil {
 					t.Fatal(e)
 				}
-				if mode == "extra" && e == nil {
-					t.Fatal("failure accepted")
+				if mode == "extra" && (e == nil || e.Error() != "unexpected recorder stdout") {
+					t.Fatalf("expected rejection of extra recorder stdout, got %v", e)
 				}
 			case <-time.After(6 * time.Second):
 				t.Fatal("supervisor did not terminate")
@@ -202,6 +200,9 @@ func TestServeLive(t *testing.T) {
 				t.Fatal("missing explicit shutdown disposition:", string(status))
 			}
 			if mode == "ok" {
+				if !strings.Contains(string(status), `"transport":"recorder_exited_cleanly"`) {
+					t.Fatal("missing clean recorder exit:", string(status))
+				}
 				journal, e := os.ReadFile(c.JournalPath)
 				if e != nil || string(journal) != "{\"event\":\"test-only\"}\n" {
 					t.Fatal(string(journal), e)

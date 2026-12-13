@@ -1,22 +1,22 @@
 {
   "version": 1,
-  "sourceSha256": "d690d10913f5961d493470d3d1c5a4e87a61937d89b910c267458117efe84489",
+  "sourceSha256": "891ce2f3a42ecbcf65c17ca479b69f8204c15f8b998a5c3167b2586fa24cc55c",
   "icons": {
     "icon-192.png": {
       "size": 192,
-      "sha256": "a60ef27721894aab860d44b9f637f857cfc6cf7b32a50f7cf674d025561a1f89"
+      "sha256": "2eef007fb43c49bf6cc5ccf1e1c4a5e0e52c2d265e255635284ee9bc3583e730"
     },
     "icon-512.png": {
       "size": 512,
-      "sha256": "47989591b29c667fb0a9a22342de8993bfefa51c1105012a82a945d094b13d51"
+      "sha256": "705dcc2b735f82212c6ffe5cd9c28cef303628ca5c9e6a329985eefb0f6ea893"
     },
     "apple-touch-icon.png": {
       "size": 180,
-      "sha256": "9468c8f3915bbb67f2701800c608dc06de255347ee45cce1184ce156158dd5f4"
+      "sha256": "e1c57365dd0d2aabbe16565eb22c0d088ebd2a3eab978237cae4b75b12a59df4"
     },
     "maskable-512.png": {
       "size": 512,
-      "sha256": "0d4f25590b89efabe116ed067e418eeee989b0ac526b15d6cac21d4f4ead6a12"
+      "sha256": "1b86223dfe2cf09e012973e94dcaef80b4c0534e08ef45bb386facbfe81cb3b2"
     }
   }
 }

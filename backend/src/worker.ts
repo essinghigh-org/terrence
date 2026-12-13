@@ -21,28 +21,23 @@ import {
   type NativeRun,
   type NativeLaunch,
 } from "./lib/tfpolicy-native";
+import { agentPlanBinary, workspaceForRun } from "./lib/run-provenance-capture";
 import { runConfigurationTrusted } from "./lib/run-trust";
 import { readConfinedSavedPlan, writeConfinedSavedPlan } from "./lib/saved-plan-files";
 import { integerSetting } from "./lib/runtime-config";
-import { normalizeRunVariables } from "./lib/run-variables";
-export { normalizeRunVariables } from "./lib/run-variables";
+import { buildRunInputs } from "./lib/run-variables";
 import { terraformVariableLine } from "./lib/tfvars";
-import { compareCodePoints, compareVariableSets } from "./lib/variable-set-precedence";
+import { executionVariables } from "./lib/effective-variables";
 import { newResourceId } from "./lib/resource-id";
 import { envFlag } from "./lib/env";
-import { databaseCurrentTimeMs, db } from "./db";
+import { databaseCurrentTimeMs, db, sqliteWritesPaused } from "./db";
 import {
   runs,
   configurationVersions,
   workspaces,
-  workspaceVariables,
   logs,
   stateVersions,
   organizations,
-  variableSets,
-  variableSetWorkspaces,
-  variableSetProjects,
-  variableSetVariables,
   type policySetParameters,
   type policies,
   policyChecks,
@@ -139,14 +134,13 @@ import { createRunCgroup, destroyRunCgroup, killRunCgroup } from "./lib/run-cgro
 import { decryptSecret, encryptSecret, isEncryptedSecret } from "./lib/secrets";
 import { variableValueForRead } from "./lib/variable-crypto";
 import {
-  encryptStatePayload,
+  encryptStateFields,
   parsePersistedArtifact,
   parsePersistedRunInputs,
   parsePersistedStatusMetadata,
 } from "./lib/validation";
 import { log, safeJsonStringify } from "./lib/log";
 import { extractSafeTarArchive } from "./lib/archive";
-export { tarMemberIsForbiddenSpecial, tarMemberPathUnsafe } from "./lib/archive";
 import { activeDurableJobCount, startDurableJobWorker, stopDurableJobWorker } from "./lib/durable-jobs";
 import { handleOutboxDeliveryJob, repairOutboxJobs } from "./lib/outbox";
 import { handleVcsWebhookJob } from "./lib/webhook-jobs";
@@ -351,7 +345,7 @@ async function runNativePlan(
   await runNativeStage(db, native, "init", workRoot, executionDir, files.envVars, [], group, timeoutMs, launch, output);
   if (await returnIfRunCanceled(runId))
     return { proceed: false, planHasChanges: true, resolvedBinaryPath: native.profile.runtime.engine.path };
-  const args = buildPlanArgs(native.profile.runtime.engine.path, run, files.tfVarsLines, files.runTfVarsLines)
+  const args = buildPlanArgs(native.profile.runtime.engine.path, run, files.variableFileArgs)
     .slice(2)
     .filter((arg) => !["-no-color", "-input=false", "-detailed-exitcode"].includes(arg) && !arg.startsWith("-out="));
   await writeLog(runId, "plan", "[terrence] Planning with native policy enforcement.");
@@ -375,8 +369,21 @@ async function runNativePlan(
   };
 }
 
+// A checked-in file can already exist with different permissions. Replacing
+// the directory entry ensures that worker inputs always have their own inode.
+async function writePrivateInput(directory: string, name: string, value: string): Promise<void> {
+  const staging = join(directory, `.terrence-input-${crypto.randomUUID()}`);
+  try {
+    await writeFile(staging, value, { mode: 0o600, flag: "wx" });
+    await rename(staging, join(directory, name));
+  } catch (error) {
+    if (errorCode(error) !== "EEXIST") await rm(staging, { force: true });
+    throw error;
+  }
+}
+
 async function writeLocalBackendOverride(executionDir: string): Promise<void> {
-  await writeFile(join(executionDir, "terrence_backend_override.tf"), LOCAL_BACKEND_OVERRIDE, { mode: 0o600 });
+  await writePrivateInput(executionDir, "terrence_backend_override.tf", LOCAL_BACKEND_OVERRIDE);
 }
 
 type SavedPlanMetadata = Readonly<{
@@ -884,16 +891,25 @@ export function cleanupRunCgroup(runId: string): void {
   destroyRunCgroup(runId);
 }
 
-async function runWasCanceled(runId: string): Promise<boolean> {
+async function runCancellationState(runId: string): Promise<"missing" | "canceled" | "present"> {
   const row = await db.query.runs.findFirst({ where: eq(runs.id, runId), columns: { status: true } });
-  return row?.status === "canceled" || row?.status === "force_canceled";
+  if (row === undefined) return "missing";
+  return row.status === "canceled" || row.status === "force_canceled" ? "canceled" : "present";
+}
+
+async function runWasCanceled(runId: string): Promise<boolean> {
+  return (await runCancellationState(runId)) === "canceled";
 }
 
 /** Plan-phase cancel exit (issue #615): leave a user-visible line so a
  *  canceled run never ends in log silence or, worse, an internal
  *  state-machine error. Returns true when the caller must return. */
 async function returnIfRunCanceled(runId: string): Promise<boolean> {
-  if (!(await runWasCanceled(runId))) return false;
+  const state = await runCancellationState(runId);
+  // A deleted plan has no log target. Stop before interpreting a cooperative
+  // process exit as failure, leaving workdir cleanup to the plan finalizer.
+  if (state === "missing") return true;
+  if (state !== "canceled") return false;
   await writeLog(runId, "plan", "[terrence] Run canceled.");
   return true;
 }
@@ -1724,217 +1740,6 @@ async function streamLog(
   await flush();
 }
 
-export function buildSanitizedEnv(
-  workspaceVars: readonly {
-    readonly key: string;
-    readonly value: string;
-    readonly category: string;
-    readonly sensitive?: boolean;
-  }[],
-  extraEnv?: Readonly<Record<string, string>>,
-): Record<string, string> {
-  const allowedKeys = ["PATH", "HOME", "TMPDIR", "USER", "LANG", "LC_ALL", "SHELL"];
-  const protectedKeys = [
-    "PATH",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "BASH_ENV",
-    "TF_CLI_CONFIG_FILE",
-    "DYLD_INSERT_LIBRARIES",
-  ];
-
-  const env: Record<string, string> = {};
-  for (const key of allowedKeys) {
-    const val = process.env[key];
-    if (typeof val === "string" && val !== "") env[key] = val;
-  }
-
-  for (const v of workspaceVars) {
-    if (protectedKeys.includes(v.key.toUpperCase())) {
-      log.warn("Blocked workspace variable targeting protected key", { key: v.key });
-      continue;
-    }
-    if (v.category === "env") {
-      env[v.key] = v.value;
-    } else if (v.category === "terraform" && v.sensitive === true) {
-      env[`TF_VAR_${v.key}`] = v.value;
-    }
-  }
-
-  if (extraEnv !== undefined) {
-    for (const [k, v] of Object.entries(extraEnv)) {
-      if (typeof v === "string") env[k] = v;
-    }
-  }
-
-  return env;
-}
-
-/** One environment recipe for plan and apply: workspace inputs, run environment
- * inputs, priority inputs, then phase-specific identity. Run Terraform inputs
- * travel only through private tfvars files, regardless of sensitivity. */
-export function buildRunPhaseEnv(
-  workspaceVars: readonly {
-    readonly key: string;
-    readonly value: string;
-    readonly category: string;
-    readonly sensitive?: boolean;
-    readonly priority?: boolean;
-  }[],
-  runVariables: unknown,
-  phaseEnv: Readonly<Record<string, string>>,
-): Record<string, string> {
-  return buildSanitizedEnv(
-    [
-      ...workspaceVars,
-      ...normalizeRunVariables(runVariables).filter((variable) => variable.category === "env"),
-      ...workspaceVars.filter((variable) => variable.priority === true),
-    ],
-    phaseEnv,
-  );
-}
-
-/** Sensitivity controls disclosure, never precedence; all run values use a private file. */
-export function runTerraformVariableLines(
-  runVariables: unknown,
-  workspaceVars: readonly { readonly key: string; readonly category: string; readonly priority?: boolean }[],
-): string[] {
-  const priorityKeys = new Set(
-    workspaceVars
-      .filter((variable) => variable.category === "terraform" && variable.priority === true)
-      .map((variable) => variable.key),
-  );
-  return normalizeRunVariables(runVariables)
-    .filter((variable) => variable.category === "terraform" && !priorityKeys.has(variable.key))
-    .map((variable) => terraformVariableLine(variable.key, variable.value, false));
-}
-
-type ExecutionVariable = {
-  key: string;
-  value: string;
-  category: string;
-  hcl: boolean;
-  priority: boolean;
-  sensitive: boolean;
-};
-
-export async function executionVariables(
-  workspaceId: string,
-  orgId: string,
-  projectId: string | null,
-  workspaceVariableOverrides?: readonly Readonly<
-    Pick<ExecutionVariable, "key" | "value" | "category" | "hcl" | "sensitive">
-  >[],
-): Promise<ExecutionVariable[]> {
-  const [workspaceVars, workspaceLinks, projectLinks, orgVariableSets] = await Promise.all([
-    workspaceVariableOverrides === undefined
-      ? db.query.workspaceVariables.findMany({ where: eq(workspaceVariables.workspaceId, workspaceId) })
-      : Promise.resolve(workspaceVariableOverrides),
-    db.query.variableSetWorkspaces.findMany({ where: eq(variableSetWorkspaces.workspaceId, workspaceId) }),
-    projectId === null
-      ? Promise.resolve([])
-      : db.query.variableSetProjects.findMany({ where: eq(variableSetProjects.projectId, projectId) }),
-    db.query.variableSets.findMany({
-      where: eq(variableSets.orgId, orgId),
-      orderBy: [asc(variableSets.name), asc(variableSets.id)],
-    }),
-  ]);
-  const attached = new Set([
-    ...workspaceLinks.map((link: { readonly variableSetId: string }): string => link.variableSetId),
-    ...projectLinks.map((link: { readonly variableSetId: string }): string => link.variableSetId),
-  ]);
-  const workspaceSetIds = new Set(workspaceLinks.map((link): string => link.variableSetId));
-  const projectSetIds = new Set(projectLinks.map((link): string => link.variableSetId));
-  const ownedProjectSetIds = new Set(
-    orgVariableSets
-      .filter((set): boolean => projectId !== null && set.parentProjectId === projectId)
-      .map((set): string => set.id),
-  );
-  const activeSets = orgVariableSets
-    .filter(
-      (vs: { readonly global: boolean | null; readonly id: string }): boolean =>
-        vs.global === true || attached.has(vs.id) || ownedProjectSetIds.has(vs.id),
-    )
-    .sort((left, right): number => compareVariableSets(left, right, workspaceSetIds, projectSetIds));
-  const activeSetIds = activeSets.map((vs: { readonly id: string }): string => vs.id);
-
-  // Build priority lookup
-  const prioritySetIds = new Set(
-    activeSets
-      .filter((vs: { readonly priority: boolean | null; readonly id: string }): boolean => vs.priority === true)
-      .map((vs: { readonly id: string }): string => vs.id),
-  );
-
-  const setVars =
-    activeSetIds.length === 0
-      ? []
-      : await db.query.variableSetVariables.findMany({
-          where: inArray(variableSetVariables.variableSetId, activeSetIds),
-          orderBy: [asc(variableSetVariables.id)],
-        });
-  const setOrder = new Map(activeSets.map((set, index): [string, number] => [set.id, index]));
-  const orderedSetVars = [...setVars].sort(
-    (left, right): number =>
-      (setOrder.get(left.variableSetId) ?? Number.MAX_SAFE_INTEGER) -
-        (setOrder.get(right.variableSetId) ?? Number.MAX_SAFE_INTEGER) || compareCodePoints(left.id, right.id),
-  );
-
-  const effective = new Map<string, ExecutionVariable>();
-
-  // Decrypt sensitive variable values for execution (todo 167/168): rows
-  // store sensitive values encrypted at rest; runs need the plaintext.
-  // Overrides carry plaintext already (no encrypted column).
-  const decryptIfNeeded = async (variable: {
-    readonly value: string;
-    readonly valueEncrypted?: string | null;
-  }): Promise<string> =>
-    "valueEncrypted" in variable &&
-    variable.valueEncrypted !== null &&
-    variable.valueEncrypted !== undefined &&
-    variable.valueEncrypted !== ""
-      ? decryptSecret(variable.valueEncrypted)
-      : variable.value;
-
-  // 1. Non-priority variable set variables first
-  for (const variable of orderedSetVars) {
-    if (!prioritySetIds.has(variable.variableSetId)) {
-      effective.set(`${variable.category}:${variable.key}`, {
-        ...variable,
-        value: await decryptIfNeeded(variable),
-        hcl: variable.hcl === true,
-        priority: false,
-        sensitive: variable.sensitive === true,
-      });
-    }
-  }
-
-  // 2. Workspace variables override non-priority sets
-  for (const variable of workspaceVars) {
-    effective.set(`${variable.category}:${variable.key}`, {
-      ...variable,
-      value: await decryptIfNeeded(variable),
-      hcl: variable.hcl === true,
-      priority: false,
-      sensitive: variable.sensitive === true,
-    });
-  }
-
-  // 3. Priority variable set variables override everything
-  for (const variable of orderedSetVars) {
-    if (prioritySetIds.has(variable.variableSetId)) {
-      effective.set(`${variable.category}:${variable.key}`, {
-        ...variable,
-        value: await decryptIfNeeded(variable),
-        hcl: variable.hcl === true,
-        priority: true,
-        sensitive: variable.sensitive === true,
-      });
-    }
-  }
-
-  return [...effective.values()];
-}
-
 type ArchiveExtractionContext = Readonly<{
   runId?: string;
   phase?: string;
@@ -2041,7 +1846,7 @@ async function collectRunTaskExecutions(
 ): Promise<Map<string, RunTaskExecution>> {
   const [bindings, globalTasks] = await Promise.all([
     db.query.workspaceRunTasks.findMany({
-      where: and(eq(workspaceRunTasks.workspaceId, workspace.id), eq(workspaceRunTasks.stage, stage)),
+      where: eq(workspaceRunTasks.workspaceId, workspace.id),
       orderBy: [asc(workspaceRunTasks.id)],
     }),
     db.query.runTasks.findMany({
@@ -2059,6 +1864,7 @@ async function collectRunTaskExecutions(
   );
   const executions = new Map<string, RunTaskExecution>();
   for (const binding of bindings) {
+    if (!(binding.stages ?? [binding.stage]).includes(stage)) continue;
     const task = tasksById.get(binding.runTaskId);
     if (task !== undefined)
       executions.set(task.id, { task, enforcementLevel: binding.enforcementLevel, isGlobal: false });
@@ -2266,12 +2072,8 @@ async function settleRunTaskResult(
   if (status !== "running") return { status, message, resultUrl };
   const latest = await waitForTaskSettlement(resultId, timeoutMs, runId);
   if (latest === "canceled") {
-    const canceledMessage = "Run task canceled with its run.";
-    await db
-      .update(runTaskResults)
-      .set({ status: "canceled", message: canceledMessage })
-      .where(eq(runTaskResults.id, resultId));
-    return { status: "canceled", message: canceledMessage, resultUrl };
+    // The stage owner closes this result and its undelivered siblings together.
+    return { status: "canceled", message: null, resultUrl };
   }
   if (latest !== undefined && ["passed", "failed"].includes(latest.status)) {
     return { status: latest.status, message: latest.message, resultUrl: latest.url };
@@ -2292,27 +2094,9 @@ async function executeSingleRunTask(
   run: typeof runs.$inferSelect | undefined,
   timeoutMs: number,
   entry: PendingRunTaskEntry,
-  entryList: readonly PendingRunTaskEntry[],
-  index: number,
 ): Promise<{ canceled: boolean; blockingFailed: boolean }> {
   const { enforcementLevel, isGlobal, task, resultId } = entry;
-  // Issue #584: a cancel during a run-task wait must stop the wait instead
-  // of holding the workspace lock/concurrency slot until the 1h timeout.
-  // Mark this and all not-yet-run results canceled and bail; the caller
-  // treats a false return as blocking, and the phase catch turns it into a
-  // clean "Run canceled." log line for an already-canceled run.
-  if (await runWasCanceled(runId)) {
-    await db
-      .update(runTaskResults)
-      .set({ status: "canceled", message: "Run task canceled with its run." })
-      .where(
-        inArray(
-          runTaskResults.id,
-          entryList.slice(index).map((remaining): string => remaining.resultId),
-        ),
-      );
-    return { canceled: true, blockingFailed: false };
-  }
+  if (await runWasCanceled(runId)) return { canceled: true, blockingFailed: false };
   const { payload, headers } = await buildRunTaskPayload(
     runId,
     workspace,
@@ -2358,19 +2142,25 @@ async function executeRunTasks(
 
   const entryList = await insertPendingRunTaskResults(runId, executions);
 
-  for (const [index, entry] of entryList.entries()) {
-    const outcome = await executeSingleRunTask(
-      runId,
-      workspace,
-      orgName,
-      stage,
-      run,
-      timeoutMs,
-      entry,
-      entryList,
-      index,
-    );
-    if (outcome.canceled) return false;
+  for (const entry of entryList) {
+    const outcome = await executeSingleRunTask(runId, workspace, orgName, stage, run, timeoutMs, entry);
+    if (outcome.canceled) {
+      // Cancellation can arrive before delivery or during a callback wait.
+      // Preserve already settled verdicts, including a concurrent callback.
+      await db
+        .update(runTaskResults)
+        .set({ status: "canceled", message: "Run task canceled with its run." })
+        .where(
+          and(
+            inArray(
+              runTaskResults.id,
+              entryList.map((task) => task.resultId),
+            ),
+            inArray(runTaskResults.status, ["pending", "running"]),
+          ),
+        );
+      return false;
+    }
     if (outcome.blockingFailed) proceed = false;
   }
 
@@ -2600,9 +2390,7 @@ async function loadPlanExecutionScope(runId: string): Promise<{
   if (rawRun === undefined) return null;
   if (FINAL_RUN_STATUSES.includes(rawRun.status)) return null;
 
-  const workspace = await db.query.workspaces.findFirst({
-    where: eq(workspaces.id, rawRun.workspaceId),
-  });
+  const workspace = await workspaceForRun(rawRun);
 
   if (workspace === undefined) return null;
 
@@ -2694,19 +2482,14 @@ async function runPlanBinaryOrSimulated(
   runId: string,
   run: PlanRunFlags,
   executionDir: string,
-  envVars: Record<string, string>,
-  tfVarsLines: readonly string[],
-  runTfVarsLines: readonly string[],
-  requestedTool: string,
-  requestedVersion: string,
-  hasTfFiles: boolean,
-  isSimulatedAllowed: boolean,
+  files: PlanExecutionContext,
   planTimeoutMs: number,
 ): Promise<{ planHasChanges: boolean; proceed: boolean; resolvedBinaryPath: string | undefined }> {
+  const { envVars, variableFileArgs, requestedTool, requestedVersion, hasTfFiles, isSimulatedAllowed } = files;
   const planHasChanges = true;
   const resolved = isSimulatedAllowed ? null : await ensureBinary(requestedTool, requestedVersion);
   if (resolved !== null && hasTfFiles) {
-    const planArgs = buildPlanArgs(resolved.binaryPath, run, tfVarsLines, runTfVarsLines);
+    const planArgs = buildPlanArgs(resolved.binaryPath, run, variableFileArgs);
     const planOutcome = await runPlanInitAndPlan(runId, resolved, executionDir, envVars, planArgs, planTimeoutMs);
     if (!planOutcome.proceed) return { planHasChanges, proceed: false, resolvedBinaryPath: resolved.binaryPath };
     return { planHasChanges: planOutcome.planHasChanges, proceed: true, resolvedBinaryPath: resolved.binaryPath };
@@ -2911,19 +2694,7 @@ async function executeRunImpl(runId: string): Promise<void> {
     const plan =
       native !== null
         ? await runNativePlan(runId, native, run, prepared.executionDir, workDir, planFiles, planTimeoutMs)
-        : await runPlanBinaryOrSimulated(
-            runId,
-            run,
-            prepared.executionDir,
-            planFiles.envVars,
-            planFiles.tfVarsLines,
-            planFiles.runTfVarsLines,
-            planFiles.requestedTool,
-            planFiles.requestedVersion,
-            planFiles.hasTfFiles,
-            planFiles.isSimulatedAllowed,
-            planTimeoutMs,
-          );
+        : await runPlanBinaryOrSimulated(runId, run, prepared.executionDir, planFiles, planTimeoutMs);
     if (!plan.proceed) return;
     await runPlanFinalizeStages(
       runId,
@@ -3396,7 +3167,7 @@ async function seedApplyExecutionDir(
     throw new Error("Saved plan file 'tfplan' is missing; cannot apply run.");
   }
   if (savedPlanRequired && applyStatePayload !== null && applyStatePayload !== "") {
-    await writeFile(join(executionDir, "terraform.tfstate"), decodeStatePayload(applyStatePayload), { mode: 0o600 });
+    await writePrivateInput(executionDir, "terraform.tfstate", decodeStatePayload(applyStatePayload));
     await writeLog(runId, "apply", `[terrence] Seeded workspace state for saved plan apply.`);
   }
   if (savedPlanRequired) await writeLocalBackendOverride(executionDir);
@@ -3603,12 +3374,36 @@ async function seedPlanExecutionState(
   });
   const plannedState = { id: latestState?.id ?? null, serial: latestState?.serial ?? 0 };
   if (latestState !== undefined && typeof latestState.statePayload === "string" && latestState.statePayload !== "") {
-    await writeFile(join(executionDir, "terraform.tfstate"), decodeStatePayload(latestState.statePayload), {
-      mode: 0o600,
-    });
+    await writePrivateInput(executionDir, "terraform.tfstate", decodeStatePayload(latestState.statePayload));
     await writeLog(runId, "plan", `[terrence] Seeded workspace state serial #${latestState.serial}.`);
   }
   return { executionDir, plannedState };
+}
+
+// The order of these flags is part of Terraform variable precedence. Keep
+// only the filenames once the inputs are on disk, including during long runs.
+async function writeVariableFiles(
+  executionDir: string,
+  variables: Awaited<ReturnType<typeof executionVariables>>,
+  runLines: readonly string[],
+  runId?: string,
+): Promise<string[]> {
+  const workspaceLines = variables
+    .filter((variable) => variable.category === "terraform")
+    .map((variable) => terraformVariableLine(variable.key, variable.value, variable.hcl));
+  const args: string[] = [];
+  for (const [scope, lines] of [
+    ["workspace", workspaceLines],
+    ["run", runLines],
+  ] as const) {
+    if (lines.length === 0) continue;
+    const filename = `terrence.${scope}.tfvars`;
+    await writePrivateInput(executionDir, filename, lines.join("\n"));
+    args.push(`-var-file=${filename}`);
+    if (runId !== undefined)
+      await writeLog(runId, "plan", `[terrence] Injected ${lines.length} ${scope} Terraform variables.`);
+  }
+  return args;
 }
 
 async function buildPlanExecutionFiles(
@@ -3617,27 +3412,13 @@ async function buildPlanExecutionFiles(
   executionDir: string,
   runVariables: unknown,
   debuggingMode: boolean,
-): Promise<{ envVars: Record<string, string>; tfVarsLines: string[]; runTfVarsLines: string[] }> {
+): Promise<{ envVars: Record<string, string>; variableFileArgs: string[] }> {
   const vars = await executionVariables(workspace.id, workspace.orgId, workspace.projectId);
-
-  const envVars = buildRunPhaseEnv(vars, runVariables, await runTerraformEnv(runId, workspace, "plan", vars));
+  const identity = await runTerraformEnv(runId, workspace, "plan", vars);
+  const { envVars, runTfVarsLines } = buildRunInputs("plan", vars, runVariables, identity);
   if (debuggingMode) envVars["TF_LOG"] = "TRACE";
-  const tfVarsLines = vars
-    .filter((variable: { readonly category: string }): boolean => variable.category === "terraform")
-    .map((variable: { readonly key: string; readonly hcl: boolean; readonly value: string }): string =>
-      terraformVariableLine(variable.key, variable.value, variable.hcl),
-    );
-
-  if (tfVarsLines.length > 0) {
-    await writeFile(join(executionDir, "terrence.workspace.tfvars"), tfVarsLines.join("\n"), { mode: 0o600 });
-    await writeLog(runId, "plan", `[terrence] Injected ${tfVarsLines.length} workspace Terraform variables.`);
-  }
-  const runTfVarsLines = runTerraformVariableLines(runVariables, vars);
-  if (runTfVarsLines.length > 0) {
-    await writeFile(join(executionDir, "terrence.run.tfvars"), runTfVarsLines.join("\n"), { mode: 0o600 });
-    await writeLog(runId, "plan", `[terrence] Injected ${runTfVarsLines.length} run Terraform variables.`);
-  }
-  return { envVars, tfVarsLines, runTfVarsLines };
+  const variableFileArgs = await writeVariableFiles(executionDir, vars, runTfVarsLines, runId);
+  return { envVars, variableFileArgs };
 }
 
 type PlanRunFlags = Readonly<{
@@ -3658,19 +3439,13 @@ function planTargetArgs(run: PlanRunFlags): string[] {
   ];
 }
 
-function buildPlanArgs(
-  binary: string,
-  run: PlanRunFlags,
-  tfVarsLines: readonly string[],
-  runTfVarsLines: readonly string[],
-): string[] {
+function buildPlanArgs(binary: string, run: PlanRunFlags, variableFileArgs: readonly string[]): string[] {
   const planArgs = [binary, "plan", "-no-color", "-input=false", "-detailed-exitcode"];
   if (!run.refresh) planArgs.push("-refresh=false");
   if (run.refreshOnly || run.operation === "action_only") planArgs.push("-refresh-only");
   if (run.isDestroy === true) planArgs.push("-destroy");
   planArgs.push(...planTargetArgs(run));
-  if (tfVarsLines.length > 0) planArgs.push("-var-file=terrence.workspace.tfvars");
-  if (runTfVarsLines.length > 0) planArgs.push("-var-file=terrence.run.tfvars");
+  planArgs.push(...variableFileArgs);
   planArgs.push("-out=tfplan");
   return planArgs;
 }
@@ -4061,7 +3836,12 @@ async function buildApplyEnvVars(
   // Run-scoped variables ride the apply environment exactly like the
   // plan environment (issue #577): provider credentials injected at
   // plan time must still be present at apply time.
-  const envVars = buildRunPhaseEnv(vars, runVariables, await runTerraformEnv(runId, workspace, "apply", vars));
+  const { envVars } = buildRunInputs(
+    "apply",
+    vars,
+    runVariables,
+    await runTerraformEnv(runId, workspace, "apply", vars),
+  );
   if (debuggingMode) envVars["TF_LOG"] = "TRACE";
   return envVars;
 }
@@ -4175,9 +3955,7 @@ async function saveApplyStateVersion(
     {
       id: crypto.randomUUID(),
       workspaceId,
-      statePayload: await encryptStatePayload(statePayload),
-      jsonState: await encryptStatePayload(jsonState),
-      jsonStateOutputs: await encryptStatePayload(jsonStateOutputs),
+      ...(await encryptStateFields(statePayload, jsonState, jsonStateOutputs)),
       runId,
       createdBy,
       vcsCommitSha,
@@ -4312,9 +4090,7 @@ async function loadApplyExecutionScope(runId: string): Promise<{
   if (run === undefined) return null;
   if (run.status === "canceled" || run.status === "force_canceled") return null;
 
-  const workspace = await db.query.workspaces.findFirst({
-    where: eq(workspaces.id, run.workspaceId),
-  });
+  const workspace = await workspaceForRun(run);
 
   if (workspace === undefined) {
     log.error("Workspace missing for run", { runId });
@@ -6160,8 +5936,7 @@ function assessmentCoordinatorEpoch(): number | null {
 function assertAssessmentCoordinatorOwnership(): void {
   const expectedEpoch = assessmentCoordinatorEpoch();
   if (!haEnabled() || expectedEpoch === null) return;
-  const current = controlPlaneCoordinatorState();
-  if (!isControlPlaneCoordinatorLeader() || current.fencingEpoch !== expectedEpoch) {
+  if (!isControlPlaneCoordinatorLeader(expectedEpoch)) {
     throw new AssessmentCoordinatorLeaseLostError();
   }
 }
@@ -6228,22 +6003,21 @@ function assessmentWorkDir(assessmentResultId: string): string {
 
 type AssessmentBasis = Readonly<{
   appliedRun: typeof runs.$inferSelect;
+  appliedWorkspace: typeof workspaces.$inferSelect;
   configurationVersionId: string;
 }>;
 
 async function loadAssessmentBasis(workspaceId: string): Promise<AssessmentBasis> {
   const appliedRun = await db.query.runs.findFirst({
     where: and(eq(runs.workspaceId, workspaceId), eq(runs.status, "applied"), isNotNull(runs.configurationVersionId)),
-    orderBy: [desc(runs.createdAt)],
+    orderBy: [desc(runs.createdAt), desc(runs.id)],
   });
-  if (
-    appliedRun === undefined ||
-    appliedRun.configurationVersionId === null ||
-    appliedRun.configurationVersionId === undefined
-  ) {
+  if (appliedRun?.configurationVersionId == null) {
     throw new Error("No successfully applied configuration is available for assessment.");
   }
-  return { appliedRun, configurationVersionId: appliedRun.configurationVersionId };
+  const appliedWorkspace = await workspaceForRun(appliedRun);
+  if (appliedWorkspace === undefined) throw new Error("Assessment workspace no longer exists.");
+  return { appliedRun, appliedWorkspace, configurationVersionId: appliedRun.configurationVersionId };
 }
 
 async function prepareAssessmentExecutionDir(
@@ -6264,7 +6038,7 @@ async function prepareAssessmentExecutionDir(
 
   await mkdir(workDir, { recursive: true, mode: 0o700 });
   if (
-    !(await extractTarArchive(configuration.archivePath, workDir, undefined, {
+    !(await extractTarArchive(configuration.archivePath, workDir, workspace.workingDirectory, {
       phase: "assessment",
       preserveRepositoryRoot: configuration.ingressAttributes?.vcsProvider === "azure_devops",
     }))
@@ -6276,9 +6050,7 @@ async function prepareAssessmentExecutionDir(
   if (!dirFiles.some((file: string): boolean => file.endsWith(".tf") || file.endsWith(".tf.json"))) {
     throw new Error("No Terraform configuration files were found for assessment.");
   }
-  await writeFile(join(executionDir, "terrence_backend_override.tf"), 'terraform {\n  backend "local" {}\n}\n', {
-    mode: 0o600,
-  });
+  await writeLocalBackendOverride(executionDir);
   return executionDir;
 }
 
@@ -6294,9 +6066,7 @@ async function seedAssessmentState(workspace: typeof workspaces.$inferSelect, ex
   if (typeof latestState?.statePayload !== "string" || latestState.statePayload === "") {
     throw new Error("No finalized workspace state is available for assessment.");
   }
-  await writeFile(join(executionDir, "terraform.tfstate"), decodeStatePayload(latestState.statePayload), {
-    mode: 0o600,
-  });
+  await writePrivateInput(executionDir, "terraform.tfstate", decodeStatePayload(latestState.statePayload));
 }
 
 async function assessmentIdentityEnvironment(
@@ -6336,7 +6106,7 @@ async function prepareAssessmentTerraformEnv(
   organization: typeof organizations.$inferSelect | undefined,
   executionDir: string,
 ): Promise<{
-  variables: Awaited<ReturnType<typeof executionVariables>>;
+  variableFileArgs: string[];
   environment: Record<string, string>;
   assessmentTimeoutMs: number;
   requestedTool: string;
@@ -6353,31 +6123,17 @@ async function prepareAssessmentTerraformEnv(
     variables,
     executionDir,
   );
-  const environment = buildRunPhaseEnv(variables, appliedRun.variables, identity.environment);
+  const { envVars: environment, runTfVarsLines } = buildRunInputs(
+    "plan",
+    variables,
+    appliedRun.variables,
+    identity.environment,
+  );
+  const variableFileArgs = await writeVariableFiles(executionDir, variables, runTfVarsLines);
   const requestedTool = workspace.iacBinary ?? organization?.defaultIacBinary ?? "terraform";
   const requestedVersion =
     appliedRun.terraformVersion ?? workspace.terraformVersion ?? organization?.defaultTerraformVersion ?? "latest";
-  return { variables, environment, assessmentTimeoutMs, requestedTool, requestedVersion };
-}
-
-async function writeAssessmentTfVarsFiles(
-  executionDir: string,
-  variables: Awaited<ReturnType<typeof executionVariables>>,
-  appliedRunVariables: unknown,
-): Promise<{ terraformVariables: string[]; appliedRunTfVarsLines: string[] }> {
-  const terraformVariables = variables
-    .filter((variable: Readonly<{ category: string }>): boolean => variable.category === "terraform")
-    .map((variable: Readonly<{ key: string; hcl: boolean; value: string }>): string =>
-      terraformVariableLine(variable.key, variable.value, variable.hcl),
-    );
-  if (terraformVariables.length > 0) {
-    await writeFile(join(executionDir, "terrence.workspace.tfvars"), terraformVariables.join("\n"), { mode: 0o600 });
-  }
-  const appliedRunTfVarsLines = runTerraformVariableLines(appliedRunVariables, variables);
-  if (appliedRunTfVarsLines.length > 0) {
-    await writeFile(join(executionDir, "terrence.run.tfvars"), appliedRunTfVarsLines.join("\n"), { mode: 0o600 });
-  }
-  return { terraformVariables, appliedRunTfVarsLines };
+  return { variableFileArgs, environment, assessmentTimeoutMs, requestedTool, requestedVersion };
 }
 
 async function runAssessmentPlanCapture(
@@ -6387,8 +6143,7 @@ async function runAssessmentPlanCapture(
   environment: Record<string, string>,
   assessmentTimeoutMs: number,
   workDir: string,
-  terraformVariables: readonly string[],
-  appliedRunTfVarsLines: readonly string[],
+  variableFileArgs: readonly string[],
   appendOutput: (text: string) => void,
 ): Promise<JsonObject> {
   const init = await captureProcess(
@@ -6403,8 +6158,7 @@ async function runAssessmentPlanCapture(
   if (init.exitCode !== 0) throw new Error(`${resolved.tool} init failed with exit code ${String(init.exitCode)}`);
 
   const planArgs = [resolved.binaryPath, "plan", "-no-color", "-input=false", "-detailed-exitcode", "-out=tfplan"];
-  if (terraformVariables.length > 0) planArgs.push("-var-file=terrence.workspace.tfvars");
-  if (appliedRunTfVarsLines.length > 0) planArgs.push("-var-file=terrence.run.tfvars");
+  planArgs.push(...variableFileArgs);
   const plan = await captureProcess(
     assessmentResultId,
     planArgs,
@@ -6640,16 +6394,16 @@ async function executeAssessmentImpl(assessmentResultId: string): Promise<void> 
       providerSchema = parseJsonObject(process.env["SIMULATED_ASSESSMENT_SCHEMA"] ?? "{}");
       appendOutput("[terrence] Simulated health assessment completed.");
     } else {
-      const executionDir = await prepareAssessmentExecutionDir(basis.configurationVersionId, workDir, workspace);
-      await seedAssessmentState(workspace, executionDir);
+      const { appliedWorkspace } = basis;
+      const executionDir = await prepareAssessmentExecutionDir(basis.configurationVersionId, workDir, appliedWorkspace);
+      await seedAssessmentState(appliedWorkspace, executionDir);
       const terraformEnv = await prepareAssessmentTerraformEnv(
         assessmentResultId,
         appliedRun,
-        workspace,
+        appliedWorkspace,
         organization,
         executionDir,
       );
-      const tfVarsFiles = await writeAssessmentTfVarsFiles(executionDir, terraformEnv.variables, appliedRun.variables);
       const resolved = await ensureBinary(terraformEnv.requestedTool, terraformEnv.requestedVersion);
       if (resolved === null)
         throw new Error(`Unable to resolve CLI binary '${terraformEnv.requestedTool}' for assessment.`);
@@ -6673,8 +6427,7 @@ async function executeAssessmentImpl(assessmentResultId: string): Promise<void> 
         environment,
         terraformEnv.assessmentTimeoutMs,
         workDir,
-        tfVarsFiles.terraformVariables,
-        tfVarsFiles.appliedRunTfVarsLines,
+        terraformEnv.variableFileArgs,
         appendOutput,
       );
       providerSchema = await readAssessmentProviderSchema(
@@ -6808,58 +6561,81 @@ let coordinatorWorkerGeneration = 0;
 let durableWorkerQueueStarted = false;
 let workerQueueCursor: { createdAt: number; id: string } = { createdAt: 0, id: "" };
 
+// The claim only needs scheduling fields. Leave variables, plan data and
+// other payloads in the database until execution owns the run.
+const queueRunColumns = {
+  id: true,
+  workspaceId: true,
+  planOnly: true,
+  savePlan: true,
+  statusTimestamps: true,
+} as const;
+type QueueRun = Pick<typeof runs.$inferSelect, keyof typeof queueRunColumns>;
+const scheduledWorkspaceColumns = {
+  id: true,
+  orgId: true,
+  locked: true,
+  lockedReason: true,
+  executionMode: true,
+  agentPoolId: true,
+  projectId: true,
+} as const;
+const pendingWorkspaceColumns = { ...scheduledWorkspaceColumns, trustedExecution: true, iacBinary: true } as const;
+type QueueWorkspace = Pick<typeof workspaces.$inferSelect, keyof typeof pendingWorkspaceColumns>;
+type QueueProject = Pick<typeof projects.$inferSelect, "id" | "allowedExecutionModes">;
+type QueueOrganization = Pick<typeof organizations.$inferSelect, "id" | "requireHardIsolation">;
+
 type QueuePageContext = Readonly<{
-  workspacesById: ReadonlyMap<string, typeof workspaces.$inferSelect>;
+  workspacesById: ReadonlyMap<string, QueueWorkspace>;
   poolsById: ReadonlyMap<string, typeof agentPools.$inferSelect>;
-  projectsById: ReadonlyMap<string, typeof projects.$inferSelect>;
-  organizationsById: ReadonlyMap<string, typeof organizations.$inferSelect>;
+  projectsById: ReadonlyMap<string, QueueProject>;
+  organizationsById: ReadonlyMap<string, QueueOrganization>;
   allowedWorkspacesByPool: ReadonlyMap<string, ReadonlySet<string>>;
   allowedProjectsByPool: ReadonlyMap<string, ReadonlySet<string>>;
   noAllowedIds: ReadonlySet<string>;
 }>;
 
-async function prefetchQueuePageContext(pendingRuns: readonly (typeof runs.$inferSelect)[]): Promise<QueuePageContext> {
+async function prefetchQueuePageContext(pendingRuns: readonly QueueRun[]): Promise<QueuePageContext> {
   // Pre-fetch workspaces to avoid N+1 inside the loop
   const workspaceIds = [...new Set(pendingRuns.map((run): string => run.workspaceId))];
-  const workspacesById =
-    workspaceIds.length === 0
-      ? new Map<string, typeof workspaces.$inferSelect>()
-      : new Map(
-          (
-            await db.query.workspaces.findMany({
-              where: inArray(workspaces.id, workspaceIds),
-            })
-          ).map((ws): [string, typeof workspaces.$inferSelect] => [ws.id, ws]),
-        );
+  const workspaceRows = await db.query.workspaces.findMany({
+    columns: pendingWorkspaceColumns,
+    where: inArray(workspaces.id, workspaceIds),
+  });
+  const workspacesById = new Map(workspaceRows.map((ws): [string, QueueWorkspace] => [ws.id, ws]));
 
-  // Resolve queue eligibility inputs once per page instead of querying the
-  // same pool, project, organization, and scope rows for every candidate.
+  // Locked runs need only their block reason. Agent dispatch checks pool
+  // grants, while the local executor checks project and organization policy.
+  const unlocked = workspaceRows.filter((workspace): boolean => workspace.locked !== true);
+  const local = unlocked.filter((workspace): boolean => workspace.executionMode !== "agent");
   const agentPoolIds = [
     ...new Set(
-      [...workspacesById.values()]
+      unlocked
         .filter((workspace): boolean => workspace.executionMode === "agent" && workspace.agentPoolId !== null)
         .map((workspace): string | null => workspace.agentPoolId)
         .filter((id): id is string => id !== null),
     ),
   ];
   const projectIds = [
-    ...new Set(
-      [...workspacesById.values()]
-        .map((workspace): string | null => workspace.projectId)
-        .filter((id): id is string => id !== null),
-    ),
+    ...new Set(local.map((workspace): string | null => workspace.projectId).filter((id): id is string => id !== null)),
   ];
-  const organizationIds = [...new Set([...workspacesById.values()].map((workspace): string => workspace.orgId))];
+  const organizationIds = [...new Set(local.map((workspace): string => workspace.orgId))];
   const [poolRows, projectRows, organizationRows, allowedWorkspaceRows, allowedProjectRows] = await Promise.all([
     agentPoolIds.length === 0
       ? Promise.resolve([])
       : db.query.agentPools.findMany({ where: inArray(agentPools.id, agentPoolIds) }),
     projectIds.length === 0
       ? Promise.resolve([])
-      : db.query.projects.findMany({ where: inArray(projects.id, projectIds) }),
+      : db.query.projects.findMany({
+          columns: { id: true, allowedExecutionModes: true },
+          where: inArray(projects.id, projectIds),
+        }),
     organizationIds.length === 0
       ? Promise.resolve([])
-      : db.query.organizations.findMany({ where: inArray(organizations.id, organizationIds) }),
+      : db.query.organizations.findMany({
+          columns: { id: true, requireHardIsolation: true },
+          where: inArray(organizations.id, organizationIds),
+        }),
     agentPoolIds.length === 0
       ? Promise.resolve([])
       : db.query.agentPoolAllowedWorkspaces.findMany({
@@ -6872,14 +6648,9 @@ async function prefetchQueuePageContext(pendingRuns: readonly (typeof runs.$infe
         }),
   ]);
   const poolsById = new Map(poolRows.map((pool): [string, typeof agentPools.$inferSelect] => [pool.id, pool]));
-  const projectsById = new Map(
-    projectRows.map((project): [string, typeof projects.$inferSelect] => [project.id, project]),
-  );
+  const projectsById = new Map(projectRows.map((project): [string, QueueProject] => [project.id, project]));
   const organizationsById = new Map(
-    organizationRows.map((organization): [string, typeof organizations.$inferSelect] => [
-      organization.id,
-      organization,
-    ]),
+    organizationRows.map((organization): [string, QueueOrganization] => [organization.id, organization]),
   );
   const allowedWorkspacesByPool = new Map<string, Set<string>>();
   for (const row of allowedWorkspaceRows) {
@@ -6904,7 +6675,7 @@ async function prefetchQueuePageContext(pendingRuns: readonly (typeof runs.$infe
   };
 }
 
-async function noteLockedQueueRun(runId: string, workspace: typeof workspaces.$inferSelect): Promise<void> {
+async function noteLockedQueueRun(runId: string, workspace: QueueWorkspace): Promise<void> {
   // A lock acquired after run creation parks the run silently (issue
   // #575). Log the block throttled instead of parking with no signal.
   if (notePlanLockLogged(runId)) {
@@ -6920,7 +6691,7 @@ async function noteLockedQueueRun(runId: string, workspace: typeof workspaces.$i
   }
 }
 
-function buildRunClaimWhere(run: typeof runs.$inferSelect): SQL | undefined {
+function buildRunClaimWhere(run: QueueRun): SQL | undefined {
   // Atomic conditional claim: only claim if no planning/applying run exists for this workspace,
   // and the run is still pending.
   // Speculative/plan-only runs do NOT block the queue — they can run alongside other runs.
@@ -6949,8 +6720,8 @@ function buildRunClaimWhere(run: typeof runs.$inferSelect): SQL | undefined {
 }
 
 async function claimAgentPoolRun(
-  run: typeof runs.$inferSelect,
-  workspace: typeof workspaces.$inferSelect,
+  run: QueueRun,
+  workspace: QueueWorkspace,
   ctx: QueuePageContext,
   claimWhere: SQL | undefined,
   claimedRunIds: string[],
@@ -7029,11 +6800,7 @@ async function claimAgentPoolRun(
       runId: run.id,
       agentPoolId: pool.id,
       phase: "plan",
-      // Resolve the IaC binary now so claimAgentJob can route by
-      // capability. Unset workspace binary means terraform for agent
-      // execution (the tfc-agent contract); the org default only
-      // applies to locally executed runs.
-      iacBinary: workspace.iacBinary ?? "terraform",
+      iacBinary: agentPlanBinary(run.id, workspace.iacBinary),
       fencingToken: 0,
       status: "queued",
       createdAt: Date.now(),
@@ -7048,8 +6815,8 @@ async function claimAgentPoolRun(
 }
 
 async function enforceQueueExecutorPolicy(
-  run: typeof runs.$inferSelect,
-  workspace: typeof workspaces.$inferSelect,
+  run: QueueRun,
+  workspace: QueueWorkspace,
   ctx: QueuePageContext,
   claimWhere: SQL | undefined,
 ): Promise<boolean> {
@@ -7096,8 +6863,8 @@ async function enforceQueueExecutorPolicy(
 }
 
 async function rejectLocalExecutionRun(
-  run: typeof runs.$inferSelect,
-  workspace: typeof workspaces.$inferSelect,
+  run: QueueRun,
+  workspace: QueueWorkspace,
   claimWhere: SQL | undefined,
 ): Promise<void> {
   // Local-execution workspaces never run on the server (issue #567):
@@ -7131,8 +6898,8 @@ async function rejectLocalExecutionRun(
 }
 
 async function claimLocalRun(
-  run: typeof runs.$inferSelect,
-  workspace: typeof workspaces.$inferSelect,
+  run: QueueRun,
+  workspace: QueueWorkspace,
   claimWhere: SQL | undefined,
   claimedRunIds: string[],
   claimedWorkspaceIds: Set<string>,
@@ -7175,10 +6942,9 @@ async function claimLocalRun(
 }
 
 async function dispatchQueuedRun(
-  run: typeof runs.$inferSelect,
-  workspace: typeof workspaces.$inferSelect | undefined,
+  run: QueueRun,
+  workspace: QueueWorkspace | undefined,
   ctx: QueuePageContext,
-  claimWhere: SQL | undefined,
   claimedRunIds: string[],
   claimedWorkspaceIds: Set<string>,
 ): Promise<void> {
@@ -7190,6 +6956,7 @@ async function dispatchQueuedRun(
     return;
   }
 
+  const claimWhere = buildRunClaimWhere(run);
   if (workspace.executionMode === "agent") {
     await claimAgentPoolRun(run, workspace, ctx, claimWhere, claimedRunIds, claimedWorkspaceIds);
     return;
@@ -7211,6 +6978,27 @@ async function dispatchQueuedRun(
   await claimLocalRun(run, workspace, claimWhere, claimedRunIds, claimedWorkspaceIds);
 }
 
+// Prepare both keyset pages once and bind the live cursor on each poll.
+const RUN_QUEUE_PAGE_SIZE = 50;
+const runQueuePage = {
+  columns: { ...queueRunColumns, createdAt: true } as const,
+  orderBy: [asc(runs.createdAt), asc(runs.id)],
+  limit: RUN_QUEUE_PAGE_SIZE,
+};
+const firstPendingRuns = db.query.runs.findMany({ ...runQueuePage, where: eq(runs.status, "pending") }).prepare();
+const nextPendingRuns = db.query.runs
+  .findMany({
+    ...runQueuePage,
+    where: and(
+      eq(runs.status, "pending"),
+      or(
+        gt(runs.createdAt, sql.placeholder("cursorCreatedAt")),
+        and(eq(runs.createdAt, sql.placeholder("cursorCreatedAt")), gt(runs.id, sql.placeholder("cursorId"))),
+      ),
+    ),
+  })
+  .prepare();
+
 export async function pollWorkerQueue(): Promise<string[]> {
   return withQueueGate("worker", async (): Promise<string[]> => {
     if (isMaintenanceActive()) return [];
@@ -7222,7 +7010,6 @@ export async function pollWorkerQueue(): Promise<string[]> {
     // no longer hide newer eligible ones (kanban 1.5). The cursor is stable even
     // while earlier runs are claimed and leave the pending set.
     const MAX_CLAIMS = 5;
-    const SCAN_PAGE_SIZE = 50;
     // Hard bound on pages per poll: a queue dominated by permanently ineligible
     // runs (locked workspaces, agent-pool outages) must not turn one poll cycle
     // into a full-table scan. Eligible runs beyond the budget wait for the next
@@ -7236,23 +7023,17 @@ export async function pollWorkerQueue(): Promise<string[]> {
     let scannedPages = 0;
     while (claimedRunIds.length < MAX_CLAIMS && morePages && scannedPages < MAX_SCAN_PAGES) {
       scannedPages += 1;
-      const pendingRuns = await db.query.runs.findMany({
-        where: and(
-          eq(runs.status, "pending"),
-          cursorId === ""
-            ? undefined
-            : or(gt(runs.createdAt, cursorCreatedAt), and(eq(runs.createdAt, cursorCreatedAt), gt(runs.id, cursorId))),
-        ),
-        orderBy: [asc(runs.createdAt), asc(runs.id)],
-        limit: SCAN_PAGE_SIZE,
-      });
+      const pendingRuns =
+        cursorId === ""
+          ? await firstPendingRuns.execute()
+          : await nextPendingRuns.execute({ cursorCreatedAt, cursorId });
       if (pendingRuns.length === 0) {
         // A complete pass reached the end of the pending set. Wrap so newly
         // queued runs and previously blocked prefixes are eligible next poll.
         workerQueueCursor = { createdAt: 0, id: "" };
         break;
       }
-      morePages = pendingRuns.length === SCAN_PAGE_SIZE;
+      morePages = pendingRuns.length === RUN_QUEUE_PAGE_SIZE;
 
       const ctx = await prefetchQueuePageContext(pendingRuns);
 
@@ -7263,8 +7044,7 @@ export async function pollWorkerQueue(): Promise<string[]> {
         workerQueueCursor = { createdAt: cursorCreatedAt, id: cursorId };
 
         const workspace = ctx.workspacesById.get(run.workspaceId);
-        const claimWhere = buildRunClaimWhere(run);
-        await dispatchQueuedRun(run, workspace, ctx, claimWhere, claimedRunIds, claimedWorkspaceIds);
+        await dispatchQueuedRun(run, workspace, ctx, claimedRunIds, claimedWorkspaceIds);
       }
     }
 
@@ -7283,27 +7063,20 @@ export async function pollWorkerQueue(): Promise<string[]> {
  * batch. Gate semantics mirror the auto-apply path: a blocked apply stays
  * confirmed and is retried on the next poll.
  */
-type DueScheduledRun = Pick<
-  typeof runs.$inferSelect,
-  "id" | "workspaceId" | "planOnly" | "savePlan" | "statusTimestamps"
->;
-type ScheduledWorkspaceRow = Pick<
-  typeof workspaces.$inferSelect,
-  "id" | "orgId" | "locked" | "lockedReason" | "executionMode" | "agentPoolId" | "projectId"
->;
+type ScheduledWorkspaceRow = Pick<typeof workspaces.$inferSelect, keyof typeof scheduledWorkspaceColumns>;
 
-async function fetchDueScheduledRuns(now: number): Promise<DueScheduledRun[]> {
-  return await db.query.runs.findMany({
-    columns: { id: true, workspaceId: true, planOnly: true, savePlan: true, statusTimestamps: true },
+const dueScheduledRuns = db.query.runs
+  .findMany({
+    columns: queueRunColumns,
     where: and(
       eq(runs.status, "confirmed"),
       isNotNull(runs.scheduledAt),
-      sql`${runs.scheduledAt} <= ${now}`,
+      lte(runs.scheduledAt, sql.placeholder("now")),
       eq(runs.planOnly, false),
     ),
     limit: 50,
-  });
-}
+  })
+  .prepare();
 
 function pruneScheduledBlockReasons(dueIds: ReadonlySet<string>): void {
   for (const key of scheduledBlockReasons.keys()) {
@@ -7317,15 +7090,7 @@ function pruneScheduledBlockReasons(dueIds: ReadonlySet<string>): void {
 
 async function fetchScheduledWorkspaces(workspaceIds: string[]): Promise<ScheduledWorkspaceRow[]> {
   return await db.query.workspaces.findMany({
-    columns: {
-      id: true,
-      orgId: true,
-      locked: true,
-      lockedReason: true,
-      executionMode: true,
-      agentPoolId: true,
-      projectId: true,
-    },
+    columns: scheduledWorkspaceColumns,
     where: inArray(workspaces.id, workspaceIds),
   });
 }
@@ -7346,7 +7111,7 @@ async function handleLockedScheduledWorkspace(
   }
 }
 
-async function errorLocalModeScheduledRun(run: DueScheduledRun): Promise<void> {
+async function errorLocalModeScheduledRun(run: QueueRun): Promise<void> {
   // Local-execution workspaces never run on the server (issue #567):
   // a confirmed row here predates the creation gate. Error it with
   // an explanation instead of dispatching or leaving it confirmed
@@ -7386,7 +7151,7 @@ async function checkScheduledApplyGate(runId: string): Promise<boolean> {
   return true;
 }
 
-async function dispatchAgentScheduledRun(run: DueScheduledRun, workspace: ScheduledWorkspaceRow): Promise<boolean> {
+async function dispatchAgentScheduledRun(run: QueueRun, workspace: ScheduledWorkspaceRow): Promise<boolean> {
   if (coordinatorWorkerDraining()) return false;
   const pool =
     workspace.agentPoolId === null
@@ -7422,7 +7187,7 @@ async function dispatchAgentScheduledRun(run: DueScheduledRun, workspace: Schedu
   return true;
 }
 
-async function dispatchLocalScheduledRun(run: DueScheduledRun): Promise<boolean> {
+async function dispatchLocalScheduledRun(run: QueueRun): Promise<boolean> {
   if (coordinatorWorkerDraining()) return false;
   // Atomic claim: only the poll that flips confirmed -> apply_queued
   // may dispatch; concurrent polls see zero rows and skip.
@@ -7479,7 +7244,7 @@ async function restoreFailedScheduledRun(runId: string, error: unknown): Promise
 }
 
 async function processDueScheduledRun(
-  run: DueScheduledRun,
+  run: QueueRun,
   workspacesById: ReadonlyMap<string, ScheduledWorkspaceRow>,
 ): Promise<boolean> {
   if (coordinatorWorkerDraining()) return false;
@@ -7515,7 +7280,7 @@ export async function applyDueScheduledRuns(): Promise<string[]> {
   if (coordinatorWorkerDraining()) return [];
   if (isStorageDegraded()) return [];
   const now = Date.now();
-  const dueRuns = await fetchDueScheduledRuns(now);
+  const dueRuns = await dueScheduledRuns.execute({ now });
   // Prune block-reason bookkeeping for runs that left the due set (applied,
   // canceled, or rescheduled).
   pruneScheduledBlockReasons(new Set(dueRuns.map((run): string => run.id)));
@@ -8449,7 +8214,10 @@ export function startCoordinatorWorkerQueue(): void {
   const arm = (cycle: () => Promise<void>, interval: number): void => {
     if (!generationActive()) return;
     const timer = setTimeout((): void => {
-      if (generationActive()) void cycle();
+      if (!generationActive()) return;
+      // A failed cutover releases the pause. Keep timers armed for that case.
+      if (sqliteWritesPaused) arm(cycle, interval);
+      else void cycle();
     }, jitteredPollDelay(interval));
     timer.unref?.();
   };

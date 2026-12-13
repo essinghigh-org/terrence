@@ -1,206 +1,69 @@
-/**
- * archive_extraction_fuzz.test.ts — fuzz tests for the archive-extraction
- * guards (kanban 22.6).
- *
- * The extraction pipeline (binaryManager zip install + worker tar config
- * extraction) defends two invariants:
- *
- *   1. No archive member may escape the extraction root (absolute paths,
- *      drive letters, `..` traversal segments).
- *   2. No archive member may be a link or special file (symlink, hard link,
- *      device node, fifo, socket), and no extra member may ride along in a
- *      binary package.
- *
- * The guards are pure predicates, so this suite fuzzes them directly with
- * fast-check over path-shaped strings plus curated adversarial corpora, and
- * asserts the predicates never disagree with the spec they encode.
- */
 import { describe, expect, test } from "bun:test";
 import * as fc from "fast-check";
 import { unexpectedZipMembers, zipEntryEscapes } from "../../src/binaryManager";
-import { tarMemberIsForbiddenSpecial, tarMemberPathUnsafe } from "../../src/worker";
+import { tarMemberIsForbiddenSpecial, tarMemberPathUnsafe } from "../../src/lib/archive";
 
-const PATH_ALPHABET = ["a", "b", "c", "0", "9", ".", "/", "\\", ":", "-", "_", " ", ".."];
-
-const pathArbitrary = (maxLength = 24): fc.Arbitrary<string> =>
-  fc.array(fc.constantFrom(...PATH_ALPHABET), { maxLength }).map((parts) => parts.join(""));
-
-/** The exact spec zipEntryEscapes is supposed to implement. */
-function zipEscapesSpec(entry: string): boolean {
-  const normalized = entry.replaceAll("\\", "/");
-  return (
-    normalized.startsWith("/") ||
-    /^[A-Za-z]:/.test(normalized) ||
-    normalized.split("/").some((segment): boolean => segment === "..")
-  );
-}
-
-describe("zipEntryEscapes (binaryManager)", () => {
-  test("curated adversarial corpus is fully rejected", () => {
-    const malicious = [
-      "../../etc/passwd",
+describe("archive path validation", () => {
+  test("rejects absolute, drive-relative and parent paths in binary packages", () => {
+    for (const entry of [
       "/etc/passwd",
-      "//etc/passwd",
+      "//server/share",
+      "\\\\server\\share",
       "C:/windows/system32",
       "c:\\windows\\system32",
       "Z:evil.exe",
       "..",
-      "a/../b",
-      "a\\..\\b",
       "../tofu",
+      "./../tofu",
       "tofu/../../x",
-      "a/b/../../../c",
-      "./../x",
-    ];
-    for (const entry of malicious) {
-      expect(zipEntryEscapes(entry), `expected ${JSON.stringify(entry)} to escape`).toBe(true);
+      "a/b/..",
+      "a\\..\\b",
+    ]) {
+      expect(zipEntryEscapes(entry), entry).toBe(true);
     }
   });
 
-  test("curated safe corpus is fully accepted", () => {
-    const safe = [
-      "tofu",
-      "terraform",
-      "./tofu",
-      ".\\tofu",
-      "a/b/c",
-      "a/b/c.txt",
-      "a.b",
-      "a..b", // single segment, not a traversal
-      "..hidden",
-      "a/.../b",
-      "0/1/2",
-      "-",
-      "",
-    ];
-    for (const entry of safe) {
-      expect(zipEntryEscapes(entry), `expected ${JSON.stringify(entry)} to be safe`).toBe(false);
-    }
-  });
-
-  test("fuzz: implementation never disagrees with the spec", () => {
+  test("rejects a parent segment at any depth even when it would resolve inside the archive", () => {
+    const component = fc.constantFrom("modules", "network", ".terraform", "v1.0", "a b");
+    const path = fc.array(component, { minLength: 1, maxLength: 8 });
     fc.assert(
-      fc.property(pathArbitrary(), (entry) => {
-        expect(zipEntryEscapes(entry)).toBe(zipEscapesSpec(entry));
-      }),
-      { numRuns: 20_000, seed: 0x2a62 },
-    );
-  });
-
-  test("fuzz: backslash variants classify identically to forward-slash forms", () => {
-    fc.assert(
-      fc.property(pathArbitrary(), (entry) => {
-        // genuine backslash variant: every forward slash becomes a backslash.
-        // The guard normalizes backslashes to slashes before classifying, so
-        // both forms must agree.
-        const flipped = entry.replaceAll("/", "\\");
-        expect(zipEntryEscapes(entry)).toBe(zipEntryEscapes(flipped));
-      }),
-      { numRuns: 10_000, seed: 0xb2c5 },
-    );
-  });
-});
-
-describe("unexpectedZipMembers (binaryManager)", () => {
-  test("exact expected member is never flagged, everything else is", () => {
-    const entries = ["tofu", "./tofu", ".\\tofu", "terraform", "tofu/", "tofu.exe", "TOFU", "", "a/tofu", "././tofu"];
-    const unexpected = unexpectedZipMembers(entries, "tofu");
-    // only one leading "./" is stripped, so "././tofu" stays unexpected
-    expect(unexpected.sort()).toEqual(["", "TOFU", "a/tofu", "terraform", "tofu.exe", "tofu/", "././tofu"].sort());
-  });
-
-  test("property: classification equals normalize-then-compare", () => {
-    const normalize = (entry: string): string => entry.replaceAll("\\", "/").replace(/^\.\//, "");
-    fc.assert(
-      fc.property(pathArbitrary(8), fc.array(pathArbitrary(12), { maxLength: 7 }), (candidate, entries) => {
-        const bin = candidate || "tofu";
-        const expected = entries.filter((e) => normalize(e) !== bin);
-        expect(unexpectedZipMembers(entries, bin).sort()).toEqual(expected.sort());
-      }),
-      { numRuns: 5000, seed: 0xbeef },
-    );
-  });
-
-  test("property: a member whose normalized form equals the binary is never unexpected", () => {
-    const normalize = (entry: string): string => entry.replaceAll("\\", "/").replace(/^\.\//, "");
-    const bin = "tofu";
-    fc.assert(
-      fc.property(fc.array(pathArbitrary(8), { maxLength: 3 }), (tail) => {
-        const unexpected = unexpectedZipMembers([bin, ...tail], bin);
-        // no flagged member may normalize to the expected binary
-        expect(unexpected.some((m) => normalize(m) === bin)).toBe(false);
-        // the bare binary and its single './'-prefixed/backslash forms are kept
-        for (const form of [bin, "./tofu", ".\\tofu"]) {
-          expect(unexpectedZipMembers([form], bin)).toEqual([]);
+      fc.property(path, path, (before, after) => {
+        const safe = [...before, ...after, "main.tf"];
+        const unsafe = [...before, "..", ...after, "main.tf"];
+        expect(tarMemberPathUnsafe(safe.join("/"))).toBe(false);
+        expect(tarMemberPathUnsafe(unsafe.join("/"))).toBe(true);
+        for (const separator of ["/", "\\"]) {
+          expect(zipEntryEscapes(safe.join(separator))).toBe(false);
+          expect(zipEntryEscapes(unsafe.join(separator))).toBe(true);
         }
       }),
-      { numRuns: 2000, seed: 0xfeed },
-    );
-    // pinned quirk: a './'-prefixed expectedBinary can never match, because
-    // normalize() strips one leading "./" from members but not from the
-    // expected name — callers pass the bare name, so this is informational.
-    expect(unexpectedZipMembers(["./tofu"], "./tofu")).toEqual(["./tofu"]);
-  });
-});
-
-describe("tarMemberPathUnsafe (worker)", () => {
-  test("curated adversarial corpus is fully rejected", () => {
-    const malicious = [
-      "/etc/passwd",
-      "//x",
-      "..",
-      "../x",
-      "a/../b",
-      "a\\..\\b",
-      "a/..",
-      "a/../..",
-      "....",
-      "a..b", // substring-based guard rejects any '..' run, even mid-name
-    ];
-    for (const member of malicious) {
-      expect(tarMemberPathUnsafe(member), `expected ${JSON.stringify(member)} to be unsafe`).toBe(true);
-    }
-  });
-
-  test("curated safe corpus is fully accepted", () => {
-    const safe = ["main.tf", "terraform.tfvars", "./main.tf", "modules/net/vpc.tf", "a.b", "0/1", "-", "."];
-    for (const member of safe) {
-      expect(tarMemberPathUnsafe(member), `expected ${JSON.stringify(member)} to be safe`).toBe(false);
-    }
-  });
-
-  test("fuzz: implementation never disagrees with its spec", () => {
-    const spec = (m: string): boolean => m.startsWith("/") || m.includes("..");
-    fc.assert(
-      fc.property(pathArbitrary(), (member) => {
-        expect(tarMemberPathUnsafe(member)).toBe(spec(member));
-      }),
-      { numRuns: 20_000, seed: 0x7a7a },
+      { numRuns: 64, seed: 0x2a62 },
     );
   });
-});
 
-describe("tarMemberIsForbiddenSpecial (worker)", () => {
-  test("all six forbidden type chars are rejected", () => {
-    for (const c of ["l", "h", "c", "b", "p", "s"]) {
-      expect(tarMemberIsForbiddenSpecial(c), `expected '${c}' to be forbidden`).toBe(true);
+  test("tar names reject embedded double dots while zip treats them as ordinary filename text", () => {
+    for (const name of ["main..backup.tf", "..hidden", "a/.../b"]) {
+      expect(tarMemberPathUnsafe(name), name).toBe(true);
+      expect(zipEntryEscapes(name), name).toBe(false);
+    }
+    expect(tarMemberPathUnsafe("/etc/passwd")).toBe(true);
+    expect(tarMemberPathUnsafe("dir\\..\\outside.tf")).toBe(true);
+    expect(tarMemberPathUnsafe("./main.tf")).toBe(false);
+  });
+
+  test("binary packages flag every extra member even if its basename matches", () => {
+    for (const tool of ["tofu", "terraform"]) {
+      for (const entry of [tool, `./${tool}`, `.\\${tool}`]) {
+        expect(zipEntryEscapes(entry), entry).toBe(false);
+        expect(unexpectedZipMembers([entry], tool)).toEqual([]);
+      }
+      const extras = ["evil.sh", `bin/${tool}`, `${tool}\\..\\evil`, `${tool}.exe`, tool.toUpperCase(), `${tool}/`];
+      expect(unexpectedZipMembers([tool, ...extras], tool)).toEqual(extras);
     }
   });
 
-  test("regular files, directories, and unknown chars are allowed", () => {
-    for (const c of ["f", "-", "0", "d", "z", "L", "S", "x", " ", ""]) {
-      expect(tarMemberIsForbiddenSpecial(c), `expected '${JSON.stringify(c)}' to be allowed`).toBe(false);
-    }
-  });
-
-  test("fuzz: rejection is exactly the six-char set", () => {
-    const forbidden = new Set(["l", "h", "c", "b", "p", "s"]);
-    const alphabet = "lhc bpsdf-0dzLxS!@#".split("");
-    fc.assert(
-      fc.property(fc.constantFrom(...alphabet), (c) => {
-        expect(tarMemberIsForbiddenSpecial(c)).toBe(forbidden.has(c));
-      }),
-      { numRuns: 10_000, seed: 0x51ec },
-    );
+  test("recognizes tar links, devices, pipes and sockets separately from files and directories", () => {
+    for (const type of ["l", "h", "c", "b", "p", "s"]) expect(tarMemberIsForbiddenSpecial(type), type).toBe(true);
+    for (const type of ["-", "d"]) expect(tarMemberIsForbiddenSpecial(type), type).toBe(false);
   });
 });

@@ -3,23 +3,33 @@ import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { db } from "../../src/db";
 import { organizations, stateOutputIndex, stateVersions, workspaces } from "../../src/db/schema";
-import { decodeStatePayload } from "../../src/lib/validation";
 import { commitStateVersion } from "../../src/lib/commands/state-version";
+import { decodeStatePayload } from "../../src/lib/validation";
 
 const orgId = `command-org-${crypto.randomUUID()}`;
 const workspaceId = `command-workspace-${crypto.randomUUID()}`;
 
-function state(serial: number, lineage = "command-lineage"): string {
+function state(serial: number, answer = 42): string {
   return JSON.stringify({
     version: 4,
     serial,
-    lineage,
+    lineage: "command-lineage",
     terraform_version: "1.9.0",
     resources: [],
-    outputs: {
-      answer: { value: 42, type: "number", sensitive: false },
-    },
+    outputs: { answer: { value: answer, type: "number", sensitive: false } },
   });
+}
+
+async function reserve(serial: number, uploadExpiresAt = Date.now() + 60_000): Promise<string> {
+  const id = `state-version-${crypto.randomUUID()}`;
+  await db
+    .insert(stateVersions)
+    .values({ id, workspaceId, serial, status: "pending", uploadExpiresAt, createdAt: Date.now() });
+  return id;
+}
+
+async function readVersion(id: string) {
+  return db.query.stateVersions.findFirst({ where: eq(stateVersions.id, id) });
 }
 
 describe("commitStateVersion", () => {
@@ -34,92 +44,50 @@ describe("commitStateVersion", () => {
     await db.delete(organizations).where(eq(organizations.id, orgId));
   });
 
-  it("commits a reservation atomically and rebuilds its output index", async () => {
-    const stateVersionId = `state-version-${crypto.randomUUID()}`;
-    const rawState = state(1);
-    await db.insert(stateVersions).values({
-      id: stateVersionId,
-      workspaceId,
-      serial: 1,
-      status: "pending",
-      uploadExpiresAt: Date.now() + 60_000,
-      createdAt: Date.now(),
-    });
-
-    const result = await commitStateVersion({ stateVersionId, rawState });
-
-    expect(result).toEqual({ kind: "committed", stateVersionId });
-    const committed = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, stateVersionId) });
-    expect(committed?.status).toBe("finalized");
-    expect(committed?.uploadSha256).toBe(createHash("sha256").update(rawState).digest("hex"));
-    expect(decodeStatePayload(committed?.statePayload ?? "")).toBe(rawState);
-    expect(
-      await db
-        .select({ name: stateOutputIndex.name })
-        .from(stateOutputIndex)
-        .where(eq(stateOutputIndex.stateVersionId, stateVersionId)),
-    ).toEqual([{ name: "answer" }]);
-  });
-
-  it("treats an identical retry as already committed and rejects different bytes", async () => {
-    const stateVersionId = `state-version-${crypto.randomUUID()}`;
+  it("keeps the newer upload and its output index through retries and a late older upload", async () => {
+    const older = await reserve(1);
+    const stateVersionId = await reserve(2);
     const rawState = state(2);
-    await db.insert(stateVersions).values({
-      id: stateVersionId,
-      workspaceId,
-      serial: 2,
-      status: "pending",
-      uploadExpiresAt: Date.now() + 60_000,
-      createdAt: Date.now(),
-    });
-    expect((await commitStateVersion({ stateVersionId, rawState })).kind).toBe("committed");
-
+    expect(await commitStateVersion({ stateVersionId, rawState })).toEqual({ kind: "committed", stateVersionId });
     expect(await commitStateVersion({ stateVersionId, rawState })).toEqual({
       kind: "already-committed",
       stateVersionId,
     });
-    expect(await commitStateVersion({ stateVersionId, rawState: state(2, "other-lineage") })).toEqual({
-      kind: "conflict",
-      reason: "content-already-uploaded",
-      detail: "State content was already uploaded",
-    });
+
+    for (const attempt of [
+      { stateVersionId, rawState: state(2, 43) },
+      { stateVersionId: older, rawState: state(1) },
+    ]) {
+      expect(await commitStateVersion(attempt)).toMatchObject({ kind: "conflict", reason: "content-already-uploaded" });
+    }
+
+    const committed = await readVersion(stateVersionId);
+    expect(committed?.status).toBe("finalized");
+    expect(committed?.uploadSha256).toBe(createHash("sha256").update(rawState).digest("hex"));
+    expect(decodeStatePayload(committed?.statePayload ?? "")).toBe(rawState);
+    expect(await readVersion(older)).toMatchObject({ status: "pending", statePayload: null });
+    expect(
+      await db
+        .select({ stateVersionId: stateOutputIndex.stateVersionId, name: stateOutputIndex.name })
+        .from(stateOutputIndex)
+        .where(eq(stateOutputIndex.workspaceId, workspaceId)),
+    ).toEqual([{ stateVersionId, name: "answer" }]);
   });
 
-  it("returns typed validation and lifecycle failures without changing the reservation", async () => {
-    const malformedId = `state-version-${crypto.randomUUID()}`;
-    await db.insert(stateVersions).values({
-      id: malformedId,
-      workspaceId,
-      serial: 3,
-      status: "pending",
-      uploadExpiresAt: Date.now() + 60_000,
-      createdAt: Date.now(),
-    });
-    expect(await commitStateVersion({ stateVersionId: malformedId, rawState: "not-json" })).toEqual({
+  it("leaves malformed and expired uploads uncommitted", async () => {
+    const malformedId = await reserve(3);
+    expect(await commitStateVersion({ stateVersionId: malformedId, rawState: "not-json" })).toMatchObject({
       kind: "invalid",
       reason: "state-payload",
-      detail: "State content must be a valid plaintext Terraform/OpenTofu v4 state file",
     });
-    expect((await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, malformedId) }))?.status).toBe(
-      "pending",
-    );
+    expect(await readVersion(malformedId)).toMatchObject({ status: "pending", statePayload: null });
 
-    const expiredId = `state-version-${crypto.randomUUID()}`;
-    await db.insert(stateVersions).values({
-      id: expiredId,
-      workspaceId,
-      serial: 4,
-      status: "pending",
-      uploadExpiresAt: 1,
-      createdAt: 1,
-    });
-    expect(await commitStateVersion({ stateVersionId: expiredId, rawState: state(4), now: 2 })).toEqual({
+    const expiresAt = Date.now() + 60_000;
+    const expiredId = await reserve(4, expiresAt);
+    expect(await commitStateVersion({ stateVersionId: expiredId, rawState: state(4), now: expiresAt })).toMatchObject({
       kind: "conflict",
       reason: "reservation-obsolete",
-      detail: "State upload reservation expired or its workspace lock changed",
     });
-    expect((await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, expiredId) }))?.status).toBe(
-      "pending",
-    );
+    expect(await readVersion(expiredId)).toMatchObject({ status: "pending", statePayload: null });
   });
 });

@@ -1,18 +1,18 @@
+import { NoMatchingRelease } from "../binaryManager";
 import { integrationSetting } from "../lib/runtime-config";
 import { CLIENT_ENCRYPTED_STATE_ERROR, isClientEncryptedState, decryptStatePayload } from "../lib/validation";
 import { newResourceId } from "../lib/resource-id";
 import { Elysia } from "elysia";
 import { tokenHashCandidates } from "../lib/token-service";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { and, asc, desc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import { db } from "../db";
 import {
   agentForwardedRequests,
   agentPoolTokens,
   agents,
   agentJobs,
-  logs,
   organizations,
   runTokens,
   runs,
@@ -25,6 +25,9 @@ import {
   appendAgentJobLog,
   authenticateAgent,
   claimAgentJob,
+  hasNativeEvaluation,
+  hasStandardApplyRecovery,
+  timestampsWithStatus,
   failAgentJobDelivery,
   failAgentJobDeliveryInTransaction,
   markAgentJobPayloadDelivered,
@@ -50,14 +53,15 @@ import {
   agentFilesystemPath,
   agentRunToken,
   buildAgentJobPayload,
-  terraformReleaseInfo,
+  agentReleaseInfo,
   type AgentJobDetails,
 } from "../lib/agent-api";
 import { persistUploadBody } from "../lib/upload-body";
 import { log } from "../lib/log";
+import { runConfigurationTrusted } from "../lib/run-trust";
 import { revokeRunTokenValue } from "../lib/run-token";
 import { validSignedApiURL, type DeepReadonly } from "../lib/utils";
-import { assertSafeTarArchive } from "../lib/archive";
+import { agentConfigurationResponse, gzipFileResponse } from "../lib/agent-archive";
 import { resolveExternalUrl } from "../lib/url-safety";
 import { isAgentPoolTokenActive } from "../lib/agent-token";
 import {
@@ -84,12 +88,13 @@ const DEFAULT_AGENT_ACCEPT =
 const AGENT_WORKLOAD_TYPES = `${DEFAULT_AGENT_ACCEPT},ingress`.split(",");
 const AGENT_ARCHITECTURES = new Set(["amd64", "aarch64", "arm64", "386", "arm"]);
 
-async function releaseAgentClaim(claimed: ClaimedAgentJob): Promise<void> {
+async function releaseAgentClaim(claimed: ClaimedAgentJob, error: unknown): Promise<void> {
   const { job, run } = claimed;
   if (claimed.nativePolicy != null) {
     await failAgentJobDelivery(job, "Native agent payload construction failed");
     return;
   }
+  const unavailable = error instanceof NoMatchingRelease ? error.message : undefined;
   const queuedStatus = job.phase === "plan" ? "plan_queued" : "apply_queued";
   const owner = job.agentId === null ? isNull(agentJobs.agentId) : eq(agentJobs.agentId, job.agentId);
   await db.transaction(async (transaction: unknown): Promise<void> => {
@@ -108,12 +113,19 @@ async function releaseAgentClaim(claimed: ClaimedAgentJob): Promise<void> {
       .returning();
     const currentJob = rows[0];
     if (currentJob === undefined) return;
-    // Preparation may have used an earlier non-native snapshot. Never requeue
-    // a lease whose locked current identity is native, even without delivery
-    // metadata from older server versions.
-    if (typeof currentJob.result?.["nativePolicyEvaluationId"] === "string") {
+    // A concurrent preparation can attach native policy evidence after
+    // this poll began. That lease still needs the native recovery path.
+    const native = hasNativeEvaluation(currentJob);
+    // A failed retry must not revoke an ordinary lease already delivered.
+    if (!native && currentJob.result?.["payloadDeliveryToken"] === job.fencingToken) return;
+    if (native || unavailable !== undefined) {
       const currentRun = await t.query.runs.findFirst({ where: eq(runs.id, run.id) });
-      await failAgentJobDeliveryInTransaction(t, currentJob, currentRun, "Native agent payload construction failed");
+      await failAgentJobDeliveryInTransaction(
+        t,
+        currentJob,
+        currentRun,
+        unavailable ?? "Native agent payload construction failed",
+      );
       await t.update(runTokens).set({ revokedAt: Date.now() }).where(eq(runTokens.runId, run.id));
       if (job.agentId !== null) await t.update(agents).set({ status: "idle" }).where(eq(agents.id, job.agentId));
       return;
@@ -145,10 +157,7 @@ async function releaseAgentClaim(claimed: ClaimedAgentJob): Promise<void> {
       columns: { status: true, statusTimestamps: true },
     });
     if (current?.status !== (job.phase === "plan" ? "planning" : "applying")) return;
-    const timestamps: Record<string, string> =
-      current.statusTimestamps !== null && typeof current.statusTimestamps === "object"
-        ? { ...current.statusTimestamps, [`${queuedStatus.replace(/_/g, "-")}-at`]: new Date().toISOString() }
-        : { [`${queuedStatus.replace(/_/g, "-")}-at`]: new Date().toISOString() };
+    const timestamps = timestampsWithStatus(current.statusTimestamps, queuedStatus);
     const updatedRuns = await t
       .update(runs)
       .set({
@@ -288,8 +297,9 @@ async function rejectUnsafeForwardedRequest(requestId: string, reason: string): 
 
 function requestedFencingToken(ctx: AgentCtx): number | undefined {
   const header = ctx.request.headers.get("tfc-agent-fencing-token");
-  const query = new URL(ctx.request.url).searchParams.get("fencing_token");
-  return parseAgentFencingToken(header ?? query);
+  const query = new URL(ctx.request.url).searchParams.getAll("fencing_token");
+  if (query.length > 1 || (header !== null && query.length === 1 && header !== query[0])) return undefined;
+  return parseAgentFencingToken(header ?? query[0]);
 }
 
 function fencingConflict(set: { status?: number }): Record<string, unknown> {
@@ -357,49 +367,49 @@ async function stackAgentPayload(details: ClaimedStackAgentJob, baseUrl: string)
  * directly. An absent or malformed credential is never treated as anonymous
  * access.
  */
-async function claimedPoolJob(
-  pool: Readonly<{ poolId: string }>,
-  jobId: string,
-  fencingToken: number,
-): Promise<ClaimedAgentJob | undefined> {
-  const job = await db.query.agentJobs.findFirst({
-    where: and(eq(agentJobs.id, jobId), eq(agentJobs.status, "claimed")),
-  });
-  if (job?.agentId === null || job?.agentId === undefined) return undefined;
-  const agent = await db.query.agents.findFirst({ where: eq(agents.id, job.agentId) });
-  if (agent === undefined || agent.agentPoolId !== pool.poolId) return undefined;
-  return findClaimedAgentJob(agent.id, jobId, fencingToken);
-}
+async function artifactLease(ctx: AgentCtx, jobId: string) {
+  const fencingToken = requestedFencingToken(ctx);
+  if (jobId === "" || fencingToken === undefined) return undefined;
+  const token = bearerToken(ctx.request.headers.get("authorization"));
+  const pool = token === undefined ? undefined : await poolForToken(token);
+  if (pool === undefined) {
+    const path = new URL(ctx.request.url).pathname;
+    // An upgrade can leave older path-only URLs in flight for up to 70 min.
+    // All newly generated URLs include the lease in the signed input.
+    if (
+      !validSignedApiURL(ctx.request, `${path}?fencing_token=${fencingToken}`, "*") &&
+      !validSignedApiURL(ctx.request, path, "*") &&
+      !validSignedApiURL(ctx.request, path, ctx.request.method)
+    )
+      return undefined;
+  }
 
-async function claimedSignedJob(
-  ctx: AgentCtx,
-  jobId: string,
-  fencingToken: number,
-): Promise<ClaimedAgentJob | undefined> {
-  const path = new URL(ctx.request.url).pathname;
-  const signed = validSignedApiURL(ctx.request, path, ctx.request.method) || validSignedApiURL(ctx.request, path, "*");
-  if (!signed) return undefined;
-  const job = await db.query.agentJobs.findFirst({
-    where: and(eq(agentJobs.id, jobId), eq(agentJobs.status, "claimed")),
-  });
-  if (job?.agentId === null || job?.agentId === undefined) return undefined;
-  return findClaimedAgentJob(job.agentId, jobId, fencingToken);
+  const [lease] = await db
+    .select({
+      agentId: agents.id,
+      phase: agentJobs.phase,
+      runStatus: runs.status,
+      runAgentId: runs.agentId,
+      configurationVersionId: runs.configurationVersionId,
+    })
+    .from(agentJobs)
+    .innerJoin(agents, eq(agents.id, agentJobs.agentId))
+    .innerJoin(runs, eq(runs.id, agentJobs.runId))
+    .where(
+      and(
+        eq(agentJobs.id, jobId),
+        eq(agentJobs.status, "claimed"),
+        eq(agentJobs.fencingToken, fencingToken),
+        eq(agentJobs.agentPoolId, agents.agentPoolId),
+        pool === undefined ? undefined : eq(agents.agentPoolId, pool.poolId),
+      ),
+    );
+  return lease === undefined ? undefined : { ...lease, fencingToken };
 }
 
 async function claimedJobForArtifact(ctx: AgentCtx, jobId: string): Promise<ClaimedAgentJob | undefined> {
-  if (jobId === "") return undefined;
-  const fencingToken = requestedFencingToken(ctx);
-  if (fencingToken === undefined) return undefined;
-  const auth = ctx.request.headers.get("authorization");
-  const token = bearerToken(auth ?? "");
-  if (token !== undefined) {
-    const pool = await poolForToken(token);
-    if (pool !== undefined) {
-      return claimedPoolJob(pool, jobId, fencingToken);
-    }
-  }
-
-  return claimedSignedJob(ctx, jobId, fencingToken);
+  const lease = await artifactLease(ctx, jobId);
+  return lease === undefined ? undefined : findClaimedAgentJob(lease.agentId, jobId, lease.fencingToken, "artifact");
 }
 
 async function nativeLeaseCurrent(details: DeepReadonly<ClaimedAgentJob>): Promise<boolean> {
@@ -447,81 +457,6 @@ function storageRoot(): string {
 
 function sideArtifactPath(runId: string, kind: string, ext: string): string {
   return resolve(storageRoot(), "plan-json", `${runId}.${kind}.${ext}`);
-}
-
-async function configurationArchivePath(cvId: string): Promise<string> {
-  // VCS-ingested archives live under configuration_versions/<cvId>.tar.gz;
-  // API-uploaded archives under cv/config-<id>.tar.gz. Check both.
-  const root = storageRoot();
-  const candidates = [
-    // VCS-ingested archives: configuration_versions/<cvId>.tar.gz (the id
-    // already carries the cv- prefix).
-    join(root, "configuration_versions", `${cvId}.tar.gz`),
-    // API-uploaded archives: cv/config-<cvId>.tar.gz.
-    join(root, "cv", `config-${cvId}.tar.gz`),
-  ];
-  for (const candidate of candidates) {
-    try {
-      await readFile(candidate);
-      return candidate;
-    } catch {
-      // try next
-    }
-  }
-  return candidates[0] ?? join(root, "cv", `config-${cvId}.tar.gz`);
-}
-
-async function tarOutput(
-  args: readonly string[],
-): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
-  const process = Bun.spawn(["tar", ...args], { stdout: "pipe", stderr: "pipe" });
-  const [exitCode, stdout, stderr] = await Promise.all([
-    process.exited,
-    new Response(process.stdout).text(),
-    new Response(process.stderr).text(),
-  ]);
-  return { exitCode, stdout, stderr };
-}
-
-async function tarRun(args: readonly string[]): Promise<void> {
-  const result = await tarOutput(args);
-  if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "tar command failed");
-}
-
-async function flattenedConfigurationArchive(cvId: string, sourcePath?: string): Promise<string> {
-  const cacheDir = join(storageRoot(), "agent-cv");
-  const cached = join(cacheDir, `${cvId}.tar.gz`);
-  try {
-    if (!(await Bun.file(cached).exists())) throw new Error("cache miss");
-    await assertSafeTarArchive(cached);
-    return cached;
-  } catch {
-    await rm(cached, { force: true });
-  }
-  const source = sourcePath ?? (await configurationArchivePath(cvId));
-  await assertSafeTarArchive(source);
-  const tmp = await mkdtemp(join(storageRoot(), ".agent-cv-"));
-  try {
-    await tarRun(["-x", "-o", "-z", "-f", source, "-C", tmp]);
-    const entries = await readdir(tmp, { withFileTypes: true });
-    const hasTfInRoot = entries.some(
-      (e): boolean => e.isFile() && (e.name.endsWith(".tf") || e.name.endsWith(".tf.json")),
-    );
-    const singleDir = entries.length === 1 && entries[0] !== undefined && entries[0].isDirectory() ? entries[0] : null;
-    if (!hasTfInRoot && singleDir !== null) {
-      // Move the single top-level directory's contents up (git archive layout).
-      const inner = join(tmp, singleDir.name);
-      for (const entry of await readdir(inner)) {
-        await rename(join(inner, entry), join(tmp, entry));
-      }
-      await rm(inner, { recursive: true, force: true });
-    }
-    await mkdir(cacheDir, { recursive: true });
-    await tarRun(["-c", "-z", "-f", cached, "-C", tmp, "."]);
-    return cached;
-  } finally {
-    await rm(tmp, { recursive: true, force: true });
-  }
 }
 
 function numberOrNull(value: unknown): number | null {
@@ -745,7 +680,8 @@ async function findStatusAgentJob(
   });
   return job !== undefined &&
     ["errored", "completed"].includes(job.status) &&
-    typeof job.result?.["nativePolicyEvaluationId"] !== "string"
+    !hasNativeEvaluation(job) &&
+    !hasStandardApplyRecovery(job)
     ? undefined
     : job;
 }
@@ -769,6 +705,7 @@ async function completeStatusAgentJob(
     "resource_imports",
     "action_failures",
     "action_invocations",
+    "log_incomplete",
     "state_recovered",
     "state_recovery_required",
     "state_recovery_error",
@@ -1108,9 +1045,8 @@ async function buildClaimedJobPayload(
     const version = run.terraformVersion ?? workspace.terraformVersion ?? org.defaultTerraformVersion ?? "latest";
     const terraformInfo =
       claimed.nativePolicy == null
-        ? await terraformReleaseInfo(version, agent.architecture ?? "amd64")
+        ? await agentReleaseInfo(job.iacBinary, version, agent.architecture ?? "amd64")
         : { version: "1.17.1", url: "", checksum: "" };
-    if (terraformInfo === null) throw new Error("Unable to resolve Terraform release");
     const environment = await agentEnvironment(
       workspace.id,
       workspace.orgId,
@@ -1127,17 +1063,18 @@ async function buildClaimedJobPayload(
       workspace,
       organizationName: org.name,
       configuration,
+      planJobId: claimed.planJobId,
       nativePolicy: claimed.nativePolicy != null,
     };
     const payload = await buildAgentJobPayload(details, baseUrl, runToken, terraformInfo, runVars, environment);
-    await markAgentJobPayloadDelivered(job, claimed.nativePolicy != null);
+    await markAgentJobPayloadDelivered(job, claimed.nativePolicy != null, terraformInfo.version);
     return payload;
   } catch (error: unknown) {
     try {
       // Cancellation may have revoked earlier tokens before this build minted
       // its own. Revoke only this undelivered token, never a replacement lease.
       if (runToken !== undefined) await revokeRunTokenValue(runToken);
-      await releaseAgentClaim(claimed);
+      await releaseAgentClaim(claimed, error);
     } catch (releaseError: unknown) {
       log.error("Failed to release an agent claim after payload construction failed", {
         jobId: claimed.job.id,
@@ -1517,8 +1454,12 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
         details.job,
         value,
         async () =>
-          (await findClaimedAgentJob(details.job.agentId ?? "", details.job.id, details.job.fencingToken)) !==
-          undefined,
+          (await findClaimedAgentJob(
+            details.job.agentId ?? "",
+            details.job.id,
+            details.job.fencingToken,
+            "artifact",
+          )) !== undefined,
       );
       return {};
     } catch (error: unknown) {
@@ -1537,9 +1478,8 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
       set.status = 401;
       return { errors: [{ status: "401", title: "Unauthorized" }] };
     }
-    const run = await db.query.runs.findFirst({ where: eq(runs.id, details.job.runId) });
-    const cvId = run?.configurationVersionId;
-    if (cvId === null || cvId === undefined) {
+    const cvId = details.run.configurationVersionId;
+    if (cvId === null) {
       set.status = 404;
       return { errors: [{ status: "404", title: "Not Found" }] };
     }
@@ -1556,9 +1496,12 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
       return { errors: [{ status: "404", title: "Not Found" }] };
     }
     try {
-      const data = await readFile(await flattenedConfigurationArchive(cvId, configuration.archivePath));
-      set.headers = { "content-type": "application/gzip", "content-length": String(data.byteLength) };
-      return new Response(data);
+      return await agentConfigurationResponse(configuration.archivePath, {
+        storage: storageRoot(),
+        workingDirectory: details.workspace.workingDirectory,
+        preserveRoot: configuration.ingressAttributes?.vcsProvider === "azure_devops",
+        signal: ctx.request.signal,
+      });
     } catch {
       set.status = 404;
       return { errors: [{ status: "404", title: "Not Found" }] };
@@ -1573,9 +1516,7 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
       return { errors: [{ status: "401", title: "Unauthorized" }] };
     }
     try {
-      const data = await readFile(agentFilesystemPath(details.job.runId));
-      set.headers = { "content-type": "application/gzip", "content-length": String(data.byteLength) };
-      return new Response(data);
+      return await gzipFileResponse(agentFilesystemPath(details.job.runId));
     } catch {
       set.status = 404;
       return { errors: [{ status: "404", title: "Not Found" }] };
@@ -1598,8 +1539,12 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
         path,
         MAX_AGENT_FILESYSTEM_BYTES,
         async (): Promise<boolean> =>
-          (await findClaimedAgentJob(details.job.agentId ?? "", details.job.id, details.job.fencingToken)) !==
-          undefined,
+          (await findClaimedAgentJob(
+            details.job.agentId ?? "",
+            details.job.id,
+            details.job.fencingToken,
+            "artifact",
+          )) !== undefined,
       );
     } catch (error: unknown) {
       if (error instanceof Error && error.message === "stale-agent-lease") return fencingConflict(set);
@@ -1634,8 +1579,12 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
         details.job.runId,
         planJson,
         async (): Promise<boolean> =>
-          (await findClaimedAgentJob(details.job.agentId ?? "", details.job.id, details.job.fencingToken)) !==
-          undefined,
+          (await findClaimedAgentJob(
+            details.job.agentId ?? "",
+            details.job.id,
+            details.job.fencingToken,
+            "artifact",
+          )) !== undefined,
       );
     } catch (error: unknown) {
       if (error instanceof Error && error.message === "stale-agent-lease") return fencingConflict(set);
@@ -1674,34 +1623,52 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
     return acknowledgeArtifact(ctx);
   });
 
+// Keep the u64 sequence as decimal text. Number would alias distinct retries
+// above 2^53. Agents without v1 headers keep the original streaming protocol.
+function logSequence(request: Readonly<Request>): string | null | undefined {
+  if (request.headers.get("tfc-agent-log-protocol-version") !== "1") return null;
+  const id = request.headers.get("tfc-agent-log-sequence");
+  if (id === null || !/^(?:0|[1-9][0-9]{0,19})$/.test(id)) return undefined;
+  return id.length < 20 || id <= "18446744073709551615" ? id : undefined;
+}
+
 async function appendLog(ctx: AgentCtx): Promise<unknown> {
-  const set = ctx.set as { status?: number };
-  const details = await claimedJobForArtifact(ctx, ctx.params["job_id"] ?? "");
-  if (details === undefined) {
+  const set = ctx.set as { status?: number; headers?: Record<string, string | number> };
+  const jobId = ctx.params["job_id"] ?? "";
+  // A write-only log upload must never dispatch a job again, mint credentials
+  // or hydrate the input state. The transaction rechecks the lease after I/O.
+  const lease = await artifactLease(ctx, jobId);
+  if (
+    lease === undefined ||
+    lease.runAgentId !== lease.agentId ||
+    lease.runStatus !== (lease.phase === "plan" ? "planning" : "applying") ||
+    !(await runConfigurationTrusted(lease))
+  ) {
     set.status = 401;
     return { errors: [{ status: "401", title: "Unauthorized" }] };
   }
-  const raw = (await rawBody(ctx)).toString("utf8");
-  // The agent streams log chunks; \x02 flushes the buffer and \x03 ends it.
-  const text = raw.replace(/\u0002/g, "").replace(/\u0003/g, "");
-  if (text.trim() !== "") {
-    // The final PUT repeats the last PATCHed chunk; skip exact duplicates so
-    // the run log does not double up every line. Only dedupe immediate
-    // duplicates (within 2s) so legitimate repeated ticks like
-    // "Still creating..." are not dropped.
-    const last = await db.query.logs.findFirst({
-      where: and(eq(logs.runId, details.job.runId), eq(logs.phase, details.job.phase)),
-      orderBy: [desc(logs.createdAt), desc(logs.id)],
-    });
-    const isImmediateDuplicate = last !== undefined && last.outputText === text && Date.now() - last.createdAt < 2000;
-    if (!isImmediateDuplicate) {
-      await appendAgentJobLog(
-        details.job.agentId ?? "",
-        details.job.id,
-        details.job.fencingToken,
-        text.slice(0, 1024 * 1024),
-      );
-    }
+  const sequence = logSequence(ctx.request);
+  const text = (await rawBody(ctx)).toString("utf8").replace(/[\u0002\u0003]/g, "");
+  const limit = 1_048_576;
+  const tooLarge = Buffer.byteLength(text) > limit;
+  if (sequence === undefined || (sequence !== null && tooLarge)) {
+    set.status = 422;
+    return { errors: [{ status: "422", title: "Invalid agent log sequence or chunk size" }] };
+  }
+  // Older clients accept truncation. End on a complete UTF-8 code point so
+  // each persisted row remains within the archive's one MiB byte limit.
+  const chunk = tooLarge ? text.slice(0, new TextEncoder().encodeInto(text, new Uint8Array(limit)).read) : text;
+  const accepted = await appendAgentJobLog(lease.agentId, jobId, lease.fencingToken, chunk, {
+    sequence,
+    terminal: ctx.request.method === "PUT",
+  });
+  if (!accepted) {
+    set.status = 409;
+    return { errors: [{ status: "409", title: "Stale lease or conflicting log sequence" }] };
+  }
+  if (sequence !== null) {
+    set.headers ??= {};
+    set.headers["tfc-agent-log-ack"] = sequence;
   }
   return {};
 }
@@ -1733,7 +1700,12 @@ async function storeSideArtifact(ctx: AgentCtx, kind: string, ext: string): Prom
   const temporary = `${path}.${crypto.randomUUID()}.tmp`;
   try {
     await writeFile(temporary, raw, { mode: 0o600, flag: "wx" });
-    const stillClaimed = await findClaimedAgentJob(details.job.agentId ?? "", details.job.id, details.job.fencingToken);
+    const stillClaimed = await findClaimedAgentJob(
+      details.job.agentId ?? "",
+      details.job.id,
+      details.job.fencingToken,
+      "artifact",
+    );
     if (stillClaimed === undefined) return fencingConflict(set);
     await rename(temporary, path);
   } finally {

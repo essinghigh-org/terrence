@@ -20,6 +20,7 @@ const orgId = `platform-org-${suffix}`;
 const otherOrgId = `platform-other-${suffix}`;
 const userId = `platform-user-${suffix}`;
 const workspaceId = `platform-ws-${suffix}`;
+const driftWorkspaceId = `platform-drift-${suffix}`;
 const token = `platform-token-${suffix}`;
 const artifacts: string[] = [];
 const request = (path: string, method = "GET", attributes?: Record<string, unknown>): Promise<Response> =>
@@ -41,12 +42,15 @@ beforeAll(async () => {
     .insert(organizationMemberships)
     .values({ id: `membership-${suffix}`, userId, orgId, role: "owner", status: "active" });
   await db.insert(apiTokens).values({ id: `token-${suffix}`, userId, token: hashAuthenticationToken(token) });
-  await db.insert(workspaces).values({ id: workspaceId, orgId, name: "platform" });
+  await db.insert(workspaces).values([
+    { id: workspaceId, orgId, name: "platform" },
+    { id: driftWorkspaceId, orgId, name: "drift" },
+  ]);
 });
 
 afterAll(async () => {
   if (artifacts.length > 0) await db.delete(durableJobs).where(inArray(durableJobs.id, artifacts));
-  await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
+  await db.delete(workspaces).where(eq(workspaces.orgId, orgId));
   await db.delete(apiTokens).where(eq(apiTokens.id, `token-${suffix}`));
   await db.delete(organizationMemberships).where(eq(organizationMemberships.id, `membership-${suffix}`));
   await db.delete(organizations).where(inArray(organizations.id, [orgId, otherOrgId]));
@@ -54,31 +58,21 @@ afterAll(async () => {
 });
 
 test("artifact limits and deduplication are scoped before selecting tenant records", async () => {
-  const first = await createPlatformArtifact({
+  const input = {
     kind: "import-workbench",
     organizationId: orgId,
     workspaceId,
     dedupeKey: suffix,
     payload: {},
-  });
+  } as const;
+  const first = await createPlatformArtifact(input);
   artifacts.push(first.id);
-  const otherWorkspace = await createPlatformArtifact({
-    kind: "import-workbench",
-    organizationId: orgId,
-    workspaceId: "another-workspace",
-    dedupeKey: suffix,
-    payload: {},
-  });
+  const otherWorkspace = await createPlatformArtifact({ ...input, workspaceId: driftWorkspaceId });
   artifacts.push(otherWorkspace.id);
-  const otherTenant = await createPlatformArtifact({
-    kind: "import-workbench",
-    organizationId: otherOrgId,
-    workspaceId,
-    dedupeKey: suffix,
-    payload: {},
-  });
+  const otherTenant = await createPlatformArtifact({ ...input, organizationId: otherOrgId });
   artifacts.push(otherTenant.id);
-  expect(new Set(artifacts).size).toBe(3);
+  expect(new Set([first.id, otherWorkspace.id, otherTenant.id]).size).toBe(3);
+  expect((await createPlatformArtifact(input)).id).toBe(first.id);
   await db
     .update(durableJobs)
     .set({ createdAt: Date.now() + 1000 })
@@ -145,7 +139,7 @@ test("promotion advance cannot queue unverified release content", async () => {
 test("drift remediation creates a normal review run and refuses resolved incidents", async () => {
   await db.insert(configurationVersions).values({
     id: `platform-cv-${suffix}`,
-    workspaceId,
+    workspaceId: driftWorkspaceId,
     status: "uploaded",
     autoQueueRuns: false,
     createdAt: Date.now(),
@@ -153,7 +147,7 @@ test("drift remediation creates a normal review run and refuses resolved inciden
   const incident = await createPlatformArtifact({
     kind: "drift-incident",
     organizationId: orgId,
-    workspaceId,
+    workspaceId: driftWorkspaceId,
     status: "open",
     payload: { fingerprint: `drift-${suffix}`, source: "assessment" },
   });
@@ -168,7 +162,7 @@ test("drift remediation creates a normal review run and refuses resolved inciden
 
   const run = await db.query.runs.findFirst({ where: eq(runs.id, body.data.id) });
   expect(run).toBeDefined();
-  expect(run?.workspaceId).toBe(workspaceId);
+  expect(run?.workspaceId).toBe(driftWorkspaceId);
   expect(run?.autoApply).toBe(false);
   expect(run?.operation).toBe("plan_and_apply");
   expect(run?.message).toContain(incident.id);

@@ -1,7 +1,8 @@
+import { tokenTeamById } from "./lib/cached-lookups";
 import { runConfigurationTrusted } from "./lib/run-trust";
 import { Elysia } from "elysia";
-import { db } from "./db";
-import { apiTokens, refreshSessions, runTokens, runs, users, teams, systemApiTokens } from "./db/schema";
+import { db, sqliteWritesPaused } from "./db";
+import { apiTokens, refreshSessions, runTokens, runs, users, systemApiTokens } from "./db/schema";
 import { and, eq, gt, inArray, isNull } from "drizzle-orm";
 import { tokenHashCandidates } from "./lib/token-service";
 import { setRequestSiteAdmin } from "./lib/request-scope";
@@ -14,6 +15,7 @@ type AuthToken = {
   orgId: string | null;
   expiresAt: number | null;
   lastUsedAt: number | null;
+  tokenType: string;
   scopes?: string | null;
   refreshFamilyId?: string | null;
 };
@@ -34,7 +36,7 @@ export function authenticatedRateLimitKey(request: object): string | undefined {
   return rateLimitPrincipals.get(request);
 }
 
-export function rememberRateLimitPrincipal(request: object, token: Readonly<AuthToken>): void {
+function rememberRateLimitPrincipal(request: object, token: Readonly<AuthToken>): void {
   const principal =
     token.userId !== null
       ? `user:${token.userId}`
@@ -54,6 +56,7 @@ type DerivedAuthContext = {
   tokenError: string | null;
   run: { runId: string; workspaceId: string; organizationId: string } | null;
   systemToken?: SystemAuthToken | null;
+  auditToken?: Readonly<{ id: string; orgId: string }>;
 };
 
 type BearerParse = { kind: "none" } | { kind: "invalid" } | { kind: "token"; tokenString: string };
@@ -90,7 +93,7 @@ async function lookupApiToken(
     .where(inArray(apiTokens.token, tokenHashes))
     .limit(2);
   const row = rows.find((candidate): boolean => candidate.token.token === tokenHash) ?? rows[0];
-  if (row?.token.token === legacyTokenHash) {
+  if (!sqliteWritesPaused && row?.token.token === legacyTokenHash) {
     await db.update(apiTokens).set({ token: tokenHash }).where(eq(apiTokens.id, row.token.id));
     return { token: { ...row.token, token: tokenHash }, user: row.user ?? null };
   }
@@ -113,7 +116,7 @@ async function resolveRunToken(
   const runRows = await db.select().from(runTokens).where(inArray(runTokens.tokenHash, tokenHashes)).limit(2);
   const runToken = runRows.find((candidate): boolean => candidate.tokenHash === tokenHash) ?? runRows[0];
   if (runToken === undefined) return null;
-  if (runToken.tokenHash === legacyTokenHash) {
+  if (!sqliteWritesPaused && runToken.tokenHash === legacyTokenHash) {
     await db.update(runTokens).set({ tokenHash }).where(eq(runTokens.id, runToken.id));
   }
   const now = Date.now();
@@ -153,7 +156,7 @@ async function resolveSystemToken(
     .limit(2);
   const systemRow = systemRows.find((candidate): boolean => candidate.tokenHash === tokenHash) ?? systemRows[0];
   if (systemRow === undefined) return null;
-  if (systemRow.tokenHash === legacyTokenHash) {
+  if (!sqliteWritesPaused && systemRow.tokenHash === legacyTokenHash) {
     await db.update(systemApiTokens).set({ tokenHash }).where(eq(systemApiTokens.id, systemRow.id));
   }
   const now = Date.now();
@@ -163,7 +166,7 @@ async function resolveSystemToken(
   if (systemRow.expiresAt <= now) {
     return { ...anonymousAuth("expired"), systemToken: null };
   }
-  if (systemRow.lastUsedAt === null || now - systemRow.lastUsedAt > 60000) {
+  if (!sqliteWritesPaused && (systemRow.lastUsedAt === null || now - systemRow.lastUsedAt > 60000)) {
     await db.update(systemApiTokens).set({ lastUsedAt: now }).where(eq(systemApiTokens.id, systemRow.id));
   }
   rateLimitPrincipals.set(request, `system:${systemRow.id}`);
@@ -205,6 +208,13 @@ async function touchApiTokenLastUsed(token: Readonly<AuthToken>, now: number): P
   }
 }
 
+// Keep audit-only credentials out of both the generic organization principal
+// and the API token consumed by MCP and the authentication macros.
+function resolveAuditToken(token: Readonly<AuthToken>): DerivedAuthContext {
+  if (token.orgId === null || token.teamId !== null || token.userId !== null) return anonymousAuth("invalid");
+  return { ...anonymousAuth(null), auditToken: { id: token.id, orgId: token.orgId } };
+}
+
 async function resolveUserToken(
   userId: string,
   user: Readonly<typeof users.$inferSelect> | null,
@@ -229,9 +239,7 @@ async function resolveUserToken(
 }
 
 async function resolveTeamToken(teamId: string, usedToken: Readonly<AuthToken>): Promise<DerivedAuthContext> {
-  const team = await db.query.teams.findFirst({
-    where: eq(teams.id, teamId),
-  });
+  const team = await tokenTeamById(teamId);
   return {
     user: null,
     token: usedToken,
@@ -294,10 +302,11 @@ export const authPlugin = new Elysia({ name: "auth" })
     const now = Date.now();
     const freshnessError = await validateApiTokenFreshness(token, now);
     if (freshnessError !== null) return freshnessError;
-    await touchApiTokenLastUsed(token, now);
+    if (!sqliteWritesPaused) await touchApiTokenLastUsed(token, now);
     const usedToken: AuthToken = { ...token, lastUsedAt: now };
     rememberRateLimitPrincipal(request, token);
 
+    if (token.tokenType === "audit-trails") return resolveAuditToken(token);
     if (token.userId !== null) {
       return await resolveUserToken(token.userId, user, usedToken);
     }

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "path";
+import { databaseConstraint } from "../lib/database-errors";
 import { parseCreateTableSql } from "../lib/migration/ddl";
 
 /**
@@ -21,9 +22,8 @@ import { parseCreateTableSql } from "../lib/migration/ddl";
  * objects are skipped, genuinely missing statements still execute, and each
  * reconciled entry is stamped so drizzle never replays it again.
  *
- * This module is intentionally side-effect free (pure reads + explicit writes
- * through the adapter) so both driver boot paths and the test suite can drive
- * it without importing the database module itself.
+ * The shared planner is pure apart from reading the release bundle. The two
+ * drivers apply its results inside their respective startup transactions.
  */
 
 export type MigrationJournalEntry = { readonly idx: number; readonly tag: string; readonly when: number };
@@ -51,7 +51,7 @@ export function readBundledMigrationJournalRows(folder: string): MigrationJourna
   });
 }
 
-const ADD_COLUMN_RE = /ALTER TABLE [`"`]?([\w-]+)[`"`]?\s+ADD\s+(?:COLUMN\s+)?[`"`]?([\w-]+)[`"`]?/i;
+const ADD_COLUMN_RE = /ALTER TABLE [`"`]?([\w-]+)[`"`]?\s+ADD\s+(?!CONSTRAINT\b)(?:COLUMN\s+)?[`"`]?([\w-]+)[`"`]?/i;
 const DROP_TABLE_RE = /^DROP TABLE\s+(?:IF EXISTS\s+)?[`"`]?([\w-]+)[`"`]?/i;
 const CREATE_INDEX_RE =
   /^CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?[`"`]?([\w-]+)[`"`]?\s+ON\s+[`"`]?([\w-]+)[`"`]?/i;
@@ -167,7 +167,7 @@ export type SparseJournalPlanEntry = {
  * await) can drive it directly.
  *
  * Only migrations drizzle would REPLAY are planned (newer than the newest
- * journal row, or recorded under a different hash):
+ * journal row, with a hash that has not already been applied):
  *   - every object/column already present  -> all statements marked skip;
  *     executing nothing, the caller just stamps the journal row,
  *   - partially present                    -> existing-object statements are
@@ -182,7 +182,7 @@ export type SparseJournalPlanEntry = {
  *     to crash drizzle's replay).
  *
  * Statement classification covers what generated migrations emit: ADD COLUMN,
- * CREATE TABLE, CREATE [UNIQUE] INDEX, and retired-table DROP TABLE. Anything
+ * CREATE TABLE, CREATE [UNIQUE] INDEX, DROP INDEX and DROP TABLE. Anything
  * else (data rewrites, other DROPs) always runs as-is; those remain the
  * migrator's job for fully-absent migrations, and for replays a plain rerun
  * matches the old behavior.
@@ -201,6 +201,8 @@ function planOneStatement(
     const present = facts.tables.has(dropTable[1]);
     return { sql, skip: !present };
   }
+  const dropIndex = DROP_INDEX_RE.exec(sql)?.[1];
+  if (dropIndex !== undefined) return { sql, skip: !facts.indexes.has(dropIndex) };
   // ADD COLUMN: skip exactly when the live column already exists.
   const addColumn = ADD_COLUMN_RE.exec(sql);
   if (addColumn !== null) {
@@ -234,18 +236,11 @@ export function sparseJournalReconcilePlan(
   facts: SparseJournalFacts,
 ): readonly SparseJournalPlanEntry[] {
   if (entries.length === 0 || facts.appliedRows.length === 0) return [];
-  const newestAppliedAt = Math.max(
-    ...facts.appliedRows.map((row: { readonly createdAt: number }): number => row.createdAt),
-  );
-  const appliedHashes = new Set(facts.appliedRows.map((row: { readonly hash: string }): string => row.hash));
-  const bundledMaxWhen = entries.reduce((max, entry): number => (entry.when > max ? entry.when : max), 0);
-  // A journal whose newest row is NEWER than every bundled migration is
-  // corrupted/forward-dated (the 2026-08-23 prod incident reproduced by the
-  // migration tests). Drizzle would treat all bundled migrations as already
-  // applied and replay nothing, so the timestamp guard below cannot fire.
-  // Treat the journal as unreliable and reconcile EVERY bundled entry; the
-  // per-statement `skip` checks still protect objects that already exist.
-  const journalForwardDated = newestAppliedAt > bundledMaxWhen;
+  const newestAppliedAt = facts.appliedRows.reduce((latest, row): number => Math.max(latest, row.createdAt), 0);
+  // An older controller can encounter a newer journal during a rolling
+  // upgrade. Replaying historical table copies would discard newer fields.
+  if (entries.every((entry): boolean => entry.when <= newestAppliedAt)) return [];
+  const appliedHashes = new Set(facts.appliedRows.map((row): string => row.hash));
   const plan: SparseJournalPlanEntry[] = [];
 
   const bundled = entries.map(
@@ -280,7 +275,7 @@ export function sparseJournalReconcilePlan(
   for (const { entry, hash, statements } of bundled) {
     // Only entries drizzle would REPLAY can need reconciling; entries whose
     // exact hash is already recorded are applied regardless of timestamp order.
-    if (!journalForwardDated && (entry.when <= newestAppliedAt || appliedHashes.has(hash))) continue;
+    if (entry.when <= newestAppliedAt || appliedHashes.has(hash)) continue;
 
     const planned = statements.map((sql): PlannedMigrationStatement => {
       const statement = planOneStatement(sql, { ...facts, ...projected });
@@ -300,51 +295,148 @@ export function sparseJournalReconcilePlan(
   return plan;
 }
 
-export type SparseJournalAdapter = {
-  /** Folder holding meta/_journal.json plus the tagged .sql files. */
-  readonly bundledFolder: string;
-  appliedRows(): Promise<readonly { hash: string; createdAt: number }[]>;
-  existingTables(): Promise<readonly string[]>;
-  existingIndexes(): Promise<readonly string[]>;
-  existingColumns(): Promise<readonly { table: string; column: string }[]>;
-  /** Execute one migration statement that the plan did not mark as skip. */
-  runStatement(sql: string): Promise<void>;
-  /** Insert a journal row exactly as drizzle's migrator would have. */
-  markApplied(hash: string, createdAt: number): Promise<void>;
-};
+type PgTransaction = Readonly<Pick<Bun.TransactionSQL, "unsafe" | "savepoint">>;
+
+// A former planner mistook ADD CONSTRAINT for a column named CONSTRAINT.
+// After the first addition on a table, further keys could be stamped but
+// never installed. Only the generated definitions affected by that release
+// are eligible. Later drops must still win.
+function legacyKeys(folder: string, entries: readonly MigrationJournalEntry[]): ReadonlyMap<string, string> {
+  const tables = new Set<string>();
+  const keys = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.idx === 0) continue; // The baseline always ran through Drizzle.
+    const migration = readFileSync(join(folder, `${entry.tag}.sql`), "utf8");
+    for (const statement of migration.split("--> statement-breakpoint")) {
+      const sql = statement.trim();
+      const match = /^ALTER TABLE "(\w+)" (ADD|DROP) CONSTRAINT "(\w+)"/.exec(sql);
+      if (match?.[1] === undefined || match[3] === undefined) continue;
+      const table = match[1];
+      const key = `${table}.${match[3]}`;
+      if (match[2] === "DROP") {
+        keys.delete(key);
+        continue;
+      }
+      if (entry.idx <= 73 && tables.has(table)) keys.set(key, sql);
+      tables.add(table);
+    }
+  }
+  return keys;
+}
+
+// Compare relationships by their columns and target, not the generated name.
+// PostgreSQL truncates long identifiers and the migration wizard uses fk_*.
+function keyIdentity(table: string, definition: string): string {
+  return (
+    table +
+    "." +
+    definition
+      .replace(/\s+(?:MATCH |ON |NOT VALID).*/i, "")
+      .replaceAll('"', "")
+      .replaceAll("public.", "")
+      .replace(/[;\s]/g, "")
+  );
+}
+
+async function restoreKey(pg: PgTransaction, name: string, sql: string, foreignKey: boolean): Promise<void> {
+  try {
+    await pg.savepoint(async (tx): Promise<void> => {
+      await tx.unsafe(sql);
+    });
+  } catch (error) {
+    // Preserve historical orphans while enforcing all new writes, just as
+    // the migration wizard does. Never delete or rewrite a user's records.
+    const conflict = databaseConstraint(error);
+    if (conflict === "unique") {
+      throw new Error(`[terrence] Cannot restore ${name}. Reconcile duplicate values and restart.`);
+    }
+    if (!foreignKey || conflict !== "foreign-key") throw error;
+    await pg.unsafe(sql.replace(/;?$/, " NOT VALID"));
+    console.warn(`[terrence] ${name} has existing orphan records. Resolve the references and validate the constraint.`);
+  }
+}
+
+async function repairStampedKeys(
+  pg: PgTransaction,
+  folder: string,
+  entries: readonly MigrationJournalEntry[],
+): Promise<void> {
+  const installed = await pg.unsafe<{ source: string; definition: string | null }[]>(`
+    SELECT t.relname AS source, pg_get_constraintdef(c.oid) AS definition
+    FROM pg_class t LEFT JOIN pg_constraint c ON c.conrelid=t.oid AND c.contype IN ('f','u')
+    WHERE t.relnamespace=current_schema()::regnamespace AND t.relkind IN ('r','p')
+    UNION ALL
+    SELECT 'users', 'UNIQUE (email)' FROM pg_index i
+    JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
+    WHERE i.indrelid=to_regclass('users') AND a.attname='email' AND i.indisunique AND i.indisvalid
+      AND i.indnkeyatts=1 AND i.indpred IS NULL`);
+  const tables = new Set(installed.map((row): string => row.source));
+  const keys = new Set(installed.map((row): string => keyIdentity(row.source, row.definition ?? "")));
+  for (const [name, sql] of legacyKeys(folder, entries)) {
+    const key = /^ALTER TABLE "(\w+)" ADD CONSTRAINT "\w+" ((?:FOREIGN KEY|UNIQUE).*)/.exec(sql);
+    if (key?.[1] === undefined || key[2] === undefined || !tables.has(key[1]) || keys.has(keyIdentity(key[1], key[2])))
+      continue;
+    const target = /REFERENCES "public"\."(\w+)"/.exec(sql)?.[1];
+    if (target !== undefined && !tables.has(target)) continue;
+    // An additive boot repair may still need to supply an absent column,
+    // for example state_versions.created_by on a converted database.
+    const columns = /\(([^)]+)\)/.exec(key[2])?.[1]?.replaceAll('"', "").split(",");
+    if (columns === undefined) continue;
+    const found = await pg.unsafe<{ name: string }[]>(
+      "SELECT attname AS name FROM pg_attribute WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped",
+      [key[1]],
+    );
+    if (!columns.every((column): boolean => found.some(({ name }): boolean => name === column))) continue;
+    await restoreKey(pg, name, sql, target !== undefined);
+  }
+}
 
 /**
- * Async wrapper used by the postgres boot path (applyPgMigrations), where every
- * metadata read is awaited. Executes planned statements and stamps their rows.
- * The sqlite boot path drives sparseJournalReconcilePlan() directly.
+ * Reconcile only the unrecorded suffix, on the connection holding the
+ * migration lock. The caller commits the repair and its journal together.
  */
-export async function reconcileSparseMigrationJournal(
-  // Same rule limitation as sparseJournalReconcilePlan above.
-  // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types
-  adapter: SparseJournalAdapter,
-): Promise<number> {
-  const [entries, appliedRows, tables, indexes, columnPairs] = await Promise.all([
-    Promise.resolve(readBundledMigrationJournal(adapter.bundledFolder)),
-    adapter.appliedRows(),
-    adapter.existingTables(),
-    adapter.existingIndexes(),
-    adapter.existingColumns(),
-  ]);
-  const plan = sparseJournalReconcilePlan(adapter.bundledFolder, entries, {
-    appliedRows,
-    tables: new Set(tables),
-    indexes: new Set(indexes),
-    columns: new Set(
-      columnPairs.map(
-        (pair: { readonly table: string; readonly column: string }): string => `${pair.table}.${pair.column}`,
-      ),
+export async function reconcilePostgres(pg: PgTransaction, bundledFolder: string): Promise<number> {
+  const entries = readBundledMigrationJournal(bundledFolder);
+  const applied = await pg.unsafe<{ hash: string; stamp: string | number }[]>(
+    "SELECT hash, created_at AS stamp FROM drizzle.__drizzle_migrations ORDER BY created_at DESC",
+  );
+  const latest = applied[0];
+  const current = entries.at(-1)?.when ?? 0;
+  if (latest === undefined || Number(latest.stamp) > current) return 0;
+  if (Number(latest.stamp) === current) {
+    await repairStampedKeys(pg, bundledFolder, entries);
+    return 0;
+  }
+  const names = async (query: string): Promise<Set<string>> =>
+    new Set((await pg.unsafe<{ name: string }[]>(query)).map((row): string => row.name));
+  const plan = sparseJournalReconcilePlan(bundledFolder, entries, {
+    appliedRows: applied.map(({ hash, stamp }): MigrationJournalRow => ({ hash, createdAt: Number(stamp) })),
+    tables: await names("SELECT table_name AS name FROM information_schema.tables WHERE table_schema=current_schema()"),
+    indexes: await names("SELECT indexname AS name FROM pg_indexes WHERE schemaname=current_schema()"),
+    columns: await names(
+      "SELECT table_name || '.' || column_name AS name FROM information_schema.columns WHERE table_schema=current_schema()",
     ),
   });
   for (const entry of plan) {
     for (const statement of entry.statements) {
-      if (!statement.skip) await adapter.runStatement(statement.sql);
+      if (statement.skip) continue;
+      // A prior interrupted upgrade may already have added or dropped this
+      // constraint. Use PostgreSQL's name type for truncated identifiers.
+      const constraint = /^ALTER TABLE "([^"]+)" (ADD|DROP) CONSTRAINT "([^"]+)"/i.exec(statement.sql);
+      if (constraint !== null) {
+        const found = await pg.unsafe<unknown[]>(
+          "SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass($1) AND conname = $2::name",
+          [constraint[1], constraint[3]],
+        );
+        if ((found.length !== 0) === (constraint[2] === "ADD")) continue;
+      }
+      await pg.unsafe(statement.sql);
     }
-    await adapter.markApplied(entry.hash, entry.when);
+    await pg.unsafe("INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES($1, $2)", [
+      entry.hash,
+      entry.when,
+    ]);
   }
+  await repairStampedKeys(pg, bundledFolder, entries);
   return plan.length;
 }

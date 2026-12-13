@@ -1,30 +1,20 @@
 import { buildStateSummary } from "../../src/lib/state-summary";
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
-import { eq } from "drizzle-orm";
-import { app } from "../../src/app";
-import { MAX_LEGACY_STATE_OUTPUT_CANDIDATES } from "../../src/routes/state-versions";
+import { gunzipSync } from "node:zlib";
+import { insertStateVersionWithSerialRetry, insertStateVersionWithSerialTx } from "../../src/lib/state-serial";
+import { encryptStatePayload, encryptStateFields, CLIENT_ENCRYPTED_STATE_ERROR } from "../../src/lib/validation";
+import { eq, inArray } from "drizzle-orm";
+import { cleanupSeed, jsonHeaders, persistSeed, request as http, seedOrg } from "./compat_contract_helpers";
 import { db } from "../../src/db";
-import {
-  apiTokens,
-  configurationVersions,
-  organizationMemberships,
-  organizations,
-  runs,
-  stateVersions,
-  users,
-  workspaces,
-} from "../../src/db/schema";
+import { configurationVersions, runs, stateVersions, stateOutputIndex, workspaces } from "../../src/db/schema";
 
 describe("workspace run history and state metadata", () => {
-  const suffix = crypto.randomUUID();
-  const userId = `user-${suffix}`;
-  const orgId = `org-${suffix}`;
+  const seed = seedOrg("run-state");
+  const outsider = seedOrg("run-outsider");
+  const { userId, orgId, orgName, suffix, token } = seed;
   const workspaceId = `workspace-${suffix}`;
   const otherWorkspaceId = `other-workspace-${suffix}`;
-  const orgName = `run-state-${suffix}`;
-  const token = `token-${suffix}`;
   const runIds = {
     planned: `run-planned-${suffix}`,
     destroy: `run-destroy-${suffix}`,
@@ -66,35 +56,19 @@ describe("workspace run history and state metadata", () => {
   const statePayload = JSON.stringify(state);
 
   const request = (path: string, authenticated = true) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        headers: authenticated ? { Authorization: `Bearer ${token}` } : {},
-      }),
-    );
-  const runHistory = (query: Record<string, string>) =>
-    request(`/api/v2/workspaces/${workspaceId}/runs?${new URLSearchParams(query)}`);
-  const organizationRunHistory = (query: Record<string, string>) =>
-    request(`/api/v2/organizations/${orgName}/runs?${new URLSearchParams(query)}`);
+    http(path, { headers: authenticated ? jsonHeaders(token) : {} });
+  const history = async (path: string, query: Record<string, string>) => {
+    const response = await request(`/api/v2/${path}/runs?${new URLSearchParams(query)}`);
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  const runHistory = (query: Record<string, string>) => history(`workspaces/${workspaceId}`, query);
+  const organizationRunHistory = (query: Record<string, string>) => history(`organizations/${orgName}`, query);
+  const idsOf = (body: { data: { id: string }[] }) => body.data.map((row) => row.id);
 
   beforeAll(async () => {
-    await db.insert(users).values({
-      id: userId,
-      username: `run-state-${suffix}`,
-      passwordHash: "unused",
-    });
-    await db.insert(organizations).values({ id: orgId, name: orgName });
-    await db.insert(organizationMemberships).values({
-      id: `membership-${suffix}`,
-      userId,
-      orgId,
-      role: "owner",
-    });
-    await db.insert(apiTokens).values({
-      id: `token-${suffix}`,
-      token: hashAuthenticationToken(token),
-      userId,
-      description: "run and state contract",
-    });
+    await persistSeed(seed);
+    await persistSeed(outsider);
     await db.insert(workspaces).values([
       { id: workspaceId, name: "History", orgId },
       { id: otherWorkspaceId, name: "Other", orgId },
@@ -159,19 +133,20 @@ describe("workspace run history and state metadata", () => {
         createdAt: now,
       },
     ]);
+    const summary = buildStateSummary(statePayload);
     await db.insert(stateVersions).values({
       id: stateId,
       workspaceId,
       serial: state.serial,
       statePayload,
-      stateSummary: JSON.stringify(buildStateSummary(statePayload)),
-      uploadSha256: buildStateSummary(statePayload).digest,
+      stateSummary: JSON.stringify(summary),
+      uploadSha256: summary.digest,
     });
   });
 
   afterAll(async () => {
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(users).where(eq(users.id, userId));
+    await cleanupSeed(outsider);
+    await cleanupSeed(seed);
   });
 
   it("filters the workspace run query before pagination and count", async () => {
@@ -179,6 +154,8 @@ describe("workspace run history and state metadata", () => {
       [{ "filter[status]": "planned,applied" }, [runIds.planned, runIds.applied]],
       [{ "filter[operation]": "destroy" }, [runIds.destroy]],
       [{ "filter[source]": "tfe-ui" }, []],
+      [{ "filter[source]": "tfe-vcs" }, [runIds.applied]],
+      [{ "filter[source]": "tfe-api" }, [runIds.planned, runIds.destroy, runIds.old, runIds.speculative]],
       [{ "filter[status_group]": "non_final" }, [runIds.planned, runIds.destroy]],
       [{ "filter[status_group]": "discardable" }, [runIds.planned]],
       [
@@ -189,25 +166,22 @@ describe("workspace run history and state metadata", () => {
       [{ "search[basic]": "search-needle" }, [runIds.planned]],
       [{ "search[basic]": "errored" }, [runIds.old]],
       [{ "search[basic]": "planned" }, [runIds.planned, runIds.speculative]],
-      [{ "search[basic]": `run-state-${suffix}` }, [runIds.applied]],
+      [{ "search[basic]": seed.username }, [runIds.applied]],
       [{ "search[basic]": "github" }, [runIds.applied]],
     ];
 
     for (const [query, expected] of cases) {
-      const response = await runHistory(query);
-      expect(response.status).toBe(200);
-      const body = await response.json();
-      expect(body.data.map((run: any) => run.id).sort()).toEqual(expected.sort());
+      const body = await runHistory(query);
+      expect(idsOf(body).sort(), JSON.stringify(query)).toEqual(expected.sort());
       expect(body.meta.pagination["total-count"]).toBe(expected.length);
     }
 
-    const filteredPage = await runHistory({
+    const page = await runHistory({
       "filter[status_group]": "final",
       "page[number]": "2",
       "page[size]": "1",
     });
-    const page = await filteredPage.json();
-    expect(page.data.map((run: any) => run.id)).toEqual([runIds.applied]);
+    expect(idsOf(page)).toEqual([runIds.applied]);
     expect(page.meta.pagination).toMatchObject({
       "current-page": 2,
       "page-size": 1,
@@ -229,22 +203,18 @@ describe("workspace run history and state metadata", () => {
     ];
 
     for (const [query, expected] of cases) {
-      const response = await organizationRunHistory(query);
-      expect(response.status).toBe(200);
-      const body = await response.json();
-      expect(body.data.map((run: any) => run.id).sort()).toEqual(expected.sort());
+      const body = await organizationRunHistory(query);
+      expect(idsOf(body).sort(), JSON.stringify(query)).toEqual(expected.sort());
       expect(body.meta.pagination["total-count"]).toBe(expected.length);
     }
 
-    const filteredPage = await organizationRunHistory({
+    const page = await organizationRunHistory({
       "filter[status]": "applied",
       "filter[workspace][name]": "history",
       "page[number]": "1",
       "page[size]": "1",
     });
-    expect(filteredPage.status).toBe(200);
-    const page = await filteredPage.json();
-    expect(page.data.map((run: any) => run.id)).toEqual([runIds.applied]);
+    expect(idsOf(page)).toEqual([runIds.applied]);
     expect(page.meta.pagination).toMatchObject({
       "current-page": 1,
       "page-size": 1,
@@ -254,17 +224,13 @@ describe("workspace run history and state metadata", () => {
     });
   });
 
-  it("includes speculative/plan-only runs in the default workspace run history", async () => {
-    const response = await runHistory({});
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    const ids = body.data.map((run: any) => run.id);
-    expect(ids).toContain(runIds.speculative);
-    expect(body.meta.pagination["total-count"]).toBe(ids.length);
-    // The speculative run must also be reachable via the explicit operation filter.
-    const opResponse = await runHistory({ "filter[operation]": "plan_and_apply" });
-    expect(opResponse.status).toBe(200);
-    expect((await opResponse.json()).data.map((run: any) => run.id)).toContain(runIds.speculative);
+  it("includes speculative plans in default history and the plan_and_apply filter", async () => {
+    const all = await runHistory({});
+    expect(idsOf(all)).toEqual([runIds.speculative, runIds.planned, runIds.destroy, runIds.applied, runIds.old]);
+    expect(all.meta.pagination["total-count"]).toBe(5);
+    const filtered = await runHistory({ "filter[operation]": "plan_and_apply" });
+    expect(idsOf(filtered)).toEqual([runIds.speculative, runIds.planned, runIds.applied, runIds.old]);
+    expect(filtered.meta.pagination["total-count"]).toBe(4);
   });
 
   it.skipIf(process.env["STATE_SUMMARY_LOAD"] !== "1")("keeps large-state history responses bounded", async () => {
@@ -293,7 +259,7 @@ describe("workspace run history and state metadata", () => {
       const elapsedMs = performance.now() - started;
       const after = process.memoryUsage();
       expect(response.status).toBe(200);
-      expect(JSON.parse(text).data).toHaveLength(20);
+      expect(idsOf(JSON.parse(text))).toEqual([...ids].reverse());
       expect(text.length).toBeLessThan(100_000);
       expect(text).not.toContain("padding");
       console.log(
@@ -307,7 +273,71 @@ describe("workspace run history and state metadata", () => {
         }),
       );
     } finally {
-      for (const id of ids) await db.delete(stateVersions).where(eq(stateVersions.id, id));
+      await db.delete(stateVersions).where(inArray(stateVersions.id, ids));
+    }
+  });
+
+  it("only compresses standalone state downloads for clients accepting gzip, without changing bytes", async () => {
+    const raw = `{ "version":4, "serial":1, "lineage":"${suffix}", "resources":[], "outputs":{}, "wide":9007199254740993, "label":"${"🌍".repeat(4096)}" }\n`;
+    const json = JSON.stringify({ values: { label: "é".repeat(10000) } });
+    const id = `download-${suffix}`;
+    await insertStateVersionWithSerialRetry({
+      id,
+      workspaceId: otherWorkspaceId,
+      statePayload: await encryptStatePayload(raw),
+      jsonState: await encryptStatePayload(json),
+    });
+    try {
+      for (const [path, payload] of [
+        ["download", raw],
+        ["json-download", json],
+      ] as const) {
+        for (const [encoding, gzip] of [
+          [undefined, false],
+          ["gzip", true],
+          ["br, gzip;q=0.5", true],
+          ["*;q=1, gzip;q=0", false],
+          ["gzip;q=0.5, identity", false],
+        ] as const) {
+          const headers = new Headers({ Authorization: `Bearer ${token}` });
+          if (encoding !== undefined) headers.set("Accept-Encoding", encoding);
+          const response = await http(`/api/v2/state-versions/${id}/${path}`, { headers });
+          expect(response.status).toBe(200);
+          expect(response.headers.get("content-type")).toContain("application/json");
+          expect(response.headers.get("cache-control")).toBe("no-store");
+          expect(response.headers.get("vary")).toContain("Accept-Encoding");
+          expect(response.headers.get("content-encoding")).toBe(gzip ? "gzip" : null);
+          const bytes = Buffer.from(await response.arrayBuffer());
+          if (gzip) expect(bytes.byteLength).toBeLessThan(Buffer.byteLength(payload) / 4);
+          expect((gzip ? gunzipSync(bytes) : bytes).toString("utf8")).toBe(payload);
+        }
+      }
+    } finally {
+      await db.delete(stateVersions).where(eq(stateVersions.id, id));
+    }
+  });
+
+  it("keeps history totals exact on a full page, a partial page and beyond the end", async () => {
+    const ids = [1, 2, 3].map((serial) => `page-${suffix}-${serial}`);
+    await db
+      .insert(stateVersions)
+      .values(ids.map((id, i) => ({ id, workspaceId: otherWorkspaceId, serial: i + 1, statePayload })));
+    try {
+      for (const [page, expected] of [
+        [1, [3, 2]],
+        [2, [1]],
+        [3, []],
+      ] as const) {
+        const response = await request(
+          `/api/v2/workspaces/${otherWorkspaceId}/state-versions?page[size]=2&page[number]=${page}`,
+        );
+        expect(response.status).toBe(200);
+        const body = await response.json();
+        expect(body.data.map((sv: { attributes: { serial: number } }) => sv.attributes.serial)).toEqual(expected);
+        expect(body.meta.pagination).toMatchObject({ "total-count": 3, "total-pages": 2 });
+      }
+    } finally {
+      await db.delete(stateVersions).where(inArray(stateVersions.id, ids));
     }
   });
 
@@ -341,12 +371,14 @@ describe("workspace run history and state metadata", () => {
             lineage: null,
             size: null,
           });
-          expect(item.attributes["hosted-state-download-url"]).toBeTruthy();
+          expect(new URL(item.attributes["hosted-state-download-url"]).pathname).toBe(
+            `/api/v2/state-versions/${id}/download`,
+          );
         }
         expect(JSON.stringify(body)).not.toContain("swordfish");
       }
     } finally {
-      for (const id of ids) await db.delete(stateVersions).where(eq(stateVersions.id, id));
+      await db.delete(stateVersions).where(inArray(stateVersions.id, ids));
     }
   });
 
@@ -362,8 +394,6 @@ describe("workspace run history and state metadata", () => {
       "resources-processed": true,
       "state-version": 4,
       status: "finalized",
-    });
-    expect(listed.attributes).toMatchObject({
       "summary-status": "ready",
       "resource-count": 3,
       "managed-resource-count": 1,
@@ -398,6 +428,7 @@ describe("workspace run history and state metadata", () => {
     const showResponse = await request(`/api/v2/state-versions/${stateId}`);
     expect(showResponse.status).toBe(200);
     expect((await showResponse.json()).data.attributes.state).toBe(statePayload);
+    expect((await request(`/api/v2/state-versions/${stateId}/json-download`)).status).toBe(404);
 
     const outputsResponse = await request(
       `/api/v2/state-versions/${stateId}/state-version-outputs?page[number]=2&page[size]=1`,
@@ -422,79 +453,139 @@ describe("workspace run history and state metadata", () => {
     });
     expect(outputs.data[0].links.self).toBe(`/api/v2/state-version-outputs/${outputs.data[0].id}`);
 
-    const outputResponse = await request(`/api/v2/state-version-outputs/${outputs.data[0].id}`);
+    const outputPath = outputs.data[0].links.self;
+    const outputResponse = await request(outputPath);
     expect(outputResponse.status).toBe(200);
     expect((await outputResponse.json()).data).toEqual(outputs.data[0]);
     expect((await request("/api/v2/state-version-outputs/wsout-missing")).status).toBe(404);
-    const outsideUserId = `outside-user-${suffix}`;
-    const outsideToken = `outside-token-${suffix}`;
-    await db.insert(users).values({
-      id: outsideUserId,
-      username: `outside-${suffix}`,
-      passwordHash: "unused",
-    });
-    await db.insert(apiTokens).values({
-      id: `token-outside-${suffix}`,
-      token: hashAuthenticationToken(outsideToken),
-      userId: outsideUserId,
-    });
-    expect(
-      (
-        await app.handle(
-          new Request(`http://terrence.test/api/v2/state-version-outputs/${outputs.data[0].id}`, {
-            headers: { Authorization: `Bearer ${outsideToken}` },
-          }),
-        )
-      ).status,
-    ).toBe(404);
-    await db.delete(apiTokens).where(eq(apiTokens.id, `token-outside-${suffix}`));
-    await db.delete(users).where(eq(users.id, outsideUserId));
-    expect((await request(`/api/v2/state-version-outputs/${outputs.data[0].id}`, false)).status).toBe(401);
 
-    const goTfeOutputs = await request(`/api/v2/state-versions/${stateId}/outputs`);
-    expect(goTfeOutputs.status).toBe(200);
-    expect((await goTfeOutputs.json()).data).toHaveLength(2);
+    expect((await http(outputPath, { headers: jsonHeaders(outsider.token) })).status).toBe(404);
+    expect((await request(outputPath, false)).status).toBe(401);
 
-    const currentOutputs = await request(`/api/v2/workspaces/${workspaceId}/current-state-version-outputs`);
-    expect(currentOutputs.status).toBe(200);
-    expect((await currentOutputs.json()).data).toHaveLength(2);
-
+    for (const path of [
+      `/api/v2/state-versions/${stateId}/outputs`,
+      `/api/v2/workspaces/${workspaceId}/current-state-version-outputs`,
+    ]) {
+      const response = await request(path);
+      expect(response.status).toBe(200);
+      const { data } = await response.json();
+      expect(data).toMatchObject([
+        { type: "state-version-outputs", attributes: { name: "greeting", value: "hello", sensitive: false } },
+        outputs.data[0],
+      ]);
+      const redacted = await request(`${path}?redact=true`);
+      expect(redacted.status).toBe(200);
+      const body = await redacted.json();
+      expect(body.data).toMatchObject([
+        { attributes: { name: "greeting", value: "hello" } },
+        { attributes: { name: "secret", value: null, sensitive: true } },
+      ]);
+      expect(JSON.stringify(body)).not.toContain("swordfish");
+    }
     expect((await request(`/api/v2/state-versions/${stateId}/state-version-outputs`, false)).status).toBe(401);
   });
 
-  it("bounds valid-shaped output misses instead of scanning all state history", async () => {
-    const unknownOutputId = `wsout-${"f".repeat(64)}`;
-    const stateVersionQuery = db.query.stateVersions as unknown as {
-      findMany: (config?: unknown) => Promise<unknown>;
-    };
-    const originalFindMany = stateVersionQuery.findMany;
-    const calls: unknown[] = [];
-    stateVersionQuery.findMany = (config?: unknown): Promise<unknown> => {
-      calls.push(config);
-      return originalFindMany.call(stateVersionQuery, config);
-    };
-
+  it("resolves old short index IDs through their full output links after upgrade", async () => {
+    const id = `old-output-${suffix}`;
+    const name = "greeting";
+    const digest = createHash("sha256").update(`${id}\0${name}`).digest("hex");
+    await db.insert(stateVersions).values({ id, workspaceId: otherWorkspaceId, serial: 1, statePayload });
     try {
-      const response = await request(`/api/v2/state-version-outputs/${unknownOutputId}`);
-      expect(response.status).toBe(404);
+      await db.insert(stateOutputIndex).values({
+        outputId: `wsout-${digest.slice(0, 16)}`,
+        workspaceId: otherWorkspaceId,
+        stateVersionId: id,
+        name,
+      });
+      const response = await request(`/api/v2/state-version-outputs/wsout-${digest}`);
+      expect(response.status).toBe(200);
+      expect((await response.json()).data.attributes).toMatchObject({ name, value: "hello" });
     } finally {
-      stateVersionQuery.findMany = originalFindMany;
+      await db.delete(stateVersions).where(eq(stateVersions.id, id));
     }
-
-    const boundedCalls = calls.filter(
-      (config): config is { limit?: unknown } => config !== null && typeof config === "object" && "limit" in config,
-    );
-    expect(boundedCalls).toHaveLength(1);
-    expect(boundedCalls[0]?.limit).toBe(MAX_LEGACY_STATE_OUTPUT_CANDIDATES);
-    expect(calls).not.toContain(undefined);
   });
 
-  it("authorizes legacy candidates before fetching their state payloads", async () => {
-    const outsiderOrgId = `outsider-org-${suffix}`;
+  // Regression: 0f4bd58
+  it("rolls back the apply serial, state and output index when the enclosing transaction aborts", async () => {
+    const id = `aborted-${suffix}`;
+    for (const outputs of [{}, state.outputs]) {
+      const raw = JSON.stringify({ ...state, serial: 1, outputs });
+      const values = {
+        id,
+        workspaceId: otherWorkspaceId,
+        runId: otherWorkspaceRunId,
+        statePayload: await encryptStatePayload(raw),
+      };
+      const abort = new Error("abort after state publication");
+      const result = await db
+        .transaction(async (tx) => {
+          expect(await insertStateVersionWithSerialTx(tx, values)).toBe(1);
+          const index = await tx.select().from(stateOutputIndex).where(eq(stateOutputIndex.stateVersionId, id));
+          expect(index.map((row) => row.name).sort()).toEqual(Object.keys(outputs).sort());
+          throw abort;
+        })
+        .catch((error: unknown) => error);
+      expect(result).toBe(abort);
+      expect(await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, id) })).toBeUndefined();
+      expect(await db.query.stateOutputIndex.findMany({ where: eq(stateOutputIndex.stateVersionId, id) })).toEqual([]);
+    }
+  });
+
+  // Regression: 4f8279c
+  it("keeps the run's submitted commit and engine metadata consistent in state history and details", async () => {
+    const id = `provenance-${suffix}`;
+    for (const vcsCommitSha of ["a".repeat(40), null]) {
+      const vcsCommitUrl = vcsCommitSha && `https://git.example.test/commit/${vcsCommitSha}`;
+      const raw = JSON.stringify({ ...state, serial: 1 });
+      await insertStateVersionWithSerialRetry({
+        id,
+        workspaceId: otherWorkspaceId,
+        runId: otherWorkspaceRunId,
+        statePayload: await encryptStatePayload(raw),
+        vcsCommitSha,
+        vcsCommitUrl,
+        terraformVersion: state.terraform_version,
+      });
+      try {
+        const history = await request(`/api/v2/workspaces/${otherWorkspaceId}/state-versions`);
+        const details = await request(`/api/v2/state-versions/${id}`);
+        expect(history.status).toBe(200);
+        expect(details.status).toBe(200);
+        for (const entry of [(await history.json()).data[0], (await details.json()).data]) {
+          expect(entry).toMatchObject({
+            id,
+            attributes: {
+              "vcs-commit-sha": vcsCommitSha,
+              "vcs-commit-url": vcsCommitUrl,
+              "terraform-version": state.terraform_version,
+            },
+            relationships: { run: { data: { id: otherWorkspaceRunId } } },
+          });
+        }
+      } finally {
+        await db.delete(stateVersions).where(eq(stateVersions.id, id));
+      }
+    }
+  });
+
+  it("refuses a client-encrypted payload before any state row or output index becomes visible", async () => {
+    const raw = JSON.stringify({ encryption_version: "v0", encrypted_data: "opaque", outputs: state.outputs });
+    const id = `opaque-${suffix}`;
+    const error = await insertStateVersionWithSerialRetry({
+      id,
+      workspaceId: otherWorkspaceId,
+      ...(await encryptStateFields(raw, raw, null)),
+    }).catch((error: unknown) => error);
+    expect(error).toEqual(new Error(CLIENT_ENCRYPTED_STATE_ERROR));
+    expect(await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, id) })).toBeUndefined();
+    expect(await db.query.stateOutputIndex.findMany({ where: eq(stateOutputIndex.stateVersionId, id) })).toEqual([]);
+  });
+
+  // Regression: ee5506b
+  it("bounds the legacy output lookup and reads only authorized, unindexed payloads", async () => {
     const outsiderWorkspaceId = `outsider-workspace-${suffix}`;
     const outsiderStateId = `outsider-state-${suffix}`;
-    await db.insert(organizations).values({ id: outsiderOrgId, name: `outsider-${suffix}` });
-    await db.insert(workspaces).values({ id: outsiderWorkspaceId, name: "unreadable", orgId: outsiderOrgId });
+    await db.insert(workspaces).values({ id: outsiderWorkspaceId, name: "unreadable", orgId: outsider.orgId });
     await db.insert(stateVersions).values({
       id: outsiderStateId,
       workspaceId: outsiderWorkspaceId,
@@ -502,27 +593,43 @@ describe("workspace run history and state metadata", () => {
       statePayload: JSON.stringify({ outputs: { outsider: { value: "must-not-be-read" } } }),
       createdAt: Date.now() + 1,
     });
+    const indexedId = `indexed-${suffix}`;
+    await insertStateVersionWithSerialRetry({
+      id: indexedId,
+      workspaceId: otherWorkspaceId,
+      ...(await encryptStateFields(statePayload, statePayload, null)),
+    });
 
-    const stateVersionQuery = db.query.stateVersions as unknown as {
-      findFirst: (config?: unknown) => Promise<unknown>;
-    };
-    const originalFindFirst = stateVersionQuery.findFirst;
-    const calls: unknown[] = [];
-    stateVersionQuery.findFirst = (config?: unknown): Promise<unknown> => {
-      calls.push(config);
-      return originalFindFirst.call(stateVersionQuery, config);
-    };
-
+    const metadata = spyOn(db.query.stateVersions, "findMany");
+    const find = db.query.stateVersions.findFirst.bind(db.query.stateVersions);
+    const fetched: string[] = [];
+    const payloads = spyOn(db.query.stateVersions, "findFirst").mockImplementation((async (...args) => {
+      const row = await find(...args);
+      if (row) fetched.push(row.id);
+      return row;
+    }) as typeof db.query.stateVersions.findFirst);
     try {
-      const response = await request(`/api/v2/state-version-outputs/wsout-${"e".repeat(64)}`);
-      expect(response.status).toBe(404);
+      // A real but inaccessible ID and an unknown ID must produce the same bounded miss.
+      for (const [id, name] of [
+        [outsiderStateId, "outsider"],
+        [`missing-${suffix}`, "greeting"],
+      ] as const) {
+        const digest = createHash("sha256").update(`${id}\0${name}`).digest("hex");
+        const response = await request(`/api/v2/state-version-outputs/wsout-${digest}`);
+        expect(response.status).toBe(404);
+        expect(await response.text()).not.toContain("must-not-be-read");
+        expect(fetched.splice(0)).toEqual([stateId]);
+        expect(metadata).toHaveBeenCalledTimes(1);
+        const query = metadata.mock.calls[0]![0];
+        expect(query).toMatchObject({ limit: 100, columns: { id: true, workspaceId: true } });
+        expect(query?.columns).not.toHaveProperty("statePayload");
+        metadata.mockClear();
+      }
     } finally {
-      stateVersionQuery.findFirst = originalFindFirst;
-      await db.delete(organizations).where(eq(organizations.id, outsiderOrgId));
+      metadata.mockRestore();
+      payloads.mockRestore();
+      await db.delete(stateVersions).where(eq(stateVersions.id, indexedId));
+      await db.delete(workspaces).where(eq(workspaces.id, outsiderWorkspaceId));
     }
-
-    // Only the authorized workspace's payload may be fetched. The outsider
-    // candidate is rejected while its state is still metadata-only.
-    expect(calls).toHaveLength(1);
   });
 });

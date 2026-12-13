@@ -17,7 +17,6 @@ process.env["TERRENCE_RUN_SANDBOX"] ??= "false";
 // spawned backends that exercise scheduling opt back in with
 // TERRENCE_DISABLE_WORKER=0.
 process.env["TERRENCE_DISABLE_WORKER"] ??= "1";
-process.env["TEST_TERRENCE_SETUP_RAN"] = "yes";
 
 export function makeTestDbName(prefix: string): string {
   const name = `${prefix}_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -25,20 +24,21 @@ export function makeTestDbName(prefix: string): string {
   return name;
 }
 
+// Bun loads .env before this preload. Never let a SQLite URL or a storage
+// directory from a developer's environment reach the first application import.
 const testDir = mkdtempSync(join(tmpdir(), "terrence-test-"));
-process.env["DATABASE_URL"] ??= `file:${join(testDir, "terrence.db")}`;
-process.env["STORAGE_DIR"] ??= join(testDir, "storage");
-// PostgreSQL installs its query counter when db is first imported below.
-// Enabling it inside a test would leave query budgets measuring zero.
-if (process.env["DATABASE_URL"].startsWith("postgres")) {
+const testDbUrl = process.env["DATABASE_URL"] ?? "";
+process.env["STORAGE_DIR"] = join(testDir, "storage");
+if (testDbUrl.startsWith("postgres")) {
+  // PostgreSQL installs its query counter when db is first imported below.
   process.env["TERRENCE_QUERY_COUNT"] ??= "1";
+} else {
+  process.env["DATABASE_URL"] = `file:${join(testDir, "terrence.db")}`;
 }
 
-// The production image bundles the pinned configuration inspector (the
-// `terraform-config-inspect` tool). Tests use a
-// deterministic stand-in so archive/API coverage remains offline and does not
-// require Go on every developer or CI machine.
-if (process.env["TERRAFORM_CONFIG_INSPECT_PATH"] === undefined) {
+// Backend archive/API tests use an offline stand-in. Root CLI harnesses
+// need the real terraform-config-inspect from the production lookup path.
+if (process.cwd() === join(import.meta.dir, "..") && process.env["TERRAFORM_CONFIG_INSPECT_PATH"] === undefined) {
   const inspector = join(testDir, "terraform-config-inspect");
   writeFileSync(
     inspector,
@@ -65,15 +65,8 @@ process.stdout.write(JSON.stringify(value));
   process.env["TERRAFORM_CONFIG_INSPECT_PATH"] = inspector;
 }
 
-// Each test file's run of this preload creates a fresh tmpfs-backed temp dir
-// under /tmp (mkdtempSync above). tmpfs pages count toward the LXC cgroup's
-// memory limit, so if these dirs are never removed the box accumulates
-// gigabytes of stale SQLite DBs/WALs/binaries across runs and OOM-kills the
-// gateway. afterAll (from bun:test) is the per-file teardown hook — unlike
-// process.on("exit"), bun test fires it when this file's tests complete even
-// though the worker process is reused. Only this file's own testDir is
-// removed; dirs created by individual tests (which set their own STORAGE_DIR)
-// are left to those tests to clean.
+// By default Bun runs this preload once per test process. Its afterAll
+// runs after the shared suite. Only remove the directory we allocated here.
 afterAll(() => {
   try {
     rmSync(testDir, { recursive: true, force: true });
@@ -90,47 +83,52 @@ afterAll(() => {
 // re-downloading into their own fresh storage dirs too.
 process.env["TERRENCE_BINARY_CACHE_DIR"] ??= join(import.meta.dir, "..", "storage", "binaries");
 
-// PostgreSQL test databases need the drizzle/pg schema before any query, and
-// each test FILE gets its own database (mirroring the per-file sqlite temp
-// dir): the shared pool would otherwise leak rows between files and across
-// runs (duplicate-key failures). The preload creates a uniquely named
-// database, rewrites DATABASE_URL, migrates it, and drops it after the
-// file's tests complete. Orphaned databases (crashed workers) can be listed
-// with `SELECT datname FROM pg_database WHERE datname LIKE 'terrence_test_%'`.
-const testDbUrl = process.env["DATABASE_URL"] ?? "";
-if (testDbUrl.startsWith("postgres")) {
-  const { SQL } = await import("bun");
-  const dbName = makeTestDbName("terrence_test");
-  const admin = new SQL(testDbUrl);
+// The incoming PostgreSQL URL is the administrative connection. Migrate
+// only the disposable database and drop it after the shared suite.
+export async function createTestPostgresDatabase(template?: string, adminUrl = testDbUrl) {
+  if (!adminUrl.startsWith("postgres")) throw new Error("PostgreSQL is not configured");
+  if (template !== undefined && !/^terrence_test_[0-9a-f]{12}$/.test(template))
+    throw new Error("Invalid test template");
+  const name = makeTestDbName("terrence_test");
+  const url = new URL(adminUrl);
+  url.pathname = "/" + name;
+  const admin = new Bun.SQL(adminUrl);
   try {
-    await admin.unsafe(`CREATE DATABASE "${dbName}"`);
+    const source = template === undefined ? "" : ` TEMPLATE "${template}"`;
+    await admin.unsafe(`CREATE DATABASE "${name}"` + source);
   } finally {
     await admin.close();
   }
-  const fileUrl = new URL(testDbUrl);
-  fileUrl.pathname = `/${dbName}`;
-  process.env["DATABASE_URL"] = fileUrl.toString();
-  const { applyPgMigrations } = await import("../src/db");
-  await applyPgMigrations();
+  return {
+    name,
+    url: url.href,
+    async drop(): Promise<void> {
+      const cleanup = new Bun.SQL(adminUrl);
+      try {
+        await cleanup.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+      } finally {
+        await cleanup.close();
+      }
+    },
+  };
+}
+
+if (testDbUrl.startsWith("postgres")) {
+  const database = await createTestPostgresDatabase();
+  process.env["DATABASE_URL"] = database.url;
   afterAll(async (): Promise<void> => {
     try {
       const { closeDatabase } = await import("../src/db");
       await closeDatabase();
-    } catch {}
-    const cleanup = new SQL(testDbUrl);
-    try {
-      await cleanup`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ${dbName} AND pid <> pg_backend_pid()`;
-      await cleanup.unsafe(`DROP DATABASE IF EXISTS "${dbName}"`);
-    } catch {
-      // Best-effort cleanup: a failed drop must never mask test results.
     } finally {
-      await cleanup.close();
+      await database.drop();
     }
   }, 30_000);
+  const { applyPgMigrations } = await import("../src/db");
+  await applyPgMigrations();
 }
 
-// Bun mock auto-restore between files: any test using the bun:test mock API
-// gets spies restored for free instead of hand-rolled save/restore pairs.
+// Restore spies after each test, including failed assertions.
 afterEach((): void => {
   mock.restore();
 });

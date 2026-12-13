@@ -1,7 +1,9 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { app, systemApiApp } from "../../src/app";
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MCP_PROTOCOL_VERSION } from "../../src/lib/mcp/protocol";
 
 describe("openapi contract", () => {
   let spec: Record<string, unknown>;
@@ -14,12 +16,10 @@ describe("openapi contract", () => {
     paths = spec["paths"] as Record<string, Record<string, unknown>>;
   });
 
-  it("is valid OAS 3.1 with required top-level fields", () => {
-    expect(spec["openapi"]).toMatch(/^3\./);
+  it("declares OpenAPI 3.1 and identifies the API", () => {
+    expect(spec["openapi"]).toMatch(/^3\.1\.\d+$/);
     expect((spec["info"] as { title?: string }).title).toBeTruthy();
     expect((spec["info"] as { version?: string }).version).toBeTruthy();
-    expect(spec["paths"]).toBeDefined();
-    expect(typeof paths).toBe("object");
   });
 
   it("documents Azure service-hook Basic authentication instead of bearer tokens", () => {
@@ -34,21 +34,6 @@ describe("openapi contract", () => {
 
   it("covers every registered route", () => {
     type Route = Readonly<{ method: string; path: string }>;
-    // Static assets served from frontend/dist register one GET route per
-    // file (plus a directory route for folders with an index.html). These
-    // are build artifacts, not API surface: resolve candidates against
-    // dist and skip matches, so checked-in public/ additions never require
-    // spec edits. Documented API routes (/healthz, /metrics, /oauth/*,
-    // /scim/*, ...) resolve against nothing in dist and stay covered.
-    const distDir = join(import.meta.dir, "../../../frontend/dist");
-    const isDistAsset = (routePath: string): boolean => {
-      const absolute = join(distDir, routePath.replace(/^\/+/, ""));
-      if (absolute !== distDir && !absolute.startsWith(`${distDir}/`)) return false;
-      const entry = statSync(absolute, { throwIfNoEntry: false });
-      if (entry?.isFile() === true) return true;
-      if (entry?.isDirectory() !== true) return false;
-      return statSync(join(absolute, "index.html"), { throwIfNoEntry: false })?.isFile() === true;
-    };
     const routes = [
       ...(app as unknown as { routes: Route[] }).routes,
       ...(systemApiApp as unknown as { routes: Route[] }).routes,
@@ -62,8 +47,6 @@ describe("openapi contract", () => {
         r.path === "/app/*" ||
         r.path === "*" ||
         r.path === "/*" ||
-        r.path === "/404.html" ||
-        r.path === "/index.html" ||
         r.path === "" ||
         r.path === "/openapi.json" ||
         r.path.startsWith("/openapi")
@@ -72,7 +55,6 @@ describe("openapi contract", () => {
       }
       const m = r.method.toLowerCase();
       if (!["get", "post", "put", "patch", "delete"].includes(m)) return false;
-      if (m === "get" && isDistAsset(r.path)) return false;
       return true;
     });
     const toOasPath = (p: string): string => p.replaceAll(/:([A-Za-z0-9_]+)/g, "{$1}");
@@ -94,6 +76,131 @@ describe("openapi contract", () => {
       unknown
     >;
     expect(spec).toEqual(artifact);
+  });
+
+  it("negotiates and revalidates each OpenAPI representation independently", async () => {
+    const request = async (encoding: string, tag = ""): Promise<Response> =>
+      app.handle(
+        new Request("http://terrence.test/openapi.json", {
+          headers: { "Accept-Encoding": encoding, "If-None-Match": tag },
+        }),
+      );
+    const raw = await request("identity");
+    const compressed = await request("gzip");
+    const plain = await raw.text();
+    const bytes = new Uint8Array(await compressed.arrayBuffer());
+    expect(compressed.headers.get("content-encoding")).toBe("gzip");
+    expect(raw.headers.get("content-encoding")).toBeNull();
+    expect(new TextDecoder().decode(Bun.gunzipSync(bytes))).toBe(plain);
+    expect(bytes.length).toBeLessThan(plain.length / 4);
+    for (const [encoding, response] of [
+      ["identity", raw],
+      ["gzip", compressed],
+    ] as const) {
+      const tag = response.headers.get("etag") ?? "";
+      expect(tag).not.toBe("");
+      expect(response.headers.get("cache-control")).toContain("no-cache");
+      const cached = await request(encoding, `"other", ${tag}`);
+      expect(cached.status).toBe(304);
+      expect(cached.headers.get("vary")).toContain("Accept-Encoding");
+      expect(cached.headers.get("etag")).toBe(tag);
+      expect(await cached.text()).toBe("");
+      expect((await request(encoding === "gzip" ? "identity" : "gzip", tag)).status).toBe(200);
+    }
+    expect((await request("gzip;q=0, identity;q=0")).status).toBe(406);
+  });
+
+  it("regenerates both listeners without writing to the configured database or storage", () => {
+    const dir = mkdtempSync(join(tmpdir(), "terrence-api-check-"));
+    try {
+      const deployment = join(dir, "deployment");
+      const database = join(dir, "deployment.db");
+      const generated = Bun.spawnSync([process.execPath, "--no-env-file", "scripts/generate-openapi.ts", "--check"], {
+        cwd: join(import.meta.dir, "../.."),
+        env: {
+          PATH: process.env["PATH"],
+          DATABASE_URL: `file:${database}`,
+          STORAGE_DIR: deployment,
+          PUBLIC_URL: "https://deployment.invalid",
+          SYSTEM_API_HOST: "system.invalid",
+        },
+      });
+      expect(generated.exitCode, generated.stderr.toString()).toBe(0);
+      expect(generated.stdout.toString()).toContain(`Verified ${Object.keys(paths).length} OpenAPI paths`);
+      expect(existsSync(database)).toBe(false);
+      expect(existsSync(deployment)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("preserves delegated creation, update, deletion and poll outcomes by verb", () => {
+    const statuses = (path: string, method: string): string[] => {
+      const operation = paths[`/api/${path}`]?.[method] as { responses: Record<string, unknown> };
+      return Object.keys(operation.responses).filter((code) => code.startsWith("2"));
+    };
+    expect(statuses("agent/jobs", "get")).toEqual(["200", "204"]);
+    expect(statuses("v2/organizations/{org_name}/provider-sets", "post")).toEqual(["201"]);
+    expect(statuses("v2/provider-sets/{provider_set_id}", "patch")).toEqual(["200"]);
+    expect(statuses("v2/provider-sets/{provider_set_id}", "delete")).toEqual(["204"]);
+    expect(statuses("v2/runs/{run_id}/explain", "post")).toEqual(["202"]);
+    for (const method of ["post", "delete"]) {
+      for (const target of ["workspaces", "projects", "stacks"]) {
+        expect(statuses(`v2/varsets/{varset_id}/relationships/${target}`, method)).toEqual(["204"]);
+      }
+      for (const target of ["policies", "stacks", "stack-exclusions"]) {
+        expect(statuses(`v2/policy-sets/{policy_set_id}/relationships/${target}`, method)).toEqual(["204"]);
+      }
+    }
+  });
+
+  it("requires the browser handoff token and matching MCP protocol revisions", () => {
+    expect(paths["/api/v2/users/login/complete"]?.["post"]).toMatchObject({
+      security: [],
+      requestBody: {
+        required: true,
+        content: {
+          "application/vnd.api+json": {
+            schema: {
+              properties: { data: { properties: { attributes: { required: ["session-commit-token"] } } } },
+            },
+          },
+        },
+      },
+    });
+    expect(paths["/mcp"]?.["get"]).toMatchObject({
+      responses: { "405": { headers: { Allow: { schema: { const: "POST" } } } } },
+    });
+    const post = paths["/mcp"]?.["post"];
+    expect((post as { parameters: unknown[] }).parameters).toContainEqual({
+      in: "header",
+      name: "MCP-Protocol-Version",
+      required: true,
+      schema: { type: "string", const: MCP_PROTOCOL_VERSION },
+    });
+    expect(post).toMatchObject({
+      requestBody: {
+        required: true,
+        content: {
+          "application/json": {
+            schema: {
+              required: ["jsonrpc", "id", "method", "params"],
+              properties: {
+                params: {
+                  required: ["_meta"],
+                  properties: {
+                    _meta: {
+                      properties: { "io.modelcontextprotocol/protocolVersion": { const: MCP_PROTOCOL_VERSION } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      responses: { "200": { content: { "application/json": { schema: { type: "object" } } } } },
+    });
   });
 
   it("documents audited policy enforcement changes and stale revision conflicts", () => {
@@ -134,7 +241,26 @@ describe("openapi contract", () => {
     expect(operation?.responses?.["200"]).toBeUndefined();
   });
 
+  it("describes both OAuth module registration paths with the same creation contract", () => {
+    const create = paths["/api/v2/registry-modules"]?.["post"] as { responses?: Record<string, unknown> };
+    const scoped = paths["/api/v2/organizations/{org_name}/registry-modules/vcs"]?.["post"] as {
+      responses?: Record<string, unknown>;
+    };
+    expect(create.responses).toEqual(scoped.responses);
+    expect(create.responses?.["201"]).toBeDefined();
+    expect(create.responses?.["200"]).toBeUndefined();
+    expect(create.responses?.["422"]).toBeDefined();
+  });
+
+  // Regression: b14800a
   it("derives route-specific success and error responses", () => {
+    for (const action of ["apply", "discard", "cancel", "force-cancel"]) {
+      const operation = paths[`/api/v2/runs/{run_id}/actions/${action}`]?.["post"] as
+        | { responses?: Record<string, unknown> }
+        | undefined;
+      expect(operation?.responses?.["202"], action).toBeDefined();
+      expect(operation?.responses?.["200"], action).toBeUndefined();
+    }
     const createOperation = paths["/api/v2/organizations"]?.["post"] as
       | { responses?: Record<string, unknown> }
       | undefined;
@@ -174,10 +300,7 @@ describe("openapi contract", () => {
       | undefined;
     expect(diagnostics?.responses?.["401"]).toBeDefined();
     expect(diagnostics?.responses?.["503"]).toBeDefined();
-    const systemServerUrl = diagnostics?.servers?.[0]?.url;
-    expect(systemServerUrl).toBeDefined();
-    const resolvedDiagnostics = new URL(diagnosticsPath, new URL(systemServerUrl ?? "/", "https://terrence.test"));
-    expect(resolvedDiagnostics.pathname).toBe(diagnosticsPath);
+    expect(diagnostics?.servers?.[0]?.url).toBe("/");
 
     const createBundle = paths["/api/v1/support/bundle-requests"]?.["post"] as
       | { responses?: Record<string, unknown> }
@@ -300,20 +423,28 @@ describe("openapi contract", () => {
     expect(operation?.responses?.["200"]?.content?.["application/vnd.api+json"]).toBeUndefined();
   });
 
-  it("has no frontend catch-alls in the contract", () => {
-    expect(paths["/*"]).toBeUndefined();
-    expect(paths["*"]).toBeUndefined();
-    expect(paths["/"]).toBeUndefined();
+  // Regression: e079796
+  it("keeps the frontend shell and built assets out of the API contract", () => {
+    const staticPath = /^\/(?:app|assets|brand|fonts|login|register)(?:\/|$)|^\/favicon\./;
+    expect(Object.keys(paths).filter((path) => ["*", "/", "/*"].includes(path) || staticPath.test(path))).toEqual([]);
   });
 
-  it("uses OAS templated paths and declares path parameters", () => {
+  it("gives each operation a distinct ID and declares exactly its required path parameters", () => {
+    const ids = new Set<string>();
     for (const [path, methods] of Object.entries(paths)) {
       expect(path.includes(":")).toBe(false);
+      const names = (path.match(/\{[^}]+\}/g) ?? []).map((token) => token.slice(1, -1)).sort();
       for (const op of Object.values(methods)) {
-        const params = (op as { parameters?: { in: string }[] }).parameters;
-        if (path.includes("{")) {
-          expect(params?.some((p) => p.in === "path")).toBe(true);
-        }
+        const { operationId, parameters = [] } = op as {
+          operationId: string;
+          parameters?: { in: string; name: string; required?: boolean }[];
+        };
+        expect(operationId).toBeTruthy();
+        expect(ids.has(operationId)).toBe(false);
+        ids.add(operationId);
+        const declared = parameters.filter((p) => p.in === "path");
+        expect(declared.map((p) => p.name).sort()).toEqual(names);
+        expect(declared.every((p) => p.required === true)).toBe(true);
       }
     }
   });

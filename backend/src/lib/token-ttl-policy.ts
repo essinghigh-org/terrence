@@ -2,19 +2,11 @@ import { db } from "../db";
 import { orgTokenTTLPolicies } from "../db/schema";
 import { eq } from "drizzle-orm";
 
-// Token TTL policy enforcement (todo 72-74). The orgTokenTTLPolicies table is
-// administrator-facing configuration; without this layer the UI let admins
-// configure a security policy that token issuance silently ignored. Every
-// long-lived credential mint (user/org/team) resolves its effective cap here
-// before persistence.
-//
-// Policy semantics (todo 77-78):
+// Organization policies cap newly issued organization, audit, team and agent
+// credentials. A personal credential has no single issuing organization.
 // - max-ttl-ms = 0 means "no tokens of this type may be created".
-// - Absurd/overflowing TTL values are rejected at the policy API boundary
-//   (token-ttl.ts validates non-negative finite numbers); enforcement treats
-//   any policy row as an upper bound on the requested expiry.
-// - A policy only constrains NEWLY created tokens (todo 79/80: existing
-//   credentials are untouched when a policy shortens).
+// - TTLs are whole milliseconds and must produce a representable expiry.
+// - Tightening a policy leaves existing credentials unchanged.
 
 /** Token types a policy can govern. Mirrors apiTokens.tokenType semantics:
  * "" is the organization-token slot. Agent is the pool credential used by
@@ -51,6 +43,13 @@ export function denormalizeTtlPolicyTokenType(value: string): string {
   if (value === "") return "organization";
   if (value === "audit-trails") return "audit_trails";
   return value;
+}
+
+// JavaScript Date supports up to 100 million days after the Unix epoch.
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
+export function isValidTokenTtlMs(value: unknown, now: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_DATE_MS - now;
 }
 
 export type TtlPolicyResolution =
@@ -92,7 +91,8 @@ export async function resolveTokenExpiryUnderPolicy(
     };
   }
 
-  const maxExpiresAt = Date.now() + policy.maxTtlMs;
+  // Issuance can be later than the instant at which the limit was validated.
+  const maxExpiresAt = Math.min(Date.now() + policy.maxTtlMs, MAX_DATE_MS);
   if (requestedExpiresAt === null) {
     return { kind: "ok", expiresAt: maxExpiresAt };
   }

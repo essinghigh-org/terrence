@@ -2,13 +2,9 @@ import { History, MessageSquare } from "lucide-react";
 import { formatDate, RUN_EVENT_LABELS } from "@/lib/run-detail-format";
 import { formatRunSource, formatRunStatus } from "@/lib/run-labels";
 import { TERMINAL_STATUSES, type RunComment, type RunEvent } from "@/lib/run-view-state";
-import { Avatar, AvatarFallback, AvatarImage } from "../ui/avatar";
+import { UserAvatar } from "../ui/avatar";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
-
-function hasAvatarUrl(value: string | null | undefined): value is string {
-  return value !== undefined && value !== null && value !== "";
-}
 
 function ActivityEventRow({ event }: Readonly<{ event: RunEvent }>): React.JSX.Element {
   const actor = event.attributes["actor-username"] ?? "System";
@@ -22,16 +18,8 @@ function ActivityEventRow({ event }: Readonly<{ event: RunEvent }>): React.JSX.E
     formatRunStatus(event.attributes.action);
   const actorAvatarUrl = event.attributes["actor-avatar-url"];
   return (
-    <li className="flex gap-3 px-5 py-3">
-      <Avatar className="size-8 rounded-full">
-        {hasAvatarUrl(actorAvatarUrl) ? (
-          <AvatarImage src={actorAvatarUrl} alt={actor} className="rounded-full object-cover" />
-        ) : (
-          <AvatarFallback className="rounded-full bg-muted text-xs font-semibold text-muted-foreground">
-            {actor.slice(0, 2).toUpperCase()}
-          </AvatarFallback>
-        )}
-      </Avatar>
+    <li className="flex gap-3 wrap-anywhere px-5 py-3">
+      <UserAvatar name={actor} src={actorAvatarUrl} className="size-7" />
       <div className="min-w-0 flex-1 text-sm">
         <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
           <p className="text-foreground/85">
@@ -60,22 +48,10 @@ function CommentRow({ comment }: Readonly<{ comment: RunComment }>): React.JSX.E
   const commentAvatarUrl = comment.attributes["actor-avatar-url"];
   const commentActorName = comment.attributes["actor-username"];
   return (
-    <article className="px-5 py-4">
+    <article className="wrap-anywhere px-5 py-4">
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex items-center gap-2 font-medium text-foreground/85">
-          <Avatar className="size-5 rounded-full">
-            {hasAvatarUrl(commentAvatarUrl) ? (
-              <AvatarImage
-                src={commentAvatarUrl}
-                alt={commentActorName ?? "User"}
-                className="rounded-full object-cover"
-              />
-            ) : (
-              <AvatarFallback className="rounded-full bg-muted text-[9px] text-muted-foreground">
-                {(commentActorName ?? "S").slice(0, 2).toUpperCase()}
-              </AvatarFallback>
-            )}
-          </Avatar>
+          <UserAvatar name={commentActorName ?? "System"} src={commentAvatarUrl} className="size-5 text-2xs" compact />
           {commentActorName ?? "System"}
         </span>
         <time dateTime={comment.attributes["created-at"]}>{formatDate(comment.attributes["created-at"])}</time>
@@ -156,11 +132,11 @@ export function ActivitySection(props: ActivitySectionProps): React.JSX.Element 
     return (
       <section aria-labelledby="activity-heading" className="rounded-lg border border-border bg-card">
         <div className="flex items-center gap-3 border-b border-border px-5 py-4">
-          <History className="size-5 text-muted-foreground/70" aria-hidden="true" />
-          <MessageSquare className="size-5 text-muted-foreground/70" aria-hidden="true" />
-          <h3 id="activity-heading" className="font-semibold text-foreground">
+          <History className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <MessageSquare className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <h2 id="activity-heading" className="font-semibold text-foreground">
             Activity &amp; comments
-          </h3>
+          </h2>
           <span className="text-xs text-muted-foreground">0</span>
         </div>
         <p className="px-5 py-4 text-sm text-muted-foreground">No run activity or comments yet.</p>
@@ -172,10 +148,10 @@ export function ActivitySection(props: ActivitySectionProps): React.JSX.Element 
     <>
       <section aria-labelledby="activity-heading" className="rounded-lg border border-border bg-card">
         <div className="flex items-center gap-3 border-b border-border px-5 py-4">
-          <History className="size-5 text-muted-foreground/70" aria-hidden="true" />
-          <h3 id="activity-heading" className="font-semibold text-foreground">
+          <History className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <h2 id="activity-heading" className="font-semibold text-foreground">
             Activity
-          </h3>
+          </h2>
           <span className="text-xs text-muted-foreground">{runEvents.length}</span>
         </div>
         {runEvents.length === 0 ? (
@@ -193,10 +169,10 @@ export function ActivitySection(props: ActivitySectionProps): React.JSX.Element 
 
       <section aria-labelledby="comments-heading" className="rounded-lg border border-border bg-card">
         <div className="flex items-center gap-3 border-b border-border px-5 py-4">
-          <MessageSquare className="size-5 text-muted-foreground/70" aria-hidden="true" />
-          <h3 id="comments-heading" className="font-semibold text-foreground">
+          <MessageSquare className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <h2 id="comments-heading" className="font-semibold text-foreground">
             Comments
-          </h3>
+          </h2>
           <span className="text-xs text-muted-foreground">{comments.length}</span>
         </div>
         <div className="divide-y divide-border/60">

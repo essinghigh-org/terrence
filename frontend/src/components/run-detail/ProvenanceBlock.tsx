@@ -12,7 +12,7 @@ function ProvenanceSection({
       aria-labelledby="run-provenance-heading"
       className="overflow-hidden rounded-lg border border-border bg-card"
     >
-      <div className="flex items-center justify-between border-b border-border px-5 py-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-4">
         <h2 id="run-provenance-heading" className="text-sm font-semibold">
           Executed with
         </h2>
@@ -24,7 +24,7 @@ function ProvenanceSection({
           Download manifest
         </a>
       </div>
-      <dl className="grid gap-3 px-5 py-4 text-xs">
+      <dl className="grid grid-cols-2 gap-3 px-5 py-4 text-xs wrap-anywhere">
         <div>
           <dt className="text-muted-foreground">Engine</dt>
           <dd className="mt-0.5 font-medium">
@@ -42,7 +42,7 @@ function ProvenanceSection({
         </div>
         <div>
           <dt className="text-muted-foreground">Variables</dt>
-          <dd className="mt-0.5">{manifest.variables.length} sources captured; sensitive values redacted</dd>
+          <dd className="mt-0.5">{manifest.variables.length} sources with sensitive values redacted</dd>
         </div>
         <div>
           <dt className="text-muted-foreground">Sandbox</dt>

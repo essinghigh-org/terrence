@@ -33,16 +33,42 @@ ln -sf ../../scripts/pre-commit .git/hooks/pre-commit
 
 - All code changes must maintain or improve test coverage.
 - For deterministic local reproduction, see [named test profiles](backend/docs/testing-profiles.md).
-- Run **all tests** before opening a PR:
-  ```bash
-  cd backend && bun test
-  cd frontend && bun test
-  ```
+- Run `bun run test` at the repository root before opening a PR. Use `bun run test:changed` to run affected tests against `master` with each workspace's own setup.
+- For a focused backend run, use `(cd backend && bun test tests/unit/env-docs.test.ts)`. The backend preload replaces inherited SQLite and storage paths with temporary ones. A PostgreSQL `DATABASE_URL` selects a disposable database on that server and requires permission to create and drop databases.
+- Direct root invocations such as `bun test backend/tests/db/domain-invariants.test.ts` also isolate storage. Run backend and frontend tests separately to select the intended database and load the matching fixtures.
 - Write tests alongside new features.
 - Existing test patterns:
   - **Backend**: Elysia route tests using `bun:test` with `app.handle()`
   - **Frontend**: React Testing Library with mocked `fetch` via `bun:test-mock`
   - **Flow tests**: `frontend/tests/flows.test.tsx` — integration-level UI flows
+
+### API reference
+
+After changing a route, run `bun --no-env-file backend/scripts/generate-openapi.ts`
+from the repository root and review the changes to `backend/openapi.json`.
+Run `bun --no-env-file backend/scripts/generate-openapi.ts --check` to compare
+both listeners against the checked-in document without writing it. Generation
+uses disposable SQLite storage. The check uses relative server URLs.
+
+When a helper sets a response status outside the route handler, add that
+method and path to the generator's `delegated` table and exercise the response
+in a route test. A shared write handler can return different statuses for
+creation, updates and deletion.
+
+### Regression history
+
+Run `bun backend/scripts/regression-history.ts --summary` in a full clone to
+check links between past fixes and current property tests. `--gaps` prints
+candidate fixes without links. Omit both flags to inspect every non-merge
+commit reachable from HEAD, including its changed source and test paths.
+The report is JSON and uses tests in the working tree.
+
+Place a line such as `// Regression: 01ea597 fb4cfbe` above a property or
+exhaustive test to link it to one or more fixes. Use at least seven hex digits
+per commit. Ambiguous or missing links fail the command in a full clone.
+The subject filter is a triage aid. A single commit can fix several bugs, and
+tests changed alongside a fix may exercise different behavior. Inspect the
+linked assertion and run its suite before treating the invariant as verified.
 
 ### Compatibility ownership
 

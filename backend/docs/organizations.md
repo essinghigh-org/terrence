@@ -39,7 +39,7 @@ Users join an organization through an organization membership. Each membership c
 
 Memberships are managed from the users tab in the settings page, or through the teams page.
 
-See [Teams](teams) for the permission model.
+See [Teams](teams.md) for the permission model.
 
 ## Session controls
 

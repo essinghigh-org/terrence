@@ -188,9 +188,7 @@ function VcsConnectionFields({
           onValueChange={onConnectionChange}
           disabled={!canUpdate || connectionsLoading}
         >
-          <SelectItem value="">
-            {connectionsLoading ? "Loading registered connections…" : "Select a registered connection"}
-          </SelectItem>
+          <SelectItem value="">{connectionsLoading ? "Loading connections…" : "Select a connection"}</SelectItem>
           {displayedConnections.map(
             (connection: VcsConnection): React.JSX.Element => (
               <SelectItem key={connection.value} value={connection.value}>
@@ -360,7 +358,7 @@ function VcsRunBehaviorFields({
   onAutoApplyChange,
   ingressSubmodules,
   onIngressSubmodulesChange,
-  submodulesSupported,
+  azureDevOps,
 }: Readonly<{
   canUpdate: boolean;
   speculativeEnabled: boolean;
@@ -369,7 +367,7 @@ function VcsRunBehaviorFields({
   onAutoApplyChange: (enabled: boolean) => void;
   ingressSubmodules: boolean;
   onIngressSubmodulesChange: (enabled: boolean) => void;
-  submodulesSupported: boolean;
+  azureDevOps: boolean;
 }>): React.JSX.Element {
   return (
     <FieldSet disabled={!canUpdate} className="border-t border-border/60 pt-5">
@@ -397,16 +395,18 @@ function VcsRunBehaviorFields({
         <Field orientation="horizontal" data-disabled={!canUpdate}>
           <Checkbox
             id="vcs-submodules"
-            checked={submodulesSupported && ingressSubmodules}
+            checked={ingressSubmodules}
             onCheckedChange={onIngressSubmodulesChange}
-            disabled={!canUpdate || !submodulesSupported}
+            disabled={!canUpdate}
           />
           <FieldContent>
-            <FieldLabel htmlFor="vcs-submodules">Include submodules when cloning</FieldLabel>
+            <FieldLabel htmlFor="vcs-submodules">
+              {azureDevOps ? "Include Azure DevOps Git submodules" : "Include submodules when cloning"}
+            </FieldLabel>
             <FieldDescription>
-              {submodulesSupported
-                ? "Recursively fetch Git submodules with the repository."
-                : "Azure DevOps Services archives do not include Git submodules."}
+              {azureDevOps
+                ? "Fetch pinned commits from the same Azure DevOps organization. The connection needs read access to every submodule."
+                : "Recursively fetch Git submodules with the repository."}
             </FieldDescription>
           </FieldContent>
         </Field>
@@ -647,7 +647,7 @@ export function WorkspaceVcs({
                 branch: branch.trim() === "" ? null : branch.trim(),
                 "github-app-installation-id": selectedConnection.kind === "github-app" ? selectedConnection.id : null,
                 "oauth-token-id": selectedConnection.kind === "oauth-token" ? selectedConnection.id : null,
-                "ingress-submodules": !azureDevOps && ingressSubmodules,
+                "ingress-submodules": ingressSubmodules,
                 "tags-regex": tagsRegex.trim() === "" ? null : tagsRegex.trim(),
               },
               "working-directory": workingDirectory.trim(),
@@ -791,7 +791,7 @@ export function WorkspaceVcs({
               onAutoApplyChange={setAutoApply}
               ingressSubmodules={ingressSubmodules}
               onIngressSubmodulesChange={setIngressSubmodules}
-              submodulesSupported={!azureDevOps}
+              azureDevOps={azureDevOps}
             />
             <FieldError>{error}</FieldError>
           </FieldGroup>

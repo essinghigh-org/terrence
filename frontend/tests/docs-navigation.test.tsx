@@ -23,6 +23,15 @@ const docsIndex = {
   data: [
     {
       attributes: {
+        slug: "compatibility",
+        title: "Compatibility",
+        category: "Compatibility",
+        order: 10,
+        description: "Supported versions.",
+      },
+    },
+    {
+      attributes: {
         slug: "overview",
         title: "Overview",
         category: "Getting started",
@@ -85,13 +94,20 @@ function installFetchMock(): Mock<(input: string | URL | Request, init?: Request
           "Getting started",
           1,
           "What Terrence is.",
-          "# Overview docs\n\n[Read variables](variables)",
+          "# Overview\n\n[Read variables](variables)\n\n- [File link](./quickstart.md#check-the-result)\n- [External](https://example.org/guide.md)",
         ),
       );
     }
     if (url === "/api/v2/docs/quickstart") {
       return json(
-        docDetail("quickstart", "Quickstart", "Getting started", 2, "First steps.", "# Quickstart docs\n\nContent."),
+        docDetail(
+          "quickstart",
+          "Quickstart",
+          "Getting started",
+          2,
+          "First steps.",
+          "# Quickstart\n\n[Results](#check-the-result)\n\n## Check the result\n\nContent.",
+        ),
       );
     }
     if (url === "/api/v2/docs/workspaces") {
@@ -259,4 +275,24 @@ test("routes relative doc-to-doc links through the SPA", async () => {
     expect(view.getByRole("heading", { name: "Variables" })).toBeTruthy();
   });
   expect(view.getByLabelText("Current location").textContent).toBe("/app/docs/variables");
+});
+
+test("file links keep section anchors and render one title in the in-app guides", async () => {
+  const fetchMock = installFetchMock();
+  const view = renderDocs("/app/docs");
+  const link = await view.findByRole("link", { name: "File link" });
+  expect(view.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+  expect(link.getAttribute("href")).toBe("/app/docs/quickstart#check-the-result");
+  const external = view.getByRole("link", { name: "External" });
+  expect(external.getAttribute("href")).toBe("https://example.org/guide.md");
+  expect(external.getAttribute("rel")).toBe("noreferrer");
+  fireEvent.click(link);
+  const section = await view.findByRole("heading", { name: "Check the result" });
+  expect(section.id).toBe("doc-check-the-result");
+  expect(view.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+  expect(view.getByRole("link", { name: "Results" }).getAttribute("href")).toBe(
+    "/app/docs/quickstart#check-the-result",
+  );
+  const docUrls = fetchMock.mock.calls.map(([input]) => getUrl(input)).filter((url) => url.startsWith("/api/v2/docs/"));
+  expect(docUrls).toEqual(["/api/v2/docs/overview", "/api/v2/docs/quickstart"]);
 });

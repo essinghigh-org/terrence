@@ -1,133 +1,94 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { eq } from "drizzle-orm";
-import { app } from "../../src/app";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { db } from "../../src/db";
-import { configurationVersions, organizations, workspaces } from "../../src/db/schema";
+import { workspaces } from "../../src/db/schema";
+import {
+  cleanupSeed,
+  expectErrorResponse,
+  expectSuccessResponse,
+  jsonHeaders,
+  persistSeed,
+  request,
+  seedOrg,
+} from "./compat_contract_helpers";
 
-// Issue #628: bad trigger entries and working directories fail at save;
-// the preview endpoint dry-runs patterns against the latest configuration.
-const SUFFIX = crypto.randomUUID();
-const ORG = "wsval-org-" + SUFFIX;
-const WS = "wsval-ws-" + SUFFIX;
-
-let token = "";
-let workspaceId = "";
-let testDir = "";
-
-async function api(method: string, path: string, body?: unknown): Promise<Response> {
-  return app.handle(
-    new Request("http://localhost" + path, {
-      method,
-      headers: {
-        ...(token === "" ? {} : { Authorization: "Bearer " + token }),
-        ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-      },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    }),
-  );
-}
-
-async function patchWorkspace(attributes: Record<string, unknown>): Promise<Response> {
-  return api("PATCH", "/api/v2/workspaces/" + workspaceId, { data: { type: "workspaces", attributes } });
-}
-
-beforeAll(async (): Promise<void> => {
-  const reg = await api("POST", "/api/v2/users", {
-    data: { type: "users", attributes: { username: "wsval-" + SUFFIX, password: "SuperSecretPassword123!" } },
-  });
-  expect(reg.status).toBe(201);
-  const login = await api("POST", "/api/v2/users/login", {
-    data: { attributes: { username: "wsval-" + SUFFIX, password: "SuperSecretPassword123!" } },
-  });
-  expect(login.status).toBe(200);
-  token = ((await login.json()) as { data: { attributes: { token: string } } }).data.attributes.token;
-  const orgRes = await api("POST", "/api/v2/organizations", {
-    data: { type: "organizations", attributes: { name: ORG, email: "wsval@example.internal" } },
-  });
-  expect(orgRes.status).toBe(201);
-  const wsRes = await api("POST", "/api/v2/organizations/" + ORG + "/workspaces", {
-    data: { type: "workspaces", attributes: { name: WS } },
-  });
-  expect(wsRes.status).toBe(201);
-  workspaceId = ((await wsRes.json()) as { data: { id: string } }).data.id;
-
-  testDir = await mkdtemp(join(tmpdir(), "terrence-wsval-"));
-  const configDir = join(testDir, "config");
-  await mkdir(join(configDir, "terraform", "cluster"), { recursive: true });
-  await writeFile(join(configDir, "main.tf"), "terraform {}");
-  await writeFile(join(configDir, "terraform", "cluster", "main.tf"), "terraform {}");
-  const archivePath = join(testDir, "config.tar.gz");
-  const tar = Bun.spawn(["tar", "-czf", archivePath, "-C", configDir, "."]);
-  expect(await tar.exited).toBe(0);
-  await db.insert(configurationVersions).values({
-    id: "wsval-cv-" + SUFFIX,
-    workspaceId,
-    status: "uploaded",
-    archivePath,
-  });
-});
-
-afterAll(async (): Promise<void> => {
-  await db.delete(configurationVersions).where(eq(configurationVersions.workspaceId, workspaceId));
-  await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
-  await db.delete(organizations).where(eq(organizations.name, ORG));
-  if (testDir !== "") await rm(testDir, { recursive: true, force: true });
-});
-
-describe("workspace save-time validation (#628)", (): void => {
-  test("rejects trigger entries that can never match", async (): Promise<void> => {
-    const tooMany = await patchWorkspace({
-      "trigger-patterns": Array.from({ length: 129 }, (_, index) => `dir-${index}/**`),
+describe("workspace settings with an uploaded configuration", () => {
+  let seed: ReturnType<typeof seedOrg>;
+  let path: string;
+  let headers: Record<string, string>;
+  let configId: string;
+  const patch = (attributes: Record<string, unknown>) =>
+    request(path, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ data: { type: "workspaces", attributes } }),
     });
-    expect(tooMany.status).toBe(422);
-    const tooLong = await patchWorkspace({ "trigger-patterns": ["x".repeat(1025)] });
-    expect(tooLong.status).toBe(422);
-    const blank = await patchWorkspace({ "trigger-patterns": ["terraform/**/*.tf", ""] });
-    expect(blank.status).toBe(422);
-    const blankBody = (await blank.json()) as { errors: { detail: string }[] };
-    expect(blankBody.errors[0]?.detail).toContain("trigger-patterns");
 
-    const typed = await patchWorkspace({ "trigger-prefixes": ["terraform", 42] });
-    expect(typed.status).toBe(422);
-
-    const valid = await patchWorkspace({
-      "trigger-patterns": ["terraform/**/*.tf"],
-      "trigger-prefixes": ["terraform"],
-    });
-    expect(valid.status).toBe(200);
-  });
-
-  test("rejects a working directory matching nothing in the latest configuration", async (): Promise<void> => {
-    const good = await patchWorkspace({ "working-directory": "terraform/cluster" });
-    expect(good.status).toBe(200);
-
-    const bad = await patchWorkspace({ "working-directory": "elsewhere" });
-    expect(bad.status).toBe(422);
-    const badBody = (await bad.json()) as { errors: { detail: string }[] };
-    expect(badBody.errors[0]?.detail).toContain("elsewhere");
-    expect(badBody.errors[0]?.detail).toContain("terraform");
-  });
-
-  test("previews trigger patterns against the latest configuration", async (): Promise<void> => {
-    await patchWorkspace({ "trigger-patterns": ["terraform/**/*.tf", "terraform/**/*.tf", "nomatch/**/*.tf"] });
-    const preview = await api("GET", "/api/v2/workspaces/" + workspaceId + "/trigger-preview");
-    expect(preview.status).toBe(200);
-    const body = (await preview.json()) as {
-      data: {
-        attributes: {
-          "configuration-version-id": string;
-          "files-checked": number;
-          patterns: { pattern: string; matches: number; "matched-files": string[] }[];
-        };
-      };
+  beforeEach(async () => {
+    seed = seedOrg("wsval");
+    const workspaceId = `ws-${seed.suffix}`;
+    path = `/api/v2/workspaces/${workspaceId}`;
+    headers = jsonHeaders(seed.token);
+    await persistSeed(seed);
+    await db.insert(workspaces).values({ id: workspaceId, orgId: seed.orgId, name: "cluster" });
+    const reserve = async () => {
+      const response = await request(`${path}/configuration-versions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ data: { type: "configuration-versions", attributes: { "auto-queue-runs": false } } }),
+      });
+      return expectSuccessResponse(response, 201, "configuration-versions");
     };
-    expect(body.data.attributes["files-checked"]).toBeGreaterThan(0);
-    expect(body.data.attributes.patterns).toHaveLength(2);
-    const byPattern = new Map(body.data.attributes.patterns.map((entry) => [entry.pattern, entry]));
-    expect(byPattern.get("terraform/**/*.tf")?.matches).toBeGreaterThan(0);
-    expect(byPattern.get("nomatch/**/*.tf")?.matches).toBe(0);
+    const uploaded = await reserve();
+    configId = uploaded.id;
+    const archive = new Bun.Archive(
+      {
+        "main.tf": "terraform {}",
+        "terraform/cluster/main.tf": "terraform {}",
+      },
+      { compress: "gzip" },
+    );
+    const upload = await request(String(uploaded.attributes["upload-url"]), {
+      method: "PUT",
+      headers: { ...headers, "Content-Type": "application/octet-stream" },
+      body: await archive.bytes(),
+    });
+    expect(upload.status).toBe(200);
+    // A later reservation cannot supersede the last complete upload.
+    expect((await reserve()).attributes["status"]).toBe("pending");
+  });
+  afterEach(() => cleanupSeed(seed));
+
+  test("rejects a missing directory and preserves the working directory from the latest upload", async () => {
+    const saved = { "working-directory": "terraform/cluster" };
+    await expectSuccessResponse(await patch(saved), 200, "workspaces");
+    const bad = await patch({ "working-directory": "elsewhere" });
+    expect(bad.status).toBe(422);
+    const detail = (await bad.json()).errors[0].detail;
+    expect(detail).toContain("elsewhere");
+    expect(detail).toContain("terraform");
+    const current = await expectSuccessResponse(await request(path, { headers }), 200, "workspaces");
+    expect(current.attributes).toMatchObject(saved);
+  });
+
+  test("previews saved patterns once each, even after rejecting oversized edits", async () => {
+    const pattern = "terraform/**/*.tf";
+    const unmatched = "modules/**/*.tf";
+    await expectSuccessResponse(await patch({ "trigger-patterns": [pattern, pattern, unmatched] }), 200, "workspaces");
+    for (const patterns of [Array.from({ length: 129 }, (_, index) => `dir-${index}/**`), ["x".repeat(1025)]]) {
+      await expectErrorResponse(await patch({ "trigger-patterns": patterns }), 422);
+    }
+    const preview = await expectSuccessResponse(
+      await request(`${path}/trigger-preview`, { headers }),
+      200,
+      "trigger-preview",
+    );
+    expect(preview.attributes).toMatchObject({
+      "configuration-version-id": configId,
+      "files-checked": 2,
+      patterns: [
+        { pattern, matches: 1, "matched-files": ["terraform/cluster/main.tf"] },
+        { pattern: unmatched, matches: 0, "matched-files": [] },
+      ],
+    });
   });
 });

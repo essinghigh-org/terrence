@@ -1238,7 +1238,6 @@ export function VcsIntegrations({
           <CardContent className="py-6">
             <EmptyState
               compact
-              illustration="blocked"
               title="Ask an organization administrator for access"
               description="You do not have permission to manage VCS settings for this organization."
             />

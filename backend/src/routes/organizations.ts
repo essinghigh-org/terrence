@@ -1,3 +1,4 @@
+import { retentionResource, saveRetentionPolicy } from "../lib/retention-policy";
 import { newResourceId } from "../lib/resource-id";
 import { Elysia } from "elysia";
 import { db } from "../db";
@@ -16,7 +17,7 @@ import {
   type users,
 } from "../db/schema";
 import { eq, and, asc, count, inArray } from "drizzle-orm";
-import { organizationResource, organizationName } from "../lib/response";
+import { organizationResource, organizationResources, organizationName } from "../lib/response";
 import { auditLog, caseInsensitiveLike, checkOrganizationPermissionsMany, checkOrgPermission } from "../lib/utils";
 import { applyDataRetentionGarbageCollection, deleteOrganization } from "../lib/lifecycle";
 import { pageRequest, pagination } from "../lib/pagination";
@@ -62,7 +63,7 @@ async function organizationResourceForPrincipal(
   tokenOrgId: string | null | undefined,
   tokenTeamId: string | null | undefined,
 ): Promise<Record<string, unknown>> {
-  const [canManageOrganization, orgPermissionFlags, capabilities, costEnabled] = await Promise.all([
+  const [canManageOrganization, orgPermissionFlags, capabilities, costEnabled, retention] = await Promise.all([
     checkOrgPermission(userId, org.id, "owner", tokenOrgId ?? null, tokenTeamId ?? null),
     checkOrganizationPermissionsMany(org.id, userId, tokenOrgId, tokenTeamId, [
       "manage-workspaces",
@@ -80,6 +81,10 @@ async function organizationResourceForPrincipal(
     ]),
     getSiteCapabilities(),
     costEstimationEnabledForOrganization(org.id),
+    db.query.organizationDataRetentionPolicies.findFirst({
+      where: eq(organizationDataRetentionPolicies.organizationId, org.id),
+      columns: { id: true, deleteOlderThanNDays: true },
+    }),
   ]);
   const [
     canManageWorkspaces,
@@ -95,7 +100,7 @@ async function organizationResourceForPrincipal(
     canManageProviders,
     canManageModules,
   ] = orgPermissionFlags;
-  const resource = await organizationResource(org);
+  const resource = organizationResource(org, retention ?? null);
   return {
     ...resource,
     attributes: {
@@ -220,9 +225,25 @@ function patchCollaboratorAuthPolicy(value: unknown, current: string): string | 
   return typeof value === "string" && ["password", "sso"].includes(value) ? value : undefined;
 }
 
-function patchDefaultAgentPoolId(value: unknown, current: string | null): string | null | undefined {
-  if (value === undefined) return current;
+function patchDefaultAgentPoolId(
+  value: unknown,
+  current: string | null,
+  mode: string | null | undefined,
+): string | null | undefined {
+  // The provider resets to remote by sending only the execution mode.
+  if (value === undefined) return mode === "agent" ? current : null;
   if (value === null) return null;
+  if (mode !== "agent") {
+    throw new OrgPatchError(422, {
+      errors: [
+        {
+          status: "422",
+          title: "Unprocessable Entity",
+          detail: "Default agent pool must not be specified unless using 'agent' execution mode",
+        },
+      ],
+    });
+  }
   return typeof value === "string" && value !== "" ? value : undefined;
 }
 
@@ -231,23 +252,33 @@ function patchExecutionMode(value: unknown, current: string | null): string | nu
   return typeof value === "string" ? value : undefined;
 }
 
+function patchObject(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
 function parsePatchAttributes(body: unknown): Record<string, unknown> {
-  const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
-  const data: Record<string, unknown> | undefined =
-    typeof payload["data"] === "object" && payload["data"] !== null
-      ? (payload["data"] as Record<string, unknown>)
-      : undefined;
-  if (data !== undefined && "type" in data && data["type"] !== undefined && data["type"] !== "organizations") {
+  const data = patchObject(patchObject(body)["data"]);
+  if (data["type"] !== undefined && data["type"] !== "organizations") {
     throw new OrgPatchError(422, {
       errors: [{ status: "422", title: "Unprocessable Entity", detail: "Invalid type" }],
     });
   }
-  return typeof data?.["attributes"] === "object" && data["attributes"] !== null
-    ? (data["attributes"] as Record<string, unknown>)
-    : {};
+  const attributes = patchObject(data["attributes"]);
+  const pool = patchObject(data["relationships"])["default-agent-pool"];
+  if (pool === undefined) return attributes;
+  const linkage = patchObject(pool)["data"];
+  if (linkage === null) return { ...attributes, "default-agent-pool-id": null };
+  const { type, id } = patchObject(linkage);
+  if (type !== "agent-pools" || typeof id !== "string" || id === "") {
+    throw new OrgPatchError(422, {
+      errors: [{ status: "422", title: "Unprocessable Entity", detail: "Invalid default-agent-pool relationship" }],
+    });
+  }
+  return { ...attributes, "default-agent-pool-id": id };
 }
 
 function parseOrganizationPatch(attributes: Record<string, unknown>, org: OrgRow) {
+  const defaultExecutionMode = patchExecutionMode(attributes["default-execution-mode"], org.defaultExecutionMode);
   return {
     newName: patchRequiredName(attributes["name"], org.name),
     defaultIacBinary: patchStringOrCurrent(attributes["default-iac-binary"], org.defaultIacBinary ?? "terraform"),
@@ -281,8 +312,12 @@ function parseOrganizationPatch(attributes: Record<string, unknown>, org: OrgRow
       org.collaboratorAuthPolicy,
     ),
     userTokensEnabled: patchFlag(attributes["user-tokens-enabled"], org.userTokensEnabled),
-    defaultAgentPoolId: patchDefaultAgentPoolId(attributes["default-agent-pool-id"], org.defaultAgentPoolId),
-    defaultExecutionMode: patchExecutionMode(attributes["default-execution-mode"], org.defaultExecutionMode),
+    defaultAgentPoolId: patchDefaultAgentPoolId(
+      attributes["default-agent-pool-id"],
+      org.defaultAgentPoolId,
+      defaultExecutionMode,
+    ),
+    defaultExecutionMode,
   };
 }
 
@@ -611,7 +646,7 @@ async function insertOrganization(args: {
         orgId: id,
         role: "owner",
       });
-      await t.insert(projects).values(defaultProjectValues(id));
+      await t.insert(projects).values(defaultProjectValues(id, org.defaultExecutionMode));
     });
   } catch (error: unknown) {
     if (isUniqueConstraintError(error)) {
@@ -621,66 +656,6 @@ async function insertOrganization(args: {
   }
   await auditLog("create", "organizations", id, args.creator.id, id, { name: args.fields.name });
   return { id, org };
-}
-
-function parseRetentionPolicyRequest(body: unknown): {
-  attributes: Record<string, unknown>;
-  policyType: string | null;
-  rawDeleteOlderThanNDays: unknown;
-} {
-  const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
-  const data: Record<string, unknown> | undefined =
-    typeof payload["data"] === "object" && payload["data"] !== null
-      ? (payload["data"] as Record<string, unknown>)
-      : undefined;
-  const attributes =
-    typeof data?.["attributes"] === "object" && data["attributes"] !== null
-      ? (data["attributes"] as Record<string, unknown>)
-      : {};
-  const policyType = typeof data?.["type"] === "string" ? data["type"] : null;
-  const rawDeleteOlderThanNDays = attributes["delete-older-than-n-days"] ?? attributes["deleteOlderThanNDays"];
-  if (
-    policyType === "data-retention-policy-delete-olders" &&
-    !(
-      typeof rawDeleteOlderThanNDays === "number" &&
-      Number.isInteger(rawDeleteOlderThanNDays) &&
-      rawDeleteOlderThanNDays > 0
-    )
-  ) {
-    throw new OrgPatchError(422, { errors: [{ status: "422", title: "Unprocessable Entity" }] });
-  }
-  return { attributes, policyType, rawDeleteOlderThanNDays };
-}
-
-async function resolveRetentionPolicyValues(
-  orgId: string,
-  attributes: Record<string, unknown>,
-  policyType: string | null,
-  rawDeleteOlderThanNDays: unknown,
-) {
-  const existing = await db.query.organizationDataRetentionPolicies.findFirst({
-    where: eq(organizationDataRetentionPolicies.organizationId, orgId),
-  });
-  const stateVersionsCount =
-    typeof attributes["state-versions-count"] === "number"
-      ? attributes["state-versions-count"]
-      : (existing?.stateVersionsCount ?? null);
-  const deleteOlderThanNDays =
-    policyType === "data-retention-policy-dont-deletes"
-      ? null
-      : typeof rawDeleteOlderThanNDays === "number"
-        ? rawDeleteOlderThanNDays
-        : (existing?.deleteOlderThanNDays ?? null);
-  return {
-    existing,
-    values: {
-      id: existing?.id ?? newResourceId("drp"),
-      organizationId: orgId,
-      stateVersionsCount,
-      deleteOlderThanNDays,
-      createdAt: existing?.createdAt ?? Date.now(),
-    },
-  };
 }
 
 async function collectRetentionGc(orgId: string): Promise<Record<string, unknown>> {
@@ -857,7 +832,7 @@ export const organizationRoutes = new Elysia({ name: "organizations" })
     ]);
     const totalCount = countRows[0]?.total ?? 0;
     return {
-      data: await Promise.all(orgs.map(organizationResource)),
+      data: await organizationResources(orgs),
       ...pagination(request, number, size, totalCount),
     };
   })
@@ -1069,19 +1044,7 @@ export const organizationRoutes = new Elysia({ name: "organizations" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      return {
-        data: {
-          id: policy.id,
-          type:
-            policy.deleteOlderThanNDays === null
-              ? "data-retention-policy-dont-deletes"
-              : "data-retention-policy-delete-olders",
-          attributes: {
-            "state-versions-count": policy.stateVersionsCount,
-            "delete-older-than-n-days": policy.deleteOlderThanNDays,
-          },
-        },
-      };
+      return { data: retentionResource(policy) };
     },
   )
   .post(
@@ -1093,45 +1056,14 @@ export const organizationRoutes = new Elysia({ name: "organizations" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      try {
-        const { attributes, policyType, rawDeleteOlderThanNDays } = parseRetentionPolicyRequest(body);
-        const { existing, values } = await resolveRetentionPolicyValues(
-          org.id,
-          attributes,
-          policyType,
-          rawDeleteOlderThanNDays,
-        );
-        if (existing === undefined) {
-          await db.insert(organizationDataRetentionPolicies).values(values);
-        } else {
-          await db
-            .update(organizationDataRetentionPolicies)
-            .set(values)
-            .where(eq(organizationDataRetentionPolicies.id, existing.id));
-        }
-        const gc = await collectRetentionGc(org.id);
-        (set as { status: number }).status = existing === undefined ? 201 : 200;
-        return {
-          data: {
-            id: values.id,
-            type:
-              values.deleteOlderThanNDays === null
-                ? "data-retention-policy-dont-deletes"
-                : "data-retention-policy-delete-olders",
-            attributes: {
-              "state-versions-count": values.stateVersionsCount,
-              "delete-older-than-n-days": values.deleteOlderThanNDays,
-            },
-            meta: { gc },
-          },
-        };
-      } catch (error: unknown) {
-        if (error instanceof OrgPatchError) {
-          (set as { status: number }).status = error.status;
-          return error.body;
-        }
-        throw error;
+      const result = await saveRetentionPolicy({ organizationId: org.id }, body);
+      if ("error" in result) {
+        (set as { status: number }).status = 422;
+        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: result.error }] };
       }
+      const gc = await collectRetentionGc(org.id);
+      (set as { status: number }).status = result.created ? 201 : 200;
+      return { data: retentionResource(result.policy, gc) };
     },
   )
   .delete(
@@ -1259,48 +1191,27 @@ export const organizationRoutes = new Elysia({ name: "organizations" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const wsList = await db.query.workspaces.findMany({ where: eq(workspaces.orgId, org.id), columns: { id: true } });
-      const wsIds = wsList.map((w) => w.id);
-      if (wsIds.length === 0) {
-        const { number, size } = pageRequest(request);
-        return { data: [], ...pagination(request, number, size, 0) };
-      }
-
-      const tags = await db.query.workspaceTags.findMany({ where: inArray(workspaceTags.workspaceId, wsIds) });
-      const tagCounts = new Map<string, number>();
-      for (const t of tags) {
-        tagCounts.set(t.key, (tagCounts.get(t.key) ?? 0) + 1);
-      }
-
+      // A workspace can bind a key only once. Group before transferring rows so
+      // the result scales with distinct keys, even when every workspace shares them.
+      const tags = await db
+        .select({ name: workspaceTags.key, instances: count() })
+        .from(workspaces)
+        .innerJoin(workspaceTags, eq(workspaceTags.workspaceId, workspaces.id))
+        .where(eq(workspaces.orgId, org.id))
+        .groupBy(workspaceTags.key)
+        .orderBy(asc(workspaceTags.key));
+      // Keep literal substring matching and Unicode case folding identical across dialects.
       const query = new URL(request.url).searchParams.get("q")?.toLocaleLowerCase() ?? "";
-      let items = [...tagCounts.entries()].map(
-        ([name, countVal]): {
-          id: string;
-          type: string;
-          attributes: { name: string; "created-at": string; "instance-count": number };
-          relationships: { organization: { data: { id: string; type: string } } };
-        } => ({
-          id: `tag-${org.name}-${name}`,
-          type: "tags",
-          attributes: {
-            name,
-            "created-at": new Date().toISOString(),
-            "instance-count": countVal,
-          },
-          relationships: {
-            organization: { data: { id: org.name, type: "organizations" } },
-          },
-        }),
-      );
-
-      if (query !== "") {
-        items = items.filter((i) => i.attributes.name.toLocaleLowerCase().includes(query));
-      }
-
+      const matching = query === "" ? tags : tags.filter(({ name }) => name.toLocaleLowerCase().includes(query));
       const { number, size } = pageRequest(request);
-      const total = items.length;
-      const paginated = items.slice((number - 1) * size, number * size);
-      return { data: paginated, ...pagination(request, number, size, total) };
+      const createdAt = new Date().toISOString();
+      const data = matching.slice((number - 1) * size, number * size).map(({ name, instances }) => ({
+        id: `tag-${org.name}-${name}`,
+        type: "tags",
+        attributes: { name, "created-at": createdAt, "instance-count": instances },
+        relationships: { organization: { data: { id: org.name, type: "organizations" } } },
+      }));
+      return { data, ...pagination(request, number, size, matching.length) };
     },
   )
   .delete(

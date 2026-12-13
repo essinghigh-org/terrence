@@ -11,10 +11,10 @@ This page covers the most common operation: moving a Terrence instance to a newe
 
 ## Standalone upgrade steps
 
-1. Back up first. Stop the instance and copy the database plus the whole storage directory (see the [Operations backup procedure](operations#backups)). There is no rollback path: schema migrations are forward-only, so a pre-upgrade backup is the only way back.
+1. Back up first. Stop the instance and copy the database plus the whole storage directory (see the [Operations backup procedure](operations.md#backups)). There is no rollback path: schema migrations are forward-only, so a pre-upgrade backup is the only way back.
 2. Select the exact `vX.Y.Z@sha256:...` image from the release's redacted build manifest, then pull it and restart (`docker compose pull` and `docker compose up -d`).
 3. Migrations run automatically at startup, forward-only. Watch the first boot log for migration errors before sending traffic.
-4. Check the deployed image before reopening traffic. `GET /healthz` proves liveness, `GET /readyz` proves the local database and storage are ready and includes the applied schema version, and an authenticated `GET /api/v1/metadata` returns the application version and build SHA. Use [Operations health endpoints](operations#health-endpoints) for the exact routes.
+4. Check the deployed image before reopening traffic. `GET /healthz` proves liveness, `GET /readyz` proves the local database and storage are ready and includes the applied schema version, and an authenticated `GET /api/v1/metadata` returns the application version and build SHA. Use [Operations health endpoints](operations.md#health-endpoints) for the exact routes.
 
 ## HA rolling upgrades
 
@@ -48,6 +48,32 @@ bun test backend/tests/db/upgrade-invariants.test.ts backend/tests/db/domain-inv
 
 The fixture does not advertise downgrade safety. Migrations are forward-only; restore the pre-upgrade database and storage backup to return to an earlier release.
 
+## If an upgrade stops
+
+Terrence commits pending schema repairs and their journal entries together. Resolve the reported problem and restart the same version. Leave the migration journal intact. If an earlier controller already recorded a migration after skipping a PostgreSQL constraint, startup checks the installed keys against the generated definitions.
+
+- A duplicate email can prevent restoring the unique key. Check the affected accounts against your backup, resolve the duplicate and restart. Terrence cannot safely choose which account should own the address.
+- If startup reports existing orphan records, the restored foreign key checks new writes while preserving the older rows. Use the query below to find unvalidated keys. Inspect the relationship, restore the missing parent or correct the invalid reference, then validate the named constraint with PostgreSQL's [`VALIDATE CONSTRAINT`](https://www.postgresql.org/docs/current/sql-altertable.html). Rerun the query to confirm the key has left the list.
+
+```sql
+SELECT conrelid::regclass AS child_table, conname, pg_get_constraintdef(oid)
+FROM pg_constraint
+WHERE contype = 'f' AND NOT convalidated
+  AND connamespace = current_schema()::regnamespace;
+```
+
 ## Nightly tags
 
 Nightly builds track the default branch and may include unfinished migrations. Do not run nightly against data you cannot afford to rebuild; nightly-to-stable moves are upgrades like any other, but stable-to-nightly-to-stable round trips are not tested.
+
+## Project-owned variable sets
+
+Upgrade every API server and worker before creating selectively assigned project-owned variable sets with the provider. Older workers treat ownership as a project-wide assignment. Rolling back to those workers while selective sets exist can expose variables to other workspaces in the project.
+
+The SQLite and PostgreSQL migrations preserve existing project-wide assignments. New sets created with the provider's project parent relationship require explicit assignments. See [Variable sets](variable-sets.md) before changing who receives shared values.
+
+## Remote agents and saved plans
+
+Upgrade every controller before updating the [Rust agent](https://github.com/essinghigh-org/terrence-agent). Older controllers cannot verify new artifact signatures tied to a job lease. New controllers still accept previously issued URLs until they expire.
+
+An apply can use a saved plan from a different job of the same run once both upgrades are in place. The controller identifies the job that produced the plan, and the agent checks that identity against the saved manifest. Until both sides support this field, keep plan and apply on the same job ID.

@@ -1,74 +1,24 @@
-import { SitePresentationProvider } from "./components/SitePresentation";
-import { lazy, Suspense, useEffect, type ComponentType, type JSX, type ReactNode } from "react";
-import { UnsavedChangesProvider } from "./lib/use-unsaved-changes";
-import { isFunction } from "./lib/type-guards";
-import { Routes, Route, Navigate, useNavigate, useParams, useLocation } from "react-router-dom";
-import { Login } from "./views/Login";
-import { Register } from "./views/Register";
-import { Spinner } from "./components/ui/spinner";
+import { isValidElement, type JSX } from "react";
 import {
-  AUTH_CHANGED_EVENT,
-  AUTH_EXPIRED_EVENT,
-  consumeAuthExpiry,
-  expireAuthSession,
-  getAuthToken,
-  getAuthTokenExpiry,
-  isRefreshableSession,
-} from "./lib/api";
+  createRoutesFromElements,
+  matchRoutes,
+  useRoutes,
+  useMatch,
+  Route,
+  Navigate,
+  useParams,
+  useLocation,
+} from "react-router-dom";
 import { Layout } from "./components/Layout";
-import { loginPathWithReturnTo } from "./lib/return-to";
-import { markLegacyUrlRedirect } from "./components/LegacyUrlNotice";
-import { ErrorBoundary } from "./components/ErrorBoundary";
-import { RunSandboxGate } from "./components/RunSandboxGate";
+import { UnsavedChangesProvider } from "./lib/use-unsaved-changes";
 import { EventProvider } from "./lib/event-provider";
 import { DocsIndexProvider } from "./lib/docs-index";
-import { Toaster, toast } from "./components/ui/toast";
-import { useDisplayTimezone } from "./lib/useDisplayTimezone";
-import type { JsonObject } from "./lib/json";
+import { markLegacyUrlRedirect } from "./components/LegacyUrlNotice";
+import { NotFound } from "./lib/app-views";
+import { RunList } from "./lib/workspace-views";
+import { lazyView, preloadView } from "./lib/lazy-view";
 
-/**
- * Route-level code splitting (10.16): every view is a separate Vite chunk,
- * loaded on first navigation. Login/Register stay eager so the entry
- * screens never wait on a chunk fetch.
- */
-function lazyView<TModule extends object>(
-  importer: () => Promise<TModule>,
-  name: keyof TModule,
-): ComponentType<JsonObject> {
-  const load = async (): Promise<{ default: ComponentType<JsonObject> }> => {
-    const module = await importer();
-    const component = module[name];
-    // SAFETY: chunk exports are components; anything else is a broken build.
-    if (!isFunction(component)) {
-      throw new Error(`View ${String(name)} is missing from its chunk`);
-    }
-    // SAFETY: the isFunction check above narrows the chunk export to a component.
-    return { default: component as ComponentType<JsonObject> };
-  };
-  return lazy(async (): Promise<{ default: ComponentType<JsonObject> }> => {
-    try {
-      return await load();
-    } catch (firstError: unknown) {
-      // A failed chunk fetch is often a stale deployment mid-swap: wait
-      // briefly, retry once, then reload so the new asset manifest is
-      // fetched. The reload fires at most once per browser session.
-      if (sessionStorage.getItem("terrence:chunk-reload") === "1") {
-        throw firstError;
-      }
-      await new Promise((resolve): void => {
-        setTimeout(resolve, 500);
-      });
-      try {
-        return await load();
-      } catch {
-        sessionStorage.setItem("terrence:chunk-reload", "1");
-        window.location.reload();
-        throw firstError;
-      }
-    }
-  });
-}
-
+const RunPage = lazyView(() => import("./views/RunPage"), "RunPage");
 const Dashboard = lazyView(() => import("./views/Dashboard"), "Dashboard");
 const Workspaces = lazyView(() => import("./views/Workspaces"), "Workspaces");
 const WorkspaceDetail = lazyView(() => import("./views/WorkspaceDetail"), "WorkspaceDetail");
@@ -103,9 +53,8 @@ const AdminAppearance = lazyView(() => import("./views/AdminAppearance"), "Admin
 const AdminPlanExplainer = lazyView(() => import("./views/AdminPlanExplainer"), "AdminPlanExplainer");
 const AdminDatabaseMigration = lazyView(() => import("./views/AdminDatabaseMigration"), "AdminDatabaseMigration");
 const Docs = lazyView(() => import("./views/Docs"), "Docs");
-const NotFound = lazyView(() => import("./views/NotFound"), "NotFound");
 
-export function RegistrySettingsRedirect({ tab }: Readonly<{ tab: "modules" | "providers" }>): JSX.Element {
+function RegistrySettingsRedirect({ tab }: Readonly<{ tab: "modules" | "providers" }>): JSX.Element {
   return (
     <Navigate to={tab === "providers" ? "../../registry?tab=providers" : "../../registry"} relative="path" replace />
   );
@@ -139,108 +88,23 @@ function LegacyWorkspaceRedirect({
   return <Navigate replace to={`${path}${location.search}${location.hash}`} />;
 }
 
-function RouteFallback(): JSX.Element {
+function AuthenticatedLayout(): JSX.Element {
+  const readingDocs = useMatch("/app/docs/*") !== null;
   return (
-    <div className="flex justify-center py-24">
-      <Spinner className="size-6" />
-    </div>
+    <UnsavedChangesProvider>
+      <EventProvider>
+        <DocsIndexProvider enabled={readingDocs}>
+          <Layout />
+        </DocsIndexProvider>
+      </EventProvider>
+    </UnsavedChangesProvider>
   );
 }
 
-export function ProtectedRoute({ children }: Readonly<{ readonly children?: ReactNode }>): JSX.Element {
-  const token = getAuthToken();
-  const location = useLocation();
-  if (token === null || token === "") {
-    // Carry the intended destination through the sign-in round-trip so deep
-    // links (and redirects like email verification) survive authentication.
-    // Verification outcome flags ride along at the top level too, because
-    // Login reads its own query string, not the encoded returnTo.
-    const incoming = new URLSearchParams(location.search);
-    const extra: Record<string, string> = {};
-    for (const key of ["email-verified", "email-verification"]) {
-      const value = incoming.get(key);
-      if (value !== null) extra[key] = value;
-    }
-    return <Navigate replace to={loginPathWithReturnTo(location.pathname, location.search, location.hash, extra)} />;
-  }
-  return <>{children}</>;
-}
-
-export function AuthSessionManager(): null {
-  const navigate = useNavigate();
-  const location = useLocation();
-
-  useEffect((): (() => void) => {
-    let expiryTimer: number | undefined;
-
-    const notifyAndSignIn = (): void => {
-      if (consumeAuthExpiry()) {
-        toast.add({
-          title: "Session expired",
-          description: "Sign in again to continue.",
-          type: "warning",
-        });
-      }
-      // Preserve the expired-from destination (issue #738) so re-sign-in
-      // returns to the run, registry version or settings form in view.
-      // Only /app destinations are carried; the helper falls back to the
-      // plain login for anything else. Restoration is a GET navigation, so
-      // a prior write is never replayed.
-      void navigate(loginPathWithReturnTo(location.pathname, location.search, location.hash), { replace: true });
-    };
-
-    const scheduleExpiry = (): void => {
-      if (expiryTimer !== undefined) window.clearTimeout(expiryTimer);
-      if (isRefreshableSession()) return;
-      const expiresAt = getAuthTokenExpiry();
-      if (expiresAt === null) return;
-      const remaining = expiresAt - Date.now();
-      if (remaining <= 0) {
-        expireAuthSession();
-        return;
-      }
-      expiryTimer = window.setTimeout(scheduleExpiry, Math.min(remaining, 2_147_000_000));
-    };
-
-    window.addEventListener(AUTH_EXPIRED_EVENT, notifyAndSignIn);
-    window.addEventListener(AUTH_CHANGED_EVENT, scheduleExpiry);
-    scheduleExpiry();
-    if (consumeAuthExpiry()) {
-      toast.add({
-        title: "Session expired",
-        description: "Sign in again to continue.",
-        type: "warning",
-      });
-    }
-
-    return (): void => {
-      if (expiryTimer !== undefined) window.clearTimeout(expiryTimer);
-      window.removeEventListener(AUTH_EXPIRED_EVENT, notifyAndSignIn);
-      window.removeEventListener(AUTH_CHANGED_EVENT, scheduleExpiry);
-    };
-  }, [navigate, location]);
-
-  return null;
-}
-
-function AppRoutes(): JSX.Element {
+function routeElements(): JSX.Element {
   return (
-    <Routes>
-      <Route path="/login" element={<Login />} />
-      <Route path="/register" element={<Register />} />
-      <Route path="/" element={<Navigate to="/app" replace />} />
-      <Route
-        path="/app"
-        element={
-          <ProtectedRoute>
-            <EventProvider>
-              <DocsIndexProvider>
-                <Layout />
-              </DocsIndexProvider>
-            </EventProvider>
-          </ProtectedRoute>
-        }
-      >
+    <>
+      <Route element={<AuthenticatedLayout />}>
         <Route index element={<Dashboard />} />
         <Route path="admin" element={<AdminDashboard section="security" />} />
         <Route path="admin/users" element={<AdminDashboard section="users" />} />
@@ -308,7 +172,11 @@ function AppRoutes(): JSX.Element {
         <Route path=":orgName/settings" element={<OrganizationSettings />} />
 
         <Route path=":orgName/workspaces/:workspaceName" element={<WorkspaceDetail section="overview" />} />
-        <Route path=":orgName/workspaces/:workspaceName/runs" element={<WorkspaceDetail section="runs" />} />
+        <Route
+          path=":orgName/workspaces/:workspaceName/runs"
+          handle={RunList}
+          element={<WorkspaceDetail section="runs" />}
+        />
         <Route path=":orgName/workspaces/:workspaceName/insights" element={<WorkspaceInsights />} />
         <Route path=":orgName/workspaces/:workspaceName/runs/:runId/insights" element={<RunInsights />} />
         <Route path=":orgName/workspaces/:workspaceName/states" element={<WorkspaceDetail section="states" />} />
@@ -367,10 +235,7 @@ function AppRoutes(): JSX.Element {
           path=":orgName/workspaces/:workspaceName/settings/delete"
           element={<WorkspaceDetail section="destruction" />}
         />
-        <Route
-          path=":orgName/workspaces/:workspaceName/runs/:runId"
-          element={<WorkspaceDetail section="run-detail" />}
-        />
+        <Route path=":orgName/workspaces/:workspaceName/runs/:runId" element={<RunPage />} />
         {/* Terraform CLI / TFE remote-backend legacy URL aliases (no /workspaces/ segment).
             Redirect to canonical paths; canonical routes above take precedence. */}
         <Route path=":orgName/:workspaceName/runs/:runId" element={<LegacyWorkspaceRedirect destination="run" />} />
@@ -378,29 +243,21 @@ function AppRoutes(): JSX.Element {
         <Route path=":orgName/:workspaceName/variables" element={<LegacyWorkspaceRedirect destination="variables" />} />
       </Route>
       <Route path="*" element={<NotFound />} />
-    </Routes>
+    </>
   );
 }
 
-function App(): JSX.Element {
-  useDisplayTimezone();
+const routes = createRoutesFromElements(routeElements());
 
-  return (
-    <SitePresentationProvider>
-      <ErrorBoundary>
-        <RunSandboxGate>
-          <UnsavedChangesProvider>
-            <AuthSessionManager />
-            <Suspense fallback={<RouteFallback />}>
-              <AppRoutes />
-              <Toaster />
-            </Suspense>
-          </UnsavedChangesProvider>
-        </RunSandboxGate>
-      </ErrorBoundary>
-    </SitePresentationProvider>
-  );
+export function App(): JSX.Element | null {
+  return useRoutes(routes);
 }
 
-export { AppRoutes };
-export default App;
+// Use the same ranking for warmup and rendering, including legacy links.
+// A run list is nested in WorkspaceDetail and can load in parallel with it.
+export async function preloadRoute(pathname: string): Promise<void> {
+  for (const { route } of matchRoutes(routes, pathname === "/" ? "/app" : pathname, "/app") ?? []) {
+    void preloadView(route.handle);
+    if (isValidElement(route.element)) await preloadView(route.element.type);
+  }
+}

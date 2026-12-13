@@ -23,6 +23,7 @@ import {
 } from "../../src/db/schema";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { signedApiURL } from "../../src/lib/utils";
+import { request as send } from "./compat_contract_helpers";
 
 const suffix = crypto.randomUUID();
 const orgId = `p1-org-${suffix}`;
@@ -38,7 +39,6 @@ const memberToken = `p1-member-token-${suffix}`;
 const ownerToken = `p1-owner-token-${suffix}`;
 const scopedToken = `p1-scoped-token-${suffix}`;
 const scopedMemberToken = `p1-scoped-member-token-${suffix}`;
-const organizationAuditToken = `p1-organization-audit-token-${suffix}`;
 const organizationToken = `p1-organization-token-${suffix}`;
 const targetWorkspaceId = `p1-target-workspace-${suffix}`;
 const sourceWorkspaceId = `p1-source-workspace-${suffix}`;
@@ -114,12 +114,6 @@ beforeAll(async () => {
       token: hashAuthenticationToken(scopedMemberToken),
       userId: memberId,
       scopes: JSON.stringify({ version: 1, orgs: [orgId], permissions: scopedPermissions }),
-    },
-    {
-      id: `p1-organization-audit-token-row-${suffix}`,
-      token: hashAuthenticationToken(organizationAuditToken),
-      orgId,
-      tokenType: "audit-trails",
     },
     {
       id: `p1-organization-token-row-${suffix}`,
@@ -572,34 +566,50 @@ describe("P1 security and authorization regressions", () => {
     ).toHaveLength(0);
   });
 
-  it("limits audit reads to owners, auditors, and declared scoped grants", async () => {
-    const memberResponse = await request("/api/v2/audit-trails", memberToken);
-    expect(memberResponse.status).toBe(200);
-    expect(((await memberResponse.json()) as { data: unknown[] }).data).toHaveLength(0);
+  it("returns audit entries only to owners and principals with both permission and scope", async () => {
+    for (const [token, allowed] of [
+      [memberToken, false],
+      [scopedMemberToken, false],
+      [ownerToken, true],
+      [scopedToken, true],
+    ] as const) {
+      const response = await request("/api/v2/audit-trails", token);
+      expect(response.status).toBe(200);
+      const entries = (await response.json()).data;
+      if (allowed) expect(entries).toContainEqual(expect.objectContaining({ id: auditMemberId }));
+      else expect(entries).toEqual([]);
+    }
+    expect((await request("/api/v2/audit-trails", organizationToken)).status).toBe(403);
+  });
 
-    const scopedMemberResponse = await request("/api/v2/audit-trails", scopedMemberToken);
-    expect(scopedMemberResponse.status).toBe(200);
-    expect(((await scopedMemberResponse.json()) as { data: unknown[] }).data).toHaveLength(0);
-
-    const ownerResponse = await request("/api/v2/audit-trails", ownerToken);
-    expect(ownerResponse.status).toBe(200);
-    expect(
-      ((await ownerResponse.json()) as { data: { id: string }[] }).data.some(({ id }): boolean => id === auditMemberId),
-    ).toBeTrue();
-
-    const orgTokenResponse = await request("/api/v2/audit-trails", organizationAuditToken);
-    expect(orgTokenResponse.status).toBe(200);
-    expect(
-      ((await orgTokenResponse.json()) as { data: { id: string }[] }).data.some(
-        ({ id }): boolean => id === auditOwnerId,
-      ),
-    ).toBeTrue();
-
-    const regularOrgTokenResponse = await request("/api/v2/audit-trails", organizationToken);
-    expect(regularOrgTokenResponse.status).toBe(403);
-
-    const scopedResponse = await request("/api/v2/audit-trails", scopedToken);
-    expect(scopedResponse.status).toBe(200);
+  it("keeps a dedicated audit integration separate from organization API and MCP access", async () => {
+    const path = `/api/v2/organizations/${orgName}`;
+    const slot = path + "/authentication-token?token=audit-trails";
+    const issued = await request(slot, ownerToken, "POST");
+    expect(issued.status).toBe(201);
+    const audit = (await issued.json()).data.attributes.token;
+    for (const url of ["/api/v2/audit-trails", "/api/v2/organization-audit-trailers", path + "/audit-logs"]) {
+      const response = await request(url, audit);
+      expect(response.status).toBe(200);
+      expect((await response.json()).data).toContainEqual(expect.objectContaining({ id: auditOwnerId }));
+    }
+    expect((await request(`/api/v2/organizations/${otherOrgName}/audit-logs`, audit)).status).toBe(404);
+    const tools = async (token: string) =>
+      (
+        await send("/mcp", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        })
+      ).status;
+    const access = async (value: string) => [
+      (await request(path + "/authentication-token", value)).status,
+      await tools(value),
+    ];
+    expect(await access(organizationToken)).toEqual([200, 200]);
+    expect(await access(audit)).toEqual([404, 401]);
+    expect((await request(slot, ownerToken, "DELETE")).status).toBe(204);
+    expect((await request("/api/v2/audit-trails", audit)).status).toBe(401);
   });
 });
 

@@ -1,44 +1,43 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { eq } from "drizzle-orm";
-import { app } from "../../src/app";
 import { db } from "../../src/db";
+import { stateOutputIndex, stateVersions, workspaces } from "../../src/db/schema";
+import { decodeStatePayload } from "../../src/lib/validation";
 import {
-  apiTokens,
-  organizationMemberships,
-  organizations,
-  stateOutputIndex,
-  stateVersions,
-  users,
-  workspaces,
-} from "../../src/db/schema";
+  cleanupSeed,
+  expectSuccessResponse,
+  jsonHeaders,
+  persistSeed,
+  request,
+  seedOrg,
+} from "./compat_contract_helpers";
 
-// State-version deferred-upload claim race (issue #578): two simultaneous
-// PUTs against the same pending state-version must not both write. The
-// per-version mutex gives the loser a fast 409 and the atomic conditional
-// finalize is the backstop; the output index is rebuilt in the same
-// transaction so it can never mix output names across writers.
+// Issue #578. Only the winning state upload and its matching output index may become visible.
 describe("state-version deferred-upload claim race", () => {
-  const suffix = crypto.randomUUID();
-  const userId = `user-${suffix}`;
-  const orgId = `org-${suffix}`;
-  const orgName = `svrace-org-${suffix}`;
-  const auth = `user-token-${suffix}`;
+  const seed = seedOrg("svrace");
+  const { suffix, orgId } = seed;
   const workspaceId = `ws-svrace-${suffix}`;
-
-  const request = (path: string, method = "GET", body?: BodyInit, headers: Record<string, string> = {}) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${auth}`,
-          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-          ...headers,
-        },
-        body: body ?? null,
+  const workspace = `/api/v2/workspaces/${workspaceId}`;
+  const headers = jsonHeaders(seed.token);
+  const createPending = async (serial: number) => {
+    const pending = await expectSuccessResponse(
+      await request(`${workspace}/state-versions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ data: { type: "state-versions", attributes: { serial } } }),
       }),
+      201,
+      "state-versions",
     );
-
+    expect(pending.attributes["status"]).toBe("pending");
+    return pending.id;
+  };
+  const put = (id: string, endpoint: string, body: string) =>
+    request(`/api/v2/state-versions/${id}/${endpoint}`, {
+      method: "PUT",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body,
+    });
   const statePayload = (tag: string, serial: number): string =>
     JSON.stringify({
       version: 4,
@@ -49,73 +48,70 @@ describe("state-version deferred-upload claim race", () => {
       resources: [],
     });
 
-  const createPending = async (serial: number): Promise<string> => {
-    const id = `sv-${suffix}-${serial}-${crypto.randomUUID().slice(0, 8)}`;
-    await db.insert(stateVersions).values({ id, workspaceId, serial, status: "pending" });
-    return id;
-  };
-
-  beforeAll(async () => {
-    await db.insert(users).values({ id: userId, username: userId, passwordHash: "unused" });
-    await db.insert(organizations).values({ id: orgId, name: orgName });
-    await db.insert(organizationMemberships).values({ id: crypto.randomUUID(), userId, orgId, role: "owner" });
-    await db.insert(apiTokens).values({ id: crypto.randomUUID(), token: hashAuthenticationToken(auth), userId });
+  beforeEach(async () => {
+    await persistSeed(seed);
     await db.insert(workspaces).values({ id: workspaceId, name: `svrace-${suffix}`, orgId });
+    const lock = await request(`${workspace}/actions/lock`, { method: "POST", headers });
+    expect(lock.status).toBe(200);
+  });
+  afterEach(() => cleanupSeed(seed));
+
+  // Regression: bd71bb0
+  it("keeps exactly the winning bytes and output names across competing uploads and retries", async () => {
+    for (const tags of [
+      ["a", "b"],
+      ["b", "a", "c"],
+      ["d", "b", "a", "c"],
+    ]) {
+      const serial = 7 + tags.length;
+      const svId = await createPending(serial);
+      const upload = (tag: string) => put(svId, "upload", statePayload(tag, serial));
+      await db
+        .insert(stateOutputIndex)
+        .values({ outputId: `stale-${svId}`, stateVersionId: svId, workspaceId, name: "stale" });
+      const attempts = await Promise.all(tags.map(upload));
+      const statuses = attempts.map((response) => response.status);
+
+      expect([...statuses].sort()).toEqual([200, ...Array(tags.length - 1).fill(409)]);
+      const winner = tags[statuses.indexOf(200)]!;
+      for (const tag of tags) expect((await upload(tag)).status).toBe(tag === winner ? 200 : 409);
+      const row = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, svId) });
+      expect(row?.status).toBe("finalized");
+      expect(decodeStatePayload(row!.statePayload!)).toBe(statePayload(winner, serial));
+      const indexRows = await db.query.stateOutputIndex.findMany({ where: eq(stateOutputIndex.stateVersionId, svId) });
+      expect(indexRows.map((indexRow) => indexRow.name)).toEqual([`out_${winner}`]);
+
+      const download = await request(`/api/v2/state-versions/${svId}/download`, { headers });
+      expect(download.status).toBe(200);
+      expect(await download.text()).toBe(statePayload(winner, serial));
+    }
   });
 
-  afterAll(async () => {
-    await db.delete(stateVersions).where(eq(stateVersions.workspaceId, workspaceId));
-    await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
-    await db.delete(apiTokens).where(eq(apiTokens.userId, userId));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, orgId));
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(users).where(eq(users.username, userId));
+  it("stores exactly the JSON sent by the winning upload", async () => {
+    const id = await createPending(1);
+    const bodies = [JSON.stringify({ json: "a" }), JSON.stringify({ json: "b" })];
+    const attempts = await Promise.all(bodies.map((body) => put(id, "json-upload", body)));
+    const statuses = attempts.map((response) => response.status);
+    expect([...statuses].sort()).toEqual([200, 409]);
+    const winner = bodies[statuses.indexOf(200)]!;
+    const row = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, id) });
+    expect(decodeStatePayload(row!.jsonState!)).toBe(winner);
   });
 
-  it("only one of two simultaneous state uploads wins; the index matches the winner", async () => {
-    const svId = await createPending(11);
-    const [a, b] = await Promise.all([
-      request(`/api/v2/state-versions/${svId}/upload`, "PUT", statePayload("a", 11)),
-      request(`/api/v2/state-versions/${svId}/upload`, "PUT", statePayload("b", 11)),
-    ]);
-    const statuses = [a.status, b.status].sort();
-    expect(statuses).toEqual([200, 409]);
-
-    const row = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, svId) });
-    expect(row?.status).toBe("finalized");
-    const winner = a.status === 200 ? "a" : "b";
-    expect(row?.statePayload).not.toBeNull();
-
-    const indexRows = await db.query.stateOutputIndex.findMany({ where: eq(stateOutputIndex.stateVersionId, svId) });
-    expect(indexRows.map((indexRow) => indexRow.name).sort()).toEqual([`out_${winner}`]);
+  it("preserves the first outputs upload when a second conflicts", async () => {
+    const id = await createPending(1);
+    const first = JSON.stringify({ x: 1 });
+    expect((await put(id, "json-outputs-upload", first)).status).toBe(200);
+    expect((await put(id, "json-outputs-upload", JSON.stringify({ x: 2 }))).status).toBe(409);
+    const row = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, id) });
+    expect(decodeStatePayload(row!.jsonStateOutputs!)).toBe(first);
   });
 
-  it("only one of two simultaneous json uploads wins", async () => {
-    const svId = await createPending(12);
-    const [a, b] = await Promise.all([
-      request(`/api/v2/state-versions/${svId}/json-upload`, "PUT", JSON.stringify({ json: "a" })),
-      request(`/api/v2/state-versions/${svId}/json-upload`, "PUT", JSON.stringify({ json: "b" })),
-    ]);
-    expect([a.status, b.status].sort()).toEqual([200, 409]);
-  });
-
-  it("outputs upload is single-shot: second upload conflicts", async () => {
-    const svId = await createPending(13);
-    const first = await request(`/api/v2/state-versions/${svId}/json-outputs-upload`, "PUT", JSON.stringify({ x: 1 }));
-    expect(first.status).toBe(200);
-    const second = await request(`/api/v2/state-versions/${svId}/json-outputs-upload`, "PUT", JSON.stringify({ x: 2 }));
-    expect(second.status).toBe(409);
-  });
-
-  it("outputs upload is rejected once the version is finalized", async () => {
-    const svId = await createPending(14);
-    const uploaded = await request(`/api/v2/state-versions/${svId}/upload`, "PUT", statePayload("final", 14));
-    expect(uploaded.status).toBe(200);
-    const outputs = await request(
-      `/api/v2/state-versions/${svId}/json-outputs-upload`,
-      "PUT",
-      JSON.stringify({ x: 1 }),
-    );
-    expect(outputs.status).toBe(409);
+  it("rejects outputs uploaded after finalization", async () => {
+    const id = await createPending(1);
+    expect((await put(id, "upload", statePayload("final", 1))).status).toBe(200);
+    expect((await put(id, "json-outputs-upload", JSON.stringify({ x: 1 }))).status).toBe(409);
+    const row = await db.query.stateVersions.findFirst({ where: eq(stateVersions.id, id) });
+    expect(row).toMatchObject({ status: "finalized", jsonStateOutputs: null });
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import * as fc from "fast-check";
 
 describe("GCM auth-tag failure handling (#312)", () => {
   const dir = mkdtempSync(join(tmpdir(), "terrence-gcm-"));
@@ -23,47 +24,37 @@ describe("GCM auth-tag failure handling (#312)", () => {
     if (previousPass === undefined) delete process.env["ENCRYPTION_PASSWORD"];
     else process.env["ENCRYPTION_PASSWORD"] = previousPass;
     if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
-    mkdirSync(dir, { recursive: true });
   });
 
-  it("tampered ciphertext is not returned as plaintext (fail-closed)", async () => {
-    const { encryptSecret } = await import("../../src/lib/secrets");
-    const { decodeStatePayload } = await import("../../src/lib/validation");
-
-    const encrypted = await encryptSecret(JSON.stringify({ version: 4, serial: 1 }));
-    expect(encrypted.startsWith("enc:v1:")).toBe(true);
-
-    // Tamper with the tag (flip a byte) - should cause GCM auth failure
-    const parts = encrypted.split(":");
-    expect(parts.length).toBe(5);
-    const tag = Buffer.from(parts[3]!, "base64");
-    tag[0] = tag[0]! ^ 0xff;
-    const tampered = `${parts[0]}:${parts[1]}:${parts[2]}:${tag.toString("base64")}:${parts[4]}`;
-
-    let threw = false;
-    try {
-      decodeStatePayload(tampered);
-    } catch {
-      threw = true;
-    }
-    expect(threw).toBe(true);
-
-    // Ensure it is not silently returned as the envelope
-    if (!threw) {
-      const result = decodeStatePayload(tampered);
-      expect(result).not.toBe(tampered);
-    }
-  });
-
-  it("valid encrypted payload still decodes", async () => {
+  // Regression: 8ae6fb2
+  it("rejects single-bit changes anywhere in a sealed state", async () => {
     const { encryptSecret } = await import("../../src/lib/secrets");
     const { decodeStatePayload, parseStatePayload } = await import("../../src/lib/validation");
-
-    const payload = JSON.stringify({ version: 4, resources: [] });
-    const encrypted = await encryptSecret(payload);
-    const decoded = decodeStatePayload(encrypted);
-    expect(decoded).toBe(payload);
-    expect(parseStatePayload(encrypted)).toEqual(JSON.parse(payload));
+    await fc.assert(
+      fc.asyncProperty(
+        fc.string({ unit: "binary" }),
+        fc.nat(),
+        fc.integer({ min: 0, max: 7 }),
+        async (lineage, offset, bit) => {
+          const raw = JSON.stringify({ version: 4, serial: 1, lineage, resources: [] });
+          const sealed = await encryptSecret(raw);
+          expect(decodeStatePayload(sealed)).toBe(raw);
+          expect(parseStatePayload(sealed)).toEqual(JSON.parse(raw));
+          // Keep the envelope well formed, mutating the IV, tag and ciphertext separately.
+          for (const index of [2, 3, 4]) {
+            const parts = sealed.split(":");
+            const bytes = Buffer.from(parts[index]!, "base64");
+            const i = offset % bytes.length;
+            bytes[i] = bytes[i]! ^ (1 << bit);
+            parts[index] = bytes.toString("base64");
+            const damaged = parts.join(":");
+            expect(() => decodeStatePayload(damaged)).toThrow();
+            expect(parseStatePayload(damaged)).toBeNull();
+          }
+        },
+      ),
+      { seed: 312, numRuns: 32 },
+    );
   });
 
   it("plain JSON still decodes and tampered plain is not misclassified as encrypted", async () => {

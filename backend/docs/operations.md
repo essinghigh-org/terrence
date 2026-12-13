@@ -13,7 +13,7 @@ This page covers the day-to-day operations of a Terrence instance: draining, sto
 
 Site administrators can open **Site administration → Operations center** for a browser-facing view of the operational evidence Terrence already records.
 
-The overview shows worker capacity and queue depth, storage headroom, sandbox availability, control-plane heartbeats, restore-rehearsal freshness, and the maintenance-window preview. In [HA mode](high-availability), it also shows the elected coordinator, fencing epoch, coordinator lease state, each replica's leader/follower role, and aggregate active/expired local execution lease counts. An expired execution lease may appear briefly while the coordinator recovery loop reconciles or garbage-collects it.
+The overview shows worker capacity and queue depth, storage headroom, sandbox availability, control-plane heartbeats, restore-rehearsal freshness, and the maintenance-window preview. In [HA mode](high-availability.md), it also shows the elected coordinator, fencing epoch, coordinator lease state, each replica's leader/follower role, and aggregate active/expired local execution lease counts. An expired execution lease may appear briefly while the coordinator recovery loop reconciles or garbage-collects it.
 
 The remaining tabs provide:
 
@@ -58,7 +58,7 @@ A failed WAL checkpoint exits non-zero so supervisors can react. Budget the full
 The storage directory (`STORAGE_DIR`, default `<repo>/backend/storage`, `/app/backend/storage` in the container) holds:
 
 - The SQLite database (`terrence.db` with WAL files) unless `DATABASE_URL` selects PostgreSQL.
-- `storage/terrence.json`: boot configuration written by the migration wizard (see [Database](database)).
+- `storage/terrence.json`: boot configuration written by the migration wizard (see [Database](database.md)).
 - Encryption material: `.encryption-key` (auto-generated when `ENCRYPTION_PASSWORD` is unset), `.encryption-salt` (KDF salt, no env override), `.token-hash-secret`.
 - `secrets/`: encrypted blobs referenced by name (for example the migration wizard's database-URL secret). SSH keys, OAuth tokens, and variable values are encrypted columns in the database.
 - `cv/`: configuration-version archives. `state-uploads/`: pending state-upload temp files.
@@ -82,7 +82,7 @@ Application encryption varies by artifact; filesystem permissions and gzip compr
 | Generated configuration | Execution work directories; generated HCL and private variable files | Plaintext private files | Execution-directory cleanup |
 | AI explanations | Database `run_explanations`; generated text | Plaintext; prompts carry the SEC-01 plan projection (or the apply tail) scrubbed by value against sensitive variables/outputs, responses are scrubbed the same way, and each generation writes an audit row with endpoint host plus redaction counts (never secrets). Cache entries generated before this minimization may contain previously disclosed values | Regeneration/run deletion; assess old backups separately |
 
-The directory must persist across container restarts. Mount it as a volume. In [HA mode](high-availability), every replica must mount the same shared POSIX `STORAGE_DIR`; independent per-node volumes are unsupported. At boot Terrence fails fast when the directory is not writable and logs the exact `chown` fix with path and UID.
+The directory must persist across container restarts. Mount it as a volume. In [HA mode](high-availability.md), every replica must mount the same shared POSIX `STORAGE_DIR`; independent per-node volumes are unsupported. At boot Terrence fails fast when the directory is not writable and logs the exact `chown` fix with path and UID.
 
 ## Backups
 
@@ -138,7 +138,7 @@ When an apply is canceled or the process dies mid-apply, the worker captures the
 
 - `GET /api/v2/runs/:run_id/recovery-state`
 
-Unrecovered copies are kept until recovery consumes them; they are never time-pruned because they may be the only record of changed infrastructure. `TERRENCE_RECOVERY_RETENTION_MS` (default 7 days) controls saved-plan expiry only. Markerless client-encrypted copies are also retained for manual investigation; see [state encryption and recovery](state#client-encrypted-opentofu-state).
+Unrecovered copies are kept until recovery consumes them; they are never time-pruned because they may be the only record of changed infrastructure. `TERRENCE_RECOVERY_RETENTION_MS` (default 7 days) controls saved-plan expiry only. Markerless client-encrypted copies are also retained for manual investigation; see [state encryption and recovery](state.md#client-encrypted-opentofu-state).
 
 ## Cancellation and deadlines
 
@@ -155,7 +155,7 @@ The Postgres-to-SQLite export runs as a background job for the migration wizard:
 - `GET /api/v2/admin/db-export/files/:file_name`
 - `DELETE /api/v2/admin/db-export/files/:file_name`
 
-There is no generic export endpoint and no import endpoint. Default SQLite installs back up with the stop-and-copy procedure above. See [Database](database) for the wizard flow and the boot-config interaction.
+There is no generic export endpoint and no import endpoint. Default SQLite installs back up with the stop-and-copy procedure above. See [Database](database.md) for the wizard flow and the boot-config interaction.
 
 ## Diagnostics
 
@@ -197,19 +197,19 @@ The container health check uses these endpoints.
 
 ## Metrics
 
-The `/metrics` endpoint exposes process, database, and worker gauges. See [Metrics](metrics).
+The `/metrics` endpoint exposes process, database, and worker gauges. See [Metrics](metrics.md).
 
 ## Control-plane topology
 
 Without `TERRENCE_HA_ENABLED=true`, run exactly one Terrence control-plane process. PostgreSQL alone does not make multiple Terrence replicas safe.
 
-With HA enabled, multiple active API/control-plane replicas are supported against PostgreSQL and a shared `STORAGE_DIR`. PostgreSQL is the authoritative ownership/quorum boundary; Terrence adds coordinator, run and workspace leases plus fencing around that database authority. See [High availability](high-availability).
+With HA enabled, multiple active API/control-plane replicas are supported against PostgreSQL and a shared `STORAGE_DIR`. PostgreSQL is the authoritative ownership/quorum boundary; Terrence adds coordinator, run and workspace leases plus fencing around that database authority. See [High availability](high-availability.md).
 
 ## Help a user regain access
 
 In **Site administration → Users**, find the user and choose **Reset password**. Enter and confirm a temporary password that satisfies the instance policy, then share it through a secure channel. The user must choose a new password at their next login. Resetting a password revokes existing API tokens and refresh sessions, and invalidates outstanding MFA login challenges. MFA remains enabled.
 
-This action is for other users with local passwords. Use Account settings for your own password, or the identity provider for an SSO-only account. Recovery of the only administrator is described in [Configuration](configuration).
+This action is for other users with local passwords. Use Account settings for your own password, or the identity provider for an SSO-only account. Recovery of the only administrator is described in [Configuration](configuration.md).
 
 
 ### Backfill historical sensitive run inputs

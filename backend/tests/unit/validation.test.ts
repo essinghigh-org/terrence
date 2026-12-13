@@ -39,164 +39,80 @@ describe("state payload helpers", () => {
   });
 });
 
-describe("validVariableAttributes", () => {
-  it("accepts a full valid variable", () => {
+describe("workspace and variable set inputs", () => {
+  const region = { key: "region", value: "eu-west-2" };
+
+  it("requires a value for a new workspace variable and allows a set variable without one", () => {
+    expect(validVariableAttributes({ key: "region" })).toBe(false);
+    expect(validVariableSetVariableAttributes({ key: "region" })).toBe(true);
+  });
+
+  for (const [name, validate] of [
+    ["workspace", validVariableAttributes],
+    ["variable set", validVariableSetVariableAttributes],
+  ] as const) {
+    it(`accepts ${name} variables and nonempty partial updates`, () => {
+      expect(validate({ ...region, category: "terraform", sensitive: false, hcl: true, description: "Region" })).toBe(
+        true,
+      );
+      expect(
+        validate({ key: "API_KEY", value: "test", category: "env", sensitive: true, hcl: false, description: null }),
+      ).toBe(true);
+      expect(validate({ value: "eu-west-1" }, true)).toBe(true);
+      expect(validate({ sensitive: true }, true)).toBe(true);
+      expect(validate({}, true)).toBe(false);
+    });
+
+    it(`rejects invalid ${name} fields on both create and update`, () => {
+      for (const attrs of [
+        null,
+        [],
+        { ...region, key: "" },
+        { ...region, key: "123invalid" },
+        { ...region, value: 1 },
+        { ...region, category: "other" },
+        { ...region, sensitive: "false" },
+        { ...region, hcl: "true" },
+        { ...region, description: 42 },
+        { ...region, unknownField: true },
+      ]) {
+        expect(validate(attrs), JSON.stringify(attrs)).toBe(false);
+        expect(validate(attrs, true), JSON.stringify(attrs)).toBe(false);
+      }
+    });
+  }
+
+  it("requires a set name on creation and permits selective updates", () => {
     expect(
-      validVariableAttributes({
-        key: "my_var",
-        value: "hello",
-        category: "terraform",
-        sensitive: false,
-        hcl: false,
-        description: "Test var",
-      }),
-    ).toBeTrue();
-  });
-
-  it("rejects null", () => {
-    expect(validVariableAttributes(null)).toBeFalse();
-  });
-
-  it("rejects arrays", () => {
-    expect(validVariableAttributes([])).toBeFalse();
-  });
-
-  it("rejects unknown fields", () => {
-    expect(validVariableAttributes({ key: "x", value: "y", unknownField: true })).toBeFalse();
-  });
-
-  it("requires key to be a valid identifier", () => {
-    expect(validVariableAttributes({ key: "valid_name", value: "x" })).toBeTrue();
-    expect(validVariableAttributes({ key: "", value: "x" })).toBeFalse();
-    expect(validVariableAttributes({ key: "123invalid", value: "x" })).toBeFalse();
-  });
-
-  it("accepts partial without key", () => {
-    expect(validVariableAttributes({ value: "x" }, true)).toBeTrue();
-  });
-
-  it("rejects partial with no fields", () => {
-    expect(validVariableAttributes({}, true)).toBeFalse();
-  });
-
-  it("requires value when not partial", () => {
-    expect(validVariableAttributes({ key: "x" })).toBeFalse();
-  });
-
-  it("accepts optional fields when valid", () => {
-    expect(
-      validVariableAttributes({
-        key: "x",
-        value: "y",
-        category: "env",
-        sensitive: true,
-        hcl: true,
-        description: null,
-      }),
-    ).toBeTrue();
-  });
-
-  it("rejects invalid category", () => {
-    expect(validVariableAttributes({ key: "x", value: "y", category: "invalid" })).toBeFalse();
-  });
-
-  it("rejects non-boolean sensitive", () => {
-    expect(validVariableAttributes({ key: "x", value: "y", sensitive: "yes" })).toBeFalse();
-  });
-
-  it("rejects non-boolean hcl", () => {
-    expect(validVariableAttributes({ key: "x", value: "y", hcl: "yes" })).toBeFalse();
-  });
-
-  it("rejects non-string description", () => {
-    expect(validVariableAttributes({ key: "x", value: "y", description: 42 })).toBeFalse();
-  });
-});
-
-describe("validVariableSetVariableAttributes", () => {
-  it("accepts a full valid variable set variable", () => {
-    expect(
-      validVariableSetVariableAttributes({
-        key: "region",
-        value: "us-east-1",
-        category: "terraform",
-        sensitive: false,
-        hcl: false,
-        description: "Deployment region",
-      }),
-    ).toBeTrue();
-  });
-
-  it("accepts hcl=true for set variables", () => {
-    expect(validVariableSetVariableAttributes({ key: "x", value: "y", hcl: true })).toBeTrue();
-  });
-
-  it("accepts partial without key", () => {
-    expect(validVariableSetVariableAttributes({ value: "z" }, true)).toBeTrue();
-  });
-});
-
-describe("validVariableSetAttributes", () => {
-  it("accepts a full valid variable set", () => {
-    expect(
-      validVariableSetAttributes({
-        name: "Production Variables",
-        description: "Shared config",
-        global: false,
-        priority: true,
-      }),
-    ).toBeTrue();
-  });
-
-  it("rejects empty fields", () => {
-    expect(validVariableSetAttributes({})).toBeFalse();
-  });
-
-  it("rejects null attributes", () => {
-    expect(validVariableSetAttributes(null)).toBeFalse();
-  });
-
-  it("requires non-empty name", () => {
-    expect(validVariableSetAttributes({ name: "" })).toBeFalse();
-    expect(validVariableSetAttributes({ name: "Valid" })).toBeTrue();
-  });
-
-  it("accepts partial without name", () => {
-    expect(validVariableSetAttributes({ global: true }, true)).toBeTrue();
-  });
-
-  it("rejects unknown fields", () => {
-    expect(validVariableSetAttributes({ name: "x", invalidField: "y" })).toBeFalse();
-  });
-
-  it("rejects non-boolean global", () => {
-    expect(validVariableSetAttributes({ name: "x", global: "yes" })).toBeFalse();
-  });
-
-  it("accepts null description", () => {
-    expect(validVariableSetAttributes({ name: "x", description: null })).toBeTrue();
+      validVariableSetAttributes({ name: "Production", description: "Shared config", global: false, priority: true }),
+    ).toBe(true);
+    expect(validVariableSetAttributes({ name: "Production", description: null })).toBe(true);
+    expect(validVariableSetAttributes({ global: true })).toBe(false);
+    expect(validVariableSetAttributes({ global: true }, true)).toBe(true);
+    expect(validVariableSetAttributes({}, true)).toBe(false);
+    for (const attrs of [null, {}, { name: " " }, { name: "x", global: "yes" }, { name: "x", unknownField: true }]) {
+      expect(validVariableSetAttributes(attrs), JSON.stringify(attrs)).toBe(false);
+    }
   });
 });
 
 describe("isUniqueConstraintError", () => {
-  it("matches an error with the SQLITE_CONSTRAINT_UNIQUE code", () => {
-    expect(
-      isUniqueConstraintError({ code: "SQLITE_CONSTRAINT_UNIQUE", message: "UNIQUE constraint failed: users.email" }),
-    ).toBeTrue();
-  });
-
-  it("matches a UNIQUE constraint message on the error itself", () => {
-    expect(isUniqueConstraintError(new Error("UNIQUE constraint failed: workspaces.name"))).toBeTrue();
-  });
-
-  it("matches a UNIQUE constraint surfaced on the error cause", () => {
-    expect(isUniqueConstraintError({ cause: { code: "SQLITE_CONSTRAINT_UNIQUE" } })).toBeTrue();
-    expect(isUniqueConstraintError({ cause: new Error("UNIQUE constraint failed: tokens.description") })).toBeTrue();
+  it("recognizes SQLite and PostgreSQL unique violations directly and through driver errors", () => {
+    for (const error of [
+      { code: "SQLITE_CONSTRAINT_UNIQUE" },
+      { code: "23505" },
+      new Error("UNIQUE constraint failed: workspaces.name"),
+      new Error("duplicate key value violates unique constraint"),
+    ]) {
+      expect(isUniqueConstraintError(error)).toBe(true);
+      expect(isUniqueConstraintError(new Error("Failed query", { cause: error }))).toBe(true);
+    }
   });
 
   it("rejects unrelated errors and values", () => {
     expect(isUniqueConstraintError(new Error("no such table: workspaces"))).toBeFalse();
     expect(isUniqueConstraintError({ code: "SQLITE_CONSTRAINT_FOREIGNKEY" })).toBeFalse();
+    expect(isUniqueConstraintError({ code: "23503" })).toBeFalse();
     expect(isUniqueConstraintError(null)).toBeFalse();
     expect(isUniqueConstraintError("boom")).toBeFalse();
     expect(isUniqueConstraintError(undefined)).toBeFalse();

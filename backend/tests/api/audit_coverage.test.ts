@@ -6,6 +6,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import {
+  agentPools,
   apiTokens,
   auditLogs,
   configurationVersions,
@@ -73,11 +74,17 @@ beforeAll(async () => {
   expect(orgResponse.status).toBe(201);
   orgId = (await db.query.organizations.findFirst({ where: eq(organizations.name, orgName) }))?.id ?? "";
 
+  // Keep approval at the queue. A local worker can otherwise hold the
+  // workspace lock while the creation test tries to submit its own run.
+  const poolId = `apool-${suffix}`;
+  await db.insert(agentPools).values({ id: poolId, orgId, name: "audit", organizationScoped: true });
   const workspaceResponse = await request(`/api/v2/organizations/${orgName}/workspaces`, "POST", {
     data: {
       type: "workspaces",
       attributes: {
         name: workspaceName,
+        "execution-mode": "agent",
+        "agent-pool-id": poolId,
         description: secretMarker,
         "source-url": `https://example.invalid/${secretMarker}`,
       },
@@ -117,17 +124,9 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    const applyRun = await db.query.runs.findFirst({
-      where: eq(runs.id, runIds.apply),
-      columns: { status: true },
-    });
-    if (applyRun === undefined || !["confirmed", "apply_queued", "applying"].includes(applyRun.status)) break;
-    await Bun.sleep(10);
-  }
   if (orgId !== "") await db.delete(configurationVersions).where(eq(configurationVersions.workspaceId, workspaceId));
   if (orgId !== "") await deleteOrganization(orgId);
-  await db.delete(apiTokens).where(eq(apiTokens.token, token));
+  await db.delete(apiTokens).where(eq(apiTokens.userId, userId));
   await db.delete(users).where(eq(users.id, userId));
 });
 
@@ -169,7 +168,7 @@ describe("audit coverage", () => {
       actor: { userId },
       target: { orgId, resourceType: "organizations", resourceId: orgId },
     });
-    expect(typeof organizationDetails?.["requestId"]).toBe("string");
+    expect(organizationDetails?.["requestId"]).toMatch(/.+/);
     expect(organizationDetails?.["requestId"]).toBe(organizationDetails?.["correlationId"]);
     expect(JSON.stringify([organizationAudit?.details, workspaceAudit?.details])).not.toContain(secretMarker);
   });
@@ -185,7 +184,6 @@ describe("audit coverage", () => {
     for (const response of [organizationTrailersResponse, auditTrailsResponse]) {
       const body = (await response.json()) as { data: { type: string; attributes: Record<string, unknown> }[] };
       const entry = body.data.find(({ attributes }) => attributes["resource-id"] === orgId);
-      expect(entry).toBeDefined();
       expect(entry).toMatchObject({
         type: "audit-logs",
         attributes: {
@@ -204,7 +202,7 @@ describe("audit coverage", () => {
         attributes: { message: "Audit creation activity" },
       },
     });
-    expect(response.status).toBe(201);
+    expect(response.status, response.ok ? undefined : await response.text()).toBe(201);
     const runId = ((await response.json()) as { data: { id: string } }).data.id;
 
     const eventsResponse = await request(`/api/v2/runs/${runId}/run-events`);
@@ -241,6 +239,8 @@ describe("audit coverage", () => {
     ]);
     expect(jsonResponse.status).toBe(200);
     expect(downloadResponse.status).toBe(200);
+    expect(await jsonResponse.json()).toEqual({ version: 4, terraform_version: "1.9.3" });
+    expect(await downloadResponse.json()).toEqual({ version: 4, serial: 1 });
 
     const reads = await db.query.auditLogs.findMany({
       where: and(
@@ -259,23 +259,28 @@ describe("audit coverage", () => {
 
   it("audits successful run transitions and exposes safe actor-aware run events", async () => {
     const transitions = [
-      { action: "apply", runId: runIds.apply, fromStatus: "planned", toStatus: "confirmed" },
+      { action: "apply", runId: runIds.apply, fromStatus: "planned", toStatus: "apply_queued" },
       { action: "discard", runId: runIds.discard, fromStatus: "pending", toStatus: "discarded" },
       { action: "cancel", runId: runIds.cancel, fromStatus: "planning", toStatus: "canceled" },
       { action: "force-cancel", runId: runIds.forceCancel, fromStatus: "applying", toStatus: "force_canceled" },
       { action: "override-policy", runId: runIds.override, fromStatus: "policy_soft_failed", toStatus: "planned" },
     ] as const;
 
+    const justification = "Accepted: staging-only finding.";
     for (const transition of transitions) {
-      if (transition.action === "override-policy") await seedOverridablePolicyCheck(transition.runId);
+      if (transition.action === "override-policy") {
+        await seedOverridablePolicyCheck(transition.runId);
+        const bare = await request(`/api/v2/runs/${transition.runId}/actions/override-policy`, "POST");
+        expect(bare.status).toBe(422);
+        expect(await db.query.runComments.findMany({ where: eq(runComments.runId, transition.runId) })).toEqual([]);
+      }
       const response = await request(
         `/api/v2/runs/${transition.runId}/actions/${transition.action}`,
         "POST",
-        // Overrides require a recorded justification (CodeRabbit review).
         transition.action === "apply"
           ? { comment: secretMarker }
           : transition.action === "override-policy"
-            ? { data: { type: "runs", attributes: { comment: "Accepted: override for audit test." } } }
+            ? { data: { type: "runs", attributes: { comment: justification } } }
             : undefined,
       );
       expect(response.status).toBe(transition.action === "override-policy" ? 200 : 202);
@@ -304,6 +309,10 @@ describe("audit coverage", () => {
       });
     }
     expect(JSON.stringify(entries.map(({ details }) => details))).not.toContain(secretMarker);
+
+    const comments = await db.query.runComments.findMany({ where: eq(runComments.runId, runIds.override) });
+    expect(comments.map((row) => row.body)).toEqual([justification]);
+    expect(entries.find((row) => row.resourceId === runIds.override)?.details).toMatchObject({ justification });
 
     const repeat = await request(`/api/v2/runs/${runIds.discard}/actions/discard`, "POST");
     expect(repeat.status).toBe(409);
@@ -353,29 +362,5 @@ describe("audit coverage", () => {
     });
     expect(runEvents.data[0]?.attributes["created-at"]).toBeString();
     expect(JSON.stringify(runEvents.data)).not.toContain(secretMarker);
-  });
-
-  it("requires a justification comment for policy overrides (CodeRabbit review)", async () => {
-    const runId = `audit-override-justification-${suffix}`;
-    await db.insert(runs).values({ id: runId, workspaceId, status: "policy_soft_failed", createdAt: Date.now() });
-    try {
-      await seedOverridablePolicyCheck(runId);
-      const bare = await request(`/api/v2/runs/${runId}/actions/override-policy`, "POST");
-      expect(bare.status).toBe(422);
-      const justified = await request(`/api/v2/runs/${runId}/actions/override-policy`, "POST", {
-        data: { type: "runs", attributes: { comment: "Accepted: staging-only finding." } },
-      });
-      expect(justified.status).toBe(200);
-      const comments = await db.query.runComments.findMany({ where: eq(runComments.runId, runId) });
-      expect(comments.map((comment): string => comment.body)).toContain("Accepted: staging-only finding.");
-      const entry = await db.query.auditLogs.findFirst({
-        where: and(eq(auditLogs.action, "override-policy"), eq(auditLogs.resourceId, runId)),
-      });
-      expect((entry?.details as Record<string, unknown> | null)?.["justification"]).toBe(
-        "Accepted: staging-only finding.",
-      );
-    } finally {
-      await db.delete(runs).where(eq(runs.id, runId));
-    }
   });
 });

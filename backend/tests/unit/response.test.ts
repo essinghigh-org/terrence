@@ -1,8 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import {
   applyResource,
+  orgMembershipResource,
   planResource,
+  projectTagBindingResource,
   stateVersionResource,
+  tokenResource,
   userResource,
   variableSetVariableResource,
   workspaceVariableResource,
@@ -10,96 +13,159 @@ import {
 import { authorizedRunCapability, authorizedStateAccess } from "../../src/lib/authorized-resources";
 
 describe("userResource", () => {
-  it("serializes a full user", () => {
-    const result = userResource({
-      id: "user-abc",
-      username: "alice",
-      email: "alice@example.com",
-      isSiteAdmin: true,
-    });
-    expect(result.id).toBe("user-abc");
-    expect(result.type).toBe("users");
-    expect(result.attributes.username).toBe("alice");
-    expect(result.attributes.email).toBe("alice@example.com");
-    expect(result.attributes["is-site-admin"]).toBeTrue();
-    expect(result.attributes["must-change-password"]).toBeFalse();
-    expect(result.attributes["auth-method"]).toBe("password");
-    expect(result.attributes["v2-only"]).toBeFalse();
-    expect(result.attributes["is-service-account"]).toBeFalse();
-  });
-
-  it("defaults isSiteAdmin to false when not set", () => {
-    const result = userResource({ id: "user-1", username: "bob" });
-    expect(result.attributes["is-site-admin"]).toBeFalse();
-  });
-
-  it("defaults mustChangePassword to false when not set", () => {
-    const result = userResource({ id: "user-1", username: "bob" });
-    expect(result.attributes["must-change-password"]).toBeFalse();
-  });
-
-  it("sets mustChangePassword when truthy", () => {
-    const result = userResource({ id: "user-1", username: "bob", mustChangePassword: true });
-    expect(result.attributes["must-change-password"]).toBeTrue();
-  });
-
-  it("sets email to null when missing", () => {
-    const result = userResource({ id: "user-1", username: "charlie" });
-    expect(result.attributes.email).toBeNull();
-  });
-
-  it("marks as service account when authenticatedResource is not users", () => {
-    const result = userResource({ id: "agent-1", username: "agent" }, { id: "agent-1", type: "agent-pools" });
-    expect(result.attributes["is-service-account"]).toBeTrue();
-    expect(result.relationships["authenticated-resource"].data).toEqual({
-      id: "agent-1",
-      type: "agent-pools",
+  it("links the user to their tokens and exposes user permissions and account flags", () => {
+    const profile = userResource({ id: "user-1", username: "alice", email: "alice@example.com", isSiteAdmin: true });
+    expect(profile).toMatchObject({
+      id: "user-1",
+      type: "users",
+      attributes: {
+        username: "alice",
+        email: "alice@example.com",
+        "is-site-admin": true,
+        "must-change-password": false,
+        "auth-method": "password",
+        "v2-only": false,
+        "is-service-account": false,
+        permissions: {
+          "can-create-organizations": true,
+          "can-change-email": true,
+          "can-change-username": true,
+        },
+      },
+      links: { self: "/api/v2/users/user-1" },
+      relationships: {
+        "authentication-tokens": { links: { related: "/api/v2/users/user-1/authentication-tokens" } },
+        "authenticated-resource": { data: { id: "user-1", type: "users" } },
+      },
     });
   });
 
-  it("generates a same-origin proxied avatar URL from an email hash", () => {
-    const result = userResource({ id: "u-1", username: "x", email: "test@test.com" });
-    const avatarUrl = result.attributes["avatar-url"];
-    expect(avatarUrl).toMatch(/^\/api\/v2\/avatars\/[0-9a-f]{64}$/);
-    expect(avatarUrl).not.toContain("gravatar.com");
+  it("defaults to a non-admin account and honors a required password change", () => {
+    const user = { id: "user-2", username: "bob" };
+    expect(userResource(user).attributes).toMatchObject({
+      "is-site-admin": false,
+      "must-change-password": false,
+      email: null,
+    });
+    expect(userResource({ ...user, mustChangePassword: true }).attributes["must-change-password"]).toBe(true);
   });
 
-  it("falls back to default avatar when email is empty", () => {
-    const result = userResource({ id: "user-fallback", username: "y", email: "" });
-    const avatarUrl = result.attributes["avatar-url"];
-    expect(avatarUrl).toMatch(/^\/api\/v2\/avatars\/[0-9a-f]{64}$/);
-    // The default-avatar branch must produce a DIFFERENT key than a
-    // populated-email avatar (different upstream URL), so a regression that
-    // drops the fallback branch fails this test.
-    const populated = userResource({ id: "u-2", username: "z", email: "someone@example.com" });
-    expect(avatarUrl).not.toBe(populated.attributes["avatar-url"]);
+  it("identifies team and organization service accounts and denies personal permissions", () => {
+    for (const [id, resource] of [
+      ["service-user-team-1", { id: "team-1", type: "teams" }],
+      ["service-user-org-1", { id: "acme", type: "organizations" }],
+    ] as const) {
+      const profile = userResource({ id, username: "acme-service-user" }, resource);
+      expect(profile.id).toBe(id);
+      expect(profile.relationships["authenticated-resource"].data).toEqual(resource);
+      expect(profile.attributes["is-service-account"]).toBe(true);
+      expect(profile.attributes.permissions).toEqual({
+        "can-create-organizations": false,
+        "can-change-email": false,
+        "can-change-username": false,
+      });
+    }
   });
 
-  it("sets permissions for user type", () => {
-    const result = userResource({ id: "u-1", username: "alice", email: null });
-    const perms = result.attributes.permissions as Record<string, boolean>;
-    expect(perms["can-create-organizations"]).toBeTrue();
-    expect(perms["can-change-email"]).toBeTrue();
-    expect(perms["can-change-username"]).toBeTrue();
+  it("proxies normalized email avatars and shares a fallback for empty or missing emails", () => {
+    const avatar = (email: string | null) =>
+      userResource({ id: "user-1", username: "alice", email }).attributes["avatar-url"];
+    const populated = avatar("alice@example.com");
+    const fallback = avatar(null);
+    expect(populated).toMatch(/^\/api\/v2\/avatars\/[0-9a-f]{64}$/);
+    expect(fallback).toMatch(/^\/api\/v2\/avatars\/[0-9a-f]{64}$/);
+    expect(avatar(" ALICE@EXAMPLE.COM ")).toBe(populated);
+    expect(avatar("")).toBe(fallback);
+    expect(avatar("  ")).toBe(fallback);
+    expect(fallback).not.toBe(populated);
+  });
+});
+
+describe("JSON:API resource identity", () => {
+  // Regression: 6d4a9d4
+  it("links to the token record and returns its raw secret only on issuance", () => {
+    const token = {
+      id: "token-1",
+      userId: "user-1",
+      orgId: null,
+      teamId: null,
+      legacy: false,
+      description: null,
+      scopes: null,
+      tokenType: "",
+      createdAt: 0,
+      expiresAt: null,
+      lastUsedAt: null,
+      token: "stored-marker",
+      _rawToken: "issued-marker",
+    };
+    const issued = tokenResource(token, true);
+    expect(issued).toMatchObject({
+      id: "token-1",
+      type: "authentication-tokens",
+      links: { self: "/api/v2/authentication-tokens/token-1" },
+      attributes: { token: token._rawToken },
+      relationships: { "created-by": { data: { id: "user-1", type: "users" } } },
+    });
+    expect(JSON.stringify(issued)).not.toContain(token.token);
+    for (const [owner, creator] of [
+      [
+        { userId: "user-1", teamId: null },
+        { id: "user-1", type: "users" },
+      ],
+      [{ userId: null, teamId: "team-1" }, null],
+    ] as const) {
+      const listed = tokenResource({ ...token, ...owner });
+      expect(listed).toMatchObject({
+        links: { self: "/api/v2/authentication-tokens/token-1" },
+        attributes: { token: null },
+        relationships: { "created-by": { data: creator } },
+      });
+      expect(JSON.stringify(listed)).not.toContain(token.token);
+      expect(JSON.stringify(listed)).not.toContain(token._rawToken);
+    }
   });
 
-  it("restricts permissions for non-user types", () => {
-    const result = userResource({ id: "api-1", username: "api-token" }, { id: "api-1", type: "api-tokens" });
-    const perms = result.attributes.permissions as Record<string, boolean>;
-    expect(perms["can-create-organizations"]).toBeFalse();
-    expect(perms["can-change-email"]).toBeFalse();
-    expect(perms["can-change-username"]).toBeFalse();
+  // Regression: a9ec8da
+  it("keeps the joined username independent of optional email and team memberships", async () => {
+    const membership = { id: "m-1", userId: "user-1", orgId: "org-1", role: "member" };
+    for (const email of ["owner@example.test", null]) {
+      const user = { id: membership.userId, username: "alice", email };
+      for (const [teams, data] of [
+        [[], []],
+        [
+          ["team-1", "team-2"],
+          [
+            { id: "team-1", type: "teams" },
+            { id: "team-2", type: "teams" },
+          ],
+        ],
+      ] as const) {
+        expect(await orgMembershipResource(membership, user, teams)).toMatchObject({
+          attributes: { username: "alice", email },
+          relationships: {
+            user: { data: { id: "user-1", type: "users" } },
+            teams: { data },
+          },
+        });
+      }
+    }
   });
 
-  it("includes self link", () => {
-    const result = userResource({ id: "user-link", username: "link" });
-    expect(result.links).toEqual({ self: "/api/v2/users/user-link" });
-  });
-
-  it("includes authentication-tokens relationship link", () => {
-    const result = userResource({ id: "user-rel", username: "rel" });
-    const rel = result.relationships["authentication-tokens"] as Record<string, unknown>;
-    expect((rel["links"] as Record<string, string>)["related"]).toBe("/api/v2/users/user-rel/authentication-tokens");
+  // Regression: eb8c58a
+  it("links direct and effective bindings to the same project, including valueless tags", () => {
+    for (const value of ["production", null]) {
+      const tag = { id: "tag-1", projectId: "prj-2", key: "environment", value };
+      const direct = projectTagBindingResource(tag);
+      expect(direct).toMatchObject({
+        id: "tag-1",
+        type: "tag-bindings",
+        attributes: { key: "environment", value: value ?? "" },
+        relationships: { project: { data: { id: "prj-2", type: "projects" } } },
+        links: { self: "/api/v2/projects/prj-2/tag-bindings/tag-1" },
+      });
+      expect(projectTagBindingResource(tag, true)).toEqual({ ...direct, type: "effective-tag-bindings" });
+    }
   });
 });
 
@@ -231,37 +297,33 @@ describe("run phase resources", () => {
 });
 
 describe("variable resources", () => {
-  it("uses consistent self links for workspace and variable-set vars", () => {
-    const variableSetVariable = variableSetVariableResource({
-      id: "var-from-set",
-      variableSetId: "varset-1",
-      key: "REGION",
-      value: "us-east-1",
-      valueEncrypted: null,
-      sensitive: false,
-      hcl: false,
-      category: "terraform",
-      description: null,
-    });
-    const workspaceVariable = workspaceVariableResource({
-      id: "var-from-workspace",
-      workspaceId: "workspace-1",
-      key: "REGION",
-      value: "us-east-1",
-      valueEncrypted: null,
-      sensitive: false,
-      hcl: false,
-      category: "terraform",
-      description: null,
-    });
-
-    expect(variableSetVariable["type"]).toBe("vars");
-    expect(variableSetVariable["links"]).toEqual({
-      self: "/api/v2/varsets/varset-1/relationships/vars/var-from-set",
-    });
-    expect(workspaceVariable["type"]).toBe("vars");
-    expect(workspaceVariable["links"]).toEqual({
-      self: "/api/v2/workspaces/workspace-1/vars/var-from-workspace",
-    });
+  // Regression: 1d2eda8
+  it("binds each variable to its owning collection while preserving value masking", () => {
+    for (const sensitive of [false, true]) {
+      const value = "variable-value-marker";
+      const fields = {
+        id: "var-1",
+        key: "REGION",
+        value,
+        sensitive,
+        hcl: false,
+        category: "terraform",
+        description: null,
+      };
+      const shared = { id: "var-1", type: "vars", attributes: { sensitive, value: sensitive ? null : value } };
+      const setVariable = variableSetVariableResource({ ...fields, variableSetId: "varset-2" });
+      const workspaceVariable = workspaceVariableResource({ ...fields, workspaceId: "ws-3", valueEncrypted: null });
+      expect(setVariable).toMatchObject({
+        ...shared,
+        relationships: { varset: { data: { id: "varset-2", type: "varsets" } } },
+        links: { self: "/api/v2/varsets/varset-2/relationships/vars/var-1" },
+      });
+      expect(workspaceVariable).toMatchObject({
+        ...shared,
+        relationships: { workspace: { data: { id: "ws-3", type: "workspaces" } } },
+        links: { self: "/api/v2/workspaces/ws-3/vars/var-1" },
+      });
+      if (sensitive) expect(JSON.stringify([setVariable, workspaceVariable])).not.toContain(value);
+    }
   });
 });

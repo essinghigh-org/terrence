@@ -1,141 +1,189 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { eq } from "drizzle-orm";
-import { app } from "../../src/app";
 import { db } from "../../src/db";
-import {
-  apiTokens,
-  notificationConfigurations,
-  organizationMemberships,
-  organizations,
-  runs,
-  users,
-  workspaces,
-} from "../../src/db/schema";
-import { deliverRunNotifications } from "../../src/lib/notifications";
+import { workspaces } from "../../src/db/schema";
+import { cleanupSeed, jsonHeaders, persistSeed, request, seedOrg } from "./compat_contract_helpers";
 
-/**
- * NOT-011: Verification delivery-response retention/ordering/header shape.
- *
- * the reference format's notification-configuration GET returns a `delivery-responses` array
- * capturing recent delivery attempts (success/failure, headers, body, code,
- * sent-at, attempts). Terrence currently always returns `delivery-responses:
- * []` on GET (notificationResource at notifications.ts:164 receives an empty
- * default) because deliveries are not persisted — there is no
- * notification_delivery_responses table.
- *
- * This test pins the current contract so that:
- *   - a freshly-created configuration returns delivery-responses: [] (documented
- *     as a known divergence from the reference format which surfaces recent attempts),
- *   - after a (recorded-as-unsuccessful) delivery attempt the response body
- *     shape still matches the reference format's documented attributes (header casing, code,
- *     sent-at, attempts, successful boolean).
- */
-describe("Notification configuration delivery-responses (NOT-011)", () => {
-  const suffix = crypto.randomUUID();
-  const userId = `usr-${suffix}`;
-  const orgId = `org-${suffix}`;
-  const orgName = `notif-${suffix}`;
-  const token = `token-${suffix}`;
-  const workspaceId = `ws-${suffix}`;
-  const runId = `run-${suffix}`;
-
-  const request = (path: string, method = "GET", body?: unknown) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      }),
-    );
+describe("Webhook verification and delivery diagnostics", () => {
+  const seed = seedOrg("webhooks");
+  const workspaceId = `ws-${seed.suffix}`;
+  const previousAllowPrivate = process.env["TERRENCE_ALLOW_PRIVATE_URLS"];
+  const marker = `private-${seed.suffix}`;
+  const privateHeaders = [
+    "Set-Cookie",
+    "Authorization",
+    "Proxy-Authenticate",
+    "Proxy-Authorization",
+    "WWW-Authenticate",
+    "Cookie",
+    "X-Api-Key",
+    "Server",
+    "X-Powered-By",
+    "Forwarded",
+    "Via",
+    "Traceparent",
+    "Tracestate",
+    "X-Request-Id",
+    "X-Forwarded-For",
+    "X-Real-Ip",
+  ];
+  const posts: { notification_configuration_id: string; ownership_challenge?: string; embeds?: unknown[] }[] = [];
+  let server: ReturnType<typeof Bun.serve>;
+  const api = (path: string, method = "GET", attributes?: Record<string, unknown>) =>
+    request(`/api/v2/${path}`, {
+      method,
+      headers: jsonHeaders(seed.token),
+      ...(attributes && { body: JSON.stringify({ data: { type: "notification-configurations", attributes } }) }),
+    });
 
   beforeAll(async () => {
-    await db.insert(users).values({ id: userId, username: userId, passwordHash: "unused" });
-    await db.insert(organizations).values({ id: orgId, name: orgName });
-    await db.insert(organizationMemberships).values({
-      id: `mem-${suffix}`,
-      userId,
-      orgId,
-      role: "owner",
-      status: "active",
+    await persistSeed(seed);
+    await db.insert(workspaces).values({ id: workspaceId, name: "network", orgId: seed.orgId });
+    process.env["TERRENCE_ALLOW_PRIVATE_URLS"] = "true";
+    server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const body = await req.json();
+        posts.push(body);
+        switch (new URL(req.url).pathname) {
+          case "/echo":
+            return Response.json(body);
+          case "/owner":
+            return new Response(null, {
+              status: 204,
+              headers: { "X-Terrence-Ownership-Challenge": body.ownership_challenge },
+            });
+          case "/denied":
+            return new Response(marker, { status: 403 });
+          case "/discord":
+            return new Response(null, { status: 204 });
+          default:
+            return new Response("accepted", {
+              status: 202,
+              headers: {
+                ...Object.fromEntries(privateHeaders.map((name) => [name, marker])),
+                "X-Delivery-Id": "delivery-123",
+              },
+            });
+        }
+      },
     });
-    await db.insert(apiTokens).values({ id: `tok-${suffix}`, token: hashAuthenticationToken(token), userId });
-    await db.insert(workspaces).values({ id: workspaceId, orgId, name: "notif-ws", executionMode: "remote" });
-    await db.insert(runs).values({ id: runId, workspaceId, status: "applied", createdAt: Date.now() });
+  });
+
+  beforeEach(() => {
+    posts.length = 0;
   });
 
   afterAll(async () => {
-    await db.delete(runs).where(eq(runs.id, runId));
-    await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
-    await db.delete(notificationConfigurations).where(eq(notificationConfigurations.workspaceId, workspaceId));
-    await db.delete(apiTokens).where(eq(apiTokens.token, token));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.userId, userId));
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(users).where(eq(users.id, userId));
+    await server?.stop(true);
+    if (previousAllowPrivate === undefined) delete process.env["TERRENCE_ALLOW_PRIVATE_URLS"];
+    else process.env["TERRENCE_ALLOW_PRIVATE_URLS"] = previousAllowPrivate;
+    await cleanupSeed(seed);
   });
 
-  beforeEach(async () => {
-    // Ensure no SMTP settings so deliveries are recorded as unsuccessful
-    // without contacting a real server.
-  });
-
-  it("a freshly-created generic notification config returns delivery-responses: []", async () => {
-    const created = await request(`/api/v2/workspaces/${workspaceId}/notification-configurations`, "POST", {
-      data: {
-        type: "notification-configurations",
-        attributes: {
-          name: "webhook-notif",
-          "destination-type": "generic",
-          url: "https://example.com/webhook",
-          triggers: ["run:completed"],
-          enabled: false,
-        },
-      },
+  async function create(endpoint: string, attributes: Record<string, unknown> = {}) {
+    const url = new URL(endpoint, server.url).href;
+    const response = await api(`workspaces/${workspaceId}/notification-configurations`, "POST", {
+      name: endpoint.slice(1),
+      "destination-type": "generic",
+      url,
+      ...attributes,
     });
-    expect(created.status).toBe(201);
-    const configId = (await created.json()).data.id;
+    expect(response.status).toBe(201);
+    const { data } = await response.json();
+    return { path: `notification-configurations/${data.id}`, id: data.id as string, url };
+  }
 
-    const fetched = await request(`/api/v2/notification-configurations/${configId}`);
-    expect(fetched.status).toBe(200);
-    const attrs = (await fetched.json()).data.attributes;
-    // NOTE: the reference format surfaces recent delivery attempts here; Terrence currently
-    // returns [] because deliveries are not persisted (no
-    // notification_delivery_responses table exists). This pins the gap.
-    expect(attrs["delivery-responses"]).toEqual([]);
-  });
+  async function read(path: string) {
+    const response = await api(path);
+    expect(response.status).toBe(200);
+    return (await response.json()).data.attributes;
+  }
 
-  it("documents the delivery response shape Terrence would need to persist (the reference format contract)", async () => {
-    // Trigger a delivery to a generic (webhook) destination with no server
-    // listening — Terrence records the attempt in-memory with the reference-format-shaped
-    // attributes: code, body, headers, sent-at, successful, url, attempts.
-    await db.insert(notificationConfigurations).values({
-      id: `nc-shape-${suffix}`,
-      workspaceId,
-      name: "shape-check",
-      destinationType: "generic",
-      url: "http://127.0.0.1:1/webhook",
-      triggers: ["run:completed"],
+  // Regression: 71364a4
+  it("creates and renames a webhook without probing, then returns sanitized verification diagnostics", async () => {
+    const { path, id, url } = await create("/generic");
+    expect((await api(path, "PATCH", { name: "Renamed" })).status).toBe(200);
+    expect(await read(path)).toMatchObject({
+      name: "Renamed",
       enabled: true,
-      createdAt: Date.now(),
+      triggers: [],
+      "delivery-responses": [],
+      "last-delivery": null,
     });
+    expect(posts).toHaveLength(0);
 
-    const deliveries = await deliverRunNotifications(runId, "run:completed", "completed");
-    expect(deliveries.length).toBe(1);
-    const delivery = deliveries[0]!;
-    // These are the fields the reference format surfaces in delivery-responses.
-    expect(typeof delivery.code).toBe("string");
-    expect(typeof delivery.body).toBe("string");
-    expect(typeof delivery.sentAt).toBe("string");
-    expect(typeof delivery.successful).toBe("boolean");
-    expect(typeof delivery.url).toBe("string");
-    expect(typeof delivery.attempts).toBe("number");
-    // attempts >= 0 (0 when the URL fails URL-resolution before any HTTP attempt,
-    // >=1 once an HTTP attempt is made). The shape is the contract, not the count.
-    expect(delivery.attempts).toBeGreaterThanOrEqual(0);
-    // headers are lowercased (responseHeaders at notifications.ts:56).
-    expect(typeof delivery.headers).toBe("object");
+    const verified = await api(`${path}/actions/verify`, "POST");
+    expect(verified.status).toBe(200);
+    expect(posts).toMatchObject([{ notification_configuration_id: id, run_id: "test-notification" }]);
+    const body = await verified.json();
+    expect(JSON.stringify(body)).not.toContain(marker);
+    const diagnostics = body.meta.verification;
+    expect(diagnostics).toMatchObject({
+      successful: true,
+      code: "202",
+      body: "accepted",
+      url,
+      headers: { "x-delivery-id": ["delivery-123"] },
+    });
+    expect(new Date(diagnostics["sent-at"]).toISOString()).toBe(diagnostics["sent-at"]);
+    for (const name of privateHeaders) expect(diagnostics.headers[name.toLowerCase()]).toEqual(["[redacted]"]);
+    expect(body.data.attributes["delivery-responses"]).toEqual([diagnostics]);
+    expect((await read(path))["last-delivery"]).toEqual({
+      successful: true,
+      code: "202",
+      "sent-at": diagnostics["sent-at"],
+      error: null,
+    });
+  });
+
+  it("requires the ownership challenge in the header, even when a generic echo returns it in the body", async () => {
+    for (const endpoint of ["/echo", "/owner"]) {
+      const { path, id } = await create(endpoint, { enabled: false });
+      expect((await read(`${path}/ownership-verified`))["ownership-verified"]).toBe(false);
+      const response = await api(`${path}/actions/verify-ownership`, "POST");
+      const received = posts.at(-1);
+      expect(received?.notification_configuration_id).toBe(id);
+      expect(received?.ownership_challenge).toBeTruthy();
+      const accepted = endpoint === "/owner";
+      expect(response.status).toBe(accepted ? 200 : 400);
+      const body = await response.json();
+      if (accepted) expect(body.data.attributes["ownership-verified"]).toBe(true);
+      else
+        expect(body.errors[0]).toMatchObject({
+          title: "Ownership Not Verified",
+          meta: { "ownership-verified": false },
+        });
+      expect((await read(`${path}/ownership-verified`))["ownership-verified"]).toBe(accepted);
+    }
+    expect(posts).toHaveLength(2);
+    expect(posts[0]?.ownership_challenge).not.toEqual(posts[1]?.ownership_challenge);
+  });
+
+  it("sends a Discord embed and reports the result on the configuration", async () => {
+    const { path } = await create("/discord", { "destination-type": "discord", triggers: ["run:errored"] });
+    expect(await read(path)).toMatchObject({
+      "destination-type": "discord",
+      triggers: ["run:errored"],
+      "last-delivery": null,
+    });
+    expect((await api(`${path}/actions/verify`, "POST")).status).toBe(200);
+    expect(posts).toMatchObject([{ content: expect.any(String), embeds: [{ title: "Run Errored" }] }]);
+    expect((await read(path))["last-delivery"]).toMatchObject({ successful: true, code: "204", error: null });
+  });
+
+  it("reports a rejected webhook without reflecting the destination's response body", async () => {
+    const { path } = await create("/denied");
+    const verified = await api(`${path}/actions/verify`, "POST");
+    expect(verified.status).toBe(400);
+    expect(await verified.text()).not.toContain(marker);
+    expect(posts).toHaveLength(1);
+    const attributes = await read(path);
+    expect(attributes["last-delivery"]).toMatchObject({
+      successful: false,
+      code: "403",
+      error: expect.stringContaining("403"),
+    });
+    expect(JSON.stringify(attributes)).not.toContain(marker);
   });
 });

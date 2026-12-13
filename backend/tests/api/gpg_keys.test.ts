@@ -1,15 +1,17 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
+import * as fc from "fast-check";
 import { app } from "../../src/app";
-import { db } from "../../src/db";
+import { db, getQueryCount, resetQueryCount } from "../../src/db";
 import {
   apiTokens,
   organizationMemberships,
   organizations,
+  registryGpgKeys,
   registryModules,
   registryProviders,
   teams,
@@ -129,6 +131,10 @@ describe("private registry GPG keys", () => {
     });
   });
 
+  afterEach(async () => {
+    await db.delete(registryGpgKeys).where(inArray(registryGpgKeys.orgId, [orgId, otherOrgId]));
+  });
+
   afterAll(async () => {
     if (previousBinary === undefined) delete process.env["GPG_BINARY_PATH"];
     else process.env["GPG_BINARY_PATH"] = previousBinary;
@@ -169,7 +175,13 @@ describe("private registry GPG keys", () => {
     const providerVersionResponse = await request(`/api/v2/registry-providers/${providerId}/versions`, "POST", {
       data: {
         type: "registry-provider-versions",
-        attributes: { version: "1.0.0", "key-id": keyId, protocols: ["5.0"] },
+        attributes: {
+          version: "1.0.0",
+          "key-id": keyId,
+          protocols: ["5.0"],
+          "shasums-url": "https://example.invalid/SHA256SUMS",
+          "shasums-signature-url": "https://example.invalid/SHA256SUMS.sig",
+        },
       },
     });
     expect(providerVersionResponse.status).toBe(201);
@@ -195,12 +207,13 @@ describe("private registry GPG keys", () => {
     expect(platformResponse.status).toBe(201);
     const download = await request(`/api/registry/v1/providers/${orgName}/cloud-${suffix}/1.0.0/download/linux/amd64`);
     expect(download.status).toBe(200);
-    expect((await download.json()).signing_keys.gpg_public_keys).toEqual([
-      {
-        key_id: keyId,
-        ascii_armor: asciiArmor,
-      },
-    ]);
+    expect(await download.json()).toMatchObject({
+      shasums_url: "https://example.invalid/SHA256SUMS",
+      shasums_signature_url: "https://example.invalid/SHA256SUMS.sig",
+      filename: "terraform-provider-cloud_linux_amd64.zip",
+      shasum: "a".repeat(64),
+      signing_keys: { gpg_public_keys: [{ key_id: keyId, ascii_armor: asciiArmor }] },
+    });
 
     const moduleVersionResponse = await request(
       `/api/v2/registry-modules/${moduleId}/versions`,
@@ -234,5 +247,60 @@ describe("private registry GPG keys", () => {
     expect((await request(movedPath)).status).toBe(200);
     expect((await request(movedPath, "DELETE")).status).toBe(204);
     expect((await request(movedPath)).status).toBe(404);
+  });
+
+  // Regression: 53be9e4
+  it("paginates tied timestamps in a stable order within the caller's namespaces", async () => {
+    const keys = Array.from({ length: 12 }, (_, index) => ({
+      id: `key-${suffix}-${index.toString().padStart(2, "0")}`,
+      keyId: index.toString(16).padStart(16, "0"),
+      fingerprint,
+      asciiArmor,
+      orgId: index % 2 === 0 ? orgId : otherOrgId,
+      namespace: index % 2 === 0 ? orgName : otherOrgName,
+      createdAt: 100,
+    }));
+    await db.insert(registryGpgKeys).values(keys);
+    const path = "/api/registry/private/v2/gpg-keys?filter[namespace]=";
+    await fc.assert(
+      fc.asyncProperty(fc.integer({ min: 1, max: 6 }), fc.boolean(), async (size, team) => {
+        const visible = keys.filter((key) => !team || key.orgId === orgId).reverse();
+        const ids: string[] = [];
+        let current = `${path}${orgName},${otherOrgName},${orgName}&page[size]=${size}`;
+        for (let offset = 0; offset < visible.length; offset += size) {
+          const response = await request(current, "GET", undefined, team ? moduleToken : userToken);
+          expect(response.status).toBe(200);
+          const page = await response.json();
+          expect(page.meta.pagination["total-count"]).toBe(visible.length);
+          expect(page.data.length).toBe(Math.min(size, visible.length - offset));
+          for (const key of page.data) ids.push(key.id);
+          if (offset + size >= visible.length) expect(page.links.next).toBeNull();
+          else {
+            const next = new URL(page.links.next);
+            current = next.pathname + next.search;
+          }
+        }
+        expect(ids).toEqual(visible.map((key) => key.id));
+      }),
+      { numRuns: 8, seed: 0x53be9e4 },
+    );
+  });
+
+  it("resolves unknown namespace filters in a bounded number of queries", async () => {
+    const previous = process.env["TERRENCE_QUERY_COUNT"];
+    process.env["TERRENCE_QUERY_COUNT"] = "1";
+    try {
+      const missing = Array.from({ length: 99 }, (_, i) => `missing-${i}`);
+      resetQueryCount();
+      const response = await request(
+        `/api/registry/private/v2/gpg-keys?filter[namespace]=${[orgName, ...missing].join(",")}`,
+      );
+      expect(response.status).toBe(200);
+      expect(getQueryCount()).toBeGreaterThan(0);
+      expect(getQueryCount()).toBeLessThan(20);
+    } finally {
+      if (previous === undefined) delete process.env["TERRENCE_QUERY_COUNT"];
+      else process.env["TERRENCE_QUERY_COUNT"] = previous;
+    }
   });
 });

@@ -1,3 +1,4 @@
+import * as fc from "fast-check";
 import { generateKeyPairSync } from "node:crypto";
 import jwt, { type JwtPayload } from "jsonwebtoken";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
@@ -386,9 +387,11 @@ describe("GitHub App installation setup", () => {
     }
   });
 
+  // Regression: 582f55c 0db3088
   test("diagnostics skips archived repositories and uses token permission metadata", async () => {
     const localId = `ghain-diagnostic-${suffix}`;
     const previousFetch = globalThis.fetch;
+    let archived = 1;
     const diagnosticRequests: { headers: Headers; url: string }[] = [];
     const diagnosticFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = input instanceof Request ? input.url : input.toString();
@@ -399,7 +402,7 @@ describe("GitHub App installation setup", () => {
       if (url.includes("/installation/repositories")) {
         return Response.json({
           repositories: [
-            { archived: true, full_name: "acme/archived-repository" },
+            ...Array.from({ length: archived }, (_, i) => ({ archived: true, full_name: `acme/archived-${i}` })),
             { archived: false, full_name: "acme/active-repository" },
           ],
         });
@@ -425,20 +428,29 @@ describe("GitHub App installation setup", () => {
       installationId: installationId + 20,
     });
     try {
-      const response = await request(`/api/v2/organizations/${orgName}/github-app/diagnostics`);
-      expect(response.status).toBe(200);
-      const body = (await response.json()) as {
-        data?: { checks?: { detail?: string; id?: string; ok?: boolean; status?: number | null }[] }[];
-      };
-      const check = body.data?.[0]?.checks?.find((candidate) => candidate.id === "commit-statuses");
-      expect(check).toEqual(expect.objectContaining({ ok: true, status: null }));
-      expect(check?.detail).toContain("acme/active-repository");
-      expect(check?.detail).toContain("grants Commit statuses write");
+      await fc.assert(
+        fc.asyncProperty(fc.integer({ min: 1, max: 98 }), async (count) => {
+          archived = count;
+          diagnosticRequests.length = 0;
+          const response = await request(`/api/v2/organizations/${orgName}/github-app/diagnostics`);
+          expect(response.status).toBe(200);
+          const body = (await response.json()) as {
+            data?: { checks?: { detail?: string; id?: string; ok?: boolean; status?: number | null }[] }[];
+          };
+          const check = body.data?.[0]?.checks?.find((candidate) => candidate.id === "commit-statuses");
+          expect(check).toEqual(expect.objectContaining({ ok: true, status: null }));
+          expect(check?.detail).toContain("acme/active-repository");
+          expect(check?.detail).toContain("grants Commit statuses write");
 
-      const repositoryRequest = diagnosticRequests.find((entry) => entry.url.includes("/installation/repositories"));
-      expect(repositoryRequest).toBeDefined();
-      expect(new URL(repositoryRequest?.url ?? "https://terrence.test").searchParams.get("per_page")).toBe("100");
-      expect(diagnosticRequests.some((entry) => entry.url.includes("/statuses/"))).toBe(false);
+          const repositoryRequest = diagnosticRequests.find((entry) =>
+            entry.url.includes("/installation/repositories"),
+          );
+          expect(repositoryRequest).toBeDefined();
+          expect(new URL(repositoryRequest?.url ?? "https://terrence.test").searchParams.get("per_page")).toBe("100");
+          expect(diagnosticRequests.some((entry) => entry.url.includes("/statuses/"))).toBe(false);
+        }),
+        { seed: 214, numRuns: 6, examples: [[1], [98]] },
+      );
     } finally {
       externalFetchOverride = undefined;
       await db.delete(githubAppInstallations).where(eq(githubAppInstallations.id, localId));
@@ -567,43 +579,47 @@ describe("GitHub App installation setup", () => {
     ).toBeUndefined();
   });
 
-  test("keeps installation deletion safe when a workspace reference races it", async () => {
-    const localId = `ghain-${crypto.randomUUID()}`;
-    const workspaceId = `ws-github-app-race-${crypto.randomUUID()}`;
-    await db.insert(githubAppInstallations).values({
-      id: localId,
-      orgId,
-      name: "racing-installation",
-      installationId: installationId + 2,
-      createdAt: Date.now(),
-    });
-
-    const [reference, deletion] = await Promise.allSettled([
-      db.insert(workspaces).values({
-        id: workspaceId,
-        orgId,
-        name: "racing-workspace",
-        vcsRepo: { identifier: "acme/repository", githubAppInstallationId: localId },
+  // Regression: 61db932
+  test("a concurrent workspace or policy set reference cannot outlive its installation", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.boolean(), fc.uuid(), async (policy, uuid) => {
+        const localId = `ghain-${uuid}`;
+        const resource = {
+          id: `${policy ? "ps" : "ws"}-${uuid}`,
+          orgId,
+          name: `race-${uuid}`,
+          vcsRepo: { identifier: "acme/repository", githubAppInstallationId: localId },
+        };
+        await db.insert(githubAppInstallations).values({
+          id: localId,
+          orgId,
+          name: "racing-installation",
+          installationId: installationId + 2,
+          createdAt: Date.now(),
+        });
+        try {
+          const [reference, deletion] = await Promise.allSettled([
+            policy ? db.insert(policySets).values(resource) : db.insert(workspaces).values(resource),
+            requestDelete(`/api/v2/organizations/${orgName}/github-app/installations/${localId}`),
+          ]);
+          const installation = await db.query.githubAppInstallations.findFirst({
+            where: eq(githubAppInstallations.id, localId),
+          });
+          const stored = policy
+            ? await db.query.policySets.findFirst({ where: eq(policySets.id, resource.id) })
+            : await db.query.workspaces.findFirst({ where: eq(workspaces.id, resource.id) });
+          expect(stored !== undefined).toBe(installation !== undefined);
+          expect(reference.status).toBe(installation === undefined ? "rejected" : "fulfilled");
+          expect(deletion.status).toBe("fulfilled");
+          if (deletion.status === "fulfilled")
+            expect(deletion.value.status).toBe(installation === undefined ? 204 : 409);
+        } finally {
+          if (policy) await db.delete(policySets).where(eq(policySets.id, resource.id));
+          else await db.delete(workspaces).where(eq(workspaces.id, resource.id));
+          await db.delete(githubAppInstallations).where(eq(githubAppInstallations.id, localId));
+        }
       }),
-      requestDelete(`/api/v2/organizations/${orgName}/github-app/installations/${localId}`),
-    ]);
-    const storedInstallation = await db.query.githubAppInstallations.findFirst({
-      where: eq(githubAppInstallations.id, localId),
-    });
-    const storedWorkspace = await db.query.workspaces.findFirst({ where: eq(workspaces.id, workspaceId) });
-
-    expect(storedInstallation === undefined && storedWorkspace !== undefined).toBe(false);
-    if (storedInstallation === undefined) {
-      expect(reference.status).toBe("rejected");
-      expect(deletion.status).toBe("fulfilled");
-      if (deletion.status === "fulfilled") expect(deletion.value.status).toBe(204);
-    } else {
-      expect(reference.status).toBe("fulfilled");
-      expect(deletion.status).toBe("fulfilled");
-      if (deletion.status === "fulfilled") expect(deletion.value.status).toBe(409);
-    }
-
-    await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
-    await db.delete(githubAppInstallations).where(eq(githubAppInstallations.id, localId));
+      { seed: 76, numRuns: 6 },
+    );
   });
 });

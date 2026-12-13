@@ -20,6 +20,9 @@ const result = await Bun.build({
   minify: !isDev,
   define: { "process.env.NODE_ENV": JSON.stringify(isDev ? "development" : "production") },
   splitting: true,
+  // Fold tiny shared icon and helper chunks into their importers. Without
+  // this each route can issue dozens of additional requests on a cold visit.
+  minChunkSize: 8192,
   plugins: [tailwind],
   metafile: true,
   sourcemap: isDev ? "inline" : "none",
@@ -35,6 +38,16 @@ if (!result.success) {
 // Copy unreferenced or directly expected public assets into dist
 if (existsSync(publicDir)) {
   cpSync(publicDir, outDir, { recursive: true });
+}
+
+// Compress once, never on a request. Keep the original for clients without
+// gzip support and for deployments serving dist from another web server.
+if (!isDev) {
+  for (const output of result.outputs) {
+    if (output.size < 1024 || !/\.(?:js|css|html)$/.test(output.path)) continue;
+    const compressed = Bun.gzipSync(await Bun.file(output.path).bytes(), { level: 9 });
+    if (compressed.byteLength < output.size) await Bun.write(`${output.path}.gz`, compressed);
+  }
 }
 
 console.log(

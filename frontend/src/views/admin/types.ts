@@ -35,6 +35,7 @@ export type ItemAttrs = {
 
   "default-terraform-version"?: string;
 
+  "organization-name"?: string;
   "auto-apply"?: boolean;
   locked?: boolean;
   status?: string;
@@ -62,13 +63,3 @@ export type ItemAttrs = {
 };
 
 export type DataItem = { id: string; attributes: ItemAttrs };
-
-export type SecuritySummary = Readonly<{
-  signupEnabled: boolean;
-  sandboxEnabled: boolean;
-  sandboxAvailable: boolean;
-  sandboxReason: string | null;
-  sandboxExtraRwAllowed: boolean;
-  sandboxNetPolicy: "allow" | "deny" | "invalid";
-  sandboxNetScope: string | null;
-}>;

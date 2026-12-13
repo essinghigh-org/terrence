@@ -149,6 +149,7 @@ describe("LDAP authentication", () => {
     expect(created?.email).toBe(`${ldapUsername}@example.com`);
   });
 
+  // Regression: 596037f
   test.each([true, false])(
     "honours account lockout for LDAP authentication (browser-session=%s)",
     async (browserSession) => {

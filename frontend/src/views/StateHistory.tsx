@@ -1,65 +1,113 @@
-import { EmptyState } from "../components/EmptyState";
 import { useEffect, useRef, useState } from "react";
-import { isNumber, isRecord, isString } from "../lib/type-guards";
 import { Link } from "react-router-dom";
-import { ApiError, fetchAllApiPages, fetchApi, fetchApiBlob } from "@/lib/api";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { formatDateTime } from "@/lib/utils";
-import { formatRunStatusForUi } from "@/lib/run-labels";
-import { safeHttpUrl } from "@/lib/safe-url";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Eye,
+  GitCommitHorizontal,
+  RotateCcw,
+  ShieldAlert,
+  Upload,
+} from "lucide-react";
+import { EmptyState } from "../components/EmptyState";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ErrorPanel } from "@/components/ui/error-panel";
+import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
-import { Download, Eye, RotateCcw, Upload } from "lucide-react";
 import { TableSkeleton } from "@/components/ui/table-skeleton";
 import { toast } from "@/components/ui/toast";
+import { ApiError, fetchApi, fetchApiBlob } from "@/lib/api";
 import type { JsonObject } from "@/lib/json";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { formatRunStatusForUi } from "@/lib/run-labels";
+import { safeHttpUrl } from "@/lib/safe-url";
+import { isNumber, isRecord, isString } from "@/lib/type-guards";
+import { formatDateTime } from "@/lib/utils";
 
-type StateItem = {
+type StateItem = Readonly<{
   id: string;
   attributes: JsonObject;
   relationships?: {
     run?: { data: { id: string; type: string } | null };
   };
-};
+}>;
 
-function stateStatus(value: unknown): string {
-  if (!isString(value) || value === "") return "Saved";
-  const labels = {
-    pending: "Pending",
-    finalized: "Saved",
-  };
-  const normalized = value.toLowerCase();
-  const label = Object.prototype.hasOwnProperty.call(labels, normalized)
-    ? labels[normalized as keyof typeof labels]
-    : undefined;
-  // SAFETY: unknown state values fall through to the title-cased label below.
-  return label ?? value.replace(/_/g, " ").replace(/\b\w/g, (c: string): string => c.toUpperCase());
-}
-
-type StateHistoryProps = {
+type StateHistoryProps = Readonly<{
   workspaceId: string;
-  orgName?: string;
-  workspaceName?: string;
+  orgName?: string | undefined;
+  workspaceName?: string | undefined;
   canUpload?: boolean;
   canRollback?: boolean;
-};
+}>;
 
-type LoadState =
-  | Readonly<{ kind: "loading" }>
-  | Readonly<{ kind: "error"; message: string; error: unknown }>
-  | Readonly<{
-      kind: "ready";
-      states: StateItem[];
-      refreshError?: Readonly<{ message: string; error: unknown }>;
-    }>;
+type StatePage = Readonly<{
+  states: readonly StateItem[];
+  page: number;
+  next: number | null;
+  pages: number | null;
+}>;
+
+type LoadState = Readonly<{
+  loading: boolean;
+  result?: StatePage;
+  latest?: StateMarkers | undefined;
+  error?: unknown;
+}>;
+
+type StateMarkers = Readonly<{ serial: number | null; lineage: string | null }>;
+type PendingStateUpload = StateMarkers & Readonly<{ fileName: string; rawText: string }>;
+
+function stateMarkers(attrs: JsonObject | undefined): StateMarkers {
+  const serial = attrs?.["serial"];
+  const lineage = attrs?.["lineage"];
+  return {
+    serial: isNumber(serial) && Number.isSafeInteger(serial) ? serial : null,
+    lineage: isString(lineage) && lineage !== "" ? lineage : null,
+  };
+}
+
+function inspectUpload(fileName: string, rawText: string): PendingStateUpload {
+  // Encoded payloads can be valid server inputs. Never reserialize the file or
+  // pretend an unreadable serial is a match for the latest saved state.
+  let state: unknown;
+  try {
+    state = JSON.parse(rawText);
+  } catch {
+    return { fileName, rawText, serial: null, lineage: null };
+  }
+  return { fileName, rawText, ...stateMarkers(isRecord(state) ? state : undefined) };
+}
+
+async function loadPage(workspaceId: string, page: number, signal: AbortSignal): Promise<StatePage> {
+  const query = page === 1 ? "" : `?${new URLSearchParams({ "page[number]": String(page) })}`;
+  const response = await fetchApi<{ data?: StateItem[]; meta?: { pagination?: JsonObject } }>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/state-versions${query}`,
+    { signal },
+  );
+  if (!Array.isArray(response.data)) throw new Error("The server returned an invalid state collection.");
+  const pagination = response.meta?.pagination;
+  const next = pagination?.["next-page"] ?? null;
+  const pages = pagination?.["total-pages"];
+  if (next !== null && next !== page + 1) throw new Error("The server returned an invalid next page.");
+  return {
+    states: response.data,
+    page,
+    next: isNumber(next) ? next : null,
+    pages: isNumber(pages) && Number.isSafeInteger(pages) && pages >= page ? pages : null,
+  };
+}
+
+function stateStatus(value: unknown): string {
+  if (!isString(value) || value === "" || value.toLowerCase() === "finalized") return "Saved";
+  return value.replace(/_/g, " ").replace(/\b\w/g, (c: string): string => c.toUpperCase());
+}
 
 function formatDate(value: unknown): string {
-  if (!isString(value) || value === "") return "—";
-  const date = new Date(value);
-  return formatDateTime(date);
+  return isString(value) ? formatDateTime(value) : "—";
 }
 
 function shortStateId(id: string): string {
@@ -70,35 +118,17 @@ function stateSerial(value: unknown): string {
   return isNumber(value) ? `#${String(value)}` : "Unknown serial";
 }
 
-type PendingStateUpload = {
-  fileName: string;
-  rawText: string;
-  serial: number | null;
-  lineage: string | null;
-};
-
-function StateVersionCell({ item }: Readonly<{ item: StateItem }>): React.JSX.Element {
-  return (
-    <TableCell>
-      {/* SAFETY: the fixture field matches the API contract type. */}
-      <p className="font-bold">{stateSerial(item.attributes["serial"])}</p>
-      <p className="font-mono text-xs text-muted-foreground" title={item.id}>
-        {shortStateId(item.id)}
-      </p>
-      <p
-        className="mt-1 text-2xs text-muted-foreground"
-        title={isString(item.attributes["lineage"]) ? item.attributes["lineage"] : undefined}
-      >
-        Lineage · {stateLineage(item.attributes["lineage"])}
-      </p>
-      <p className="text-2xs text-muted-foreground">
-        Processing · {stateStatus(item.attributes["summary-status"] ?? item.attributes["status"])}
-      </p>
-    </TableCell>
-  );
+function finalized(item: StateItem): boolean {
+  const status = item.attributes["status"];
+  return isString(status) && status.toLowerCase() === "finalized";
 }
 
-function StateRunCell({
+function latestFinalizedMarkers(page: StatePage): StateMarkers | undefined {
+  const version = page.states.find(finalized);
+  return version === undefined ? undefined : stateMarkers(version.attributes);
+}
+
+function StateSource({
   item,
   orgName,
   workspaceName,
@@ -107,90 +137,126 @@ function StateRunCell({
   orgName: string | undefined;
   workspaceName: string | undefined;
 }>): React.JSX.Element {
+  const runId = item.relationships?.run?.data?.id;
+  const message = item.attributes["run-message"];
+  const runStatus = item.attributes["run-status"];
+  const sha = item.attributes["vcs-commit-sha"];
+  const commit = safeHttpUrl(item.attributes["vcs-commit-url"]);
+  const label = isString(message) && message !== "" ? message : runId;
   return (
-    <TableCell className="font-mono text-xs">
-      {item.relationships?.run?.data?.id != null ? (
-        <div className="flex flex-col gap-0.5">
-          <Link
-            to={`/app/${encodeURIComponent(orgName ?? "")}/workspaces/${encodeURIComponent(workspaceName ?? "")}/runs/${encodeURIComponent(item.relationships.run.data.id)}`}
-            className="text-primary hover:underline"
-          >
-            {isString(item.attributes["run-message"]) && item.attributes["run-message"] !== ""
-              ? item.attributes["run-message"]
-              : "Manual run"}
-          </Link>
-          <span className="text-2xs text-muted-foreground">
-            <span className="font-medium text-foreground/70">Run</span>
-            {" · "}
-            <span>
-              {isString(item.attributes["run-status"])
-                ? formatRunStatusForUi(item.attributes["run-status"])
-                : "Run Status Unknown"}
-            </span>
-          </span>
-          <span className="text-2xs text-muted-foreground">
-            <span className="font-medium text-foreground/70">State</span>
-            {" · "}
-            <span>{stateStatus(item.attributes["status"])}</span>
-          </span>
-        </div>
+    <div className="min-w-0 space-y-1">
+      {runId === undefined ? (
+        <span className="text-sm">Manual or imported state</span>
+      ) : orgName !== undefined && workspaceName !== undefined ? (
+        <Link
+          to={`/app/${encodeURIComponent(orgName)}/workspaces/${encodeURIComponent(workspaceName)}/runs/${encodeURIComponent(runId)}`}
+          className="block truncate font-medium text-primary hover:underline"
+          title={label}
+        >
+          {label}
+        </Link>
       ) : (
-        <div className="space-y-0.5">
-          <span>—</span>
-          <span className="block text-2xs text-muted-foreground">Manual or imported state</span>
-        </div>
+        <span className="block truncate" title={label}>
+          {label}
+        </span>
       )}
-    </TableCell>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+        {runId !== undefined && (
+          <span>{isString(runStatus) ? formatRunStatusForUi(runStatus) : "Run status unknown"}</span>
+        )}
+        {isString(sha) && sha !== "" && (
+          <span className="inline-flex items-center gap-1 font-mono">
+            <GitCommitHorizontal className="size-3.5" aria-hidden="true" />
+            {commit === null ? (
+              sha.slice(0, 8)
+            ) : (
+              <a href={commit} target="_blank" rel="noreferrer" className="text-primary hover:underline" title={sha}>
+                {sha.slice(0, 8)}
+              </a>
+            )}
+          </span>
+        )}
+      </div>
+    </div>
   );
 }
 
-function StateCommitCell({ item }: Readonly<{ item: StateItem }>): React.JSX.Element {
+function VersionInfo({ item, current }: Readonly<{ item: StateItem; current: boolean }>): React.JSX.Element {
+  const attrs = item.attributes;
+  const count = attrs["resource-count"];
+  const lineage = attrs["lineage"];
+  const summary = attrs["summary-status"];
   return (
-    <TableCell className="font-mono text-xs">
-      {isString(item.attributes["vcs-commit-sha"]) ? (
-        isString(item.attributes["vcs-commit-url"]) && safeHttpUrl(item.attributes["vcs-commit-url"]) !== null ? (
-          <a
-            href={safeHttpUrl(item.attributes["vcs-commit-url"]) ?? undefined}
-            target="_blank"
-            rel="noreferrer"
-            className="text-primary hover:underline"
-          >
-            {item.attributes["vcs-commit-sha"].slice(0, 8)}
-          </a>
+    <div className="min-w-0 space-y-1">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-base font-semibold tabular-nums">{stateSerial(attrs["serial"])}</h3>
+        {current ? (
+          <Badge variant="info">Current</Badge>
         ) : (
-          item.attributes["vcs-commit-sha"].slice(0, 8)
-        )
-      ) : (
-        "—"
-      )}
-    </TableCell>
+          <span className="text-xs text-muted-foreground">
+            {attrs["intermediate"] === true ? "Intermediate" : stateStatus(attrs["status"])}
+          </span>
+        )}
+        <span title={item.id} className="font-mono text-xs text-muted-foreground">
+          {shortStateId(item.id)}
+        </span>
+      </div>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+        <span className="tabular-nums">{formatDate(attrs["created-at"])}</span>
+        {isNumber(count) && (
+          <span>
+            {count} {count === 1 ? "resource" : "resources"}
+          </span>
+        )}
+        {isString(summary) && summary !== "ready" && summary !== "opaque" && (
+          <span>Summary {stateStatus(summary).toLowerCase()}</span>
+        )}
+        <span title={isString(lineage) ? lineage : undefined}>Lineage {stateLineage(lineage)}</span>
+      </div>
+    </div>
   );
 }
 
-function StateActionsCell({
-  item,
-  loadingStateId,
-  canRollback,
-  rollingBack,
-  onView,
-  onDownload,
-  onRollback,
-}: Readonly<{
+type ActionProps = Readonly<{
   item: StateItem;
   loadingStateId: string | null;
   canRollback: boolean;
-  rollingBack: boolean;
+  writing: boolean;
   onView: (item: StateItem) => void;
   onDownload: (item: StateItem) => void;
   onRollback: (item: StateItem) => void;
-}>): React.JSX.Element {
+}>;
+
+function StateActions({
+  item,
+  loadingStateId,
+  canRollback,
+  writing,
+  onView,
+  onDownload,
+  onRollback,
+}: ActionProps): React.JSX.Element {
+  const encrypted = item.attributes["state-representation"] === "opentofu-encrypted";
+  const status = item.attributes["status"];
+  const unavailable =
+    isString(status) && ["backing_data_soft_deleted", "backing_data_permanently_deleted", "discarded"].includes(status);
+  if (unavailable)
+    return (
+      <p className="text-xs text-muted-foreground @2xl/history:col-start-2 @2xl/history:row-span-2 @2xl/history:row-start-1 @4xl/history:col-start-3 @4xl/history:row-span-1">
+        State data unavailable
+      </p>
+    );
   return (
-    <TableCell>
-      <div className="flex flex-wrap items-center gap-2">
+    <>
+      <div
+        className="flex flex-wrap items-center gap-1 @max-sm/history:[&_button]:h-10 @max-sm/history:[&_button]:px-1.5 @max-sm/history:[&_svg]:hidden @2xl/history:col-start-2 @2xl/history:row-span-2 @2xl/history:row-start-1 @4xl/history:col-start-3 @4xl/history:row-span-1"
+        role="group"
+        aria-label={`Actions for state ${stateSerial(item.attributes["serial"])}`}
+      >
         <Button
           variant="outline"
           size="sm"
-          disabled={loadingStateId === item.id || item.attributes["state-representation"] === "opentofu-encrypted"}
+          disabled={loadingStateId !== null || encrypted}
           onClick={(): void => {
             onView(item);
           }}
@@ -201,128 +267,126 @@ function StateActionsCell({
         <Button
           variant="ghost"
           size="sm"
-          title="Download raw state — may contain secrets"
-          aria-describedby={`state-download-warning-${item.id}`}
+          title="Download raw state"
+          aria-label="Download raw state"
+          aria-describedby="state-download-warning"
           onClick={(): void => {
             onDownload(item);
           }}
         >
           <Download className="size-3.5" aria-hidden="true" />
-          Download raw state
+          Download
         </Button>
         {canRollback && (
           <Button
-            variant="outline"
+            variant="ghost"
             size="sm"
-            disabled={rollingBack || item.attributes["state-representation"] === "opentofu-encrypted"}
+            disabled={writing || encrypted || !finalized(item)}
+            title="Rollback as new current"
+            aria-label="Rollback as new current"
             onClick={(): void => {
               onRollback(item);
             }}
           >
             <RotateCcw className="size-3.5" aria-hidden="true" />
-            Rollback as new current
+            Rollback
           </Button>
         )}
       </div>
-      <span id={`state-download-warning-${item.id}`} className="mt-1 block text-2xs text-muted-foreground">
-        Raw download may contain secrets.
-      </span>
-      {item.attributes["state-representation"] === "opentofu-encrypted" && (
-        <span className="mt-1 block text-xs text-muted-foreground">
-          Client-encrypted state: structured inspection is unavailable. Download it with its client keys for recovery.
-        </span>
+      {encrypted && (
+        <p className="col-span-full text-xs text-muted-foreground">
+          Client-encrypted state: structured inspection is unavailable. Keep the client keys with your recovery copy.
+        </p>
       )}
-    </TableCell>
+    </>
   );
 }
 
-function currentStateMarkers(loadState: LoadState): Readonly<{ serial: number | null; lineage: string | null }> {
-  const latest = loadState.kind === "ready" && loadState.states.length > 0 ? loadState.states[0] : undefined;
-  const rawLineage = latest?.attributes["lineage"];
-  return {
-    serial: latest !== undefined && isNumber(latest.attributes["serial"]) ? latest.attributes["serial"] : null,
-    lineage: isString(rawLineage) && rawLineage !== "" ? rawLineage : null,
-  };
-}
-
-function uploadStaleness(
-  pendingUpload: PendingStateUpload,
-  currentSerial: number | null,
-  currentLineage: string | null,
-): Readonly<{ stale: boolean; mismatch: boolean }> {
-  return {
-    stale: pendingUpload.serial !== null && currentSerial !== null && pendingUpload.serial <= currentSerial,
-    mismatch: pendingUpload.lineage !== null && currentLineage !== null && pendingUpload.lineage !== currentLineage,
-  };
+function previewText(payload: unknown): string {
+  if (payload == null || payload === "") throw new Error("This version has no state payload.");
+  if (!isString(payload)) return JSON.stringify(payload, null, 2);
+  // Large or malformed files stay raw. Avoid ballooning memory with a second copy.
+  if (payload.length > 1_000_000) return payload;
+  try {
+    const parsed: unknown = JSON.parse(payload, (_key: string, value: unknown): unknown => {
+      if (isNumber(value) && !Number.isSafeInteger(value)) throw new Error("Preserve raw numeric values");
+      return value;
+    });
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return payload;
+  }
 }
 
 function isClientRejection(error: unknown): error is ApiError {
   return error instanceof ApiError && error.status >= 400 && error.status < 500;
 }
 
-function RollbackErrorPanel({
-  error,
+type StateWrite = "upload" | "rollback";
+type WriteFailure = Readonly<{ operation: StateWrite; error: unknown }>;
+
+function WriteErrorPanel({
+  failure,
   workspaceId,
   onRetry,
 }: Readonly<{
-  error: unknown;
+  failure: WriteFailure | null;
   workspaceId: string;
   onRetry: () => void;
 }>): React.JSX.Element | null {
-  if (error === null) return null;
+  if (failure === null) return null;
+  const { operation, error } = failure;
+  const action = operation === "upload" ? "State upload" : "State promotion";
   return (
     <ErrorPanel
-      title={isClientRejection(error) ? "State promotion was rejected" : "State promotion needs reconciliation"}
+      title={isClientRejection(error) ? `${action} was rejected` : `${action} needs reconciliation`}
       message={
         isClientRejection(error)
           ? `${error.message} No state change was committed.`
-          : "The server did not confirm whether promotion committed. Refresh state history before trying again."
+          : "The server did not confirm whether the state changed. Refresh state history before trying again."
       }
       error={error}
       retryLabel="Refresh state history"
       onRetry={onRetry}
-      diagnosticContext={{ screen: "state-history", workspaceId, operation: "rollback" }}
+      diagnosticContext={{ screen: "state-history", workspaceId, operation }}
     />
   );
 }
 
-function UploadStateButton({
-  uploading,
-  onSelectFile,
-}: Readonly<{
-  uploading: boolean;
-  onSelectFile: () => void;
-}>): React.JSX.Element {
-  return (
-    <Button variant="outline" disabled={uploading} onClick={onSelectFile}>
-      {uploading ? <Spinner className="size-4" /> : <Upload className="size-4" />}
-      {uploading ? "Uploading…" : "Upload state"}
-    </Button>
-  );
+function markerSummary(markers: StateMarkers): string {
+  return `serial ${markers.serial ?? "unknown"} · Lineage ${markers.lineage ?? "unknown"}`;
 }
 
-function uploadDescriptionContent(pendingUpload: PendingStateUpload | null, loadState: LoadState): React.ReactNode {
-  if (pendingUpload === null) return null;
-  const current = currentStateMarkers(loadState);
-  const { stale, mismatch } = uploadStaleness(pendingUpload, current.serial, current.lineage);
+function uploadDescriptionContent(
+  pending: PendingStateUpload | null,
+  latest: StateMarkers | undefined,
+  target: string,
+): React.ReactNode {
+  if (pending === null) return null;
+  const { serial, lineage } = latest ?? stateMarkers(undefined);
+  const unexpectedSerial = serial !== null && pending.serial !== null && pending.serial !== serial + 1;
+  const mismatch = lineage !== null && pending.lineage !== null && pending.lineage !== lineage;
   return (
-    <span className="block space-y-1">
+    <span className="block space-y-2 [overflow-wrap:anywhere]">
       <span className="block">
-        File <strong>{pendingUpload.fileName}</strong> becomes the latest state version.
+        Upload <strong>{pending.fileName}</strong> as the latest state of <strong>{target}</strong>. You must hold the
+        workspace lock.
       </span>
-      <span className="block">
-        Uploaded serial: {pendingUpload.serial ?? "unknown"} · Lineage: {pendingUpload.lineage ?? "unknown"}
-      </span>
-      <span className="block">
-        Current serial: {current.serial ?? "none"} · Lineage: {current.lineage ?? "unknown"}
-      </span>
-      {(stale || mismatch) && (
+      <span className="block">File {markerSummary(pending)}</span>
+      {(pending.serial === null || pending.lineage === null) && (
+        <span className="block font-medium text-warning-text">
+          This file could not be verified locally. Check the source and workspace before uploading.
+        </span>
+      )}
+      {latest !== undefined && <span className="block">Last saved {markerSummary(latest)}</span>}
+      {unexpectedSerial && (
         <span className="block font-medium text-destructive">
-          {stale ? "The uploaded serial is not newer than the current one. " : ""}
-          {mismatch
-            ? "The lineage does not match the current state — this looks like a different state entirely. "
-            : ""}
-          Upload only if you intend to replace history.
+          The next serial in this history is {serial + 1}. Check the file or refresh the history before uploading.
+        </span>
+      )}
+      {mismatch && (
+        <span className="block font-medium text-destructive">
+          The lineage does not match the last saved state. Check the workspace and file before uploading.
         </span>
       )}
     </span>
@@ -330,92 +394,315 @@ function uploadDescriptionContent(pendingUpload: PendingStateUpload | null, load
 }
 
 function stateLineage(value: unknown): string {
-  return isString(value) && value !== "" ? shortStateId(value) : "Unknown lineage";
+  return isString(value) && value !== "" ? shortStateId(value) : "unknown";
 }
 
-export function StateHistory({
+type StateTask = "reading" | StateWrite | null;
+
+type PageControls = Readonly<{
+  result: StatePage | undefined;
+  busy: boolean;
+  refresh: (page: number) => void;
+}>;
+
+function HistoryPages({ result, busy, refresh }: PageControls): React.JSX.Element | null {
+  if (result === undefined || (result.page === 1 && result.next === null)) return null;
+  return (
+    <nav aria-label="State history pages" className="flex items-center gap-1">
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        aria-label="Newer versions"
+        title="Newer versions"
+        disabled={busy || result.page === 1}
+        onClick={(): void => {
+          refresh(result.page - 1);
+        }}
+      >
+        <ChevronLeft aria-hidden="true" />
+      </Button>
+      <span className="flex items-center gap-1.5 text-xs tabular-nums text-muted-foreground" aria-live="polite">
+        <span className="@max-sm/history:sr-only">Page</span>
+        {result.pages !== null && result.pages > 3 ? (
+          <Input
+            key={result.page}
+            type="number"
+            inputMode="numeric"
+            enterKeyHint="go"
+            aria-label="Jump to history page"
+            title="Enter a page number and press Enter"
+            defaultValue={result.page}
+            min={1}
+            max={result.pages}
+            disabled={busy}
+            className="h-8 w-14 px-1 text-center text-xs sm:text-xs"
+            onFocus={(event): void => {
+              event.currentTarget.select();
+            }}
+            onBlur={(event): void => {
+              event.currentTarget.value = String(result.page);
+            }}
+            onKeyDown={(event): void => {
+              if (event.key !== "Enter") return;
+              event.preventDefault();
+              const page = event.currentTarget.valueAsNumber;
+              if (Number.isSafeInteger(page) && event.currentTarget.reportValidity() && page !== result.page) {
+                refresh(page);
+              }
+            }}
+          />
+        ) : (
+          result.page
+        )}
+        {result.pages !== null && ` of ${result.pages}`}
+      </span>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        aria-label="Older versions"
+        title="Older versions"
+        disabled={busy || result.next === null}
+        onClick={(): void => {
+          if (result.next !== null) refresh(result.next);
+        }}
+      >
+        <ChevronRight aria-hidden="true" />
+      </Button>
+    </nav>
+  );
+}
+
+function HistoryHeader({
+  result,
+  busy,
+  refresh,
+  canUpload,
+  task,
+  onUpload,
+}: PageControls &
+  Readonly<{
+    canUpload: boolean;
+    task: StateTask;
+    onUpload: (event: React.ChangeEvent<HTMLInputElement>) => Promise<void>;
+  }>): React.JSX.Element {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 border-b px-(--card-spacing) pb-4">
+      <div className="space-y-1">
+        <h2 className="font-heading text-base font-semibold">State version history</h2>
+        <p id="state-download-warning" className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <ShieldAlert className="size-3.5 shrink-0" aria-hidden="true" />
+          Raw downloads may contain secrets.
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <HistoryPages result={result} busy={busy} refresh={refresh} />
+        {canUpload && (
+          <>
+            <input
+              ref={fileInputRef}
+              name="state-upload"
+              className="hidden"
+              type="file"
+              accept=".tfstate,.json,application/json"
+              aria-label="Upload Terraform/OpenTofu state"
+              onChange={(event): void => {
+                void onUpload(event);
+              }}
+            />
+            <Button
+              variant="outline"
+              className="@max-sm/history:px-2 @max-sm/history:text-xs"
+              disabled={busy || result === undefined}
+              onClick={(): void => {
+                fileInputRef.current?.click();
+              }}
+            >
+              {task === "upload" || task === "reading" ? (
+                <Spinner className="size-4" />
+              ) : (
+                <Upload className="size-4" aria-hidden="true" />
+              )}
+              {task === "upload" ? "Uploading…" : task === "reading" ? "Reading…" : "Upload state"}
+            </Button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function HistoryList({
+  workspaceId,
+  orgName,
+  workspaceName,
+  loadState,
+  requestedPage,
+  refresh,
+  ...actions
+}: StateHistoryProps &
+  Omit<ActionProps, "item"> &
+  Readonly<{
+    loadState: LoadState;
+    requestedPage: number;
+    refresh: (page?: number) => void;
+  }>): React.JSX.Element {
+  const { result, loading, error } = loadState;
+  // History is ordered by descending serial. Only page one can identify the
+  // current state, which excludes temporary snapshots and discarded records.
+  const currentId =
+    result?.page === 1
+      ? result.states.find((state): boolean => finalized(state) && state.attributes["intermediate"] === false)?.id
+      : undefined;
+
+  return (
+    <>
+      {loading && result === undefined && (
+        <TableSkeleton rows={4} cols={3} label="Loading state versions" className="py-2" />
+      )}
+      {error !== undefined && (
+        <ErrorPanel
+          title={
+            result === undefined ? "Could not load state version history" : "Could not refresh state version history"
+          }
+          error={error}
+          retryLabel="Try again"
+          onRetry={(): void => {
+            refresh(requestedPage);
+          }}
+          diagnosticContext={{ screen: "state-history", workspaceId, operation: "refresh" }}
+          className="m-4"
+        />
+      )}
+      {loading && result !== undefined && (
+        <div role="status" className="px-5 py-2 text-xs text-muted-foreground">
+          Loading state versions…
+        </div>
+      )}
+      {result?.states.length === 0 &&
+        (result.page === 1 ? (
+          <EmptyState
+            compact
+            headingLevel="h3"
+            title="No state versions recorded yet."
+            description="State versions appear after an apply or a state upload."
+            docsHref="/app/docs/state"
+          />
+        ) : (
+          <Button
+            variant="link"
+            className="my-3 self-center"
+            onClick={(): void => {
+              refresh();
+            }}
+          >
+            Return to latest versions
+          </Button>
+        ))}
+      {result !== undefined && result.states.length > 0 && (
+        <ol
+          aria-label="State versions"
+          className="grid divide-y gap-x-4 @2xl/history:grid-cols-[minmax(0,1fr)_auto] @4xl/history:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_auto]"
+          aria-busy={loading}
+        >
+          {result.states.map(
+            (item): React.JSX.Element => (
+              <li
+                key={item.id}
+                className="relative col-span-full grid min-w-0 grid-cols-subgrid items-center gap-y-2 py-4 pr-4 pl-10 before:absolute before:inset-y-0 before:left-[1.3rem] before:w-px before:bg-border first:before:top-6 last:before:bottom-auto last:before:h-6 only:before:hidden"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`absolute left-4 top-6 size-2.5 rounded-full ${item.id === currentId ? "bg-primary ring-4 ring-primary/10" : "border-2 border-muted-foreground/60 bg-card"}`}
+                />
+                <VersionInfo item={item} current={item.id === currentId} />
+                <StateSource item={item} orgName={orgName} workspaceName={workspaceName} />
+                <StateActions item={item} {...actions} />
+              </li>
+            ),
+          )}
+        </ol>
+      )}
+    </>
+  );
+}
+
+// A workspace switch must discard pending files, confirmations and any open JSON.
+export function StateHistory(props: StateHistoryProps): React.JSX.Element {
+  return <WorkspaceHistory key={props.workspaceId} {...props} />;
+}
+
+function WorkspaceHistory({
   workspaceId,
   orgName,
   workspaceName,
   canUpload = true,
   canRollback = false,
 }: StateHistoryProps): React.JSX.Element {
-  const [loadState, setLoadState] = useState<LoadState>({ kind: "loading" });
-  const [retry, setRetry] = useState(0);
-  const [selectedState, setSelectedState] = useState<string | null>(null);
+  const [loadState, setLoadState] = useState<LoadState>({ loading: true });
+  const [request, setRequest] = useState({ page: 1 });
+  const [selectedState, setSelectedState] = useState<{ version: string; text: string } | null>(null);
   const [loadingStateId, setLoadingStateId] = useState<string | null>(null);
-  const [uploading, setUploading] = useState(false);
-  const [rollingBack, setRollingBack] = useState(false);
+  const [task, setTask] = useState<StateTask>(null);
   const [pendingRollback, setPendingRollback] = useState<StateItem | null>(null);
-  const [rollbackError, setRollbackError] = useState<unknown>(null);
-  const [pendingUpload, setPendingUpload] = useState<{
-    fileName: string;
-    rawText: string;
-    serial: number | null;
-    lineage: string | null;
-  } | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [writeError, setWriteError] = useState<WriteFailure | null>(null);
+  const [pendingUpload, setPendingUpload] = useState<PendingStateUpload | null>(null);
+  const target =
+    orgName === undefined ? (workspaceName ?? workspaceId) : `${orgName} / ${workspaceName ?? workspaceId}`;
+  const { result, latest, loading } = loadState;
+  const busy = task !== null || loading || loadingStateId !== null;
+  const uncertain = writeError !== null && !isClientRejection(writeError.error);
 
   useEffect((): (() => void) => {
     const controller = new AbortController();
-    setLoadState(
-      (current): LoadState =>
-        current.kind === "ready" ? { kind: "ready", states: current.states } : { kind: "loading" },
-    );
-    void fetchAllApiPages<StateItem>(`/workspaces/${workspaceId}/state-versions`, controller.signal, {
-      retryAttempts: 0,
-    })
-      .then((states: StateItem[]): void => {
-        if (!controller.signal.aborted) {
-          setRollbackError(null);
-          setLoadState({ kind: "ready", states });
-        }
+    void loadPage(workspaceId, request.page, controller.signal)
+      .then((page): void => {
+        if (controller.signal.aborted) return;
+        if (page.page === 1) setWriteError(null);
+        // The upload endpoint compares against the latest finalized serial (including
+        // intermediate records). A page of older results cannot replace that baseline.
+        setLoadState(
+          (previous): LoadState => ({
+            loading: false,
+            result: page,
+            latest: page.page === 1 ? latestFinalizedMarkers(page) : previous.latest,
+          }),
+        );
       })
       .catch((error: unknown): void => {
-        if (!controller.signal.aborted) {
-          const message = error instanceof Error ? error.message : "Failed to load state version history";
-          setLoadState(
-            (current): LoadState =>
-              current.kind === "ready"
-                ? { ...current, refreshError: { message, error } }
-                : {
-                    kind: "error",
-                    message,
-                    error,
-                  },
-          );
-        }
+        if (controller.signal.aborted) return;
+        setLoadState((current): LoadState => ({ ...current, loading: false, error }));
       });
     return (): void => {
       controller.abort();
     };
-  }, [retry, workspaceId]);
+  }, [request, workspaceId]);
 
-  const handleViewJson = async (s: StateItem): Promise<void> => {
-    // SAFETY: the fixture field matches the API contract type.
-    const stateStr = s.attributes["state"] as string | undefined;
-    if (stateStr != null) {
-      try {
-        const parsed: unknown = isString(stateStr) ? JSON.parse(stateStr) : stateStr;
-        setSelectedState(JSON.stringify(parsed, null, 2));
-      } catch {
-        setSelectedState(stateStr);
-      }
+  function refresh(page = 1): void {
+    setLoadState((previous): LoadState => ({ ...previous, loading: true, error: undefined }));
+    setRequest({ page });
+  }
+
+  function addVersion(item: StateItem | undefined): void {
+    if (item === undefined || result?.page !== 1 || result.next !== null) {
+      refresh();
       return;
     }
+    setLoadState({
+      loading: false,
+      result: { ...result, states: [item, ...result.states] },
+      latest: stateMarkers(item.attributes),
+    });
+  }
 
-    setLoadingStateId(s.id);
+  const handleViewJson = async (item: StateItem): Promise<void> => {
+    setLoadingStateId(item.id);
     try {
-      // SAFETY: the fixture matches the JSON:API envelope the component consumes.
-      const res = (await fetchApi(`/state-versions/${s.id}`)) as { data?: { attributes?: JsonObject } };
-      // SAFETY: the fixture field matches the API contract type.
-      const rawPayload = (res.data?.attributes?.["state"] as string | undefined) ?? "{}";
-      try {
-        const parsed: unknown = isString(rawPayload) ? JSON.parse(rawPayload) : rawPayload;
-        setSelectedState(JSON.stringify(parsed, null, 2));
-      } catch {
-        setSelectedState(rawPayload);
-      }
+      const payload =
+        item.attributes["state"] ??
+        (await fetchApi<{ data?: { attributes?: JsonObject } }>(`/state-versions/${encodeURIComponent(item.id)}`)).data
+          ?.attributes?.["state"];
+      setSelectedState({ version: stateSerial(item.attributes["serial"]), text: previewText(payload) });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to load state version JSON";
       toast.add({ title: "Could not load state", description: msg, type: "error" });
@@ -426,12 +713,11 @@ export function StateHistory({
 
   const handleDownload = async (s: StateItem): Promise<void> => {
     try {
-      const blob = await fetchApiBlob(`/state-versions/${s.id}/download`);
+      const blob = await fetchApiBlob(`/state-versions/${encodeURIComponent(s.id)}/download`);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      // SAFETY: the fixture field matches the API contract type.
-      const serial = (s.attributes["serial"] as number | undefined) ?? 1;
+      const serial = isNumber(s.attributes["serial"]) ? s.attributes["serial"] : "unknown";
       a.download = `terraform-state-v${serial}.json`;
       document.body.appendChild(a);
       a.click();
@@ -444,263 +730,128 @@ export function StateHistory({
     }
   };
 
-  const performRollback = async (): Promise<void> => {
-    if (pendingRollback === null) return;
-    const selected = pendingRollback;
-    setPendingRollback(null);
-    setRollbackError(null);
-    setRollingBack(true);
-    try {
-      const response = (await fetchApi(`/state-versions/${encodeURIComponent(selected.id)}/actions/rollback`, {
-        method: "POST",
-      })) as { data?: StateItem };
-      const promoted = response.data;
-      if (promoted !== undefined) {
-        setLoadState(
-          (current): LoadState =>
-            current.kind === "ready" ? { kind: "ready", states: [promoted, ...current.states] } : current,
-        );
-      } else {
-        setRetry((value): number => value + 1);
-      }
-      toast.add({
-        title: "State version promoted",
-        description:
-          "The older state is now the current state as a new version. Cloud resources change only after the next plan and apply.",
-        type: "success",
-      });
-    } catch (error: unknown) {
-      setRollbackError(error);
-      const rejected = error instanceof ApiError && error.status >= 400 && error.status < 500;
-      toast.add({
-        title: rejected ? "State promotion was rejected" : "State promotion needs reconciliation",
-        description: rejected
-          ? `${error instanceof Error ? error.message : "The state version could not be promoted."} No state change was committed.`
-          : "The server did not confirm whether promotion committed. Refresh state history before trying again.",
-        type: "error",
-      });
-    } finally {
-      setRollingBack(false);
-    }
-  };
-
   const handleUpload = async (event: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
     const file = event.currentTarget.files?.[0];
     event.currentTarget.value = "";
     if (file === undefined) return;
-    let rawState: string;
-    try {
-      rawState = await file.text();
-    } catch (error: unknown) {
-      const message = error instanceof Error && error.message !== "" ? error.message : "The file could not be read.";
-      toast.add({ title: "Could not read state file", description: message, type: "error" });
+    if (file.size > 100 * 1024 * 1024) {
+      toast.add({ title: "State file exceeds the 100 MiB limit", type: "error" });
       return;
     }
-    let serial: number | null = null;
-    let lineage: string | null = null;
+    setTask("reading");
     try {
-      const parsed: unknown = JSON.parse(rawState);
-      if (isRecord(parsed)) {
-        if (isNumber(parsed["serial"])) serial = parsed["serial"];
-        if (isString(parsed["lineage"]) && parsed["lineage"] !== "") lineage = parsed["lineage"];
-      }
+      setPendingUpload(inspectUpload(file.name, await file.text()));
     } catch {
-      // Unparseable files still confirm, with unknown serial/lineage shown.
+      toast.add({
+        title: "Could not read state file",
+        description: "Check that the file is accessible and try again.",
+        type: "error",
+      });
+    } finally {
+      setTask(null);
     }
-    setPendingUpload({ fileName: file.name, rawText: rawState, serial, lineage });
   };
 
-  const performUpload = async (): Promise<void> => {
-    if (pendingUpload === null) return;
-    setPendingUpload(null);
-    setUploading(true);
+  const performWrite = async (operation: StateWrite): Promise<void> => {
+    if (busy || uncertain) return;
+    let path: string;
+    let body: string | null = null;
+    if (operation === "upload") {
+      if (!canUpload || pendingUpload === null) return;
+      path = `/workspaces/${encodeURIComponent(workspaceId)}/state-versions/upload`;
+      body = pendingUpload.rawText;
+      setPendingUpload(null);
+    } else {
+      if (!canRollback || pendingRollback === null) return;
+      path = `/state-versions/${encodeURIComponent(pendingRollback.id)}/actions/rollback`;
+      setPendingRollback(null);
+    }
+    setWriteError(null);
+    setTask(operation);
     try {
-      // SAFETY: the endpoint contract returns the JSON:API envelope with this data shape.
-      const response = (await fetchApi(`/workspaces/${workspaceId}/state-versions/upload`, {
-        method: "POST",
-        body: pendingUpload.rawText,
-      })) as { data?: StateItem };
-      const uploadedState = response.data;
-      if (uploadedState !== undefined) {
-        setLoadState(
-          (current): LoadState =>
-            current.kind === "ready" ? { kind: "ready", states: [uploadedState, ...current.states] } : current,
-        );
-      }
+      const response = await fetchApi<{ data?: StateItem }>(path, { method: "POST", body });
+      addVersion(response.data);
       toast.add({
-        title: "State uploaded",
-        description: "The imported state is now the latest state version.",
+        title: operation === "upload" ? "State uploaded" : "State version promoted",
+        description: "The selected state is now current. Review the next plan before applying.",
         type: "success",
       });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Failed to upload Terraform state";
-      toast.add({ title: "Could not upload state", description: msg, type: "error" });
+    } catch (error: unknown) {
+      setWriteError({ operation, error });
     } finally {
-      setUploading(false);
+      setTask(null);
     }
   };
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-semibold">State version history</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Inspect historical state and its source run. Raw downloads may contain secrets. Download raw state only when
-            you need a recoverable copy. Promoting a version creates a new current version; it does not rewind cloud
-            resources.
-          </p>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Client-encrypted OpenTofu state cannot be inspected as structured state; keep its client keys with any
-            recovery copy.
-          </p>
-        </div>
-        {canUpload && (
-          <>
-            <input
-              ref={fileInputRef}
-              name="state-upload"
-              className="hidden"
-              type="file"
-              accept=".tfstate,.json,application/json"
-              aria-label="Upload Terraform/OpenTofu state"
-              onChange={(event): void => {
-                void handleUpload(event);
-              }}
-            />
-            <UploadStateButton
-              uploading={uploading}
-              onSelectFile={(): void => {
-                fileInputRef.current?.click();
-              }}
-            />
-          </>
-        )}
-      </div>
-
-      <RollbackErrorPanel
-        error={rollbackError}
+    <Card className="@container/history gap-0 pb-0">
+      <HistoryHeader
+        result={result}
+        busy={busy || uncertain}
+        refresh={refresh}
+        canUpload={canUpload}
+        task={task}
+        onUpload={handleUpload}
+      />
+      <WriteErrorPanel
+        failure={writeError}
         workspaceId={workspaceId}
         onRetry={(): void => {
-          setRetry((value: number): number => value + 1);
+          refresh();
         }}
       />
-
-      <div className="border rounded-md">
-        {loadState.kind === "ready" && loadState.refreshError !== undefined && (
-          <ErrorPanel
-            title="Could not refresh state version history"
-            message={loadState.refreshError.message}
-            error={loadState.refreshError.error}
-            retryLabel="Try again"
-            onRetry={(): void => {
-              setRetry((value: number): number => value + 1);
-            }}
-            diagnosticContext={{ screen: "state-history", workspaceId, operation: "refresh" }}
-            className="m-3"
-          />
-        )}
-        <Table density="dense">
-          <TableHeader>
-            <TableRow>
-              <TableHead>Version</TableHead>
-              <TableHead>Created</TableHead>
-              <TableHead>Run</TableHead>
-              <TableHead>Commit</TableHead>
-              <TableHead>Actions</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {loadState.kind === "loading" && (
-              <TableRow>
-                <TableCell colSpan={5} className="p-0">
-                  <TableSkeleton rows={4} cols={5} label="Loading state versions" />
-                </TableCell>
-              </TableRow>
-            )}
-            {loadState.kind === "error" && (
-              <TableRow>
-                <TableCell colSpan={5} className="py-8">
-                  <ErrorPanel
-                    title="Could not load state version history"
-                    message={loadState.message}
-                    error={loadState.error}
-                    retryLabel="Try again"
-                    onRetry={(): void => {
-                      setRetry((value: number): number => value + 1);
-                    }}
-                    diagnosticContext={{ screen: "state-history", workspaceId }}
-                    className="mx-auto max-w-xl"
-                  />
-                </TableCell>
-              </TableRow>
-            )}
-            {loadState.kind === "ready" &&
-              loadState.states.map(
-                (s: StateItem): React.JSX.Element => (
-                  <TableRow key={s.id}>
-                    <StateVersionCell item={s} />
-                    <TableCell className="text-sm">{formatDate(s.attributes["created-at"])}</TableCell>
-                    <StateRunCell item={s} orgName={orgName} workspaceName={workspaceName} />
-                    <StateCommitCell item={s} />
-                    <StateActionsCell
-                      item={s}
-                      loadingStateId={loadingStateId}
-                      canRollback={canRollback}
-                      rollingBack={rollingBack}
-                      onView={handleViewJson}
-                      onDownload={handleDownload}
-                      onRollback={setPendingRollback}
-                    />
-                  </TableRow>
-                ),
-              )}
-            {loadState.kind === "ready" && loadState.states.length === 0 && (
-              <TableRow>
-                <TableCell colSpan={5} className="text-center text-muted-foreground py-8">
-                  <EmptyState
-                    compact
-                    title="No state versions recorded yet."
-                    description="State versions appear after an apply or a state upload."
-                    docsHref="/app/docs/state"
-                  />
-                </TableCell>
-              </TableRow>
-            )}
-          </TableBody>
-        </Table>
-      </div>
-
+      <HistoryList
+        workspaceId={workspaceId}
+        orgName={orgName}
+        workspaceName={workspaceName}
+        loadState={loadState}
+        requestedPage={request.page}
+        refresh={refresh}
+        loadingStateId={loadingStateId}
+        canRollback={canRollback}
+        writing={busy || uncertain}
+        onView={handleViewJson}
+        onDownload={handleDownload}
+        onRollback={setPendingRollback}
+      />
       <Dialog
-        open={selectedState != null}
-        onOpenChange={(): void => {
-          setSelectedState(null);
+        open={selectedState !== null}
+        onOpenChange={(open): void => {
+          if (!open) setSelectedState(null);
         }}
       >
-        <DialogContent className="max-w-3xl max-h-[80vh] overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>State Payload JSON</DialogTitle>
+        <DialogContent className="max-w-3xl grid-rows-[auto_minmax(0,1fr)]">
+          <DialogHeader className="min-w-0 pr-5">
+            <DialogTitle>State {selectedState?.version} JSON</DialogTitle>
+            <DialogDescription className="[overflow-wrap:anywhere]">
+              {target} · This preview may contain secrets. Use the raw download for recovery.
+            </DialogDescription>
           </DialogHeader>
-          <pre className="bg-code-background text-code-foreground p-4 rounded-md text-xs font-mono overflow-x-auto whitespace-pre-wrap">
-            {selectedState}
+          <pre
+            tabIndex={0}
+            role="region"
+            aria-label="State JSON"
+            className="max-h-[65dvh] min-w-0 overflow-auto rounded-md bg-code-background p-4 font-mono text-xs leading-relaxed text-code-foreground"
+          >
+            {selectedState?.text}
           </pre>
         </DialogContent>
       </Dialog>
       <ConfirmDialog
-        open={pendingUpload !== null}
+        open={canUpload && pendingUpload !== null}
         onOpenChange={(open): void => {
           if (!open) setPendingUpload(null);
         }}
         title="Upload state version?"
-        description={uploadDescriptionContent(pendingUpload, loadState)}
+        description={uploadDescriptionContent(pendingUpload, latest, target)}
         confirmText="Upload state"
         confirmVariant="destructive"
         onConfirm={(): void => {
-          void performUpload();
+          void performWrite("upload");
         }}
       />
       <ConfirmDialog
-        open={pendingRollback !== null}
+        open={canRollback && pendingRollback !== null}
         onOpenChange={(open): void => {
           if (!open) setPendingRollback(null);
         }}
@@ -709,9 +860,10 @@ export function StateHistory({
           if (pendingRollback === null) return null;
           const runId = pendingRollback.relationships?.run?.data?.id;
           return (
-            <span className="block space-y-1">
+            <span className="block space-y-2 [overflow-wrap:anywhere]">
               <span className="block">
-                Source version <strong>{stateSerial(pendingRollback.attributes["serial"])}</strong> ·{" "}
+                Source version in <strong>{target}</strong> ·{" "}
+                <strong>{stateSerial(pendingRollback.attributes["serial"])}</strong> ·{" "}
                 {shortStateId(pendingRollback.id)}
               </span>
               <span className="block">
@@ -723,12 +875,11 @@ export function StateHistory({
                 {runId ?? "manual or imported"}
               </span>
               <span className="mt-2 block font-medium text-foreground">
-                This creates a new current state version with a new serial. It does not change cloud resources; review
+                This creates a new current state version with a new serial. It does not change cloud resources. Review
                 the next plan before applying.
               </span>
               <span className="block">
-                Promotion requires this workspace to be locked by you. Lock it from Workspace settings before
-                confirming.
+                Promotion requires this workspace to be locked by you. Lock it before confirming.
               </span>
             </span>
           );
@@ -736,11 +887,11 @@ export function StateHistory({
         requireCheckbox="I understand that promotion changes the current state record and the next plan may propose infrastructure changes."
         confirmText="Rollback as new current"
         confirmVariant="destructive"
-        loading={rollingBack}
+        loading={task === "rollback"}
         onConfirm={(): void => {
-          void performRollback();
+          void performWrite("rollback");
         }}
       />
-    </div>
+    </Card>
   );
 }

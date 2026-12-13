@@ -12,7 +12,13 @@ test("ADO delivery retries preserve ready policy versions and recover pending ve
   const policySetId = `polset-${id}`;
   await db.insert(organizations).values({ id: orgId, name: orgId });
   try {
-    await db.insert(policySets).values({ id: policySetId, orgId, name: id, kind: "sentinel" });
+    await db.insert(policySets).values({
+      id: policySetId,
+      orgId,
+      name: id,
+      kind: "sentinel",
+      vcsRepo: { identifier: "acme/project/_git/policies", branch: "main" },
+    });
     const policySet = await db.query.policySets.findFirst({ where: eq(policySets.id, policySetId) });
     if (policySet === undefined) throw new Error("Missing fixture policy set");
     const details = {

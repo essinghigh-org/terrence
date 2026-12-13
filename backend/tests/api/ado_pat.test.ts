@@ -1,210 +1,178 @@
-import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { eq } from "drizzle-orm";
-import { app } from "../../src/app";
 import { db } from "../../src/db";
-import {
-  apiTokens,
-  oauthClients,
-  oauthTokens,
-  organizationMemberships,
-  organizations,
-  users,
-} from "../../src/db/schema";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { decryptSecret } from "../../src/lib/secrets";
+import { oauthClients, oauthTokens, workspaces } from "../../src/db/schema";
+import { decryptSecret, isEncryptedSecret } from "../../src/lib/secrets";
 import { setExternalUrlTransportForTests } from "../../src/lib/url-safety";
+import {
+  cleanupSeed,
+  expectErrorResponse,
+  expectSuccessResponse,
+  jsonHeaders,
+  type OrgSeed,
+  persistSeed,
+  request as send,
+  seedOrg,
+} from "./compat_contract_helpers";
 
 describe("Azure DevOps Services PAT integration", () => {
-  const suffix = crypto.randomUUID();
-  const userId = `usr-ado-${suffix}`;
-  const orgId = `org-ado-${suffix}`;
-  const orgName = `ado-${suffix}`;
-  const token = `ado-token-${suffix}`;
-  let clientId = "";
-  let patId = "";
-  const request = (method: string, path: string, body?: unknown, auth = token): Promise<Response> =>
-    app.handle(
-      new Request(`http://terrence.test/api/v2${path}`, {
-        method,
-        headers: { Authorization: `Bearer ${auth}`, "Content-Type": "application/vnd.api+json" },
-        body: body === undefined ? null : JSON.stringify(body),
-      }),
-    );
-  const attributes = {
+  let seed: OrgSeed;
+  beforeEach(async () => {
+    seed = seedOrg("ado");
+    await persistSeed(seed);
+  });
+  afterEach(async () => {
+    setExternalUrlTransportForTests(undefined);
+    await db.delete(workspaces).where(eq(workspaces.orgId, seed.orgId));
+    await cleanupSeed(seed);
+  });
+
+  const request = (method: string, path: string, body?: unknown, auth = seed.token) =>
+    send(`/api/v2${path}`, {
+      method,
+      headers: jsonHeaders(auth),
+      body: body === undefined ? null : JSON.stringify(body),
+    });
+  const settings = {
     name: "Azure",
     "service-provider": "ado_services",
     "ado-org-name": "fabrikam",
     "http-url": "https://dev.azure.com",
     "api-url": "https://dev.azure.com",
-    "oauth-token": "test-pat-one",
     secret: "test-webhook-secret",
   };
-  beforeAll(async () => {
-    await db.insert(users).values({ id: userId, username: userId, passwordHash: "unused" });
-    await db.insert(organizations).values({ id: orgId, name: orgName });
-    await db.insert(organizationMemberships).values({ id: `orgmem-${suffix}`, userId, orgId, role: "owner" });
-    await db.insert(apiTokens).values({ id: `api-${suffix}`, token: hashAuthenticationToken(token), userId });
-  });
-  afterAll(async () => {
-    setExternalUrlTransportForTests(undefined);
-    await db.delete(oauthClients).where(eq(oauthClients.orgId, orgId));
-    await db.delete(apiTokens).where(eq(apiTokens.userId, userId));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, orgId));
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(users).where(eq(users.id, userId));
-  });
-  test("creates encrypted PAT without exposing credentials", async () => {
-    const response = await request("POST", `/organizations/${orgName}/oauth-clients`, { data: { attributes } });
-    expect(response.status).toBe(201);
-    const body = await response.json();
-    expect(JSON.stringify(body)).not.toContain("test-pat-one");
-    expect(JSON.stringify(body)).not.toContain("test-webhook-secret");
-    clientId = body.data.id;
-    const listed = await (await request("GET", `/oauth-clients/${clientId}/oauth-tokens`)).json();
-    expect(listed.data).toHaveLength(1);
-    patId = listed.data[0].id;
-    expect(body.data.relationships["oauth-tokens"].data).toEqual([{ id: patId, type: "oauth-tokens" }]);
-    const stored = await db.query.oauthTokens.findFirst({ where: eq(oauthTokens.id, patId) });
-    expect(stored?.token).not.toBe("test-pat-one");
-    expect(await decryptSecret(stored!.token)).toBe("test-pat-one");
-  });
-  test("provider oauth-token-string creates and rotates a PAT without leaking it", async () => {
-    const { "oauth-token": _uiToken, ...providerAttributes } = attributes;
-    const response = await request("POST", `/organizations/${orgName}/oauth-clients`, {
-      data: { attributes: { ...providerAttributes, "oauth-token-string": "provider-pat-one" } },
+  const initial = "test-pat-one";
+  const rotated = "test-pat-two";
+  const create = (values: Record<string, unknown>) =>
+    request("POST", `/organizations/${seed.orgName}/oauth-clients`, {
+      data: { attributes: { ...settings, ...values } },
     });
-    expect(response.status).toBe(201);
-    const body = await response.json();
-    const providerClientId = body.data.id;
-    const providerTokenId = body.data.relationships["oauth-tokens"].data[0]?.id;
-    expect(providerTokenId).toMatch(/^ot-/);
-    expect(JSON.stringify(body)).not.toContain("provider-pat-one");
-    const stored = await db.query.oauthTokens.findFirst({ where: eq(oauthTokens.id, providerTokenId) });
-    expect(await decryptSecret(stored!.token)).toBe("provider-pat-one");
-    const patched = await request("PATCH", `/oauth-clients/${providerClientId}`, {
-      data: { attributes: { "oauth-token-string": "provider-pat-two" } },
+  const update = (id: string, attributes: Record<string, unknown>, auth = seed.token) =>
+    request("PATCH", `/oauth-clients/${id}`, { data: { attributes } }, auth);
+  const repositories = (patId: string) =>
+    request("GET", `/organizations/${seed.orgName}/vcs-connections/oauth-token:${patId}/repositories`);
+  const aliases = ["oauth-token", "oauth-token-string"] as const;
+  const connect = async (alias: (typeof aliases)[number] = "oauth-token") => {
+    const response = await create({ [alias]: initial });
+    const body = await expectSuccessResponse(response, 201, "oauth-clients");
+    const link = body.relationships?.["oauth-tokens"] as { data: { id: string; type: string }[] };
+    expect(link.data).toEqual([{ id: expect.stringMatching(/^ot-/), type: "oauth-tokens" }]);
+    return { clientId: body.id, patId: link.data[0]!.id, body };
+  };
+  const storedTokens = (id: string) => db.query.oauthTokens.findMany({ where: eq(oauthTokens.oauthClientId, id) });
+  async function checkCredential(clientId: string, patId: string, expected: string) {
+    const rows = await storedTokens(clientId);
+    expect(rows.map((row) => row.id)).toEqual([patId]);
+    const sealed = rows[0]!.token;
+    expect(isEncryptedSecret(sealed)).toBe(true);
+    expect(await decryptSecret(sealed)).toBe(expected);
+    const client = await db.query.oauthClients.findFirst({ where: eq(oauthClients.id, clientId) });
+    if (!client?.secret) throw new Error("Missing webhook secret");
+    expect(isEncryptedSecret(client.secret)).toBe(true);
+    expect(await decryptSecret(client.secret)).toBe(settings.secret);
+  }
+
+  for (const alias of aliases) {
+    test(`encrypts and rotates ${alias} in place without changing webhook or token references`, async () => {
+      const { clientId, patId, body } = await connect(alias);
+      await checkCredential(clientId, patId, initial);
+      const patched = await expectSuccessResponse(await update(clientId, { [alias]: rotated }), 200, "oauth-clients");
+      await checkCredential(clientId, patId, rotated);
+      const renamed = await expectSuccessResponse(
+        await update(clientId, { "ado-org-name": "FABRIKAM" }),
+        200,
+        "oauth-clients",
+      );
+      await checkCredential(clientId, patId, rotated);
+      const listed = await request("GET", `/oauth-clients/${clientId}/oauth-tokens`);
+      expect(listed.status).toBe(200);
+      const tokens = await listed.json();
+      expect(tokens.data).toMatchObject([{ id: patId, type: "oauth-tokens" }]);
+      for (const resource of [body, patched, renamed]) {
+        expect(resource.relationships?.["oauth-tokens"]).toMatchObject({ data: [{ id: patId, type: "oauth-tokens" }] });
+      }
+      const serialized = JSON.stringify([body, patched, renamed, tokens]);
+      for (const secret of [initial, rotated, settings.secret]) expect(serialized).not.toContain(secret);
     });
-    expect(patched.status).toBe(200);
-    expect((await patched.json()).data.relationships["oauth-tokens"].data).toEqual([
-      { id: providerTokenId, type: "oauth-tokens" },
-    ]);
-    const rotated = await db.query.oauthTokens.findFirst({ where: eq(oauthTokens.id, providerTokenId) });
-    expect(await decryptSecret(rotated!.token)).toBe("provider-pat-two");
+  }
+
+  test("rejects conflicting or malformed PAT aliases without changing the stored credential", async () => {
+    const { clientId, patId } = await connect("oauth-token-string");
     for (const invalid of [
       { "oauth-token": "one", "oauth-token-string": "two" },
-      { "oauth-token-string": null },
-      { "oauth-token-string": 42 },
-      { "oauth-token-string": "" },
-      { "oauth-token-string": "bad\r\nheader" },
+      ...aliases.flatMap((key) => [null, 42, "", "bad\r\nheader"].map((value) => ({ [key]: value }))),
     ]) {
-      expect(
-        (
-          await request("POST", `/organizations/${orgName}/oauth-clients`, {
-            data: { attributes: { ...providerAttributes, ...invalid } },
-          })
-        ).status,
-      ).toBe(422);
-      expect(
-        (await request("PATCH", `/oauth-clients/${providerClientId}`, { data: { attributes: invalid } })).status,
-      ).toBe(422);
+      await expectErrorResponse(await create(invalid), 422);
+      await expectErrorResponse(await update(clientId, invalid), 422);
     }
-    const unchanged = await db.query.oauthTokens.findFirst({ where: eq(oauthTokens.id, providerTokenId) });
-    expect(await decryptSecret(unchanged!.token)).toBe("provider-pat-two");
-    expect(
-      (
-        await request("PATCH", `/oauth-clients/${providerClientId}`, {
-          data: { attributes: { "oauth-token": "same-pat", "oauth-token-string": "same-pat" } },
-        })
-      ).status,
-    ).toBe(200);
-    await db.delete(oauthClients).where(eq(oauthClients.id, providerClientId));
+    await checkCredential(clientId, patId, initial);
+    expect((await update(clientId, { "oauth-token": rotated, "oauth-token-string": rotated })).status).toBe(200);
+    await checkCredential(clientId, patId, rotated);
   });
-  test("rotates in place preserving token IDs and webhook secret", async () => {
-    expect(
-      (
-        await request("PATCH", `/oauth-clients/${clientId}`, {
-          data: { attributes: { "oauth-token": "test-pat-two" } },
-        })
-      ).status,
-    ).toBe(200);
-    const stored = await db.query.oauthTokens.findMany({ where: eq(oauthTokens.oauthClientId, clientId) });
-    expect(stored).toHaveLength(1);
-    expect(stored[0]!.id).toBe(patId);
-    expect(await decryptSecret(stored[0]!.token)).toBe("test-pat-two");
-    const client = await db.query.oauthClients.findFirst({ where: eq(oauthClients.id, clientId) });
-    expect(await decryptSecret(client!.secret!)).toBe("test-webhook-secret");
+
+  test("rejects unsafe organizations and endpoints and denies unauthorized rotation", async () => {
+    const { clientId, patId } = await connect();
+    for (const patch of [
+      { "ado-org-name": null },
+      { "ado-org-name": "../elsewhere" },
+      { "api-url": "https://evil.test" },
+      { "http-url": "https://dev.azure.com/other" },
+      { "api-url": "https://dev.azure.com@evil.test" },
+    ]) {
+      await expectErrorResponse(await create({ ...patch, "oauth-token": initial }), 422);
+    }
+    await expectErrorResponse(await update(clientId, { "api-url": "https://evil.test", "oauth-token": rotated }), 422);
+    await expectErrorResponse(await update(clientId, { "oauth-token": rotated }, "invalid"), 404);
+    await checkCredential(clientId, patId, initial);
   });
-  test("case-only organization updates preserve credential references", async () => {
-    expect(
-      (await request("PATCH", `/oauth-clients/${clientId}`, { data: { attributes: { "ado-org-name": "FABRIKAM" } } }))
-        .status,
-    ).toBe(200);
-    const stored = await db.query.oauthTokens.findFirst({ where: eq(oauthTokens.id, patId) });
-    expect(stored).toBeDefined();
-    expect(await decryptSecret(stored!.token)).toBe("test-pat-two");
-  });
-  for (const [scope, scopeAttributes, column, value, preserveToken] of [
-    ["organization", { "ado-org-name": "contoso" }, "adoOrgName", "contoso", false],
-    ["provider", { "service-provider": "github" }, "serviceProvider", "github", false],
-    ["API endpoint", { "api-url": "https://dev.azure.com/fabrikam" }, "apiUrl", "https://dev.azure.com/fabrikam", true],
-    [
-      "HTTP endpoint",
-      { "http-url": "https://dev.azure.com/fabrikam" },
-      "httpUrl",
-      "https://dev.azure.com/fabrikam",
-      true,
-    ],
-  ] as const) {
-    test(`rejects PAT rotation when the ${scope} changes before its transaction`, async () => {
-      const created = await request("POST", `/organizations/${orgName}/oauth-clients`, {
-        data: { attributes },
-      });
-      expect(created.status).toBe(201);
-      const body = await created.json();
-      const id = body.data.id as string;
-      const initialTokenId = body.data.relationships["oauth-tokens"].data[0]?.id as string;
-      const asyncDb = db as unknown as {
-        transaction: (callback: (tx: typeof db) => Promise<unknown>, options?: unknown) => Promise<unknown>;
-      };
-      const originalTransaction = asyncDb.transaction.bind(db);
-      let changed = false;
-      const rotation = spyOn(asyncDb, "transaction").mockImplementation(async (callback, ...options) => {
-        if (!changed) {
-          changed = true;
-          // Commit another request after rotation has validated the old scope.
-          const concurrent = await request("PATCH", `/oauth-clients/${id}`, {
-            data: { attributes: scopeAttributes },
-          });
-          expect(concurrent.status).toBe(200);
-        }
-        return originalTransaction(callback, ...options);
-      });
-      try {
-        const response = await request("PATCH", `/oauth-clients/${id}`, {
-          data: { attributes: { "oauth-token": "fabrikam-only-pat" } },
+
+  for (const alias of aliases) {
+    // Regression: 65d9739
+    test(`rejects stale ${alias} rotations after a concurrent scope change`, async () => {
+      const endpoint = "https://dev.azure.com/fabrikam";
+      for (const [attributes, field, value, preserve] of [
+        [{ "ado-org-name": "contoso" }, "adoOrgName", "contoso", false],
+        [{ "service-provider": "github" }, "serviceProvider", "github", false],
+        [{ "api-url": endpoint }, "apiUrl", endpoint, true],
+        [{ "http-url": endpoint }, "httpUrl", endpoint, true],
+      ] as const) {
+        const { clientId, patId } = await connect();
+        const asyncDb = db as unknown as {
+          transaction: (callback: (tx: typeof db) => Promise<unknown>, options?: unknown) => Promise<unknown>;
+        };
+        const transaction = asyncDb.transaction.bind(db);
+        let changed = false;
+        const rotation = spyOn(asyncDb, "transaction").mockImplementation(async (callback, ...options) => {
+          if (!changed) {
+            changed = true;
+            // Commit another request after validation but before the rotation transaction.
+            expect((await update(clientId, attributes)).status, field).toBe(200);
+          }
+          return transaction(callback, ...options);
         });
-        expect(changed).toBeTrue();
-        expect(response.status).toBe(409);
-      } finally {
-        rotation.mockRestore();
-      }
-      const client = await db.query.oauthClients.findFirst({ where: eq(oauthClients.id, id) });
-      const tokens = await db.query.oauthTokens.findMany({ where: eq(oauthTokens.oauthClientId, id) });
-      expect(client?.[column]).toBe(value);
-      if (preserveToken) {
-        expect(tokens.map((stored) => stored.id)).toEqual([initialTokenId]);
-        expect(await decryptSecret(tokens[0]!.token)).toBe("test-pat-one");
-      } else {
-        expect(tokens).toEqual([]);
+        try {
+          const response = await update(clientId, { [alias]: rotated });
+          expect(changed, field).toBe(true);
+          expect(response.status, field).toBe(409);
+        } finally {
+          rotation.mockRestore();
+        }
+        const client = await db.query.oauthClients.findFirst({ where: eq(oauthClients.id, clientId) });
+        expect(client?.[field]).toBe(value);
+        if (preserve) await checkCredential(clientId, patId, initial);
+        else expect(await storedTokens(clientId)).toEqual([]);
       }
     });
   }
-  test("discovers configured organization repositories using Basic PAT", async () => {
+
+  test("discovers only active, safe repositories using the rotated Basic credential", async () => {
+    const { clientId, patId } = await connect();
+    expect((await update(clientId, { "oauth-token": rotated })).status).toBe(200);
     const calls: string[] = [];
     setExternalUrlTransportForTests(async (target, init) => {
       calls.push(target.url);
       expect(new Headers(init.headers).get("authorization")).toBe(
-        `Basic ${Buffer.from(":test-pat-two").toString("base64")}`,
+        `Basic ${Buffer.from(":" + rotated).toString("base64")}`,
       );
       return Response.json({
         value: [
@@ -214,60 +182,28 @@ describe("Azure DevOps Services PAT integration", () => {
         ],
       });
     });
-    const response = await request(
-      "GET",
-      `/organizations/${orgName}/vcs-connections/oauth-token:${patId}/repositories`,
-    );
+    const response = await repositories(patId);
     expect(response.status).toBe(200);
     expect(
       (await response.json()).data.map((entry: { attributes: { identifier: string } }) => entry.attributes.identifier),
     ).toEqual(["fabrikam/Cloud Team/_git/infra"]);
     expect(calls).toEqual(["https://dev.azure.com/fabrikam/_apis/git/repositories?api-version=7.1"]);
-    setExternalUrlTransportForTests(undefined);
   });
+
   test("reports expired PATs without exposing provider bodies or credentials", async () => {
-    setExternalUrlTransportForTests(async () => new Response("private provider details test-pat-two", { status: 401 }));
-    const response = await request(
-      "GET",
-      `/organizations/${orgName}/vcs-connections/oauth-token:${patId}/repositories`,
-    );
+    const { patId } = await connect();
+    setExternalUrlTransportForTests(async () => new Response(`private provider details ${initial}`, { status: 401 }));
+    const response = await repositories(patId);
     expect(response.status).toBe(502);
     const body = await response.text();
     expect(body).toContain("PAT expiration");
-    expect(body).not.toContain("test-pat-two");
+    expect(body).not.toContain(initial);
     expect(body).not.toContain("private provider details");
-    setExternalUrlTransportForTests(undefined);
   });
-  test("rejects unscoped PATs, wrong organizations, unsafe URLs, malformed tokens", async () => {
-    for (const patch of [
-      { "ado-org-name": null },
-      { "ado-org-name": "../elsewhere" },
-      { "api-url": "https://evil.test" },
-      { "http-url": "https://dev.azure.com/other" },
-      { "api-url": "https://dev.azure.com@evil.test" },
-      { "oauth-token": "bad\r\nheader" },
-      { "oauth-token": "" },
-      { "oauth-token": 42 },
-    ]) {
-      expect(
-        (
-          await request("POST", `/organizations/${orgName}/oauth-clients`, {
-            data: { attributes: { ...attributes, ...patch } },
-          })
-        ).status,
-      ).toBe(422);
-    }
-    expect(
-      (
-        await request("PATCH", `/oauth-clients/${clientId}`, {
-          data: { attributes: { "api-url": "https://evil.test", "oauth-token": "new-pat" } },
-        })
-      ).status,
-    ).toBe(422);
-    const stored = await db.query.oauthTokens.findFirst({ where: eq(oauthTokens.id, patId) });
-    expect(await decryptSecret(stored!.token)).toBe("test-pat-two");
-  });
+
   test("registers Azure modules with canonical encoded links and rejects another Azure organization", async () => {
+    const { patId } = await connect();
+    const { orgName } = seed;
     const calls: string[] = [];
     setExternalUrlTransportForTests(async (target) => {
       calls.push(target.url);
@@ -314,46 +250,26 @@ describe("Azure DevOps Services PAT integration", () => {
     expect((await disabled.json()).data.attributes["vcs-repo"]["ingress-submodules"]).toBe(false);
     expect(calls.length).toBeGreaterThan(0);
     expect(calls.every((url) => url.startsWith("https://dev.azure.com/fabrikam/"))).toBe(true);
-    setExternalUrlTransportForTests(undefined);
   });
-  test("rejects cross-tenant workspace repositories", async () => {
-    for (const vcs of [{ identifier: "another/Cloud Team/_git/infra" }]) {
-      const response = await request("POST", `/organizations/${orgName}/workspaces`, {
+
+  test("permits workspace submodule ingress only for a repository in the configured tenant", async () => {
+    const { patId } = await connect();
+    const workspace = (tenant: string) =>
+      request("POST", `/organizations/${seed.orgName}/workspaces`, {
         data: {
           type: "workspaces",
-          attributes: { name: "ado-invalid", "vcs-repo": { "oauth-token-id": patId, ...vcs } },
-        },
-      });
-      expect(response.status).toBe(422);
-    }
-  });
-  test("accepts same-tenant workspace submodule ingress", async () => {
-    const response = await request("POST", `/organizations/${orgName}/workspaces`, {
-      data: {
-        type: "workspaces",
-        attributes: {
-          name: "ado-submodules",
-          "vcs-repo": {
-            "oauth-token-id": patId,
-            identifier: "fabrikam/Cloud Team/_git/infra",
-            "ingress-submodules": true,
+          attributes: {
+            name: "ado-submodules",
+            "vcs-repo": {
+              "oauth-token-id": patId,
+              identifier: `${tenant}/Cloud Team/_git/infra`,
+              "ingress-submodules": true,
+            },
           },
         },
-      },
-    });
-    expect(response.status).toBe(201);
-    expect((await response.json()).data.attributes["vcs-repo"]["ingress-submodules"]).toBe(true);
-  });
-  test("rejects unauthorized rotation", async () => {
-    expect(
-      (
-        await request(
-          "PATCH",
-          `/oauth-clients/${clientId}`,
-          { data: { attributes: { "oauth-token": "stolen" } } },
-          "invalid",
-        )
-      ).status,
-    ).toBe(404);
+      });
+    await expectErrorResponse(await workspace("another"), 422);
+    const created = await expectSuccessResponse(await workspace("fabrikam"), 201, "workspaces");
+    expect(created.attributes["vcs-repo"]).toMatchObject({ "ingress-submodules": true, "oauth-token-id": patId });
   });
 });

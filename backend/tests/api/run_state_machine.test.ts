@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import { costEstimateResource } from "../../src/routes/misc";
+import { emptyCostEstimate } from "../../src/lib/cost-estimate";
 import {
   apiTokens,
   configurationVersions,
@@ -311,30 +312,43 @@ describe("the reference format API v2 - Cost estimate stub fields", () => {
     expect(typeof attrs["unmatched-resources-count"]).toBe("number");
     expect(attrs).toHaveProperty("error-message");
     expect(attrs.resources).toEqual({});
+  });
 
+  // Regression: 2a39ae2 e0e09df
+  it("separates unfinished, skipped and unavailable estimates across run outcomes", () => {
+    const at = "2026-01-01T00:00:01.000Z";
+    const missing = emptyCostEstimate(
+      "unavailable",
+      {
+        "queued-at": null,
+        "pending-at": null,
+        "finished-at": at,
+      },
+      "Estimator unavailable",
+    );
     for (const [runStatus, expectedStatus] of [
+      ["planning", "queued"],
       ["cost_estimating", "pending"],
       ["planned_and_finished", "skipped_due_to_targeting"],
       ["errored", "errored"],
       ["canceled", "canceled"],
+      ["force_canceled", "canceled"],
+      ["discarded", "canceled"],
+      ["applied", "finished"],
     ] as const) {
-      const state = costEstimateResource({ id: runId, status: runStatus, statusTimestamps: null });
-      expect((state["attributes"] as Record<string, unknown>)["status"]).toBe(expectedStatus);
+      const run = { id: "run-cost", status: runStatus, statusTimestamps: null };
+      expect(costEstimateResource(run)["attributes"]).toMatchObject({ status: expectedStatus });
+      const completed = { ...run, statusTimestamps: { "cost-estimated-at": at } };
+      expect(costEstimateResource(completed)["attributes"]).toMatchObject({
+        status: "finished",
+        "status-timestamps": { "finished-at": at },
+      });
+      expect(costEstimateResource(completed, missing)["attributes"]).toMatchObject({
+        status: "unavailable",
+        "error-message": "Estimator unavailable",
+        "status-timestamps": { "finished-at": at },
+      });
     }
-
-    const finished = costEstimateResource({
-      id: runId,
-      status: "applied",
-      statusTimestamps: {
-        "cost-estimating-at": "2026-01-01T00:00:00.000Z",
-        "cost-estimated-at": "2026-01-01T00:00:01.000Z",
-      },
-    });
-    const finishedAttributes = finished["attributes"] as Record<string, unknown>;
-    expect(finishedAttributes["status"]).toBe("finished");
-    expect((finishedAttributes["status-timestamps"] as Record<string, unknown>)["finished-at"]).toBe(
-      "2026-01-01T00:00:01.000Z",
-    );
   });
 
   it("GET /api/v2/cost-estimates/:ce_id returns all required stub fields", async () => {

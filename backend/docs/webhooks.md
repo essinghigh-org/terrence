@@ -11,14 +11,15 @@ Webhooks move events in both directions: providers notify Terrence, and Terrence
 
 ## Inbound webhooks
 
-| Endpoint | Purpose | Signature |
+| Endpoint | Purpose | Authentication |
 |---|---|---|
 | `/api/webhooks/github` | GitHub App events: pushes, pull requests, registry tags | `x-hub-signature-256` |
 | `/api/webhooks/gitlab` | GitLab push and merge request events | `x-gitlab-token` |
 | `/api/webhooks/bitbucket` | Bitbucket push and pull request events | `x-hub-signature` |
+| `/api/webhooks/azure-devops/<oauth-client-id>` | [Azure DevOps Services](azure-devops.md) pushes and pull requests | Basic authentication over HTTPS |
 | `/api/v2/webhooks/run-approval` | External approval of pending applies | HMAC signature |
 
-Every signature is verified against the raw request body, before any JSON parsing. A delivery with a wrong signature is rejected.
+For signed deliveries, Terrence verifies the raw body before parsing JSON. Azure DevOps Services authenticates with the connection ID and its webhook secret.
 
 ## Registry tag webhooks
 
@@ -33,7 +34,7 @@ Terrence sends event notifications through configurable adapters:
 
 Notification configurations attach to organizations or workspaces. Each configuration selects the events it reports and the destination.
 
-See [Notifications](notifications).
+See [Notifications](notifications.md).
 
 ## Run approval webhooks
 
@@ -43,8 +44,8 @@ Pending applies can be approved through an external service. The service calls t
 
 Webhook endpoints follow the same hardening as the rest of the API:
 
-- Signature verification against raw bytes.
+- Provider-specific authentication before processing.
 - Per-endpoint secret configuration.
 - Replay-safe processing where the provider includes event IDs.
 
-See [Security](security).
+See [Security](security.md).

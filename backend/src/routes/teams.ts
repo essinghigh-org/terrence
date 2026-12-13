@@ -31,6 +31,7 @@ const modernTeamTokenWhere = and(eq(apiTokens.legacy, false), isNotNull(apiToken
 
 import {
   auditLog,
+  caseInsensitiveLike,
   checkOrganizationPermission,
   checkOrgPermission,
   checkWorkspacePermission,
@@ -71,7 +72,7 @@ type TeamItem = Readonly<{
 type TwItem = Readonly<{
   readonly id: string;
   readonly access: string;
-  readonly permissions: unknown;
+  readonly permissions: Readonly<Record<string, unknown>> | null;
   readonly teamId: string;
   readonly workspaceId: string;
 }>;
@@ -123,18 +124,70 @@ const teamWorkspaceStringPermissionValues: Readonly<Record<string, readonly stri
 type ParsedTeamWorkspaceGrant = Readonly<{
   access: TeamWorkspaceAccess;
   permissions: Record<string, unknown> | null;
-  grantsPolicyOverrides: boolean;
 }>;
 
+function workspacePermissions(tw: TwItem): Record<string, unknown> {
+  const write = tw.access === "admin" || tw.access === "write";
+  const read = tw.access === "read" || tw.access === "plan";
+  const variables = write ? "write" : read ? "read" : "none";
+  return {
+    runs: write ? "apply" : tw.access === "plan" ? "plan" : "read",
+    variables,
+    "state-versions": variables,
+    "sentinel-mocks": write ? "read" : "none",
+    "workspace-locking": write,
+    "run-tasks": tw.access === "admin",
+    "policy-overrides": false,
+    ...(tw.access === "custom" ? tw.permissions : null),
+  };
+}
+
+function teamWorkspaceResource(tw: TwItem): Record<string, unknown> {
+  const permissions = workspacePermissions(tw);
+  return {
+    id: tw.id,
+    type: "team-workspaces",
+    // go-tfe reads the individual attributes. The web editor uses the nested map.
+    attributes: { ...permissions, access: tw.access, permissions },
+    relationships: {
+      team: { data: { id: tw.teamId, type: "teams" } },
+      workspace: { data: { id: tw.workspaceId, type: "workspaces" } },
+    },
+  };
+}
+
 function parseTeamWorkspaceGrant(
-  accessInput: unknown,
-  permissionsInput: unknown,
+  attributes: Record<string, unknown>,
+  current?: TwItem,
 ): Readonly<{ value: ParsedTeamWorkspaceGrant }> | Readonly<{ error: string }> {
+  const accessInput = attributes["access"] === undefined ? (current?.access ?? "write") : attributes["access"];
   if (typeof accessInput !== "string" || !teamWorkspaceAccessLevels.has(accessInput))
     return { error: "Invalid access level" };
-  if (permissionsInput === undefined || permissionsInput === null) {
-    return { value: { access: accessInput as TeamWorkspaceAccess, permissions: null, grantsPolicyOverrides: false } };
+  // The provider only sends changed fields on PATCH, including when switching
+  // from a fixed role to custom. The editor submits a replacement map instead.
+  const fields = Object.entries(attributes).filter(([key]) => teamWorkspacePermissionKeys.has(key));
+  let permissionsInput = attributes["permissions"];
+  if (fields.length > 0 && permissionsInput !== undefined)
+    return { error: "Use either permissions or individual permission attributes" };
+  if (accessInput !== "custom" && fields.length > 0)
+    return { error: "Permission attributes are read-only unless access is custom" };
+  if (accessInput === "custom" && permissionsInput === undefined) {
+    permissionsInput = {
+      ...(current === undefined ? {} : workspacePermissions(current)),
+      ...Object.fromEntries(fields),
+    };
   }
+  const result = parseWorkspacePermissions(permissionsInput);
+  if ("error" in result) return result;
+  return {
+    value: { access: accessInput as TeamWorkspaceAccess, permissions: accessInput === "custom" ? result.value : null },
+  };
+}
+
+function parseWorkspacePermissions(
+  permissionsInput: unknown,
+): Readonly<{ value: Record<string, unknown> | null }> | Readonly<{ error: string }> {
+  if (permissionsInput === undefined || permissionsInput === null) return { value: null };
   if (typeof permissionsInput !== "object" || Array.isArray(permissionsInput))
     return { error: "permissions must be an object or null" };
 
@@ -151,13 +204,7 @@ function parseTeamWorkspaceGrant(
     }
   }
 
-  return {
-    value: {
-      access: accessInput as TeamWorkspaceAccess,
-      permissions,
-      grantsPolicyOverrides: accessInput === "custom" && permissions["policy-overrides"] === true,
-    },
-  };
+  return { value: permissions };
 }
 
 function parseOrganizationAccess(
@@ -577,6 +624,37 @@ function buildVisibleTeamWhere(orgId: string, callerCanSeeSecret: boolean, calle
   return sql`${eq(teams.orgId, orgId)} AND ${eq(teams.visibility, "organization")}`;
 }
 
+async function canSeeTeam(
+  team: TeamItem,
+  user: ParamCtx["user"],
+  tokenOrgId: string | null,
+  tokenTeamId: string | null,
+): Promise<boolean> {
+  if (team.visibility === "organization") return true;
+  const { callerCanSeeSecret, callerTeamIds } = await resolveCallerTeamVisibility(
+    team.orgId,
+    user?.id ?? null,
+    user?.isSiteAdmin === true,
+    tokenOrgId,
+    tokenTeamId,
+  );
+  return callerCanSeeSecret || callerTeamIds?.has(team.id) === true;
+}
+
+function teamNameFilter(request: RequestWithUrl) {
+  const search = new URL(request.url).searchParams;
+  const names = search
+    .getAll("filter[names]")
+    .flatMap((value) => value.split(","))
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const query = search.get("q")?.trim();
+  return and(
+    names.length > 0 ? inArray(teams.name, names) : undefined,
+    query ? sql`${caseInsensitiveLike(teams.name, `%${query.replace(/[!%_]/g, "!$&")}%`)} escape '!'` : undefined,
+  );
+}
+
 async function loadTeamListAssociations(
   teamIds: string[],
   scimEnabled: boolean,
@@ -854,31 +932,6 @@ async function removeTeamMembersByIds(teamId: string, rawIds: string[]): Promise
       .where(and(eq(teamMemberships.teamId, teamId), inArray(teamMemberships.userId, userIds)));
 }
 
-function resolveTeamWorkspaceGrantInputs(
-  attributes: Record<string, unknown>,
-  currentAccess: unknown,
-  currentPermissions: unknown,
-): { accessInput: unknown; permissionsInput: unknown } {
-  const accessInput = attributes["access"] === undefined ? currentAccess : attributes["access"];
-  const permissionsInput =
-    attributes["permissions"] === undefined
-      ? accessInput === "custom"
-        ? currentPermissions
-        : null
-      : attributes["permissions"];
-  return { accessInput, permissionsInput };
-}
-
-function buildTeamWorkspaceUpdates(
-  attributes: Record<string, unknown>,
-  grant: ParsedTeamWorkspaceGrant,
-): Record<string, unknown> {
-  const updates: Record<string, unknown> = {};
-  if (attributes["access"] !== undefined) updates["access"] = grant.access;
-  if (attributes["permissions"] !== undefined) updates["permissions"] = grant.permissions;
-  return updates;
-}
-
 async function addTeamMembersByOrgMembershipIds(teamOrgId: string, teamId: string, rawIds: string[]): Promise<void> {
   const memberships =
     rawIds.length === 0
@@ -1003,7 +1056,10 @@ export const teamRoutes = new Elysia({ name: "teams" })
         tokenOrgId,
         tokenTeamId,
       );
-      const visibleTeamWhere = buildVisibleTeamWhere(org.id, callerCanSeeSecret, callerTeamIds);
+      const visibleTeamWhere = and(
+        buildVisibleTeamWhere(org.id, callerCanSeeSecret, callerTeamIds),
+        teamNameFilter(request),
+      );
       const [teamList, countRows] = await Promise.all([
         db.query.teams.findMany({
           where: visibleTeamWhere,
@@ -1121,29 +1177,31 @@ export const teamRoutes = new Elysia({ name: "teams" })
       const team = await db.query.teams.findFirst({ where: eq(teams.id, teamId) });
       if (
         team === undefined ||
-        !(await checkOrgPermission(user?.id, team.orgId, "member", tokenOrgId, tokenTeamId ?? null, "teams:read"))
+        !(await checkOrgPermission(user?.id, team.orgId, "member", tokenOrgId, tokenTeamId ?? null, "teams:read")) ||
+        !(await canSeeTeam(team, user, tokenOrgId, tokenTeamId))
       ) {
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const userCount =
-        (await db.select({ val: count() }).from(teamMemberships).where(eq(teamMemberships.teamId, team.id)))[0]?.val ??
-        0;
       const { canReadMembers, permissions } = await resolveTeamDetailAccess(
         team,
         user?.id,
         tokenOrgId,
         tokenTeamId ?? null,
       );
-      const rosterCount = canReadMembers ? userCount : 0;
-      const members = await db.query.teamMemberships.findMany({ where: eq(teamMemberships.teamId, team.id) });
+      const members = canReadMembers
+        ? await db.query.teamMemberships.findMany({
+            where: eq(teamMemberships.teamId, team.id),
+            columns: { userId: true },
+          })
+        : [];
       const scim = await teamScim(
         team.id,
         (await db.query.scimSettings.findFirst({ where: eq(scimSettings.id, "scim") }))?.enabled === true,
       );
       const { included, linkage } = await loadTeamDetailIncludes(team.orgId, members, query, canReadMembers);
       return {
-        data: await teamResource(team, rosterCount, linkage, scim, permissions),
+        data: await teamResource(team, members.length, linkage, scim, permissions),
         ...(included.length > 0 ? { included } : {}),
       };
     },
@@ -1199,9 +1257,6 @@ export const teamRoutes = new Elysia({ name: "teams" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const userCount =
-        (await db.select({ val: count() }).from(teamMemberships).where(eq(teamMemberships.teamId, teamId)))[0]?.val ??
-        0;
       const [memberRefs, scim] = await Promise.all([
         db.query.teamMemberships.findMany({ where: eq(teamMemberships.teamId, teamId), columns: { userId: true } }),
         teamScim(
@@ -1212,7 +1267,7 @@ export const teamRoutes = new Elysia({ name: "teams" })
       return {
         data: await teamResource(
           updated,
-          userCount,
+          memberRefs.length,
           { users: memberRefs.map((m): { id: string; type: string } => ({ id: m.userId, type: "users" })) },
           scim,
           { canUpdate: true, canDestroy: true, canManageTokens: true },
@@ -1314,7 +1369,8 @@ export const teamRoutes = new Elysia({ name: "teams" })
       const team = await db.query.teams.findFirst({ where: eq(teams.id, params["team_id"] ?? "") });
       if (
         team === undefined ||
-        !(await checkOrgPermission(user?.id, team.orgId, "member", tokenOrgId, tokenTeamId ?? null, "members:read"))
+        !(await checkOrgPermission(user?.id, team.orgId, "member", tokenOrgId, tokenTeamId ?? null, "members:read")) ||
+        !(await canSeeTeam(team, user, tokenOrgId, tokenTeamId))
       ) {
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
@@ -1646,10 +1702,12 @@ export const teamRoutes = new Elysia({ name: "teams" })
   // --- Team Workspaces ---
   .get(
     "/api/v2/team-workspaces",
-    async ({ query, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
-      const filterWorkspace = query !== undefined ? query["filter[workspace][id]"] : undefined;
-      const workspaceId = typeof filterWorkspace === "string" ? filterWorkspace : "";
-      if (workspaceId === "") return { data: [] };
+    async ({ request, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
+      const search = new URL(request.url).searchParams;
+      const workspaceId = search.get("filter[workspace][id]");
+      const teamId = search.get("filter[team][id]");
+      const { number, size } = pageRequest(request);
+      if (!workspaceId) return { data: [], ...pagination(request, number, size, 0) };
       const ws = await db.query.workspaces.findFirst({ where: eq(workspaces.id, workspaceId) });
       if (
         ws === undefined ||
@@ -1658,22 +1716,23 @@ export const teamRoutes = new Elysia({ name: "teams" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const twList = await db.query.teamWorkspaces.findMany({ where: eq(teamWorkspaces.workspaceId, workspaceId) });
+      const where = and(
+        eq(teamWorkspaces.workspaceId, workspaceId),
+        teamId === null ? undefined : eq(teamWorkspaces.teamId, teamId),
+        inArray(teamWorkspaces.teamId, db.select({ id: teams.id }).from(teams).where(eq(teams.orgId, ws.orgId))),
+      );
+      const [list, counts] = await Promise.all([
+        db.query.teamWorkspaces.findMany({
+          where,
+          orderBy: [asc(teamWorkspaces.id)],
+          limit: size,
+          offset: (number - 1) * size,
+        }),
+        db.select({ total: count() }).from(teamWorkspaces).where(where),
+      ]);
       return {
-        data: twList.map(
-          (tw: TwItem): Record<string, unknown> => ({
-            id: tw.id,
-            type: "team-workspaces",
-            attributes: {
-              access: tw.access,
-              permissions: tw.permissions ?? { runs: "write", variables: "write", "state-versions": "write" },
-            },
-            relationships: {
-              team: { data: { id: tw.teamId, type: "teams" } },
-              workspace: { data: { id: tw.workspaceId, type: "workspaces" } },
-            },
-          }),
-        ),
+        data: list.map(teamWorkspaceResource),
+        ...pagination(request, number, size, counts[0]?.total ?? 0),
       };
     },
   )
@@ -1681,8 +1740,7 @@ export const teamRoutes = new Elysia({ name: "teams" })
     "/api/v2/team-workspaces",
     async ({ body, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
       const { teamId, workspaceId, attrs } = parseTeamWorkspaceRequest(body);
-      const accessInput = attrs["access"] === undefined ? "write" : attrs["access"];
-      const grant = parseTeamWorkspaceGrant(accessInput, attrs["permissions"]);
+      const grant = parseTeamWorkspaceGrant(attrs);
       if ("error" in grant) {
         (set as { status: number }).status = 422;
         return { errors: [{ status: "422", title: "Unprocessable Entity", detail: grant.error }] };
@@ -1705,7 +1763,7 @@ export const teamRoutes = new Elysia({ name: "teams" })
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
       const grantError = await requirePolicyOverrideGrant(
-        grant.value.grantsPolicyOverrides,
+        permissions?.["policy-overrides"] === true,
         ws.orgId,
         user?.id,
         tokenOrgId,
@@ -1716,19 +1774,20 @@ export const teamRoutes = new Elysia({ name: "teams" })
         return { errors: [{ status: "403", title: "Forbidden", detail: grantError.detail }] };
       }
       const id = newResourceId("tw");
-      await db.insert(teamWorkspaces).values({ id, teamId, workspaceId, access, permissions });
+      const relationship = { id, teamId, workspaceId, access, permissions };
+      const created = await db
+        .insert(teamWorkspaces)
+        .values(relationship)
+        .onConflictDoNothing()
+        .returning({ id: teamWorkspaces.id });
+      if (created.length === 0) {
+        (set as { status: number }).status = 422;
+        return {
+          errors: [{ status: "422", title: "Unprocessable Entity", detail: "Team already has workspace access" }],
+        };
+      }
       (set as { status: number }).status = 201;
-      return {
-        data: {
-          id,
-          type: "team-workspaces",
-          attributes: { access, permissions: permissions ?? { runs: "write", variables: "write" } },
-          relationships: {
-            team: { data: { id: teamId, type: "teams" } },
-            workspace: { data: { id: workspaceId, type: "workspaces" } },
-          },
-        },
-      };
+      return { data: teamWorkspaceResource(relationship) };
     },
   )
   .get(
@@ -1748,20 +1807,7 @@ export const teamRoutes = new Elysia({ name: "teams" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      return {
-        data: {
-          id: tw.id,
-          type: "team-workspaces",
-          attributes: {
-            access: tw.access,
-            permissions: tw.permissions ?? { runs: "write", variables: "write", "state-versions": "write" },
-          },
-          relationships: {
-            team: { data: { id: tw.teamId, type: "teams" } },
-            workspace: { data: { id: tw.workspaceId, type: "workspaces" } },
-          },
-        },
-      };
+      return { data: teamWorkspaceResource(tw) };
     },
   )
   .patch(
@@ -1782,15 +1828,13 @@ export const teamRoutes = new Elysia({ name: "teams" })
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
       const attributes = parseTeamPatchAttributes(body);
-      const { accessInput, permissionsInput } = resolveTeamWorkspaceGrantInputs(attributes, tw.access, tw.permissions);
-      const grant = parseTeamWorkspaceGrant(accessInput, permissionsInput);
+      const grant = parseTeamWorkspaceGrant(attributes, tw);
       if ("error" in grant) {
         (set as { status: number }).status = 422;
         return { errors: [{ status: "422", title: "Unprocessable Entity", detail: grant.error }] };
       }
       const grantError = await requirePolicyOverrideGrant(
-        (attributes["access"] !== undefined || attributes["permissions"] !== undefined) &&
-          grant.value.grantsPolicyOverrides,
+        grant.value.permissions?.["policy-overrides"] === true,
         ws.orgId,
         user?.id,
         tokenOrgId,
@@ -1800,25 +1844,17 @@ export const teamRoutes = new Elysia({ name: "teams" })
         (set as { status: number }).status = grantError.status;
         return { errors: [{ status: "403", title: "Forbidden", detail: grantError.detail }] };
       }
-      const updates = buildTeamWorkspaceUpdates(attributes, grant.value);
-      if (Object.keys(updates).length > 0)
-        await db.update(teamWorkspaces).set(updates).where(eq(teamWorkspaces.id, id));
-      const updated = await db.query.teamWorkspaces.findFirst({ where: eq(teamWorkspaces.id, id) });
+      const { access, permissions } = grant.value;
+      const [updated] = await db
+        .update(teamWorkspaces)
+        .set({ access, permissions })
+        .where(eq(teamWorkspaces.id, id))
+        .returning();
       if (updated === undefined) {
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      return {
-        data: {
-          id: updated.id,
-          type: "team-workspaces",
-          attributes: { access: updated.access, permissions: updated.permissions },
-          relationships: {
-            team: { data: { id: updated.teamId, type: "teams" } },
-            workspace: { data: { id: updated.workspaceId, type: "workspaces" } },
-          },
-        },
-      };
+      return { data: teamWorkspaceResource(updated) };
     },
   )
   .delete(

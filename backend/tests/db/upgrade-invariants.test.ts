@@ -1,10 +1,11 @@
+import { bootDatabase, stageMigrationPrefix } from "./migration-prefix";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { drizzle as sqliteDrizzle } from "drizzle-orm/bun-sqlite";
 import { migrate as migrateSqlite } from "drizzle-orm/bun-sqlite/migrator";
 import { drizzle as pgDrizzle } from "drizzle-orm/bun-sql";
 import { migrate as migratePostgres } from "drizzle-orm/bun-sql/migrator";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { databaseConstraint } from "../../src/lib/database-errors";
@@ -15,7 +16,9 @@ import { verifyArtifactReferences } from "../../src/lib/migration/artifacts";
 
 const postgres = process.env["DATABASE_URL"]?.startsWith("postgres") === true;
 const bundled = join(import.meta.dir, postgres ? "../../drizzle/pg" : "../../drizzle");
-const journal = JSON.parse(await readFile(join(bundled, "meta/_journal.json"), "utf8")) as { entries: unknown[] };
+const journal = JSON.parse(await readFile(join(bundled, "meta/_journal.json"), "utf8")) as {
+  entries: { when: number }[];
+};
 
 async function hasColumn(
   execute: (query: string, parameters?: readonly (string | number)[]) => Promise<unknown[]>,
@@ -50,7 +53,8 @@ async function tfectlVersion(): Promise<string> {
   return stdout.trim();
 }
 
-for (const count of new Set([1, Math.max(1, journal.entries.length - 2), Math.max(1, journal.entries.length - 1)])) {
+const beforeJobUniqueness = postgres ? 12 : 16;
+for (const count of [1, beforeJobUniqueness, journal.entries.length - 2, journal.entries.length - 1]) {
   test(`${postgres ? "PostgreSQL" : "SQLite"} upgrade from ${count} bundled migration(s) preserves state, secrets, artifacts and CLI behavior`, async () => {
     const folder = await mkdtemp(join(tmpdir(), "terrence-upgrade-"));
     const artifactRoot = await mkdtemp(join(tmpdir(), "terrence-upgrade-artifacts-"));
@@ -59,13 +63,9 @@ for (const count of new Set([1, Math.max(1, journal.entries.length - 2), Math.ma
     let admin: Bun.SQL | undefined;
     const databaseName = `upgrade_${crypto.randomUUID().replaceAll("-", "")}`;
     try {
-      await cp(bundled, folder, { recursive: true });
-      await writeFile(
-        join(folder, "meta/_journal.json"),
-        JSON.stringify({ ...journal, entries: journal.entries.slice(0, count) }),
-      );
+      await stageMigrationPrefix(bundled, folder, count);
       let execute: (query: string, parameters?: readonly (string | number)[]) => Promise<unknown[]>;
-      let migrate: (path: string) => Promise<void>;
+      let urlForBoot: string;
       if (postgres) {
         const url = new URL(process.env["DATABASE_URL"] ?? "");
         admin = new Bun.SQL(url.toString());
@@ -74,18 +74,17 @@ for (const count of new Set([1, Math.max(1, journal.entries.length - 2), Math.ma
         const connection = new Bun.SQL(url.toString());
         client = connection;
         execute = async (query, parameters = []) => connection.unsafe(query, [...parameters]);
-        migrate = async (path) => {
-          await migratePostgres(pgDrizzle(connection), { migrationsFolder: path });
-        };
+        urlForBoot = url.href;
+        await migratePostgres(pgDrizzle(connection), { migrationsFolder: folder });
       } else {
-        const connection = new Database(":memory:");
+        const file = join(folder, "upgrade.db");
+        urlForBoot = "file:" + file;
+        const connection = new Database(file);
         sqlite = connection;
         execute = async (query, parameters = []) => connection.query(query.replace(/\$\d+/g, "?")).all(...parameters);
-        migrate = async (path) => {
-          migrateSqlite(sqliteDrizzle(connection), { migrationsFolder: path });
-        };
+        migrateSqlite(sqliteDrizzle(connection), { migrationsFolder: folder });
+        connection.run("PRAGMA foreign_keys=ON");
       }
-      await migrate(folder);
 
       const userId = `prior-user-${crypto.randomUUID()}`;
       const username = `prior-username-${crypto.randomUUID()}`;
@@ -138,6 +137,23 @@ for (const count of new Set([1, Math.max(1, journal.entries.length - 2), Math.ma
         "INSERT INTO configuration_versions (id, workspace_id, status, archive_path, created_at) VALUES ($1, $2, $3, $4, $5)",
         [configurationVersionId, workspaceId, "uploaded", archivePath, Date.now()],
       );
+
+      const hasAuthor = await hasColumn(execute, "state_versions", "created_by");
+      if (hasAuthor) await execute("UPDATE state_versions SET created_by=$1 WHERE id=$2", [userId, stateId]);
+      const legacyProjectId = `prior-project-${crypto.randomUUID()}`;
+      const legacySetId = `prior-set-${crypto.randomUUID()}`;
+      await execute("INSERT INTO projects (id, org_id, name, created_at) VALUES ($1,$2,$3,$4)", [
+        legacyProjectId,
+        organizationId,
+        "Prior project",
+        Date.now(),
+      ]);
+      await execute("INSERT INTO variable_sets (id, org_id, parent_project_id, name) VALUES ($1,$2,$3,$4)", [
+        legacySetId,
+        organizationId,
+        legacyProjectId,
+        "Prior project set",
+      ]);
 
       const hasEncryptedVariable = await hasColumn(execute, "workspace_variables", "value_encrypted");
       if (hasEncryptedVariable) {
@@ -192,15 +208,82 @@ for (const count of new Set([1, Math.max(1, journal.entries.length - 2), Math.ma
         );
       }
 
-      await migrate(bundled);
+      if (count === beforeJobUniqueness) {
+        await execute(`INSERT INTO durable_jobs (id,kind,dedupe_key,status,run_after,created_at,updated_at) VALUES
+          ('running','notify','a','running',1,1,1),('queued','notify','a','queued',2,2,2),
+          ('older','notify','b','queued',3,3,3),('newer','notify','b','queued',4,4,4),
+          ('other','webhook','b','queued',5,5,5)`);
+      }
+      if (postgres && count === journal.entries.length - 2) {
+        // Fail on the final stamp, after the preceding migration has run.
+        await execute(`ALTER TABLE drizzle.__drizzle_migrations ADD CONSTRAINT interrupt_upgrade
+          CHECK (created_at < ${journal.entries.at(-1)?.when})`);
+        expect(() => {
+          bootDatabase(urlForBoot, artifactRoot);
+        }).toThrow(/interrupt_upgrade/);
+        expect(await execute("SELECT count(*)::int AS recorded FROM drizzle.__drizzle_migrations")).toEqual([
+          { recorded: count },
+        ]);
+        await execute("ALTER TABLE drizzle.__drizzle_migrations DROP CONSTRAINT interrupt_upgrade");
+      }
+      bootDatabase(urlForBoot, artifactRoot);
+      expect(
+        await execute("SELECT parent_project_id, implicit_project_assignment FROM variable_sets WHERE id = $1", [
+          legacySetId,
+        ]),
+      ).toEqual([{ parent_project_id: legacyProjectId, implicit_project_assignment: postgres ? true : 1 }]);
       expect(await execute("SELECT hyok_enabled FROM workspaces WHERE id = $1", [workspaceId])).toEqual([
         { hyok_enabled: postgres ? false : 0 },
       ]);
       await execute("UPDATE workspaces SET hyok_enabled = TRUE WHERE id = $1", [workspaceId]);
-      await migrate(bundled);
+      const skippedKeys = postgres && count === journal.entries.length - 1;
+      if (skippedKeys) {
+        // Old controllers stamped a whole migration after installing only the
+        // first key per table. Converted databases also use different names.
+        await execute("ALTER TABLE users DROP CONSTRAINT users_email_unique");
+        await execute("ALTER TABLE policy_set_policies DROP CONSTRAINT policy_set_policies_policy_id_policies_id_fk");
+        await execute(
+          "ALTER TABLE provider_set_workspaces RENAME CONSTRAINT provider_set_workspaces_workspace_id_workspaces_id_fk TO fk_provider_set_workspaces_1",
+        );
+        await execute("ALTER TABLE state_versions DROP CONSTRAINT state_versions_created_by_users_id_fk");
+        await execute("UPDATE state_versions SET created_by = 'removed-user' WHERE id = $1", [stateId]);
+      }
+      bootDatabase(urlForBoot, artifactRoot);
       expect(await execute("SELECT hyok_enabled FROM workspaces WHERE id = $1", [workspaceId])).toEqual([
         { hyok_enabled: postgres ? true : 1 },
       ]);
+      if (count === beforeJobUniqueness) {
+        expect(await execute("SELECT id, dedupe_key FROM durable_jobs ORDER BY created_at")).toEqual([
+          { id: "running", dedupe_key: "a" },
+          { id: "queued", dedupe_key: null },
+          { id: "older", dedupe_key: null },
+          { id: "newer", dedupe_key: "b" },
+          { id: "other", dedupe_key: "b" },
+        ]);
+        const duplicate = await execute("UPDATE durable_jobs SET dedupe_key='a' WHERE id='queued'").catch(
+          databaseConstraint,
+        );
+        expect(duplicate).toBe("unique");
+      }
+      if (admin !== undefined) {
+        if (skippedKeys) {
+          expect(await execute("SELECT created_by FROM state_versions WHERE id = $1", [stateId])).toEqual([
+            { created_by: "removed-user" },
+          ]);
+          const rejected = await execute("UPDATE state_versions SET created_by = 'other-missing-user' WHERE id = $1", [
+            stateId,
+          ]).catch(databaseConstraint);
+          expect(rejected).toBe("foreign-key");
+          await execute("UPDATE state_versions SET created_by = $1 WHERE id = $2", [userId, stateId]);
+          await execute("ALTER TABLE state_versions VALIDATE CONSTRAINT state_versions_created_by_users_id_fk");
+        }
+        // Compare the actual installed constraints. A journal can be complete
+        // even when a skipped foreign key silently allows orphan records.
+        const keys = `SELECT conrelid::regclass::text AS source, pg_get_constraintdef(oid) AS definition
+          FROM pg_constraint WHERE contype IN ('f','u') AND connamespace = current_schema()::regnamespace
+          ORDER BY source, definition`;
+        expect(Array.from(await execute(keys))).toEqual(Array.from(await admin.unsafe(keys)));
+      }
       if (hasWorkloadTokens) {
         const retained = await execute(
           "SELECT jti, execution_id, module_test_run_id, assessment_result_id FROM workload_identity_tokens WHERE jti = $1",
@@ -218,6 +301,10 @@ for (const count of new Set([1, Math.max(1, journal.entries.length - 2), Math.ma
         { id: userId, username, password_hash: "retained-hash", is_site_admin: postgres ? false : 0 },
       ]);
 
+      expect(await execute("SELECT created_by FROM state_versions WHERE id=$1", [stateId])).toEqual([
+        { created_by: hasAuthor ? userId : null },
+      ]);
+      if (sqlite !== undefined) expect(await execute("PRAGMA foreign_key_check")).toEqual([]);
       const stateRows = await execute("SELECT state_payload FROM state_versions WHERE id = $1", [stateId]);
       expect(stateRows).toHaveLength(1);
       expect(decryptStatePayload(String((stateRows[0] as { state_payload: unknown }).state_payload))).toBe(stateJson);
@@ -287,5 +374,5 @@ for (const count of new Set([1, Math.max(1, journal.entries.length - 2), Math.ma
       await rm(folder, { recursive: true, force: true });
       await rm(artifactRoot, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 60_000);
 }

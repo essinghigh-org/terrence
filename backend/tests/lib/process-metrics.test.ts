@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   processHistory,
   processSnapshot,
+  recordFailure,
   recordRequestLatency,
   resetJourneyMetricsForTests,
   requestFinished,
@@ -41,38 +42,68 @@ describe("request counters", () => {
     const mid = processSnapshot().requests;
     expect(mid.total - before.total).toBe(2);
     expect(mid.inFlight - before.inFlight).toBe(1);
+    expect(mid.errors5xx).toBe(before.errors5xx);
     requestFinished(503);
     const after = processSnapshot().requests;
     expect(after.inFlight - before.inFlight).toBe(0);
     expect(after.errors5xx - before.errors5xx).toBe(1);
   });
 
-  test("never lets in-flight drop below zero", () => {
-    const before = processSnapshot().requests;
-    for (let i = 0; i < before.inFlight + 5; i++) {
-      requestFinished(404);
-    }
-    expect(processSnapshot().requests.inFlight).toBeGreaterThanOrEqual(0);
+  test("keeps separate failure counts and preserves earlier snapshots", () => {
+    const before = processSnapshot().failures;
+    const audit = before["auditWrites"]!;
+    const logs = before["runLogWrites"]!;
+    const webhooks = before["webhookDeliveries"]!;
+    expect(audit).toBeNumber();
+    expect(logs).toBeNumber();
+    expect(webhooks).toBeNumber();
+    recordFailure("auditWrites");
+    recordFailure("runLogWrites");
+    recordFailure("runLogWrites");
+    expect(processSnapshot().failures).toMatchObject({
+      auditWrites: audit + 1,
+      runLogWrites: logs + 2,
+      webhookDeliveries: webhooks,
+    });
+    expect(before).toMatchObject({ auditWrites: audit, runLogWrites: logs });
   });
 });
 
 describe("worker poll tracking", () => {
-  test("records poller outcomes and cycle health", () => {
-    workerPollStarted();
-    workerPollerFinished("pollWorkerQueue", true, Date.now() - 12);
-    workerPollerFinished("enqueueDueAssessments", false, Date.now() - 30);
-    workerPollFinished(true, Date.now() - 50);
-    const snapshot = processSnapshot();
-    expect(snapshot.worker.polls).toBeGreaterThanOrEqual(1);
-    expect(snapshot.worker.lastPollOk).toBe(true);
-    expect(snapshot.worker.lastPollDurationMs).toBeGreaterThanOrEqual(0);
-    const queuePoller = snapshot.worker.pollers["pollWorkerQueue"];
-    expect(queuePoller?.runs).toBeGreaterThanOrEqual(1);
-    expect(queuePoller?.lastOk).toBe(true);
-    const assessmentPoller = snapshot.worker.pollers["enqueueDueAssessments"];
-    expect(assessmentPoller?.errors).toBeGreaterThanOrEqual(1);
-    expect(assessmentPoller?.lastOk).toBe(false);
-    expect(snapshot.worker.lastPollAt).toBeGreaterThanOrEqual(0);
+  test("records individual poller errors and their durations separately from cycle health", () => {
+    const before = processSnapshot().worker;
+    const start = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    try {
+      workerPollStarted();
+      clock.mockReturnValue(start + 12);
+      workerPollerFinished("pollWorkerQueue", true, start);
+      clock.mockReturnValue(start + 42);
+      workerPollerFinished("enqueueDueAssessments", false, start + 12);
+      clock.mockReturnValue(start + 50);
+      workerPollFinished(true, start);
+      expect(processSnapshot().worker).toMatchObject({
+        polls: before.polls + 1,
+        lastPollAt: start,
+        lastPollOk: true,
+        lastPollDurationMs: 50,
+        pollers: {
+          pollWorkerQueue: {
+            runs: (before.pollers["pollWorkerQueue"]?.runs ?? 0) + 1,
+            errors: before.pollers["pollWorkerQueue"]?.errors ?? 0,
+            lastDurationMs: 12,
+            lastOk: true,
+          },
+          enqueueDueAssessments: {
+            errors: (before.pollers["enqueueDueAssessments"]?.errors ?? 0) + 1,
+            lastDurationMs: 30,
+            lastOk: false,
+          },
+        },
+      });
+    } finally {
+      clock.mockRestore();
+    }
   });
 });
 

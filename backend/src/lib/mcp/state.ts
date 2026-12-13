@@ -1,8 +1,13 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { db } from "../../db";
 import { assessmentResults, stateVersions } from "../../db/schema";
 import { findAuthorizedWorkspace } from "../authorized-resources";
-import { CLIENT_ENCRYPTED_STATE_ERROR, decodeStatePayload, isClientEncryptedState } from "../validation";
+import {
+  CLIENT_ENCRYPTED_STATE_ERROR,
+  decodeStatePayload,
+  isEncryptedStateEnvelope,
+  parseStatePayload,
+} from "../validation";
 import { READ_ONLY_TOOL, toolBadRequest, toolError, type McpSession, type McpTool } from "./types";
 
 /**
@@ -34,6 +39,14 @@ export const stateTools: readonly McpTool[] = [
       );
       if (ws === undefined) return toolError("Workspace not found or not authorized");
       const sv = await db.query.stateVersions.findFirst({
+        columns: { id: true, serial: true, createdAt: true, terraformVersion: true, jsonStateOutputs: true },
+        // A version can have two multi-megabyte representations. Fetch only
+        // the preferred one and decrypt it once for both checks and output.
+        extras: {
+          payload: sql<string | null>`coalesce(${stateVersions.statePayload}, ${stateVersions.jsonState})`.as(
+            "payload",
+          ),
+        },
         where: and(
           eq(stateVersions.workspaceId, wsId),
           eq(stateVersions.status, "finalized"),
@@ -48,16 +61,11 @@ export const stateTools: readonly McpTool[] = [
         createdAt: sv.createdAt,
         terraformVersion: sv.terraformVersion,
       };
-      const payload = sv.statePayload ?? sv.jsonState;
-      if (isClientEncryptedState(payload)) return toolBadRequest(CLIENT_ENCRYPTED_STATE_ERROR);
-      if (payload !== null) {
-        try {
-          const parsed = JSON.parse(decodeStatePayload(payload)) as Record<string, unknown>;
-          result["resources"] = parsed["resources"] ?? [];
-          result["outputs"] = parsed["outputs"] ?? {};
-        } catch {
-          // not parseable
-        }
+      const parsed = sv.payload === null ? null : parseStatePayload(sv.payload);
+      if (isEncryptedStateEnvelope(parsed)) return toolBadRequest(CLIENT_ENCRYPTED_STATE_ERROR);
+      if (parsed !== null) {
+        result["resources"] = parsed["resources"] ?? [];
+        result["outputs"] = parsed["outputs"] ?? {};
       }
       if (sv.jsonStateOutputs !== null) {
         try {

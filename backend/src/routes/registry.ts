@@ -33,7 +33,7 @@ import {
   checkOrganizationPermission,
   checkOrgPermission,
   checkRegistryReadPermission,
-  checkRunRegistryRead,
+  registryProducerAccess,
   pageRequest,
   pagination,
   type DeepReadonly,
@@ -55,6 +55,7 @@ import {
   type ModuleTestEnvironmentFactory,
 } from "../lib/module-tests";
 import { cachedOrgByName } from "../lib/cached-lookups";
+import { encryptSecret, isEncryptedSecret } from "../lib/secrets";
 import { isUniqueConstraintError } from "../lib/validation";
 import { cancelDurableJobs, enqueueDurableJob } from "../lib/durable-jobs";
 import {
@@ -112,30 +113,204 @@ function registryNotFound(set: SetObj): { errors: { status: string; title: strin
   return { errors: [{ status: "404", title: "Not Found" }] };
 }
 
-/** Resolve a registry module by its namespace/name/provider triple and verify
- * the caller may read it, so protocol endpoints share one lookup+guard path. */
-async function findRegistryModule(
-  namespace: string,
-  name: string,
-  provider: string,
-  userId: string | undefined,
-  tokenOrgId: string | null | undefined,
-  run: { runId: string; workspaceId: string; organizationId: string } | null | undefined,
-): Promise<ModItem | undefined> {
-  const mod = await db.query.registryModules.findFirst({
-    where: and(
-      eq(registryModules.namespace, namespace),
-      eq(registryModules.name, name),
-      eq(registryModules.provider, provider),
-    ),
-  });
-  if (mod === undefined) return undefined;
-  if (
-    !checkRunRegistryRead(run, mod.orgId) &&
-    !(await checkRegistryReadPermission(userId, mod.orgId, "modules", tokenOrgId))
-  )
-    return undefined;
+function registryInvalid(set: SetObj, detail: string): { errors: { status: string; title: string; detail: string }[] } {
+  (set as { status: number }).status = 422;
+  return { errors: [{ status: "422", title: "Unprocessable Entity", detail }] };
+}
+
+// Only install endpoints can use a run's organization. It never becomes a
+// management credential for the producer or the consumer.
+function registryAccess({ user, orgId, teamId, run }: ParamCtx, kind: "modules" | "providers") {
+  const column = kind === "modules" ? registryModules.orgId : registryProviders.orgId;
+  return inArray(
+    column,
+    db
+      .select({ id: organizations.id })
+      .from(organizations)
+      .where(registryProducerAccess(user?.id, kind, run?.organizationId ?? orgId, teamId)),
+  );
+}
+
+function moduleAddress(params: ParamCtx["params"]) {
+  return and(
+    eq(registryModules.namespace, params["namespace"] ?? ""),
+    eq(registryModules.name, params["name"] ?? ""),
+    eq(registryModules.provider, params["provider"] ?? ""),
+  );
+}
+
+function publishedVersion() {
+  return and(
+    eq(registryModuleVersions.status, "ok"),
+    or(eq(registryModuleVersions.isRevoked, false), isNull(registryModuleVersions.isRevoked)),
+  );
+}
+
+async function findRegistryModule(context: ParamCtx) {
+  const [mod] = await db
+    .select({ id: registryModules.id })
+    .from(registryModules)
+    .where(and(moduleAddress(context.params), registryAccess(context, "modules")));
   return mod;
+}
+
+function moduleArchivePath(params: ParamCtx["params"]): string {
+  return `/api/registry/v1/modules/${params["namespace"]}/${params["name"]}/${params["provider"]}/${params["version"]}/archive.tar.gz`;
+}
+
+async function publishedArchive(context: ParamCtx, signed = false) {
+  const { params } = context;
+  const [row] = await db
+    .select({ archivePath: registryModuleVersions.archivePath })
+    .from(registryModules)
+    .innerJoin(registryModuleVersions, eq(registryModuleVersions.moduleId, registryModules.id))
+    .where(
+      and(
+        moduleAddress(params),
+        eq(registryModuleVersions.version, params["version"] ?? ""),
+        publishedVersion(),
+        signed ? undefined : registryAccess(context, "modules"),
+      ),
+    );
+  if (row?.archivePath == null) return undefined;
+  const file = Bun.file(row.archivePath);
+  return (await file.exists()) ? file : undefined;
+}
+
+async function findRegistryProvider(context: ParamCtx) {
+  const { params } = context;
+  const [provider] = await db
+    .select()
+    .from(registryProviders)
+    .where(
+      and(
+        eq(registryProviders.namespace, params["namespace"] ?? ""),
+        eq(registryProviders.type, params["type"] ?? ""),
+        registryAccess(context, "providers"),
+      ),
+    );
+  return provider;
+}
+
+async function protocolModules(context: ParamCtx) {
+  const namespace = context.params?.["namespace"];
+  const name = context.params?.["name"];
+  const term = (context.query?.["q"] ?? "").trim();
+  const search =
+    namespace === undefined && term !== ""
+      ? or(
+          caseInsensitiveLike(registryModules.name, `%${term}%`),
+          caseInsensitiveLike(registryModules.namespace, `%${term}%`),
+          caseInsensitiveLike(registryModules.provider, `%${term}%`),
+        )
+      : undefined;
+  const query = db
+    .select({
+      id: registryModules.id,
+      namespace: registryModules.namespace,
+      name: registryModules.name,
+      provider: registryModules.provider,
+    })
+    .from(registryModules)
+    .where(
+      and(
+        registryAccess(context, "modules"),
+        namespace === undefined ? undefined : eq(registryModules.namespace, namespace),
+        name === undefined ? undefined : eq(registryModules.name, name),
+        search,
+      ),
+    )
+    .orderBy(asc(registryModules.namespace), asc(registryModules.name), asc(registryModules.provider));
+  const rows = await (namespace === undefined ? query.limit(50) : query);
+  if (name !== undefined && !rows.length) return registryNotFound(context.set);
+  // The list of providers for a single module doesn't include versions.
+  const releases = name === undefined ? await availableReleases(rows.map((m) => m.id)) : undefined;
+  return {
+    modules: rows.map((m) => {
+      const versions = (releases?.get(m.id) ?? []).map(({ version }) => ({ version }));
+      return {
+        id: `${m.namespace}/${m.name}/${m.provider}`,
+        owner: m.namespace,
+        namespace: m.namespace,
+        name: m.name,
+        provider: m.provider,
+        ...(name === undefined ? { version: versions[0]?.version ?? null } : {}),
+        versions,
+      };
+    }),
+  };
+}
+
+async function protocolProviders(context: ParamCtx) {
+  const search = (context.query?.["q"] ?? "").trim();
+  const providers = await db
+    .select({ id: registryProviders.id, namespace: registryProviders.namespace, type: registryProviders.type })
+    .from(registryProviders)
+    .where(
+      and(
+        registryAccess(context, "providers"),
+        search === ""
+          ? undefined
+          : or(
+              caseInsensitiveLike(registryProviders.namespace, `%${search}%`),
+              caseInsensitiveLike(registryProviders.type, `%${search}%`),
+            ),
+      ),
+    )
+    .orderBy(asc(registryProviders.namespace), asc(registryProviders.type))
+    .limit(50);
+  if (providers.length === 0) return { versions: [] };
+  const versions = await db
+    .select({
+      providerId: registryProviderVersions.providerId,
+      version: registryProviderVersions.version,
+      protocols: registryProviderVersions.protocols,
+    })
+    .from(registryProviderVersions)
+    .where(
+      inArray(
+        registryProviderVersions.providerId,
+        providers.map((p) => p.id),
+      ),
+    );
+  const releases = Map.groupBy(versions, (row) => row.providerId);
+  return {
+    versions: providers.map((p) => ({
+      id: `${p.namespace}/${p.type}`,
+      namespace: p.namespace,
+      versions: sortModuleVersionsDescending(releases.get(p.id) ?? []).map((v) => ({
+        version: v.version,
+        protocols: v.protocols ?? ["5.0"],
+        platforms: [],
+      })),
+    })),
+  };
+}
+
+async function providerPlatforms(context: ParamCtx) {
+  const prov = await findRegistryProvider(context);
+  if (prov === undefined) return { versions: [] };
+  const rows = await db
+    .select({
+      version: registryProviderVersions.version,
+      protocols: registryProviderVersions.protocols,
+      os: registryProviderPlatforms.os,
+      arch: registryProviderPlatforms.arch,
+    })
+    .from(registryProviderVersions)
+    .leftJoin(registryProviderPlatforms, eq(registryProviderPlatforms.versionId, registryProviderVersions.id))
+    .where(eq(registryProviderVersions.providerId, prov.id))
+    .orderBy(asc(registryProviderPlatforms.os), asc(registryProviderPlatforms.arch));
+  const releases = Map.groupBy(rows, (row) => row.version);
+  return {
+    versions: sortModuleVersionsDescending(
+      [...releases].map(([version, platforms]) => ({
+        version,
+        protocols: platforms[0]?.protocols ?? ["5.0"],
+        platforms: platforms.flatMap(({ os, arch }) => (os === null || arch === null ? [] : [{ os, arch }])),
+      })),
+    ),
+  };
 }
 
 type ParamCtx = Readonly<{
@@ -167,6 +342,8 @@ export function registryProviderResource(
   value: Omit<ProvItem, "tagBindings">,
   orgName: string,
 ): Record<string, unknown> {
+  // Provider identity is immutable. Both timestamps must survive a refresh.
+  const createdAt = new Date(value.createdAt).toISOString();
   return {
     id: value.id,
     type: "registry-providers",
@@ -174,7 +351,8 @@ export function registryProviderResource(
       namespace: value.namespace,
       name: value.type,
       "registry-name": value.registryName,
-      "created-at": new Date(value.createdAt).toISOString(),
+      "created-at": createdAt,
+      "updated-at": createdAt,
     },
     relationships: { organization: { data: { id: orgName, type: "organizations" } } },
   };
@@ -278,22 +456,70 @@ function latestUsableProviderSource(moduleProvider: string, versions: readonly M
   return latest === undefined ? null : primaryProviderSource(moduleProvider, latest.metadata);
 }
 
-// RegistryModule carry a pointer `organization` relationship plus attributes
-// the provider's model dereferences (status, publishing-mechanism, no-code);
-// omitting any makes the provider nil-deref or return inconsistently.
+type NoCodeReference = Pick<NoCodeItem, "id" | "moduleId" | "enabled">;
+type ModuleReadAccess = Readonly<{ canManage: boolean; canReadNoCode: boolean }>;
+
+async function moduleReadAccess(
+  orgId: string,
+  userId: string | undefined,
+  tokenOrgId: string | null | undefined,
+  teamId: string | null | undefined,
+): Promise<ModuleReadAccess> {
+  const canManage = await checkOrganizationPermission(orgId, userId, tokenOrgId, teamId ?? null, "manage-modules");
+  // Cross-organization registry sharing does not grant access to the
+  // producer's no-code configuration.
+  const canReadNoCode = canManage || (await checkOrgPermission(userId, orgId, "member", tokenOrgId));
+  return { canManage, canReadNoCode };
+}
+
+async function noCodeReferences(moduleIds: readonly string[]): Promise<Map<string, NoCodeReference>> {
+  if (moduleIds.length === 0) return new Map();
+  const rows = await db.query.noCodeModules.findMany({
+    columns: { id: true, moduleId: true, enabled: true },
+    where: inArray(noCodeModules.moduleId, [...moduleIds]),
+  });
+  return new Map(rows.map((row) => [row.moduleId, row]));
+}
+
+function moduleRepositoryResource(m: ModItem): Record<string, unknown> | null {
+  if (m.publishingMechanism !== "vcs") return null;
+  return {
+    identifier: m.repositoryIdentifier,
+    "display-identifier": m.repositoryDisplayIdentifier,
+    "repository-url": m.repositoryUrl,
+    "repository-http-url": m.repositoryUrl,
+    branch: m.branch ?? "",
+    tags: m.publishingWorkflow === "tag",
+    "source-directory": m.sourceDirectory,
+    "ingress-submodules": m.ingressSubmodules,
+    "tag-prefix": m.tagPrefix,
+    ...(m.vcsConnectionType === "github-app" ? { "github-app-installation-id": m.vcsConnectionId } : {}),
+    ...(m.vcsConnectionType === "oauth-token" ? { "oauth-token-id": m.vcsConnectionId } : {}),
+  };
+}
+
+// go-tfe requires the organization relationship, even on an unpublished module.
 export async function registryModuleResource(
   m: ModItem,
   orgName: string,
   canManage: boolean,
-  suppliedVersions?: readonly ModVerItem[],
+  options: Readonly<{
+    canReadNoCode?: boolean;
+    versions?: readonly ModVerItem[];
+    noCode?: NoCodeReference | null;
+  }> = {},
 ): Promise<Record<string, unknown>> {
-  const versions = sortModuleVersionsDescending(
-    suppliedVersions ??
-      (await db.query.registryModuleVersions.findMany({
+  const [unsorted, noCode] = await Promise.all([
+    options.versions ??
+      db.query.registryModuleVersions.findMany({
         where: eq(registryModuleVersions.moduleId, m.id),
         orderBy: [desc(registryModuleVersions.createdAt)],
-      })),
-  );
+      }),
+    options.noCode === undefined && (canManage || options.canReadNoCode)
+      ? noCodeReferences([m.id]).then((refs) => refs.get(m.id))
+      : options.noCode,
+  ]);
+  const versions = sortModuleVersionsDescending(unsorted);
   return {
     id: m.id,
     type: "registry-modules",
@@ -303,7 +529,7 @@ export async function registryModuleResource(
       "provider-source": latestUsableProviderSource(m.provider, versions),
       namespace: m.namespace,
       "registry-name": "private",
-      "no-code": false,
+      "no-code": noCode?.enabled === true,
       description: m.description,
       "publishing-mechanism": m.publishingMechanism,
       "publishing-workflow": m.publishingWorkflow,
@@ -311,23 +537,11 @@ export async function registryModuleResource(
       "version-statuses": versions.map((version) => ({
         version: version.version,
         status: version.status,
+        error: version.ingestError ?? "",
         deprecated: version.isDeprecated === true,
         revoked: version.isRevoked === true,
       })),
-      "vcs-repo":
-        m.publishingMechanism === "vcs"
-          ? {
-              identifier: m.repositoryIdentifier,
-              "display-identifier": m.repositoryDisplayIdentifier,
-              "repository-url": m.repositoryUrl,
-              branch: m.branch ?? "",
-              "source-directory": m.sourceDirectory,
-              "ingress-submodules": m.ingressSubmodules,
-              "tag-prefix": m.tagPrefix,
-              ...(m.vcsConnectionType === "github-app" ? { "github-app-installation-id": m.vcsConnectionId } : {}),
-              ...(m.vcsConnectionType === "oauth-token" ? { "oauth-token-id": m.vcsConnectionId } : {}),
-            }
-          : null,
+      "vcs-repo": moduleRepositoryResource(m),
       "last-successful-sync-at":
         m.lastSuccessfulSyncAt === null ? null : new Date(m.lastSuccessfulSyncAt).toISOString(),
       "last-sync-attempt-at": m.lastSyncAttemptAt === null ? null : new Date(m.lastSyncAttemptAt).toISOString(),
@@ -336,12 +550,15 @@ export async function registryModuleResource(
       "updated-at": new Date(m.updatedAt ?? m.createdAt).toISOString(),
       permissions: {
         "can-delete": canManage,
-        "can-resync": canManage && m.publishingMechanism === "vcs",
+        "can-resync": canManage && m.publishingWorkflow === "tag",
         "can-retry": canManage,
       },
     },
     relationships: {
       organization: { data: { id: orgName, type: "organizations" } },
+      // Omit absent relationships. The provider indexes the first element
+      // whenever go-tfe returns a non-nil no-code-modules slice.
+      ...(noCode ? { "no-code-modules": { data: [{ id: noCode.id, type: "no-code-modules" }] } } : {}),
       versions: { data: [] },
       tags: { data: [] },
     },
@@ -366,21 +583,35 @@ async function moduleTestTarget(
   return version === undefined ? undefined : { mod, version };
 }
 
-async function availableModuleVersions(moduleId: string): Promise<ModVerItem[]> {
-  const versions = await db.query.registryModuleVersions.findMany({
-    where: eq(registryModuleVersions.moduleId, moduleId),
-    orderBy: [desc(registryModuleVersions.createdAt)],
-  });
-  const available = await Promise.all(
-    versions.map(
-      async (version): Promise<boolean> =>
-        version.status === "ok" &&
-        version.isRevoked !== true &&
-        version.archivePath !== null &&
-        (await Bun.file(version.archivePath).exists()),
-    ),
-  );
-  return sortModuleVersionsDescending(versions.filter((_, index): boolean => available[index] === true));
+type Release = Pick<ModVerItem, "id" | "moduleId" | "version" | "status" | "isRevoked" | "archivePath">;
+
+// Namespace listings can span many modules. Keep bind lists and concurrent
+// filesystem checks bounded, and leave READMEs and other metadata in the DB.
+async function availableReleases(moduleIds: readonly string[]): Promise<Map<string, Release[]>> {
+  const releases = new Map<string, Release[]>();
+  const { id, moduleId, version, status, isRevoked, archivePath } = registryModuleVersions;
+  for (let i = 0; i < moduleIds.length; i += 500) {
+    const rows = await db
+      .select({ id, moduleId, version, status, isRevoked, archivePath })
+      .from(registryModuleVersions)
+      .where(and(inArray(moduleId, moduleIds.slice(i, i + 500)), publishedVersion()));
+    for (let j = 0; j < rows.length; j += 128) {
+      await Promise.all(
+        rows.slice(j, j + 128).map(async (row) => {
+          if (row.archivePath === null || !(await Bun.file(row.archivePath).exists())) return;
+          const list = releases.get(row.moduleId) ?? [];
+          list.push(row);
+          releases.set(row.moduleId, list);
+        }),
+      );
+    }
+  }
+  for (const [key, list] of releases) releases.set(key, sortModuleVersionsDescending(list));
+  return releases;
+}
+
+async function availableModuleVersions(moduleId: string): Promise<Release[]> {
+  return (await availableReleases([moduleId])).get(moduleId) ?? [];
 }
 
 async function deleteRegistryModuleAndArchives(moduleId: string): Promise<void> {
@@ -860,7 +1091,9 @@ function variableOptionValues(
 ): VariableOptionInput | Readonly<{ error: string }> {
   const variableName = values["variable-name"];
   const variableType = values["variable-type"];
-  const options = values["options"];
+  // go-tfe represents free-text fields with a null list and sends number
+  // and boolean choices as strings. Validate without changing their wire type.
+  const options = values["options"] === null ? [] : values["options"];
   if (typeof variableName !== "string" || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(variableName)) {
     return { error: "variable-name must be a valid Terraform variable name" };
   }
@@ -868,7 +1101,16 @@ function variableOptionValues(
   const terraformType = parseTerraformType(variableType.trim());
   if (terraformType === undefined) return { error: `variable-type is invalid for ${variableName}` };
   if (!Array.isArray(options)) return { error: `options must be an array for ${variableName}` };
-  if (!options.every((option: unknown): boolean => matchesTerraformType(option, terraformType))) {
+  const valid = options.every((option: unknown): boolean => {
+    if (matchesTerraformType(option, terraformType)) return true;
+    if (typeof option !== "string" || option.length === 0) return false;
+    try {
+      return matchesTerraformType(JSON.parse(option), terraformType);
+    } catch {
+      return false;
+    }
+  });
+  if (!valid) {
     return { error: `options must match variable-type for ${variableName}` };
   }
   return { id, variableName, variableType: variableType.trim(), options };
@@ -1058,7 +1300,9 @@ function parseVcsNaming(
 }
 
 function parseVcsConnection(vcsRepo: Readonly<Record<string, unknown>>): VcsModuleConnection {
-  const githubAppInstallationId = vcsRepo["github-app-installation-id"];
+  // The provider sends an empty GitHub App ID alongside a real OAuth token.
+  const rawAppId = vcsRepo["github-app-installation-id"];
+  const githubAppInstallationId = rawAppId === "" ? undefined : rawAppId;
   const oauthTokenId = vcsRepo["oauth-token-id"];
   const connectionCount =
     Number(typeof githubAppInstallationId === "string" && githubAppInstallationId !== "") +
@@ -1079,18 +1323,21 @@ function parseVcsOptions(
   const tagPrefix = typeof rawTagPrefix === "string" ? rawTagPrefix.trim() : "";
   const rawInitialVersion = attributes["initial-version"] ?? attributes["version"];
   const initialVersion = typeof rawInitialVersion === "string" ? rawInitialVersion.replace(/^v/, "") : "0.0.0";
-  const identifierParts = identifier.split("/");
-  const identifierValid =
-    (identifierParts.length === 2 &&
-      identifierParts.every((part): boolean => /^(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$/.test(part))) ||
-    parseAzureDevOpsRepository(identifier) !== undefined;
   return {
     sourceDirectory,
     tagPrefix,
     initialVersion,
-    identifierValid,
+    identifierValid: validVcsModuleIdentifier(identifier),
     ingressSubmodules: vcsRepo["ingress-submodules"] === undefined ? false : vcsRepo["ingress-submodules"],
   };
+}
+
+function validVcsModuleIdentifier(identifier: string): boolean {
+  const parts = identifier.split("/");
+  return (
+    (parts.length === 2 && parts.every((part): boolean => /^(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$/.test(part))) ||
+    parseAzureDevOpsRepository(identifier) !== undefined
+  );
 }
 
 function isValidSourceDirectory(sourceDirectory: string): boolean {
@@ -1240,6 +1487,112 @@ async function checkVcsRepositoryAccess(
   return null;
 }
 
+// go-tfe routes tag-based OAuth registration to /registry-modules. That
+// path carries no organization, so use the token's owning organization.
+async function vcsModuleOrganization(
+  orgName: string | undefined,
+  vcsRepo: Readonly<Record<string, unknown>>,
+): Promise<Pick<OrgItem, "id" | "name"> | undefined> {
+  const requested = vcsRepo["organization-name"];
+  if (orgName !== undefined) {
+    if (requested !== undefined && requested !== "" && requested !== orgName) return undefined;
+    return cachedOrgByName(orgName);
+  }
+  const tokenId = vcsRepo["oauth-token-id"];
+  if (typeof tokenId !== "string" || tokenId === "") return undefined;
+  const [owner] = await db
+    .select({ id: organizations.id, name: organizations.name })
+    .from(oauthTokens)
+    .innerJoin(oauthClients, eq(oauthClients.id, oauthTokens.oauthClientId))
+    .innerJoin(organizations, eq(organizations.id, oauthClients.orgId))
+    .where(eq(oauthTokens.id, tokenId));
+  return requested === undefined || requested === "" || requested === owner?.name ? owner : undefined;
+}
+
+type ModuleRepository = Pick<
+  ModItem,
+  "vcsConnectionType" | "vcsConnectionId" | "repositoryIdentifier" | "repositoryDisplayIdentifier" | "repositoryUrl"
+>;
+
+async function resolveModuleRepository(
+  orgId: string,
+  identifier: string,
+  connection: VcsModuleConnection,
+  vcsRepo: Readonly<Record<string, unknown>>,
+  ingressSubmodules: boolean,
+): Promise<ModuleRepository | Readonly<{ error: string }>> {
+  const status = await resolveVcsConnection(orgId, connection);
+  if (!status.available) return { error: "The selected VCS connection is unavailable or unsupported" };
+  if (ingressSubmodules && status.azureDevOps !== true)
+    return { error: "Submodule ingress requires Azure DevOps Services" };
+  const result = buildVcsRepositoryUrl(status.repositoryBaseUrl, vcsRepo["repository-url"], identifier);
+  if ("error" in result) return result;
+  const error = await checkVcsRepositoryAccess(orgId, connection, identifier);
+  if (error !== null) return { error };
+  const ref = vcsConnectionRef(connection);
+  return {
+    vcsConnectionType: ref.type,
+    vcsConnectionId: ref.id,
+    repositoryIdentifier: identifier,
+    repositoryDisplayIdentifier: vcsDisplayIdentifier(vcsRepo, identifier),
+    repositoryUrl: result.url,
+  };
+}
+
+async function createVcsRegistryModule({
+  params,
+  body,
+  user,
+  orgId: tokenOrgId,
+  teamId,
+  set,
+}: Omit<ParamCtx, "params"> & Readonly<{ params?: ParamCtx["params"] }>): Promise<unknown> {
+  const envelope = parseVcsEnvelope(body);
+  const org = await vcsModuleOrganization(params?.["org_name"], envelope.vcsRepo);
+  if (
+    org === undefined ||
+    !(await checkOrganizationPermission(org.id, user?.id, tokenOrgId, teamId ?? null, "manage-modules"))
+  )
+    return registryNotFound(set);
+  const naming = parseVcsNaming(envelope.attributes, envelope.vcsRepo);
+  const connection = parseVcsConnection(envelope.vcsRepo);
+  const options = parseVcsOptions(envelope.attributes, envelope.vcsRepo, naming.identifier);
+  const error = vcsModuleFieldError(envelope.data, naming, connection, options);
+  if (error !== null) return registryInvalid(set, error);
+  const workflow = moduleWorkflow(envelope.vcsRepo);
+  if ("error" in workflow) return registryInvalid(set, workflow.error);
+  const repository = await resolveModuleRepository(
+    org.id,
+    naming.identifier,
+    connection,
+    envelope.vcsRepo,
+    options.ingressSubmodules === true,
+  );
+  if ("error" in repository) return registryInvalid(set, repository.error);
+  const id = newResourceId("mod");
+  const [created] = await db
+    .insert(registryModules)
+    .values({
+      id,
+      orgId: org.id,
+      namespace: org.name,
+      name: naming.name,
+      provider: naming.provider,
+      publishingMechanism: "vcs",
+      publishingWorkflow: connection.branch === null ? "tag" : "branch",
+      ...repository,
+      sourceDirectory: options.sourceDirectory,
+      ingressSubmodules: options.ingressSubmodules === true,
+      tagPrefix: options.tagPrefix,
+      branch: connection.branch,
+      status: "pending",
+    })
+    .onConflictDoNothing()
+    .returning({ id: registryModules.id });
+  if (!created) return registryInvalid(set, "This private module already exists");
+  return finishVcsModuleCreation(id, connection.branch, options.initialVersion, org.name, set);
+}
+
 async function finishVcsModuleCreation(
   id: string,
   branch: string | null,
@@ -1280,10 +1633,10 @@ function variableOptionResource(option: NoCodeVariableOptionItem): Record<string
 
 function noCodeResource(
   noCode: NoCodeItem,
-  org: OrgItem,
+  org: Pick<OrgItem, "name">,
   mod: ModItem,
-  version: ModVerItem,
-  options: readonly NoCodeVariableOptionItem[],
+  version: Pick<ModVerItem, "version">,
+  options: readonly Pick<NoCodeVariableOptionItem, "id">[],
 ): Record<string, unknown> {
   return {
     id: noCode.id,
@@ -1309,74 +1662,62 @@ function noCodeResource(
   };
 }
 
-async function replaceVariableOptions(noCodeModuleId: string, options: readonly VariableOptionInput[]): Promise<void> {
-  await db.delete(noCodeVariableOptions).where(eq(noCodeVariableOptions.noCodeModuleId, noCodeModuleId));
-  if (options.length === 0) return;
-  const now = Date.now();
-  await db.insert(noCodeVariableOptions).values(
-    options.map((option): typeof noCodeVariableOptions.$inferInsert => ({
-      id: newResourceId("ncvaropt"),
-      noCodeModuleId,
-      variableName: option.variableName,
-      variableType: option.variableType,
-      options: [...option.options],
-      createdAt: now,
-      updatedAt: now,
-    })),
-  );
-}
+class NoCodeOptionError extends Error {}
 
-async function validateVariableOptionPatch(
+async function writeNoCodeOptions(
+  tx: Readonly<Pick<typeof db, "query" | "insert" | "delete" | "update">>,
   noCodeModuleId: string,
-  options: readonly VariableOptionInput[],
-): Promise<Readonly<{ error: string }> | undefined> {
-  const existing = await db.query.noCodeVariableOptions.findMany({
-    where: eq(noCodeVariableOptions.noCodeModuleId, noCodeModuleId),
+  input: NoCodeInput,
+  create: boolean,
+): Promise<readonly NoCodeVariableOptionItem[]> {
+  const where = eq(noCodeVariableOptions.noCodeModuleId, noCodeModuleId);
+  const next = input.variableOptions;
+  // The provider submits a complete ordered list with its registry-module
+  // relationship. A standalone PATCH can still address individual option IDs.
+  const replace =
+    create || (input.moduleId !== undefined && next !== undefined && next.every((option) => option.id === undefined));
+  if (next !== undefined && (replace || next.length === 0)) {
+    await tx.delete(noCodeVariableOptions).where(where);
+  }
+  if (next?.length) {
+    const now = Date.now();
+    const additions = next.filter((option) => replace || option.id === undefined);
+    if (additions.length > 0) {
+      // UUIDv7 preserves the provider's list order when creation timestamps tie.
+      await tx.insert(noCodeVariableOptions).values(
+        additions.map((option) => ({
+          id: `ncvaropt-${Bun.randomUUIDv7()}`,
+          noCodeModuleId,
+          variableName: option.variableName,
+          variableType: option.variableType,
+          options: [...option.options],
+          createdAt: now,
+          updatedAt: now,
+        })),
+      );
+    }
+    if (!replace) {
+      for (const option of next) {
+        if (option.id === undefined) continue;
+        const [updated] = await tx
+          .update(noCodeVariableOptions)
+          .set({
+            variableName: option.variableName,
+            variableType: option.variableType,
+            options: [...option.options],
+            updatedAt: now,
+          })
+          .where(and(where, eq(noCodeVariableOptions.id, option.id)))
+          .returning({ id: noCodeVariableOptions.id });
+        if (!updated)
+          throw new NoCodeOptionError(`variable-options ${option.id} does not belong to this no-code module`);
+      }
+    }
+  }
+  return tx.query.noCodeVariableOptions.findMany({
+    where,
+    orderBy: [asc(noCodeVariableOptions.createdAt), asc(noCodeVariableOptions.id)],
   });
-  const namesById = new Map(existing.map((option): [string, string] => [option.id, option.variableName]));
-  for (const option of options) {
-    if (option.id !== undefined && !namesById.has(option.id)) {
-      return { error: `variable-options ${option.id} does not belong to this no-code module` };
-    }
-    namesById.set(option.id ?? `new-${crypto.randomUUID()}`, option.variableName);
-  }
-  const names = [...namesById.values()];
-  return new Set(names).size === names.length
-    ? undefined
-    : { error: "variable-options variable-name values must be unique for this no-code module" };
-}
-
-async function patchVariableOptions(
-  noCodeModuleId: string,
-  options: readonly VariableOptionInput[],
-): Promise<Readonly<{ error: string }> | undefined> {
-  for (const option of options) {
-    if (option.id === undefined) {
-      await db.insert(noCodeVariableOptions).values({
-        id: newResourceId("ncvaropt"),
-        noCodeModuleId,
-        variableName: option.variableName,
-        variableType: option.variableType,
-        options: [...option.options],
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      });
-      continue;
-    }
-    const existing = await db.query.noCodeVariableOptions.findFirst({ where: eq(noCodeVariableOptions.id, option.id) });
-    if (existing?.noCodeModuleId !== noCodeModuleId)
-      return { error: `variable-options ${option.id} does not belong to this no-code module` };
-    await db
-      .update(noCodeVariableOptions)
-      .set({
-        variableName: option.variableName,
-        variableType: option.variableType,
-        options: [...option.options],
-        updatedAt: Date.now(),
-      })
-      .where(eq(noCodeVariableOptions.id, option.id));
-  }
-  return undefined;
 }
 
 function testVariableResource(variable: DeepReadonly<typeof testVariables.$inferSelect>): Record<string, unknown> {
@@ -1386,7 +1727,7 @@ function testVariableResource(variable: DeepReadonly<typeof testVariables.$infer
     type: "vars",
     attributes: {
       key: raw.key,
-      value: raw.value,
+      value: raw.sensitive ? null : raw.value,
       description: raw.description ?? "",
       category: raw.category,
       hcl: raw.hcl,
@@ -1416,7 +1757,7 @@ async function findTestVarsModule(
   const namespace = params.namespace ?? "";
   const moduleName = params.module_name ?? "";
   const provider = params.provider ?? "";
-  if (orgName === "" || moduleName === "" || provider === "") return undefined;
+  if (params.registry_name !== "private" || orgName === "" || moduleName === "" || provider === "") return undefined;
   const org = await cachedOrgByName(orgName);
   if (org === undefined) return undefined;
   return db.query.registryModules.findFirst({
@@ -1430,7 +1771,20 @@ async function findTestVarsModule(
 }
 
 type TestVariableRow = DeepReadonly<typeof testVariables.$inferSelect>;
-type TestVariableFieldInput = Exclude<ReturnType<typeof testVariableInput>, Readonly<{ error: string }>>;
+type TestVariableFields = Partial<
+  Pick<typeof testVariables.$inferSelect, "key" | "value" | "sensitive" | "hcl" | "category" | "description">
+>;
+
+async function testVariableFieldsForWrite(
+  input: Readonly<TestVariableFields>,
+  previous?: TestVariableRow,
+): Promise<Readonly<TestVariableFields>> {
+  if (!(input.sensitive ?? previous?.sensitive)) return input;
+  // Preserve a sealed value on metadata edits. Legacy plaintext is protected
+  // on the next edit, and newly supplied values are always treated as plaintext.
+  if (input.value === undefined && previous?.sensitive && isEncryptedSecret(previous.value)) return input;
+  return { ...input, value: await encryptSecret(input.value ?? previous?.value ?? "", { force: true }) };
+}
 
 async function resolveTestVariableForWrite(
   params: TestVarsParams,
@@ -1439,67 +1793,17 @@ async function resolveTestVariableForWrite(
   teamId: string | null | undefined,
   set: SetObj,
 ): Promise<Readonly<{ variable: TestVariableRow } | { failure: unknown }>> {
-  const variable = await findTestVariable(params);
-  if (
-    variable === undefined ||
-    !(await checkOrganizationPermission(
-      (await findTestVarsModule(params))?.orgId ?? "",
-      userId,
-      tokenOrgId,
-      teamId ?? null,
-      "manage-modules",
-    ))
-  ) {
-    (set as { status: number }).status = 404;
-    return { failure: { errors: [{ status: "404", title: "Not Found" }] } };
-  }
-  return { variable };
-}
-
-async function validateTestVariableKey(
-  moduleId: string,
-  excludeId: string,
-  key: string,
-  set: SetObj,
-): Promise<{ failure: unknown } | null> {
-  if (key.trim() === "") {
-    (set as { status: number }).status = 422;
-    return { failure: { errors: [{ status: "422", title: "Unprocessable Entity", detail: "key must not be empty" }] } };
-  }
-  const dup = await db.query.testVariables.findFirst({
-    where: and(eq(testVariables.moduleId, moduleId), eq(testVariables.key, key), ne(testVariables.id, excludeId)),
-  });
-  if (dup !== undefined) {
-    (set as { status: number }).status = 422;
-    return {
-      failure: {
-        errors: [
-          { status: "422", title: "Unprocessable Entity", detail: "A test variable with this key already exists" },
-        ],
-      },
-    };
-  }
-  return null;
-}
-
-function testVariableScalarUpdates(input: TestVariableFieldInput): Partial<typeof testVariables.$inferInsert> {
-  const updates: Partial<typeof testVariables.$inferInsert> = {};
-  if (input.value !== undefined) updates.value = input.value;
-  if (input.sensitive !== undefined) updates.sensitive = input.sensitive;
-  if (input.hcl !== undefined) updates.hcl = input.hcl;
-  if (input.category !== undefined) updates.category = input.category;
-  if (input.description !== undefined) updates.description = input.description ?? null;
-  return updates;
-}
-
-async function findTestVariable(
-  params: TestVarsParams,
-): Promise<DeepReadonly<typeof testVariables.$inferSelect> | undefined> {
   const mod = await findTestVarsModule(params);
-  if (mod === undefined || params.variable_id === undefined) return undefined;
-  return db.query.testVariables.findFirst({
+  if (
+    mod === undefined ||
+    params.variable_id === undefined ||
+    !(await checkOrganizationPermission(mod.orgId, userId, tokenOrgId, teamId ?? null, "manage-modules"))
+  )
+    return { failure: registryNotFound(set) };
+  const variable = await db.query.testVariables.findFirst({
     where: and(eq(testVariables.moduleId, mod.id), eq(testVariables.id, params.variable_id)),
   });
+  return variable === undefined ? { failure: registryNotFound(set) } : { variable };
 }
 
 // eslint-disable-next-line @typescript-eslint/naming-convention -- TFP test-run API wire names
@@ -1685,22 +1989,8 @@ function assembleTestVariableResult(
   key: unknown,
   category: unknown,
   cat: string,
-): {
-  key?: string;
-  value?: string;
-  sensitive?: boolean;
-  hcl?: boolean;
-  category?: string;
-  description?: string | null;
-} {
-  const result: {
-    key?: string;
-    value?: string;
-    sensitive?: boolean;
-    hcl?: boolean;
-    category?: string;
-    description?: string | null;
-  } = {};
+): TestVariableFields {
+  const result: TestVariableFields = {};
   // Only set category when the caller provided it, so a PATCH that omits
   // category preserves the stored one (create defaults to "terraform").
   if (typeof category === "string") result.category = cat;
@@ -1716,27 +2006,40 @@ type TestConfigRow = DeepReadonly<typeof moduleTestConfigurations.$inferSelect>;
 
 type OrgRowForWrite = NonNullable<Awaited<ReturnType<typeof cachedOrgByName>>>;
 
-type NoCodeRow = typeof noCodeModules.$inferSelect;
+function registrySearchPattern(query: URLSearchParams): string | undefined {
+  const search = query.get("q")?.trim().toLowerCase();
+  return search ? `%${search.replace(/[!%_]/g, "!$&")}%` : undefined;
+}
 
-function moduleListWhere(orgId: string, query: URLSearchParams): SQL | undefined {
-  const search = (query.get("q") ?? "").trim().toLocaleLowerCase();
+function providerListWhere(org: OrgRowForWrite, query: URLSearchParams): SQL | undefined {
+  const organization = query.get("filter[organization_name]");
+  if (organization && organization !== org.name) return sql`false`;
+  const registryName = query.get("filter[registry_name]");
+  const pattern = registrySearchPattern(query);
+  return and(
+    eq(registryProviders.orgId, org.id),
+    registryName ? eq(registryProviders.registryName, registryName) : undefined,
+    pattern
+      ? sql`lower(${registryProviders.namespace} || '/' || ${registryProviders.type}) like ${pattern} escape '!'`
+      : undefined,
+  );
+}
+
+function moduleListWhere(org: OrgRowForWrite, query: URLSearchParams): SQL | undefined {
+  const organization = query.get("filter[organization_name]");
+  const registryName = query.get("filter[registry_name]");
+  if ((organization && organization !== org.name) || (registryName && registryName !== "private")) return sql`false`;
+  const pattern = registrySearchPattern(query);
   const provider = query.get("filter[provider]");
   const publishingMechanism = query.get("filter[publishing_mechanism]");
-  const conditions: SQL[] = [eq(registryModules.orgId, orgId)];
-  if (search !== "") {
-    const pattern = `%${search}%`;
-    const searchCondition = or(
-      sql`lower(${registryModules.namespace}) like ${pattern}`,
-      sql`lower(${registryModules.name}) like ${pattern}`,
-      sql`lower(${registryModules.provider}) like ${pattern}`,
-    );
-    if (searchCondition !== undefined) conditions.push(searchCondition);
-  }
-  if (provider !== null && provider !== "") conditions.push(eq(registryModules.provider, provider));
-  if (publishingMechanism !== null && publishingMechanism !== "") {
-    conditions.push(eq(registryModules.publishingMechanism, publishingMechanism));
-  }
-  return and(...conditions);
+  return and(
+    eq(registryModules.orgId, org.id),
+    provider ? eq(registryModules.provider, provider) : undefined,
+    publishingMechanism ? eq(registryModules.publishingMechanism, publishingMechanism) : undefined,
+    pattern
+      ? sql`lower(${registryModules.namespace} || '/' || ${registryModules.name} || '/' || ${registryModules.provider}) like ${pattern} escape '!'`
+      : undefined,
+  );
 }
 
 function moduleListOrderBy(sort: string | null): SQL[] {
@@ -1749,28 +2052,31 @@ async function buildModuleListResponse(
   request: RequestWithUrl,
   page: Readonly<{ number: number; size: number }>,
   orgName: string,
-  canManage: boolean,
+  access: ModuleReadAccess,
   pageModules: readonly ModItem[],
   total: number,
   providerRows: readonly { provider: string }[],
 ): Promise<Record<string, unknown>> {
   const pageData = pagination(request, page.number, page.size, total);
-  const pageVersions =
-    pageModules.length === 0
+  const ids = pageModules.map((mod): string => mod.id);
+  const [pageVersions, noCode] = await Promise.all([
+    ids.length === 0
       ? []
-      : await db.query.registryModuleVersions.findMany({
-          where: inArray(
-            registryModuleVersions.moduleId,
-            pageModules.map((mod): string => mod.id),
-          ),
+      : db.query.registryModuleVersions.findMany({
+          where: inArray(registryModuleVersions.moduleId, ids),
           orderBy: [desc(registryModuleVersions.createdAt)],
-        });
+        }),
+    access.canReadNoCode ? noCodeReferences(ids) : undefined,
+  ]);
   const versionsByModule = Map.groupBy(pageVersions, (version): string => version.moduleId);
   return {
     data: await Promise.all(
       pageModules.map(
         async (mod): Promise<Record<string, unknown>> =>
-          await registryModuleResource(mod, orgName, canManage, versionsByModule.get(mod.id) ?? []),
+          await registryModuleResource(mod, orgName, access.canManage, {
+            versions: versionsByModule.get(mod.id) ?? [],
+            noCode: noCode?.get(mod.id) ?? null,
+          }),
       ),
     ),
     ...pageData,
@@ -1807,6 +2113,27 @@ function parseRegistryModuleFields(
   return { name, provider };
 }
 
+function parseRegistryProviderFields(
+  body: unknown,
+  orgName: string,
+): Readonly<{ type: string; namespace: string; registryName: string } | { error: string }> {
+  const attributes = jsonApiAttributes(body);
+  const type = attributes["name"];
+  const registryName = attributes["registry-name"] === undefined ? "private" : attributes["registry-name"];
+  if (typeof type !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(type))
+    return { error: "A valid provider name is required" };
+  if (registryName !== "private" && registryName !== "public") return { error: "Invalid registry-name" };
+  const namespace = attributes["namespace"];
+  if (registryName === "private") {
+    if (namespace !== undefined && namespace !== orgName)
+      return { error: "Private providers use the organization namespace" };
+    return { type, namespace: orgName, registryName };
+  }
+  if (typeof namespace !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(namespace))
+    return { error: "Public providers require a valid namespace" };
+  return { type, namespace, registryName };
+}
+
 async function resolveOrgForNoCodeWrite(
   orgName: string,
   user: ParamCtx["user"],
@@ -1827,71 +2154,65 @@ async function resolveOrgForNoCodeWrite(
   return { org };
 }
 
-async function resolveNoCodeCreationTarget(
-  org: OrgRowForWrite,
-  input: NoCodeInput,
-  set: SetObj,
-): Promise<Readonly<{ mod: ModItem; version: ModVerItem } | { failure: unknown }>> {
-  if (input.moduleId === undefined) {
-    (set as { status: number }).status = 422;
-    return {
-      failure: {
-        errors: [{ status: "422", title: "Unprocessable Entity", detail: "registry-module relationship is required" }],
-      },
-    };
-  }
-  const mod = await db.query.registryModules.findFirst({ where: eq(registryModules.id, input.moduleId) });
-  if (mod?.orgId !== org.id) {
-    (set as { status: number }).status = 404;
-    return { failure: { errors: [{ status: "404", title: "Not Found" }] } };
-  }
-  const version =
-    input.versionPin === undefined
-      ? (await availableModuleVersions(mod.id))[0]
-      : await db.query.registryModuleVersions.findFirst({
-          where: and(eq(registryModuleVersions.moduleId, mod.id), eq(registryModuleVersions.version, input.versionPin)),
-        });
-  if (version?.status !== "ok") {
-    (set as { status: number }).status = 422;
-    return {
-      failure: {
-        errors: [
-          {
-            status: "422",
-            title: "Unprocessable Entity",
-            detail: "version-pin must identify a published version of the registry module",
-          },
-        ],
-      },
-    };
-  }
-  return { mod, version };
+async function noCodeVersion(
+  moduleId: string,
+  pin: string | undefined,
+  previous?: NoCodeDetails,
+): Promise<Release | undefined> {
+  // A partial edit keeps the selected version, even after a newer release.
+  if (pin === undefined && previous?.mod.id === moduleId) return previous.version;
+  if (pin === undefined) return (await availableModuleVersions(moduleId))[0];
+  return db.query.registryModuleVersions.findFirst({
+    where: and(eq(registryModuleVersions.moduleId, moduleId), eq(registryModuleVersions.version, pin)),
+  });
 }
 
-async function upsertNoCodeRow(
-  existing: NoCodeRow | undefined,
-  mod: ModItem,
-  version: ModVerItem,
-  enabled: boolean | undefined,
-): Promise<NoCodeRow> {
-  const now = Date.now();
-  if (existing === undefined) {
-    const row: NoCodeRow = {
-      id: newResourceId("nocode"),
-      moduleId: mod.id,
-      versionId: version.id,
-      enabled: enabled ?? false,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await db.insert(noCodeModules).values(row);
-    return row;
+async function saveNoCodeModule(
+  org: Pick<OrgItem, "id" | "name">,
+  input: NoCodeInput,
+  set: SetObj,
+  previous?: NoCodeDetails,
+): Promise<unknown> {
+  const mod =
+    input.moduleId === undefined || input.moduleId === previous?.mod.id
+      ? previous?.mod
+      : await db.query.registryModules.findFirst({ where: eq(registryModules.id, input.moduleId) });
+  if (mod?.orgId !== org.id) return registryNotFound(set);
+  const version = await noCodeVersion(mod.id, input.versionPin, previous);
+  if (version?.status !== "ok" || version.isRevoked) {
+    return registryInvalid(set, "version-pin must identify a published version of the registry module");
   }
-  await db
-    .update(noCodeModules)
-    .set({ versionId: version.id, enabled: enabled ?? false, updatedAt: now })
-    .where(eq(noCodeModules.id, existing.id));
-  return { ...existing, versionId: version.id, enabled: enabled ?? false, updatedAt: now };
+  try {
+    return await db.transaction(async (tx): Promise<unknown> => {
+      const now = Date.now();
+      const values = { moduleId: mod.id, versionId: version.id, updatedAt: now, enabled: input.enabled };
+      const [row] =
+        previous === undefined
+          ? await tx
+              .insert(noCodeModules)
+              .values({ ...values, id: newResourceId("nocode"), enabled: input.enabled ?? true, createdAt: now })
+              .onConflictDoUpdate({ target: noCodeModules.moduleId, set: values })
+              .returning()
+          : await tx
+              .update(noCodeModules)
+              .set(values)
+              .where(
+                and(
+                  eq(noCodeModules.id, previous.noCode.id),
+                  eq(noCodeModules.moduleId, previous.mod.id),
+                  eq(noCodeModules.versionId, previous.version.id),
+                ),
+              )
+              .returning();
+      if (!row) return registryNotFound(set);
+      const options = await writeNoCodeOptions(tx, row.id, input, previous === undefined);
+      return { data: noCodeResource(row, org, mod, version, options) };
+    });
+  } catch (error) {
+    if (error instanceof NoCodeOptionError) return registryInvalid(set, error.message);
+    if (isUniqueConstraintError(error)) return registryInvalid(set, "A no-code module or variable name already exists");
+    throw error;
+  }
 }
 
 type ProviderPlatformChain = Readonly<{
@@ -2095,48 +2416,9 @@ async function resolveNoCodeDetailsForWrite(
   return { details };
 }
 
-async function resolveNoCodeTarget(
-  details: NoCodeDetails,
-  input: NoCodeInput,
-  set: SetObj,
-): Promise<Readonly<{ targetModule: ModItem; targetVersion: ModVerItem } | { failure: unknown }>> {
-  const targetModule =
-    input.moduleId === undefined
-      ? details.mod
-      : await db.query.registryModules.findFirst({ where: eq(registryModules.id, input.moduleId) });
-  if (targetModule?.orgId !== details.org.id) {
-    (set as { status: number }).status = 404;
-    return { failure: { errors: [{ status: "404", title: "Not Found" }] } };
-  }
-  const targetVersion =
-    input.versionPin === undefined
-      ? (await availableModuleVersions(targetModule.id))[0]
-      : await db.query.registryModuleVersions.findFirst({
-          where: and(
-            eq(registryModuleVersions.moduleId, targetModule.id),
-            eq(registryModuleVersions.version, input.versionPin),
-          ),
-        });
-  if (targetVersion?.status !== "ok") {
-    (set as { status: number }).status = 422;
-    return {
-      failure: {
-        errors: [
-          {
-            status: "422",
-            title: "Unprocessable Entity",
-            detail: "version-pin must identify a published version of the registry module",
-          },
-        ],
-      },
-    };
-  }
-  return { targetModule, targetVersion };
-}
-
 type TestRunArchiveSelection = Readonly<{
   archivePath: string;
-  version: ModVerItem;
+  version: Release;
   moduleConfigurationVersionId: string | null;
 }>;
 
@@ -2283,50 +2565,98 @@ async function resolveRegistryModuleForWrite(
   return { org, mod };
 }
 
-function validateModulePatchFields(
+type ModuleSettings = Partial<
+  Pick<
+    typeof registryModules.$inferInsert,
+    "sourceDirectory" | "tagPrefix" | "ingressSubmodules" | "branch" | "publishingWorkflow"
+  >
+>;
+
+function moduleWorkflow(vcsRepo: Readonly<Record<string, unknown>>): ModuleSettings | Readonly<{ error: string }> {
+  const rawBranch = vcsRepo["branch"];
+  const tags = vcsRepo["tags"];
+  if (rawBranch !== undefined && typeof rawBranch !== "string") return { error: "branch must be a string" };
+  if (tags !== undefined && typeof tags !== "boolean") return { error: "tags must be a boolean" };
+  if (rawBranch === undefined && tags !== true) return {};
+  const branch = rawBranch?.trim() ?? "";
+  if (tags === true && branch !== "") return { error: "Branch and tag publishing cannot both be enabled" };
+  return branch === "" ? { branch: null, publishingWorkflow: "tag" } : { branch, publishingWorkflow: "branch" };
+}
+
+function modulePublishingSettings(
   attributes: Readonly<Record<string, unknown>>,
-  currentBranch: string | null,
-): Readonly<{ sourceDirectory: unknown; tagPrefix: unknown; ingressSubmodules: unknown } | { error: string }> {
-  const sourceDirectory = attributes["source-directory"];
-  const tagPrefix = attributes["tag-prefix"];
-  const vcsRepo =
-    attributes["vcs-repo"] !== null && typeof attributes["vcs-repo"] === "object"
-      ? (attributes["vcs-repo"] as Record<string, unknown>)
-      : {};
-  const requestedBranch = vcsRepo["branch"];
+  vcsRepo: Readonly<Record<string, unknown>>,
+): ModuleSettings | Readonly<{ error: string }> {
+  // Terrence's settings form sends top-level fields. go-tfe v2 nests them.
+  const get = (key: string): unknown => (Object.hasOwn(attributes, key) ? attributes[key] : vcsRepo[key]);
+  const sourceDirectory = get("source-directory");
+  const tagPrefix = get("tag-prefix");
   const ingressSubmodules = vcsRepo["ingress-submodules"];
-  if (ingressSubmodules !== undefined && typeof ingressSubmodules !== "boolean")
-    return { error: "ingress-submodules must be a boolean" };
   if (
     sourceDirectory !== undefined &&
-    (typeof sourceDirectory !== "string" ||
-      sourceDirectory.startsWith("/") ||
-      sourceDirectory.includes("\\") ||
-      sourceDirectory.split("/").includes(".."))
-  ) {
+    (typeof sourceDirectory !== "string" || !isValidSourceDirectory(sourceDirectory))
+  )
     return { error: "source-directory must be a safe relative path" };
-  }
-  if (tagPrefix !== undefined && (typeof tagPrefix !== "string" || tagPrefix.length > 128)) {
+  if (tagPrefix !== undefined && (typeof tagPrefix !== "string" || tagPrefix.length > 128))
     return { error: "tag-prefix must be at most 128 characters" };
-  }
-  if (requestedBranch !== undefined && requestedBranch !== currentBranch) {
-    return { error: "Switching publishing workflows is not supported; create a new module instead" };
-  }
-  return { sourceDirectory, tagPrefix, ingressSubmodules };
+  if (ingressSubmodules !== undefined && typeof ingressSubmodules !== "boolean")
+    return { error: "ingress-submodules must be a boolean" };
+  const settings = moduleWorkflow(vcsRepo);
+  if ("error" in settings) return settings;
+  if (sourceDirectory !== undefined) settings.sourceDirectory = sourceDirectory;
+  if (tagPrefix !== undefined) settings.tagPrefix = tagPrefix;
+  if (ingressSubmodules !== undefined) settings.ingressSubmodules = ingressSubmodules;
+  return settings;
 }
 
-function submoduleFlagUpdate(value: unknown): Readonly<{ ingressSubmodules?: boolean }> {
-  return typeof value === "boolean" ? { ingressSubmodules: value } : {};
+function modulePatchConnection(mod: ModItem, vcsRepo: Readonly<Record<string, unknown>>): VcsModuleConnection {
+  if (vcsRepo["oauth-token-id"] !== undefined || vcsRepo["github-app-installation-id"] !== undefined)
+    return parseVcsConnection(vcsRepo);
+  const field = mod.vcsConnectionType === "github-app" ? "github-app-installation-id" : "oauth-token-id";
+  return parseVcsConnection({ [field]: mod.vcsConnectionId });
 }
 
-async function moduleSubmoduleOptionAllowed(
-  mod: Readonly<typeof registryModules.$inferSelect>,
-  value: unknown,
-): Promise<boolean> {
-  if (value !== true) return true;
-  if (mod.vcsConnectionType !== "oauth-token") return false;
-  const connection = await resolveOauthConnection(mod.orgId, mod.vcsConnectionId);
-  return connection.azureDevOps === true && connection.available;
+async function moduleRepositoryPatch(
+  mod: ModItem,
+  vcsRepo: Readonly<Record<string, unknown>>,
+  ingressSubmodules: boolean | undefined,
+): Promise<Partial<ModuleRepository> | Readonly<{ error: string }>> {
+  if (mod.publishingMechanism !== "vcs") return { error: "Manual modules do not have a VCS repository" };
+  const identifier = vcsRepo["identifier"] === undefined ? mod.repositoryIdentifier : vcsRepo["identifier"];
+  const connection = modulePatchConnection(mod, vcsRepo);
+  if (typeof identifier !== "string" || !validVcsModuleIdentifier(identifier) || connection.connectionCount !== 1)
+    return { error: "A repository identifier and exactly one VCS connection are required" };
+  const ref = vcsConnectionRef(connection);
+  if (mod.repositoryIdentifier !== identifier || mod.vcsConnectionId !== ref.id || mod.vcsConnectionType !== ref.type) {
+    // Validate changes against the owning organization before updating any fields.
+    return resolveModuleRepository(
+      mod.orgId,
+      identifier,
+      connection,
+      vcsRepo,
+      ingressSubmodules ?? mod.ingressSubmodules,
+    );
+  }
+  if (ingressSubmodules === true) {
+    const status = await resolveVcsConnection(mod.orgId, connection);
+    if (!status.available || !status.azureDevOps) return { error: "Submodule ingress requires Azure DevOps Services" };
+  }
+  return {};
+}
+
+async function modulePatchFields(
+  mod: ModItem,
+  envelope: VcsModuleEnvelope,
+): Promise<(ModuleSettings & Partial<ModuleRepository>) | Readonly<{ error: string }>> {
+  const { attributes, vcsRepo } = envelope;
+  const settings = modulePublishingSettings(attributes, vcsRepo);
+  if ("error" in settings) return settings;
+  const raw = attributes["vcs-repo"];
+  if (raw === undefined) return settings;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return { error: "vcs-repo must be an object" };
+  const repository = await moduleRepositoryPatch(mod, vcsRepo, settings.ingressSubmodules);
+  if ("error" in repository) return repository;
+  return { ...settings, ...repository };
 }
 
 type ProviderPlatformFields = Readonly<{
@@ -2556,420 +2886,165 @@ function resolveTestConfigConfiguration(
 function testVariableInput(
   body: unknown,
   requireKey: boolean,
-):
-  | Readonly<{
-      key?: string;
-      value?: string;
-      sensitive?: boolean;
-      hcl?: boolean;
-      category?: string;
-      description?: string | null;
-    }>
-  | Readonly<{ error: string }> {
+): Readonly<TestVariableFields> | Readonly<{ error: string }> {
   const envelope = testVariableAttributes(body);
   if ("error" in envelope) return envelope;
+  if (envelope.attrs["sensitive"] !== undefined && typeof envelope.attrs["sensitive"] !== "boolean")
+    return { error: "sensitive must be a boolean" };
   const checked = validateTestVariableKeyCategory(envelope.attrs, requireKey);
   if ("error" in checked) return checked;
   return assembleTestVariableResult(envelope.attrs, checked.key, checked.category, checked.cat);
 }
 
 type NoCodeDetails = Readonly<{
-  noCode: typeof noCodeModules.$inferSelect;
-  mod: typeof registryModules.$inferSelect;
-  version: typeof registryModuleVersions.$inferSelect;
-  org: typeof organizations.$inferSelect;
+  noCode: NoCodeItem;
+  mod: ModItem;
+  version: ModVerItem;
+  org: Pick<OrgItem, "id" | "name">;
 }>;
 
 async function noCodeDetails(id: string): Promise<NoCodeDetails | undefined> {
-  const noCode = await db.query.noCodeModules.findFirst({ where: eq(noCodeModules.id, id) });
-  if (noCode === undefined) return undefined;
-  const mod = await db.query.registryModules.findFirst({ where: eq(registryModules.id, noCode.moduleId) });
-  if (mod === undefined) return undefined;
-  const [version, org] = await Promise.all([
-    db.query.registryModuleVersions.findFirst({ where: eq(registryModuleVersions.id, noCode.versionId) }),
-    db.query.organizations.findFirst({ where: eq(organizations.id, mod.orgId) }),
-  ]);
-  return version === undefined || org === undefined ? undefined : { noCode, mod, version, org };
+  const [details] = await db
+    .select({
+      noCode: noCodeModules,
+      mod: registryModules,
+      version: registryModuleVersions,
+      org: { id: organizations.id, name: organizations.name },
+    })
+    .from(noCodeModules)
+    .innerJoin(registryModules, eq(registryModules.id, noCodeModules.moduleId))
+    .innerJoin(registryModuleVersions, eq(registryModuleVersions.id, noCodeModules.versionId))
+    .innerJoin(organizations, eq(organizations.id, registryModules.orgId))
+    .where(eq(noCodeModules.id, id));
+  return details;
 }
 
 export const registryRoutes = new Elysia({ name: "registry" })
   .use(authPlugin)
   // --- Module Registry Protocol ---
-  .get(
-    "/api/registry/v1/modules/:namespace/:name/:provider/versions",
-    async ({ params, user, orgId: tokenOrgId, run, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const name = params["name"] ?? "";
-      const provider = params["provider"] ?? "";
-      const mod = await findRegistryModule(namespace, name, provider, user?.id, tokenOrgId, run);
-      if (mod === undefined) return registryNotFound(set);
-      const verList = await availableModuleVersions(mod.id);
-      return {
-        modules: [{ versions: verList.map((v: ModVerItem): Record<string, string> => ({ version: v.version })) }],
-      };
-    },
-  )
-  .get(
-    "/api/registry/v1/modules/:namespace/:name/:provider/:version",
-    async ({ params, user, orgId: tokenOrgId, run, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const name = params["name"] ?? "";
-      const provider = params["provider"] ?? "";
-      const version = params["version"] ?? "";
-      const mod = await findRegistryModule(namespace, name, provider, user?.id, tokenOrgId, run);
-      if (mod === undefined) return registryNotFound(set);
-      const ver = await db.query.registryModuleVersions.findFirst({
-        where: and(eq(registryModuleVersions.moduleId, mod.id), eq(registryModuleVersions.version, version)),
-      });
-      if (
-        ver === undefined ||
-        ver.status !== "ok" ||
-        ver.isRevoked === true ||
-        ver.archivePath === null ||
-        !(await Bun.file(ver.archivePath).exists())
-      )
-        return registryNotFound(set);
-      return {
-        id: `${namespace}/${name}/${provider}/${version}`,
-        owner: namespace,
-        namespace,
-        name,
-        provider,
-        version: ver.version,
-        status: ver.status,
-        download_url: `/api/registry/v1/modules/${namespace}/${name}/${provider}/${version}/download`,
-      };
-    },
-  )
+  .get("/api/registry/v1/modules/:namespace/:name/:provider/versions", async (context: ParamCtx): Promise<unknown> => {
+    const mod = await findRegistryModule(context);
+    if (mod === undefined) return registryNotFound(context.set);
+    const versions = await availableModuleVersions(mod.id);
+    return { modules: [{ versions: versions.map(({ version }) => ({ version })) }] };
+  })
+  .get("/api/registry/v1/modules/:namespace/:name/:provider/:version", async (context: ParamCtx): Promise<unknown> => {
+    if ((await publishedArchive(context)) === undefined) return registryNotFound(context.set);
+    const { namespace, name, provider, version } = context.params;
+    const id = `${namespace}/${name}/${provider}/${version}`;
+    return {
+      id,
+      owner: namespace,
+      namespace,
+      name,
+      provider,
+      version,
+      status: "ok",
+      download_url: `/api/registry/v1/modules/${id}/download`,
+    };
+  })
   .get(
     "/api/registry/v1/modules/:namespace/:name/:provider/:version/download",
-    async ({ params, user, orgId: tokenOrgId, run, request, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const name = params["name"] ?? "";
-      const provider = params["provider"] ?? "";
-      const version = params["version"] ?? "";
-      const mod = await findRegistryModule(namespace, name, provider, user?.id, tokenOrgId, run);
-      if (mod === undefined) return registryNotFound(set);
-      const ver = await db.query.registryModuleVersions.findFirst({
-        where: and(eq(registryModuleVersions.moduleId, mod.id), eq(registryModuleVersions.version, version)),
-      });
-      if (
-        ver === undefined ||
-        ver.status !== "ok" ||
-        ver.isRevoked === true ||
-        ver.archivePath === null ||
-        !(await Bun.file(ver.archivePath).exists())
-      )
-        return registryNotFound(set);
-      // Terraform fetches the archive WITHOUT an Authorization header, so the
-      // archive URL is signed (the reference format model).
-      // The URL ends in .tar.gz so go-getter detects the archive format from
-      // the extension (a bare /archive path falls back to XML sniffing).
-      const archivePath = `/api/registry/v1/modules/${namespace}/${name}/${provider}/${version}/archive.tar.gz`;
-      (set.headers as Record<string, string | number>)["X-Terraform-Get"] = signedApiURL(request, archivePath, "GET");
+    async (context: ParamCtx): Promise<unknown> => {
+      const { request, set, params } = context;
+      if ((await publishedArchive(context)) === undefined) return registryNotFound(set);
+      // The CLI follows the signed archive link without its bearer credential.
+      (set.headers as Record<string, string | number>)["X-Terraform-Get"] = signedApiURL(
+        request,
+        moduleArchivePath(params),
+        "GET",
+      );
       (set as { status: number }).status = 204;
       return undefined;
     },
   )
   .get(
     "/api/registry/v1/modules/:namespace/:name/:provider/:version/archive.tar.gz",
-    async ({ params, user, orgId: tokenOrgId, run, request, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const name = params["name"] ?? "";
-      const provider = params["provider"] ?? "";
-      const version = params["version"] ?? "";
-      const archivePath = `/api/registry/v1/modules/${namespace}/${name}/${provider}/${version}/archive.tar.gz`;
-      // Terraform fetches the archive without an Authorization header; a valid
-      // signed URL (issued by the download endpoint) authorizes the fetch.
-      const signedOk = validSignedApiURL(request, archivePath, "GET");
-      let mod = await findRegistryModule(namespace, name, provider, user?.id, tokenOrgId, run);
-      if (mod === undefined && signedOk) {
-        mod = await db.query.registryModules.findFirst({
-          where: and(
-            eq(registryModules.namespace, namespace),
-            eq(registryModules.name, name),
-            eq(registryModules.provider, provider),
-          ),
-        });
-      }
-      if (mod === undefined) return registryNotFound(set);
-      const ver = await db.query.registryModuleVersions.findFirst({
-        where: and(eq(registryModuleVersions.moduleId, mod.id), eq(registryModuleVersions.version, version)),
-      });
-      if (
-        ver === undefined ||
-        ver.status !== "ok" ||
-        ver.isRevoked === true ||
-        ver.archivePath === null ||
-        !(await Bun.file(ver.archivePath).exists())
-      )
-        return registryNotFound(set);
+    async (context: ParamCtx): Promise<unknown> => {
+      const { request, set, params } = context;
+      const file = await publishedArchive(context, validSignedApiURL(request, moduleArchivePath(params), "GET"));
+      if (file === undefined) return registryNotFound(set);
       (set.headers as Record<string, string | number>)["Content-Type"] = "application/x-gzip";
-      return Bun.file(ver.archivePath);
+      return file;
     },
   )
-  .get(
-    "/api/registry/v1/modules/:namespace/:name",
-    async ({ params, user, orgId: tokenOrgId, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const name = params["name"] ?? "";
-      const found = await db.query.registryModules.findMany({
-        where: and(eq(registryModules.namespace, namespace), eq(registryModules.name, name)),
-      });
-      const readable = await Promise.all(
-        found.map(
-          async (mod): Promise<boolean> => checkRegistryReadPermission(user?.id, mod.orgId, "modules", tokenOrgId),
-        ),
-      );
-      const mods = found.filter((_, index): boolean => readable[index] === true);
-      if (mods.length === 0) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      return {
-        modules: mods.map(
-          (m: ModItem): Record<string, unknown> => ({
-            id: `${namespace}/${name}/${m.provider}`,
-            owner: namespace,
-            namespace,
-            name,
-            provider: m.provider,
-            versions: [],
-          }),
-        ),
-      };
-    },
-  )
-  .get(
-    "/api/registry/v1/modules/:namespace/:name/:provider",
-    async ({ params, user, orgId: tokenOrgId, run, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const name = params["name"] ?? "";
-      const provider = params["provider"] ?? "";
-      const mod = await findRegistryModule(namespace, name, provider, user?.id, tokenOrgId, run);
-      if (mod === undefined) return registryNotFound(set);
-      const verList = await availableModuleVersions(mod.id);
-      const latestVersion = verList[0]?.version ?? "0.0.0";
-      const status = verList[0]?.status ?? "pending";
-      return {
-        id: `${namespace}/${name}/${provider}/${latestVersion}`,
-        owner: namespace,
-        namespace,
-        name,
-        provider,
-        version: latestVersion,
-        status,
-        versions: verList.map((v: ModVerItem): Record<string, string> => ({ version: v.version })),
-      };
-    },
-  )
-  .get(
-    "/api/registry/v1/modules/:namespace",
-    async ({ params, user, orgId: tokenOrgId }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const found = await db.query.registryModules.findMany({ where: eq(registryModules.namespace, namespace) });
-      const readable = await Promise.all(
-        found.map(
-          async (mod): Promise<boolean> => checkRegistryReadPermission(user?.id, mod.orgId, "modules", tokenOrgId),
-        ),
-      );
-      const mods = found.filter((_, index): boolean => readable[index] === true);
-      const modules = await Promise.all(
-        mods.map(async (m: ModItem): Promise<Record<string, unknown>> => {
-          const verList = await availableModuleVersions(m.id);
-          return {
-            id: `${m.namespace}/${m.name}/${m.provider}`,
-            owner: m.namespace,
-            namespace: m.namespace,
-            name: m.name,
-            provider: m.provider,
-            version: verList[0]?.version ?? null,
-            versions: verList.map((v: ModVerItem): Record<string, string> => ({ version: v.version })),
-          };
-        }),
-      );
-      return { modules };
-    },
-  )
-  .get("/api/registry/v1/modules", async ({ query, user, orgId: tokenOrgId }: ParamCtx): Promise<unknown> => {
-    const searchQuery = (query?.["q"] ?? "").trim();
-    let mods: (typeof registryModules.$inferSelect)[];
-    if (searchQuery !== "") {
-      mods = await db.query.registryModules.findMany({
-        where: or(
-          caseInsensitiveLike(registryModules.name, `%${searchQuery}%`),
-          caseInsensitiveLike(registryModules.namespace, `%${searchQuery}%`),
-          caseInsensitiveLike(registryModules.provider, `%${searchQuery}%`),
-        ),
-        limit: 50,
-      });
-    } else {
-      mods = await db.query.registryModules.findMany({ limit: 50 });
-    }
-    const readable = await Promise.all(
-      mods.map(
-        async (mod): Promise<boolean> => checkRegistryReadPermission(user?.id, mod.orgId, "modules", tokenOrgId),
-      ),
-    );
-    const modules = await Promise.all(
-      mods
-        .filter((_, index): boolean => readable[index] === true)
-        .map(async (m: ModItem): Promise<Record<string, unknown>> => {
-          const verList = await availableModuleVersions(m.id);
-          return {
-            id: `${m.namespace}/${m.name}/${m.provider}`,
-            owner: m.namespace,
-            namespace: m.namespace,
-            name: m.name,
-            provider: m.provider,
-            version: verList[0]?.version ?? null,
-            versions: verList.map((v: ModVerItem): Record<string, string> => ({ version: v.version })),
-          };
-        }),
-    );
-    return { modules };
+  .get("/api/registry/v1/modules/:namespace/:name", protocolModules)
+  .get("/api/registry/v1/modules/:namespace/:name/:provider", async (context: ParamCtx): Promise<unknown> => {
+    const mod = await findRegistryModule(context);
+    if (mod === undefined) return registryNotFound(context.set);
+    const { namespace, name, provider } = context.params;
+    const list = await availableModuleVersions(mod.id);
+    const version = list[0]?.version ?? "0.0.0";
+    return {
+      id: `${namespace}/${name}/${provider}/${version}`,
+      owner: namespace,
+      namespace,
+      name,
+      provider,
+      version,
+      status: list[0]?.status ?? "pending",
+      versions: list.map((v) => ({ version: v.version })),
+    };
   })
+  .get("/api/registry/v1/modules/:namespace", protocolModules)
+  .get("/api/registry/v1/modules", protocolModules)
   // --- Provider Registry Protocol ---
-  .get(
-    "/api/registry/v1/providers/-/versions",
-    async ({ query, user, orgId: tokenOrgId }: ParamCtx): Promise<unknown> => {
-      const searchQuery = (query?.["q"] ?? "").trim();
-      let provs: (typeof registryProviders.$inferSelect)[];
-      if (searchQuery !== "") {
-        provs = await db.query.registryProviders.findMany({
-          where: or(
-            caseInsensitiveLike(registryProviders.namespace, `%${searchQuery}%`),
-            caseInsensitiveLike(registryProviders.type, `%${searchQuery}%`),
-          ),
-          limit: 50,
-        });
-      } else {
-        provs = await db.query.registryProviders.findMany({ limit: 50 });
-      }
-      const readable = await Promise.all(
-        provs.map(
-          async (provider): Promise<boolean> =>
-            checkRegistryReadPermission(user?.id, provider.orgId, "providers", tokenOrgId),
-        ),
-      );
-      const versions = await Promise.all(
-        provs
-          .filter((_, index): boolean => readable[index] === true)
-          .map(async (p: ProvItem): Promise<Record<string, unknown>> => {
-            const verList = sortModuleVersionsDescending(
-              await db.query.registryProviderVersions.findMany({
-                where: eq(registryProviderVersions.providerId, p.id),
-                orderBy: [desc(registryProviderVersions.createdAt)],
-              }),
-            );
-            return {
-              id: `${p.namespace}/${p.type}`,
-              namespace: p.namespace,
-              versions: verList.map(
-                (v: ProvVerItem): Record<string, unknown> => ({
-                  version: v.version,
-                  protocols: v.protocols ?? ["5.0"],
-                  platforms: [],
-                }),
-              ),
-            };
-          }),
-      );
-      return { versions };
-    },
-  )
-  .get(
-    "/api/registry/v1/providers/:namespace/:type/versions",
-    async ({ params, user, orgId: tokenOrgId }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const type = params["type"] ?? "";
-      const prov = await db.query.registryProviders.findFirst({
-        where: and(eq(registryProviders.namespace, namespace), eq(registryProviders.type, type)),
-      });
-      if (prov === undefined || !(await checkRegistryReadPermission(user?.id, prov.orgId, "providers", tokenOrgId))) {
-        return { versions: [] };
-      }
-      const verList = sortModuleVersionsDescending(
-        await db.query.registryProviderVersions.findMany({ where: eq(registryProviderVersions.providerId, prov.id) }),
-      );
-      const versions = await Promise.all(
-        verList.map(async (v: ProvVerItem): Promise<Record<string, unknown>> => {
-          const platList = await db.query.registryProviderPlatforms.findMany({
-            where: eq(registryProviderPlatforms.versionId, v.id),
-          });
-          return {
-            version: v.version,
-            protocols: v.protocols ?? ["5.0"],
-            platforms: platList.map((p: PlatItem): Record<string, string> => ({ os: p.os, arch: p.arch })),
-          };
-        }),
-      );
-      return { versions };
-    },
-  )
+  .get("/api/registry/v1/providers/-/versions", protocolProviders)
+  .get("/api/registry/v1/providers/:namespace/:type/versions", providerPlatforms)
   .get(
     "/api/registry/v1/providers/:namespace/:type/:version/download/:os/:arch",
-    async ({ params, user, orgId: tokenOrgId, set }: ParamCtx): Promise<unknown> => {
-      const namespace = params["namespace"] ?? "";
-      const type = params["type"] ?? "";
-      const version = params["version"] ?? "";
-      const os = params["os"] ?? "";
-      const arch = params["arch"] ?? "";
-      const prov = await db.query.registryProviders.findFirst({
-        where: and(eq(registryProviders.namespace, namespace), eq(registryProviders.type, type)),
-      });
-      if (prov === undefined || !(await checkRegistryReadPermission(user?.id, prov.orgId, "providers", tokenOrgId))) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const ver = await db.query.registryProviderVersions.findFirst({
-        where: and(eq(registryProviderVersions.providerId, prov.id), eq(registryProviderVersions.version, version)),
-      });
-      if (ver === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const plat = await db.query.registryProviderPlatforms.findFirst({
-        where: and(
-          eq(registryProviderPlatforms.versionId, ver.id),
-          eq(registryProviderPlatforms.os, os),
-          eq(registryProviderPlatforms.arch, arch),
-        ),
-      });
-      if (plat === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const signingKey = await registrySigningKey(prov.orgId, prov.namespace, ver.keyId);
+    async (context: ParamCtx): Promise<unknown> => {
+      const { params, set } = context;
+      const prov = await findRegistryProvider(context);
+      if (prov === undefined) return registryNotFound(set);
+      const [release] = await db
+        .select({
+          protocols: registryProviderVersions.protocols,
+          shasumsUrl: registryProviderVersions.shasumsUrl,
+          shasumsSignatureUrl: registryProviderVersions.shasumsSignatureUrl,
+          signingKey: { key_id: registryGpgKeys.keyId, ascii_armor: registryGpgKeys.asciiArmor },
+          platform: registryProviderPlatforms,
+        })
+        .from(registryProviderVersions)
+        .innerJoin(registryProviderPlatforms, eq(registryProviderPlatforms.versionId, registryProviderVersions.id))
+        .leftJoin(
+          registryGpgKeys,
+          and(
+            eq(registryGpgKeys.orgId, prov.orgId),
+            eq(registryGpgKeys.namespace, prov.namespace),
+            eq(registryGpgKeys.keyId, registryProviderVersions.keyId),
+          ),
+        )
+        .where(
+          and(
+            eq(registryProviderVersions.providerId, prov.id),
+            eq(registryProviderVersions.version, params["version"] ?? ""),
+            eq(registryProviderPlatforms.os, params["os"] ?? ""),
+            eq(registryProviderPlatforms.arch, params["arch"] ?? ""),
+          ),
+        );
+      if (release === undefined) return registryNotFound(set);
+      const plat = release.platform;
       return {
-        protocols: ver.protocols ?? ["5.0"],
+        protocols: release.protocols ?? ["5.0"],
         os: plat.os,
         arch: plat.arch,
         filename: plat.filename,
         download_url: plat.downloadUrl,
+        shasums_url: release.shasumsUrl ?? undefined,
+        shasums_signature_url: release.shasumsSignatureUrl ?? undefined,
         shasum: plat.shasum,
-        signing_keys: {
-          gpg_public_keys:
-            signingKey === undefined ? [] : [{ key_id: signingKey.keyId, ascii_armor: signingKey.asciiArmor }],
-        },
+        signing_keys: { gpg_public_keys: release.signingKey === null ? [] : [release.signingKey] },
       };
     },
   )
   // --- Provider Network Mirror Protocol ---
   .get(
     "/api/registry/v1/provider-mirror/:hostname/:namespace/:type/index.json",
-    async ({ params, request, user, orgId: tokenOrgId }: ParamCtx): Promise<Response> => {
-      const prov = await db.query.registryProviders.findFirst({
-        where: and(
-          eq(registryProviders.namespace, params["namespace"] ?? ""),
-          eq(registryProviders.type, params["type"] ?? ""),
-        ),
-      });
-      if (
-        prov === undefined ||
-        !matchesMirrorHostname(prov, params["hostname"] ?? "", request.url) ||
-        !(await checkRegistryReadPermission(user?.id, prov.orgId, "providers", tokenOrgId))
-      ) {
+    async (context: ParamCtx): Promise<Response> => {
+      const { params, request } = context;
+      const prov = await findRegistryProvider(context);
+      if (prov === undefined || !matchesMirrorHostname(prov, params["hostname"] ?? "", request.url)) {
         return new Response(null, { status: 404 });
       }
       const versions = sortModuleVersionsDescending(
@@ -2984,18 +3059,10 @@ export const registryRoutes = new Elysia({ name: "registry" })
   )
   .get(
     "/api/registry/v1/provider-mirror/:hostname/:namespace/:type/:version",
-    async ({ params, request, user, orgId: tokenOrgId }: ParamCtx): Promise<Response> => {
-      const prov = await db.query.registryProviders.findFirst({
-        where: and(
-          eq(registryProviders.namespace, params["namespace"] ?? ""),
-          eq(registryProviders.type, params["type"] ?? ""),
-        ),
-      });
-      if (
-        prov === undefined ||
-        !matchesMirrorHostname(prov, params["hostname"] ?? "", request.url) ||
-        !(await checkRegistryReadPermission(user?.id, prov.orgId, "providers", tokenOrgId))
-      ) {
+    async (context: ParamCtx): Promise<Response> => {
+      const { params, request } = context;
+      const prov = await findRegistryProvider(context);
+      if (prov === undefined || !matchesMirrorHostname(prov, params["hostname"] ?? "", request.url)) {
         return new Response(null, { status: 404 });
       }
       const versionParam = params["version"] ?? "";
@@ -3035,16 +3102,10 @@ export const registryRoutes = new Elysia({ name: "registry" })
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
       const query = new URL(request.url).searchParams;
-      const where = moduleListWhere(org.id, query);
+      const where = moduleListWhere(org, query);
       const page = pageRequest(request);
       const start = (page.number - 1) * page.size;
-      const canManage = await checkOrganizationPermission(
-        org.id,
-        user?.id,
-        tokenOrgId,
-        teamId ?? null,
-        "manage-modules",
-      );
+      const access = await moduleReadAccess(org.id, user?.id, tokenOrgId, teamId);
       const [pageModules, countRows, providerRows] = await Promise.all([
         db.query.registryModules.findMany({
           where,
@@ -3062,7 +3123,7 @@ export const registryRoutes = new Elysia({ name: "registry" })
         request,
         page,
         org.name,
-        canManage,
+        access,
         pageModules,
         countRows[0]?.total ?? 0,
         providerRows,
@@ -3088,128 +3149,32 @@ export const registryRoutes = new Elysia({ name: "registry" })
       }
       const id = newResourceId("mod");
       const now = Date.now();
-      const created: typeof registryModules.$inferInsert = {
-        id,
-        orgId: org.id,
-        namespace: org.name,
-        name: fields.name,
-        provider: fields.provider,
-        publishingMechanism: "manual",
-        status: "pending",
-        createdAt: now,
-        updatedAt: now,
-      };
-      try {
-        await db.insert(registryModules).values(created);
-      } catch (error: unknown) {
-        if (!isUniqueConstraintError(error)) throw error;
-        (set as { status: number }).status = 422;
-        return {
-          errors: [{ status: "422", title: "Unprocessable Entity", detail: "This private module already exists" }],
-        };
-      }
-      (set as { status: number }).status = 201;
-      const mod = await db.query.registryModules.findFirst({ where: eq(registryModules.id, id) });
-      if (mod === undefined) throw new Error("Created registry module could not be loaded");
-      return { data: await registryModuleResource(mod, org.name, true) };
-    },
-  )
-  .post(
-    "/api/v2/organizations/:org_name/registry-modules/vcs",
-    async ({ params, body, user, orgId: tokenOrgId, teamId, set }: ParamCtx): Promise<unknown> => {
-      const org = await cachedOrgByName(params["org_name"] ?? "");
-      if (
-        org === undefined ||
-        !(await checkOrganizationPermission(org.id, user?.id, tokenOrgId, teamId ?? null, "manage-modules"))
-      )
-        return registryNotFound(set);
-      const envelope = parseVcsEnvelope(body);
-      const naming = parseVcsNaming(envelope.attributes, envelope.vcsRepo);
-      const connection = parseVcsConnection(envelope.vcsRepo);
-      const options = parseVcsOptions(envelope.attributes, envelope.vcsRepo, naming.identifier);
-      const fieldError = vcsModuleFieldError(envelope.data, naming, connection, options);
-      if (fieldError !== null) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: fieldError }] };
-      }
-      const connectionStatus = await resolveVcsConnection(org.id, connection);
-      const connectionAvailable = connectionStatus.available;
-      if (!connectionAvailable) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "The selected VCS connection is unavailable or unsupported",
-            },
-          ],
-        };
-      }
-      if (options.ingressSubmodules === true && connectionStatus.azureDevOps !== true) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "Submodule ingress requires Azure DevOps Services",
-            },
-          ],
-        };
-      }
-      const now = Date.now();
-      const id = newResourceId("mod");
-      const connectionRef = vcsConnectionRef(connection);
-      const urlResult = buildVcsRepositoryUrl(
-        connectionStatus.repositoryBaseUrl,
-        envelope.vcsRepo["repository-url"],
-        naming.identifier,
-      );
-      if ("error" in urlResult) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: urlResult.error }] };
-      }
-      const accessError = await checkVcsRepositoryAccess(org.id, connection, naming.identifier);
-      if (accessError !== null) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: accessError }] };
-      }
-      try {
-        await db.insert(registryModules).values({
+      const [mod] = await db
+        .insert(registryModules)
+        .values({
           id,
           orgId: org.id,
           namespace: org.name,
-          name: naming.name,
-          provider: naming.provider,
-          publishingMechanism: "vcs",
-          publishingWorkflow: connection.branch === null ? "tag" : "branch",
-          vcsConnectionType: connectionRef.type,
-          vcsConnectionId: connectionRef.id,
-          repositoryIdentifier: naming.identifier,
-          repositoryDisplayIdentifier: vcsDisplayIdentifier(envelope.vcsRepo, naming.identifier),
-          repositoryUrl: urlResult.url,
-          sourceDirectory: options.sourceDirectory,
-          ingressSubmodules: options.ingressSubmodules === true,
-          tagPrefix: options.tagPrefix,
-          branch: connection.branch,
+          name: fields.name,
+          provider: fields.provider,
+          publishingMechanism: "manual",
           status: "pending",
           createdAt: now,
           updatedAt: now,
-        });
-      } catch (error: unknown) {
-        if (!isUniqueConstraintError(error)) throw error;
-        (set as { status: number }).status = 422;
-        return {
-          errors: [{ status: "422", title: "Unprocessable Entity", detail: "This private module already exists" }],
-        };
-      }
-      return finishVcsModuleCreation(id, connection.branch, options.initialVersion, org.name, set);
+        })
+        .onConflictDoNothing()
+        .returning();
+      if (!mod) return registryInvalid(set, "This private module already exists");
+      (set as { status: number }).status = 201;
+      return { data: await registryModuleResource(mod, org.name, true, { versions: [], noCode: null }) };
     },
   )
+  .post("/api/v2/registry-modules", createVcsRegistryModule)
+  .post("/api/v2/organizations/:org_name/registry-modules/vcs", createVcsRegistryModule)
   .get(
     "/api/v2/organizations/:org_name/registry-modules/:registry_name/:namespace/:module_name/:provider",
     async ({ params, user, orgId: tokenOrgId, teamId, set }: ParamCtx): Promise<unknown> => {
+      if (params["registry_name"] !== "private") return registryNotFound(set);
       const orgName = params["org_name"] ?? "";
       const namespace = params["namespace"] ?? "";
       const moduleName = params["module_name"] ?? "";
@@ -3234,14 +3199,8 @@ export const registryRoutes = new Elysia({ name: "registry" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const canManage = await checkOrganizationPermission(
-        org.id,
-        user?.id,
-        tokenOrgId,
-        teamId ?? null,
-        "manage-modules",
-      );
-      return { data: await registryModuleResource(mod, org.name, canManage) };
+      const { canManage, canReadNoCode } = await moduleReadAccess(org.id, user?.id, tokenOrgId, teamId);
+      return { data: await registryModuleResource(mod, org.name, canManage, { canReadNoCode }) };
     },
   )
   .get(
@@ -3327,14 +3286,8 @@ export const registryRoutes = new Elysia({ name: "registry" })
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
       const org = await db.query.organizations.findFirst({ where: eq(organizations.id, mod.orgId) });
-      const canManage = await checkOrganizationPermission(
-        mod.orgId,
-        user?.id,
-        tokenOrgId,
-        teamId ?? null,
-        "manage-modules",
-      );
-      return { data: await registryModuleResource(mod, org?.name ?? mod.orgId, canManage) };
+      const { canManage, canReadNoCode } = await moduleReadAccess(mod.orgId, user?.id, tokenOrgId, teamId);
+      return { data: await registryModuleResource(mod, org?.name ?? mod.orgId, canManage, { canReadNoCode }) };
     },
   )
   .post(
@@ -3395,34 +3348,23 @@ export const registryRoutes = new Elysia({ name: "registry" })
         (set as { status: number }).status = 422;
         return { errors: [{ status: "422", title: "Invalid tag bindings" }] };
       }
-      const validated = validateModulePatchFields(jsonApiAttributes(body), mod.branch);
-      if ("error" in validated) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: validated.error }] };
-      }
-      if (!(await moduleSubmoduleOptionAllowed(mod, validated.ingressSubmodules))) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "Submodule ingress requires Azure DevOps Services",
-            },
-          ],
-        };
-      }
-      await db
+      const envelope = parseVcsEnvelope(body);
+      const validated = await modulePatchFields(mod, envelope);
+      if ("error" in validated) return registryInvalid(set, validated.error);
+      // The v1 client serializes nil tag bindings as [] on a VCS settings
+      // update. The artifact tags resource sends a relationship-only PATCH.
+      const replaceTags = tags && (tags.length > 0 || envelope.attributes["vcs-repo"] === undefined);
+      const patch = {
+        ...validated,
+        ...(replaceTags ? { tagBindings: replaceBindings(mod.tagBindings, tags) } : {}),
+      };
+      if (Object.entries(patch).every(([key, value]) => mod[key as keyof ModItem] === value))
+        return { data: await registryModuleResource(mod, org.name, true) };
+      const [updated] = await db
         .update(registryModules)
-        .set({
-          ...submoduleFlagUpdate(validated.ingressSubmodules),
-          ...(tags ? { tagBindings: replaceBindings(mod.tagBindings, tags) } : {}),
-          ...(typeof validated.sourceDirectory === "string" ? { sourceDirectory: validated.sourceDirectory } : {}),
-          ...(typeof validated.tagPrefix === "string" ? { tagPrefix: validated.tagPrefix } : {}),
-          updatedAt: Date.now(),
-        })
-        .where(eq(registryModules.id, mod.id));
-      const updated = await db.query.registryModules.findFirst({ where: eq(registryModules.id, mod.id) });
+        .set({ ...patch, updatedAt: Date.now() })
+        .where(eq(registryModules.id, mod.id))
+        .returning();
       if (updated === undefined) return registryNotFound(set);
       return { data: await registryModuleResource(updated, org.name, true) };
     },
@@ -3430,6 +3372,7 @@ export const registryRoutes = new Elysia({ name: "registry" })
   .get(
     "/api/v2/organizations/:org_name/registry-modules/:registry_name/:namespace/:module_name/:provider/version",
     async ({ params, request, user, orgId: tokenOrgId, teamId, set }: ParamCtx): Promise<unknown> => {
+      if (params["registry_name"] !== "private") return registryNotFound(set);
       // go-tfe RegistryModules.ReadVersion — resolves a single published module
       // version by ?module_version=. The tfe_no_code_module create polls this
       // until the pinned version is published.
@@ -3507,6 +3450,7 @@ export const registryRoutes = new Elysia({ name: "registry" })
       teamId,
       set,
     }: ParamCtx): Promise<Record<string, never> | { errors: { status: string; title: string }[] }> => {
+      if (params["registry_name"] !== "private") return registryNotFound(set);
       const orgName = params["org_name"] ?? "";
       const namespace = params["namespace"] ?? "";
       const moduleName = params["module_name"] ?? "";
@@ -3542,24 +3486,9 @@ export const registryRoutes = new Elysia({ name: "registry" })
     async ({ params, body, user, orgId: tokenOrgId, teamId, set }: ParamCtx): Promise<unknown> => {
       const access = await resolveOrgForNoCodeWrite(params["org_name"] ?? "", user, tokenOrgId, teamId, set);
       if ("failure" in access) return access.failure;
-      const { org } = access;
-
       const input = noCodeInput(body, true);
-      if ("error" in input) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: input.error }] };
-      }
-      const target = await resolveNoCodeCreationTarget(org, input, set);
-      if ("failure" in target) return target.failure;
-      const { mod, version } = target;
-
-      const existing = await db.query.noCodeModules.findFirst({ where: eq(noCodeModules.moduleId, mod.id) });
-      const noCode = await upsertNoCodeRow(existing, mod, version, input.enabled);
-      if (input.variableOptions !== undefined) await replaceVariableOptions(noCode.id, input.variableOptions);
-      const options = await db.query.noCodeVariableOptions.findMany({
-        where: eq(noCodeVariableOptions.noCodeModuleId, noCode.id),
-      });
-      return { data: noCodeResource(noCode, org, mod, version, options) };
+      if ("error" in input) return registryInvalid(set, input.error);
+      return saveNoCodeModule(access.org, input, set);
     },
   )
   .get(
@@ -3588,15 +3517,25 @@ export const registryRoutes = new Elysia({ name: "registry" })
         .innerJoin(registryModuleVersions, eq(noCodeModules.versionId, registryModuleVersions.id))
         .where(eq(registryModules.orgId, org.id))
         .orderBy(desc(noCodeModules.createdAt));
-      const resources = await Promise.all(
-        rows.map(async (row): Promise<Record<string, unknown>> => {
-          const options = await db.query.noCodeVariableOptions.findMany({
-            where: eq(noCodeVariableOptions.noCodeModuleId, row.noCode.id),
-          });
-          return noCodeResource(row.noCode, org, row.mod, row.version, options);
-        }),
-      );
-      return { data: resources };
+      const options =
+        rows.length === 0
+          ? []
+          : await db
+              .select({
+                id: noCodeVariableOptions.id,
+                noCodeModuleId: noCodeVariableOptions.noCodeModuleId,
+              })
+              .from(noCodeVariableOptions)
+              .innerJoin(noCodeModules, eq(noCodeModules.id, noCodeVariableOptions.noCodeModuleId))
+              .innerJoin(registryModules, eq(registryModules.id, noCodeModules.moduleId))
+              .where(eq(registryModules.orgId, org.id))
+              .orderBy(asc(noCodeVariableOptions.createdAt), asc(noCodeVariableOptions.id));
+      const byModule = Map.groupBy(options, (option) => option.noCodeModuleId);
+      return {
+        data: rows.map(({ noCode, mod, version }) =>
+          noCodeResource(noCode, org, mod, version, byModule.get(noCode.id) ?? []),
+        ),
+      };
     },
   )
   .get(
@@ -3621,12 +3560,15 @@ export const registryRoutes = new Elysia({ name: "registry" })
       }
       const options = await db.query.noCodeVariableOptions.findMany({
         where: eq(noCodeVariableOptions.noCodeModuleId, details.noCode.id),
+        orderBy: [asc(noCodeVariableOptions.createdAt), asc(noCodeVariableOptions.id)],
       });
       return {
         data: noCodeResource(details.noCode, details.org, details.mod, details.version, options),
-        ...(include === "variable_options" || include === "variable-options"
-          ? { included: options.map(variableOptionResource) }
-          : {}),
+        // The provider reads the namespace through the included registry module.
+        included: [
+          { id: details.mod.id, type: "registry-modules", attributes: { namespace: details.mod.namespace } },
+          ...(include === undefined ? [] : options.map(variableOptionResource)),
+        ],
       };
     },
   )
@@ -3635,60 +3577,9 @@ export const registryRoutes = new Elysia({ name: "registry" })
     async ({ params, body, user, orgId: tokenOrgId, teamId, set }: ParamCtx): Promise<unknown> => {
       const access = await resolveNoCodeDetailsForWrite(params["id"] ?? "", user, tokenOrgId, teamId, set);
       if ("failure" in access) return access.failure;
-      const { details } = access;
       const input = noCodeInput(body, false);
-      if ("error" in input) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: input.error }] };
-      }
-      const target = await resolveNoCodeTarget(details, input, set);
-      if ("failure" in target) return target.failure;
-      const { targetModule, targetVersion } = target;
-      const duplicate = await db.query.noCodeModules.findFirst({ where: eq(noCodeModules.moduleId, targetModule.id) });
-      if (duplicate !== undefined && duplicate.id !== details.noCode.id) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "The registry module is already enabled as a no-code module",
-            },
-          ],
-        };
-      }
-      if (input.variableOptions !== undefined) {
-        const optionError = await validateVariableOptionPatch(details.noCode.id, input.variableOptions);
-        if (optionError !== undefined) {
-          (set as { status: number }).status = 422;
-          return { errors: [{ status: "422", title: "Unprocessable Entity", detail: optionError.error }] };
-        }
-      }
-      await db
-        .update(noCodeModules)
-        .set({
-          moduleId: targetModule.id,
-          versionId: targetVersion.id,
-          enabled: input.enabled ?? details.noCode.enabled,
-          updatedAt: Date.now(),
-        })
-        .where(eq(noCodeModules.id, details.noCode.id));
-      if (input.variableOptions !== undefined) {
-        const optionError = await patchVariableOptions(details.noCode.id, input.variableOptions);
-        if (optionError !== undefined) {
-          (set as { status: number }).status = 422;
-          return { errors: [{ status: "422", title: "Unprocessable Entity", detail: optionError.error }] };
-        }
-      }
-      const [updated, options] = await Promise.all([
-        db.query.noCodeModules.findFirst({ where: eq(noCodeModules.id, details.noCode.id) }),
-        db.query.noCodeVariableOptions.findMany({ where: eq(noCodeVariableOptions.noCodeModuleId, details.noCode.id) }),
-      ]);
-      if (updated === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      return { data: noCodeResource(updated, details.org, targetModule, targetVersion, options) };
+      if ("error" in input) return registryInvalid(set, input.error);
+      return saveNoCodeModule(access.details.org, input, set, access.details);
     },
   )
   .delete(
@@ -3718,7 +3609,7 @@ export const registryRoutes = new Elysia({ name: "registry" })
   // --- Provider Management API (the reference format v2) ---
   .get(
     "/api/v2/organizations/:org_name/registry-providers",
-    async ({ params, user, orgId: tokenOrgId, teamId, set }: ParamCtx): Promise<unknown> => {
+    async ({ params, request, user, orgId: tokenOrgId, teamId, set }: ParamCtx): Promise<unknown> => {
       const orgName = params["org_name"] ?? "";
       const org = await cachedOrgByName(orgName);
       if (
@@ -3728,10 +3619,25 @@ export const registryRoutes = new Elysia({ name: "registry" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const provList = await db.query.registryProviders.findMany({ where: eq(registryProviders.orgId, org.id) });
+      const query = new URL(request.url).searchParams;
+      const where = providerListWhere(org, query);
+      const page = pageRequest(request);
+      // The registry browser requests the full collection without a query string.
+      const paged = query.size > 0;
+      const [provList, counts] = await Promise.all([
+        db.query.registryProviders.findMany({
+          where,
+          orderBy: [asc(registryProviders.type), asc(registryProviders.namespace), asc(registryProviders.id)],
+          ...(paged ? { limit: page.size, offset: (page.number - 1) * page.size } : {}),
+        }),
+        paged ? db.select({ total: count() }).from(registryProviders).where(where) : undefined,
+      ]);
+      const total = counts?.[0]?.total ?? provList.length;
+      const pageData = pagination(request, page.number, paged ? page.size : Math.max(page.size, total), total);
       return {
         data: provList.map((p: ProvItem): Record<string, unknown> => registryProviderResource(p, org.name)),
-        meta: { "total-count": provList.length },
+        links: pageData.links,
+        meta: { ...pageData.meta, "total-count": total },
       };
     },
   )
@@ -3772,6 +3678,7 @@ export const registryRoutes = new Elysia({ name: "registry" })
       const p = await db.query.registryProviders.findFirst({
         where: and(
           eq(registryProviders.orgId, org.id),
+          eq(registryProviders.registryName, params["registry_name"] ?? ""),
           eq(registryProviders.namespace, namespace),
           eq(registryProviders.type, name),
         ),
@@ -3795,30 +3702,16 @@ export const registryRoutes = new Elysia({ name: "registry" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
-      const data = payload["data"] as Record<string, unknown> | undefined;
-      const attributes =
-        typeof data?.["attributes"] === "object" && data["attributes"] !== null
-          ? (data["attributes"] as Record<string, unknown>)
-          : {};
-      const name = typeof attributes["name"] === "string" ? attributes["name"] : "";
-      if (name === "") {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: "Name (type) is required" }] };
-      }
-      const id = newResourceId("prov");
-      const namespace = typeof attributes["namespace"] === "string" ? attributes["namespace"] : org.name;
-      const registryName = typeof attributes["registry-name"] === "string" ? attributes["registry-name"] : "private";
-      await db
+      const fields = parseRegistryProviderFields(body, org.name);
+      if ("error" in fields) return registryInvalid(set, fields.error);
+      const [provider] = await db
         .insert(registryProviders)
-        .values({ id, orgId: org.id, namespace, type: name, registryName, createdAt: Date.now() });
+        .values({ id: newResourceId("prov"), orgId: org.id, ...fields })
+        .onConflictDoNothing()
+        .returning();
+      if (provider === undefined) return registryInvalid(set, "This provider already exists");
       (set as { status: number }).status = 201;
-      return {
-        data: registryProviderResource(
-          { id, orgId: org.id, namespace, type: name, registryName, createdAt: Date.now() },
-          org.name,
-        ),
-      };
+      return { data: registryProviderResource(provider, org.name) };
     },
   )
   .delete(
@@ -3867,6 +3760,7 @@ export const registryRoutes = new Elysia({ name: "registry" })
       const prov = await db.query.registryProviders.findFirst({
         where: and(
           eq(registryProviders.orgId, org.id),
+          eq(registryProviders.registryName, params["registry_name"] ?? ""),
           eq(registryProviders.namespace, namespace),
           eq(registryProviders.type, name),
         ),
@@ -4862,7 +4756,7 @@ export const registryRoutes = new Elysia({ name: "registry" })
   )
   .get(
     "/api/v2/organizations/:org_name/tests/registry-modules/:registry_name/:namespace/:module_name/:provider/vars",
-    async ({ params, user, orgId: tokenOrgId, teamId, set }: ParamCtx): Promise<unknown> => {
+    async ({ params, request, user, orgId: tokenOrgId, teamId, set }: ParamCtx): Promise<unknown> => {
       const mod = await findTestVarsModule(params);
       if (
         mod === undefined ||
@@ -4871,8 +4765,21 @@ export const registryRoutes = new Elysia({ name: "registry" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const rows = await db.query.testVariables.findMany({ where: eq(testVariables.moduleId, mod.id) });
-      return { data: rows.map(testVariableResource) };
+      const page = pageRequest(request);
+      const where = eq(testVariables.moduleId, mod.id);
+      const [rows, counts] = await Promise.all([
+        db.query.testVariables.findMany({
+          where,
+          orderBy: [asc(testVariables.key), asc(testVariables.id)],
+          limit: page.size,
+          offset: (page.number - 1) * page.size,
+        }),
+        db.select({ total: count() }).from(testVariables).where(where),
+      ]);
+      return {
+        data: rows.map(testVariableResource),
+        ...pagination(request, page.number, page.size, counts[0]?.total ?? 0),
+      };
     },
   )
   .post(
@@ -4886,22 +4793,9 @@ export const registryRoutes = new Elysia({ name: "registry" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const input = testVariableInput(body, true);
-      if ("error" in input) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: input.error }] };
-      }
-      const existing = await db.query.testVariables.findFirst({
-        where: and(eq(testVariables.moduleId, mod.id), eq(testVariables.key, input.key ?? "")),
-      });
-      if (existing !== undefined) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            { status: "422", title: "Unprocessable Entity", detail: "A test variable with this key already exists" },
-          ],
-        };
-      }
+      const parsed = testVariableInput(body, true);
+      if ("error" in parsed) return registryInvalid(set, parsed.error);
+      const input = await testVariableFieldsForWrite(parsed);
       const id = newResourceId("var");
       const now = Date.now();
       const created = {
@@ -4916,7 +4810,12 @@ export const registryRoutes = new Elysia({ name: "registry" })
         createdAt: now,
         updatedAt: now,
       };
-      await db.insert(testVariables).values(created);
+      const [inserted] = await db
+        .insert(testVariables)
+        .values(created)
+        .onConflictDoNothing()
+        .returning({ id: testVariables.id });
+      if (!inserted) return registryInvalid(set, "A test variable with this key already exists");
       (set as { status: number }).status = 201;
       return { data: testVariableResource(created) };
     },
@@ -4937,49 +4836,33 @@ export const registryRoutes = new Elysia({ name: "registry" })
       if ("failure" in resolved) return resolved.failure;
       const { variable } = resolved;
       const input = testVariableInput(body, false);
-      if ("error" in input) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: input.error }] };
-      }
-      const updates: Partial<typeof testVariables.$inferInsert> = {
-        updatedAt: Date.now(),
-        ...testVariableScalarUpdates(input),
-      };
-      if (input.key !== undefined) {
-        const keyFailure = await validateTestVariableKey(variable.moduleId, variable.id, input.key, set);
-        if (keyFailure !== null) return keyFailure.failure;
-        updates.key = input.key;
-      }
-      let conflict = "";
-      await db.transaction(async (tx): Promise<void> => {
-        // Duplicate-key enforcement and the write share one transaction so a
-        // concurrent create cannot slip a same-key row between check and update.
-        if (input.key !== undefined) {
-          if (input.key.trim() === "") {
-            conflict = "key must not be empty";
-            return;
-          }
-          const dup = await tx.query.testVariables.findFirst({
-            where: and(
-              eq(testVariables.moduleId, variable.moduleId),
-              eq(testVariables.key, input.key),
-              ne(testVariables.id, variable.id),
+      if ("error" in input) return registryInvalid(set, input.error);
+      if (input.key?.trim() === "") return registryInvalid(set, "key must not be empty");
+      if (variable.sensitive && input.sensitive === false && input.value === undefined)
+        return registryInvalid(set, "A replacement value is required to remove sensitivity");
+      const fields = await testVariableFieldsForWrite(input, variable);
+      // Encryption depends on the value and sensitivity we read. Reject a stale
+      // PATCH, including two writers arriving in the same millisecond.
+      const updatedAt = Math.max(Date.now(), variable.updatedAt + 1);
+      try {
+        const [updated] = await db
+          .update(testVariables)
+          .set({ ...fields, updatedAt })
+          .where(
+            and(
+              eq(testVariables.id, variable.id),
+              eq(testVariables.sensitive, variable.sensitive),
+              eq(testVariables.updatedAt, variable.updatedAt),
             ),
-          });
-          if (dup !== undefined) {
-            conflict = "A test variable with this key already exists";
-            return;
-          }
-          updates.key = input.key;
-        }
-        await tx.update(testVariables).set(updates).where(eq(testVariables.id, variable.id));
-      });
-      if (conflict !== "") {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: conflict }] };
+          )
+          .returning();
+        if (updated !== undefined) return { data: testVariableResource(updated) };
+        (set as { status: number }).status = 409;
+        return { errors: [{ status: "409", title: "Conflict", detail: "Test variable changed. Refresh and retry." }] };
+      } catch (error: unknown) {
+        if (!isUniqueConstraintError(error)) throw error;
+        return registryInvalid(set, "A test variable with this key already exists");
       }
-      const updated = await db.query.testVariables.findFirst({ where: eq(testVariables.id, variable.id) });
-      return { data: updated === undefined ? undefined : testVariableResource(updated) };
     },
   )
   .delete(

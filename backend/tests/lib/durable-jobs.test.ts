@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { eq } from "drizzle-orm";
-import { db } from "../../src/db";
+import * as fc from "fast-check";
+import { db, isPostgres } from "../../src/db";
 import { databaseUrl } from "../../src/db/driver";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +19,7 @@ import {
   stopDurableJobWorker,
 } from "../../src/lib/durable-jobs";
 import { RESOURCE_BUDGET_ENV } from "../../src/lib/resource-budgets";
+import { beginLocalNodeDrain, cancelLocalNodeDrain } from "../../src/lib/node-drain";
 
 const kind = "explorer-inventory" as const;
 const criticalKind = "vcs-webhook" as const;
@@ -56,6 +59,62 @@ afterEach(async (): Promise<void> => {
 });
 
 describe("durable job leases", () => {
+  test.skipIf(isPostgres)(
+    "idle polling coexists with a SQLite writer and sees its commit on the next tick",
+    async () => {
+      const now = Date.now();
+      const delayed = await enqueueDurableJob(kind, { workspaceId: "delayed" }, { runAfter: now + 1 });
+      const peer = new Database(databaseUrl.slice("file:".length), { readwrite: true });
+      try {
+        peer.run("BEGIN IMMEDIATE");
+        peer.query("UPDATE durable_jobs SET run_after = ? WHERE id = ?").run(now, delayed.id);
+        expect(await claimDurableJob("worker", [kind], now)).toBeUndefined();
+        peer.run("COMMIT");
+        expect((await claimDurableJob("worker", [kind], now))?.id).toBe(delayed.id);
+      } finally {
+        peer.close();
+      }
+    },
+  );
+
+  // Regression: 3a11a21 2cb85ba
+  test("draining defers both plan and apply explanations until the worker resumes", async () => {
+    Reflect.deleteProperty(process.env, "TERRENCE_DISABLE_WORKER");
+    const handled: string[] = [];
+    const start = (): void => {
+      startDurableJobWorker({
+        "plan-explanation": async (job): Promise<void> => {
+          handled.push(job.id);
+        },
+      });
+    };
+    const ids: string[] = [];
+    for (const phase of ["plan", "apply"]) {
+      const payload = { runId: "run-explanation", kind: phase };
+      const job = await enqueueDurableJob("plan-explanation", payload, { dedupeKey: phase });
+      ids.push(job.id);
+    }
+    // Warm the worker's lazy import before testing its first poll.
+    await import("../../src/worker");
+    await beginLocalNodeDrain();
+    try {
+      start();
+      // Let the immediate poll run, keeping the drain in place across the read.
+      await Bun.sleep(50);
+      expect(activeDurableJobCount()).toBe(0);
+      const rows = await db.query.durableJobs.findMany();
+      expect(rows).toHaveLength(2);
+      for (const row of rows) expect(row).toMatchObject({ status: "queued", attempts: 0, lockToken: null });
+      expect(handled).toEqual([]);
+    } finally {
+      stopDurableJobWorker();
+      await cancelLocalNodeDrain();
+    }
+    start();
+    await waitUntil(() => handled.length === ids.length && activeDurableJobCount() === 0);
+    expect(handled.sort()).toEqual(ids.sort());
+  });
+
   test("deduplicates concurrent enqueue and reuses terminal jobs", async () => {
     const dedupeKey = `workspace-${crypto.randomUUID()}`;
     const [first, second] = await Promise.all([
@@ -72,7 +131,8 @@ describe("durable job leases", () => {
     expect(replacement.attempts).toBe(0);
   });
 
-  test("fences stale workers after a lease expires", async () => {
+  // Regression: 3a11a21
+  test("no late heartbeat can revive an expired or replaced worker", async () => {
     const now = Date.now();
     const queued = await enqueueDurableJob(kind, { workspaceId: "lease-test" }, { runAfter: now - 1 });
     const first = await claimDurableJob("worker-a", [kind], now);
@@ -82,7 +142,14 @@ describe("durable job leases", () => {
     expect(await heartbeatDurableJob(first, now + 1)).toBe(true);
     expect(await claimDurableJob("worker-b", [kind], now + 2)).toBeUndefined();
 
-    expect(await heartbeatDurableJob(first, now + 31_002)).toBe(false);
+    const deadline = first.leaseExpiresAt;
+    if (deadline === null) throw new Error("expected worker deadline");
+    await fc.assert(
+      fc.asyncProperty(fc.nat(60_000), async (delay) => {
+        expect(await heartbeatDurableJob(first, deadline + 1 + delay)).toBe(false);
+      }),
+      { seed: 352, numRuns: 12, examples: [[0]] },
+    );
     const reclaimed = await claimDurableJob("worker-b", [kind], now + 31_002);
     expect(reclaimed?.id).toBe(first.id);
     expect(await heartbeatDurableJob(first, now + 31_003)).toBe(false);

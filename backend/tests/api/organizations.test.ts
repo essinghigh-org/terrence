@@ -1,144 +1,84 @@
-import { describe, expect, it, beforeAll } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
-import { organizations } from "../../src/db/schema";
-import { eq } from "drizzle-orm";
+import { organizations, users } from "../../src/db/schema";
 
-describe("the reference format API v2 - Organizations", () => {
+describe("organization names", () => {
+  const username = `org_owner_${crypto.randomUUID()}`;
+  const orgName = `my_homelab_${crypto.randomUUID()}`;
   let userToken: string;
-  const username = `org_owner_${Date.now()}`;
-  const orgName = `my_homelab_${Date.now()}`;
+  let orgId: string;
+
+  const request = (path: string, method = "GET", data?: unknown) =>
+    app.handle(
+      new Request(`http://localhost/api/v2/${path}`, {
+        method,
+        headers: {
+          ...(userToken ? { Authorization: `Bearer ${userToken}` } : {}),
+          "Content-Type": "application/vnd.api+json",
+        },
+        body: data === undefined ? null : JSON.stringify({ data }),
+      }),
+    );
 
   beforeAll(async () => {
-    const res = await app.handle(
-      new Request("http://localhost/api/v2/users", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({
-          data: { type: "users", attributes: { username, password: "securepassword" } },
-        }),
-      }),
-    );
-    expect(res.status).toBe(201);
+    const attributes = { username, password: "securepassword" };
+    expect((await request("users", "POST", { type: "users", attributes })).status).toBe(201);
+    const login = await request("users/login", "POST", { attributes });
+    expect(login.status).toBe(200);
+    userToken = (await login.json()).data.attributes.token;
 
-    const loginRes = await app.handle(
-      new Request("http://localhost/api/v2/users/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({
-          data: { attributes: { username, password: "securepassword" } },
-        }),
-      }),
-    );
-    userToken = (await loginRes.json()).data.attributes.token;
+    const created = await request("organizations", "POST", {
+      type: "organizations",
+      attributes: { name: orgName, email: "admin@homelab.local" },
+    });
+    expect(created.status).toBe(201);
+    const resource = (await created.json()).data;
+    expect(resource.attributes.name).toBe(orgName);
+    orgId = resource.attributes["external-id"];
+    expect(await db.query.organizations.findFirst({ where: eq(organizations.id, orgId) })).toMatchObject({
+      name: orgName,
+    });
   });
 
-  it("should create an organization", async () => {
-    const res = await app.handle(
-      new Request("http://localhost/api/v2/organizations", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          Authorization: `Bearer ${userToken}`,
-        },
-        body: JSON.stringify({
-          data: { type: "organizations", attributes: { name: orgName, email: "admin@homelab.local" } },
-        }),
-      }),
-    );
-    expect(res.status).toBe(201);
-    const data = await res.json();
-    expect(data.data.attributes.name).toBe(orgName);
+  afterAll(async () => {
+    if (orgId) await db.delete(organizations).where(eq(organizations.id, orgId));
+    await db.delete(users).where(eq(users.username, username));
+  });
 
-    const orgInDb = await db.query.organizations.findFirst({
-      where: eq(organizations.name, orgName),
-    });
-    expect(orgInDb).toBeDefined();
+  it("shows the new owner's organization by name and in the list", async () => {
+    const shown = await request(`organizations/${orgName}`);
+    expect(shown.status).toBe(200);
+    expect((await shown.json()).data.attributes.name).toBe(orgName);
+    const listed = await request("organizations");
+    expect(listed.status).toBe(200);
+    expect((await listed.json()).data).toContainEqual(
+      expect.objectContaining({ attributes: expect.objectContaining({ name: orgName }) }),
+    );
   });
 
   it("keeps legacy reserved-name organizations editable", async () => {
-    await db.update(organizations).set({ name: "docs" }).where(eq(organizations.name, orgName));
+    await db.update(organizations).set({ name: "docs" }).where(eq(organizations.id, orgId));
     try {
-      const res = await app.handle(
-        new Request("http://localhost/api/v2/organizations/docs", {
-          method: "PATCH",
-          headers: { "Content-Type": "application/vnd.api+json", Authorization: `Bearer ${userToken}` },
-          body: JSON.stringify({ data: { attributes: { name: "docs", email: "updated@example.com" } } }),
-        }),
-      );
+      const res = await request("organizations/docs", "PATCH", {
+        attributes: { name: "docs", email: "updated@example.com" },
+      });
       expect(res.status).toBe(200);
       expect((await res.json()).data.attributes.email).toBe("updated@example.com");
     } finally {
-      await db.update(organizations).set({ name: orgName }).where(eq(organizations.name, "docs"));
+      await db.update(organizations).set({ name: orgName }).where(eq(organizations.id, orgId));
     }
   });
 
   it("rejects reserved and path-unsafe organization names on create and rename", async () => {
-    const invalidNames = ["account", "ADMIN", "docs", "DOCS", "nested/name", "contains space", "contains.dot"];
-    for (const name of invalidNames) {
-      const res = await app.handle(
-        new Request("http://localhost/api/v2/organizations", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/vnd.api+json",
-            Authorization: `Bearer ${userToken}`,
-          },
-          body: JSON.stringify({
-            data: { type: "organizations", attributes: { name } },
-          }),
-        }),
-      );
-      expect(res.status).toBe(422);
+    for (const name of ["account", "ADMIN", "docs", "DOCS", "nested/name", "contains space", "contains.dot"]) {
+      const data = { type: "organizations", attributes: { name } };
+      expect((await request("organizations", "POST", data)).status).toBe(422);
+      expect((await request(`organizations/${orgName}`, "PATCH", data)).status).toBe(422);
     }
-
-    for (const name of invalidNames) {
-      const res = await app.handle(
-        new Request(`http://localhost/api/v2/organizations/${orgName}`, {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/vnd.api+json",
-            Authorization: `Bearer ${userToken}`,
-          },
-          body: JSON.stringify({
-            data: { type: "organizations", attributes: { name } },
-          }),
-        }),
-      );
-      expect(res.status).toBe(422);
-    }
-
-    const unchanged = await db.query.organizations.findFirst({
-      where: eq(organizations.name, orgName),
+    expect(await db.query.organizations.findFirst({ where: eq(organizations.id, orgId) })).toMatchObject({
+      name: orgName,
     });
-    expect(unchanged).toBeDefined();
-  });
-
-  it("should get an organization by name", async () => {
-    const res = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}`, {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-        },
-      }),
-    );
-    expect(res.status).toBe(200);
-    const data = await res.json();
-    expect(data.data.attributes.name).toBe(orgName);
-  });
-
-  it("should list organizations", async () => {
-    const res = await app.handle(
-      new Request("http://localhost/api/v2/organizations", {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-        },
-      }),
-    );
-    expect(res.status).toBe(200);
-    const data = await res.json();
-    expect(Array.isArray(data.data)).toBe(true);
-    expect(data.data.some((o: any) => o.attributes?.name === orgName)).toBe(true);
   });
 });

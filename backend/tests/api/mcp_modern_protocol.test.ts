@@ -1,8 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { app } from "../../src/app";
+import { db } from "../../src/db";
+import { stateVersions, workspaces } from "../../src/db/schema";
 import { allMcpTools } from "../../src/lib/mcp";
 import { log } from "../../src/lib/log";
 import { MCP_SERVER_INFO_META_KEY } from "../../src/lib/mcp/protocol";
+import { CLIENT_ENCRYPTED_STATE_ERROR, encryptStatePayload } from "../../src/lib/validation";
 import { MCP_PROTOCOL_VERSION } from "../../src/routes/mcp";
 import { cleanupSeed, persistSeed, seedOrg } from "./compat_contract_helpers";
 
@@ -71,6 +74,67 @@ afterAll(async () => {
 });
 
 describe("MCP 2026-07-28 modern protocol", () => {
+  it("reads raw or JSON-only state and refuses client-encrypted versions before exposing outputs", async () => {
+    const workspaceId = `ws-${seed.suffix}`;
+    const resources = [
+      { type: "terraform_data", name: "gateway", instances: [{ attributes: { input: ["dns", "edge"] } }] },
+    ];
+    const outputs = { endpoint: { value: "gateway.example", sensitive: false } };
+    const indexedOutputs = { region: { value: "eu-west-1", sensitive: false } };
+    const payload = await encryptStatePayload(JSON.stringify({ version: 4, resources, outputs }));
+    const marker = `encrypted-${seed.suffix}`;
+    const encrypted = await encryptStatePayload(JSON.stringify({ encryption_version: "v0", encrypted_data: marker }));
+    await db.insert(workspaces).values({ id: workspaceId, name: "network", orgId: seed.orgId });
+
+    // Each new version becomes the current state. Older state records may only have JSON.
+    async function read(
+      serial: number,
+      statePayload: string | null,
+      jsonState: string | null,
+      jsonStateOutputs: string | null,
+    ) {
+      await db.insert(stateVersions).values({
+        id: `sv-${serial}-${seed.suffix}`,
+        workspaceId,
+        serial,
+        statePayload,
+        jsonState,
+        jsonStateOutputs,
+      });
+      const response = await send("tools/call", {
+        name: "get_workspace_state",
+        arguments: { workspace_id: workspaceId },
+      });
+      expect(response.status).toBe(200);
+      return (await response.json()).result;
+    }
+
+    const legacy = await read(1, null, payload, null);
+    expect(legacy.isError).toBe(false);
+    expect(legacy.structuredContent).toMatchObject({ serial: 1, resources, outputs });
+    expect(JSON.parse(legacy.content[0].text)).toEqual(legacy.structuredContent);
+
+    const current = await read(
+      2,
+      payload,
+      JSON.stringify({ resources: [] }),
+      await encryptStatePayload(JSON.stringify(indexedOutputs)),
+    );
+    expect(current.isError).toBe(false);
+    expect(current.structuredContent).toMatchObject({ serial: 2, resources, outputs: indexedOutputs });
+    expect(JSON.parse(current.content[0].text)).toEqual(current.structuredContent);
+
+    const privateOutputs = JSON.stringify({ endpoint: { value: marker } });
+    for (const result of [
+      await read(3, encrypted, payload, privateOutputs),
+      await read(4, null, encrypted, privateOutputs),
+    ]) {
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toBe(CLIENT_ENCRYPTED_STATE_ERROR);
+      expect(JSON.stringify(result)).not.toContain(marker);
+    }
+  });
+
   it("is POST-only and no longer exposes the legacy standalone SSE GET endpoint", async () => {
     const response = await app.handle(
       new Request("http://terrence.test/mcp", {
@@ -127,14 +191,22 @@ describe("MCP 2026-07-28 modern protocol", () => {
     });
   });
 
-  it("returns complete tool results with both text and structured content", async () => {
-    const response = await send("tools/call", { name: "list_organizations", arguments: {} });
+  it("accepts a Base64-encoded Mcp-Name and returns the same organizations in JSON and text", async () => {
+    const response = await send(
+      "tools/call",
+      { name: "list_organizations", arguments: {} },
+      {
+        nameHeader: "=?base64?bGlzdF9vcmdhbml6YXRpb25z?=",
+      },
+    );
     expect(response.status).toBe(200);
     const payload = (await response.json()) as { result: Record<string, unknown> };
     expect(payload.result["resultType"]).toBe("complete");
     expect(payload.result["isError"]).toBe(false);
-    expect(Array.isArray(payload.result["structuredContent"])).toBe(true);
-    expect((payload.result["content"] as { type: string; text: string }[])[0]?.type).toBe("text");
+    expect(payload.result["structuredContent"]).toMatchObject([{ id: seed.orgId, name: seed.orgName }]);
+    const content = payload.result["content"] as { type: string; text: string }[];
+    expect(content[0]?.type).toBe("text");
+    expect(JSON.parse(content[0]!.text)).toEqual(payload.result["structuredContent"]);
     expect((payload.result["_meta"] as Record<string, unknown>)[SERVER_INFO_KEY]).toMatchObject({
       name: "terrence-mcp",
       version: expect.any(String),
@@ -165,17 +237,6 @@ describe("MCP 2026-07-28 modern protocol", () => {
       handlerSpy.mockRestore();
       logSpy.mockRestore();
     }
-  });
-
-  it("accepts the Base64 sentinel encoding for Mcp-Name", async () => {
-    const response = await send(
-      "tools/call",
-      { name: "list_organizations", arguments: {} },
-      {
-        nameHeader: "=?base64?bGlzdF9vcmdhbml6YXRpb25z?=",
-      },
-    );
-    expect(response.status).toBe(200);
   });
 
   it("rejects the removed initialize handshake as an unknown modern method", async () => {

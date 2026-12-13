@@ -1,5 +1,7 @@
 import type { InsightTableRow } from "../insights/InsightUI";
-import { useEffect, useState } from "react";
+import { Download, Plus, RefreshCw } from "lucide-react";
+import { useState } from "react";
+import { useJobRefresh } from "./useJobRefresh";
 import { Button } from "../ui/button";
 import { ConfirmDialog } from "../ui/confirm-dialog";
 import { collectionDocument, downloadInsight, useInsightAction, useInsightResource } from "../../lib/insights-api";
@@ -7,7 +9,6 @@ import {
   InsightDate,
   InsightError,
   InsightLoading,
-  InsightNotice,
   InsightPagination,
   InsightSection,
   InsightStatus,
@@ -23,23 +24,20 @@ export function OperationsSupport(): React.JSX.Element {
   const load = useInsightResource(`/admin/support-bundles?page[number]=${page}&page[size]=20`, collectionDocument);
   const action = useInsightAction("support-bundles");
   const generating = load.data?.data.some((bundle): boolean => bundle.attributes["status"] === "generating") === true;
-  useEffect((): (() => void) | undefined => {
-    if (!generating) return undefined;
-    const timer = setTimeout(load.reload, 2500);
-    return (): void => {
-      clearTimeout(timer);
-    };
-  }, [generating, load.checkedAt, load.reload]);
+  useJobRefresh(generating, load.checkedAt, load.reload, 2500);
   const confirm = async (): Promise<void> => {
     if (confirmation === null) return;
     const result =
       confirmation.kind === "create"
         ? await action.execute("/admin/support-bundles")
         : await action.execute(`/admin/support-bundles/${encodeURIComponent(confirmation.id)}`, {}, "DELETE");
-    if (result !== null) {
-      setConfirmation(null);
-      load.reload();
-    }
+    setConfirmation(null);
+    if (result === null) return;
+    // The newest archive is on the first page. Poll it there, and avoid
+    // leaving the user on an empty page after the last item is deleted.
+    if (confirmation.kind === "create" && page > 1) setPage(1);
+    else if (confirmation.kind === "delete" && page > 1 && load.data?.data.length === 1) setPage(page - 1);
+    else load.reload();
   };
   const download = async (id: string): Promise<void> => {
     setDownloadError("");
@@ -58,25 +56,23 @@ export function OperationsSupport(): React.JSX.Element {
   return (
     <InsightSection
       title="Support bundles"
-      description="Generate bounded, redacted diagnostics for the local control-plane node. Browser requests use your site-admin session, not a System API token."
+      description="Collect redacted diagnostics from this node. Bundles expire automatically. Review the manifest before sharing."
+      action={
+        <div className="grid w-full gap-2 sm:flex sm:w-auto sm:flex-wrap">
+          <Button variant="outline" disabled={load.loading || action.busy} onClick={load.reload}>
+            <RefreshCw aria-hidden="true" /> Refresh bundles
+          </Button>
+          <Button
+            disabled={action.busy || generating || load.loading}
+            onClick={(): void => {
+              setConfirmation({ kind: "create", id: "" });
+            }}
+          >
+            <Plus aria-hidden="true" /> Generate local bundle
+          </Button>
+        </div>
+      }
     >
-      <InsightNotice>
-        Bundles exclude database dumps, state, raw plans, configuration archives, secret values, bearer tokens and
-        signed URLs. Review the manifest before sharing. Bundles expire automatically.
-      </InsightNotice>
-      <div className="flex gap-2">
-        <Button
-          disabled={action.busy || generating || load.loading}
-          onClick={(): void => {
-            setConfirmation({ kind: "create", id: "" });
-          }}
-        >
-          Generate local bundle
-        </Button>
-        <Button variant="outline" disabled={load.loading || action.busy} onClick={load.reload}>
-          Refresh bundles
-        </Button>
-      </div>
       <InsightError error={load.error} retry={load.reload} />
       <InsightError error={action.error} />
       <InsightError error={downloadError} />
@@ -91,8 +87,10 @@ export function OperationsSupport(): React.JSX.Element {
                 id: bundle.id,
                 cells: [
                   <div key="bundle">
-                    <code className="text-xs">{bundle.id}</code>
-                    <JsonDetails value={bundle.attributes["manifest"]} label="Manifest" />
+                    <code className="wrap-anywhere text-xs">{bundle.id}</code>
+                    {bundle.attributes["manifest"] != null && (
+                      <JsonDetails value={bundle.attributes["manifest"]} label="Manifest" />
+                    )}
                   </div>,
                   <InsightStatus key="status" value={bundle.attributes["status"]} />,
                   <InsightDate key="created" value={bundle.attributes["created_at"]} />,
@@ -101,17 +99,18 @@ export function OperationsSupport(): React.JSX.Element {
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={bundle.attributes["status"] !== "finished" || downloading !== ""}
+                      disabled={bundle.attributes["status"] !== "finished" || downloading !== "" || action.busy}
                       onClick={(): void => {
                         void download(bundle.id);
                       }}
                     >
-                      {downloading === bundle.id ? "Downloading…" : "Download"}
+                      <Download aria-hidden="true" /> {downloading === bundle.id ? "Downloading…" : "Download"}
                     </Button>
                     <Button
                       size="sm"
-                      variant="outline"
-                      disabled={action.busy}
+                      variant="ghost"
+                      className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      disabled={action.busy || downloading === bundle.id}
                       onClick={(): void => {
                         setConfirmation({ kind: "delete", id: bundle.id });
                       }}
@@ -135,7 +134,7 @@ export function OperationsSupport(): React.JSX.Element {
         description={
           confirmation?.kind === "delete"
             ? `Bundle ${confirmation.id} will be canceled or its artifact deleted. This does not delete application data.`
-            : "The local node will collect allowlisted diagnostics and generate a temporary archive. No remote node credentials are forwarded."
+            : "This node will collect diagnostics into a temporary archive. It excludes database dumps, state, raw plans, configuration archives, secret values, tokens and signed URLs. Review the manifest before sharing."
         }
         confirmText={confirmation?.kind === "delete" ? "Delete bundle" : "Generate bundle"}
         confirmVariant={confirmation?.kind === "delete" ? "destructive" : "default"}

@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
+import { useOrganizationPermissions } from "@/hooks/useOrganizationPermissions";
+import { useNavigationSession } from "@/lib/navigation-data";
 import { Link, useParams } from "react-router-dom";
-import { fetchApi } from "../lib/api";
+import { fetchApi, fetchAllApiPages } from "../lib/api";
 import { Breadcrumbs, type BreadcrumbItem } from "../components/Breadcrumbs";
 import { PageShell } from "../components/PageHeader";
 import { Button } from "../components/ui/button";
@@ -22,22 +24,14 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Checkbox } from "../components/ui/checkbox";
 import { Select, SelectItem } from "../components/ui/select";
 import { toast } from "../components/ui/toast";
-import { FileText, GitBranch, Plus, Tags, Trash2 } from "lucide-react";
+import { GitBranch, Plus, Tags, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-const SENTINEL_ENFORCEMENTS = [
-  { value: "hard-mandatory", label: "Hard mandatory" },
-  { value: "soft-mandatory", label: "Soft mandatory" },
-  { value: "advisory", label: "Advisory" },
-] as const;
-
-const OPA_ENFORCEMENTS = [
-  { value: "mandatory", label: "Mandatory" },
-  { value: "advisory", label: "Advisory" },
-] as const;
+import { PolicyMembers } from "./PolicyMembers";
+import { updateRelationship } from "./policy-api";
 
 type PolicySetRelationships = {
-  policies?: { data?: { id: string; type: string }[] };
+  organization?: { data?: { id: string } };
   workspaces?: { data?: { id: string; type: string }[] };
   projects?: { data?: { id: string; type: string }[] };
   "workspace-exclusions"?: { data?: { id: string; type: string }[] };
@@ -62,20 +56,10 @@ type PolicySet = {
     "policy-update-patterns"?: string[];
     "policies-path"?: string | null;
     "vcs-repo"?: { identifier?: string; branch?: string | null } | null;
+    "allows-managed-policies"?: boolean;
     "tag-selectors"?: TagSelector[];
   };
   relationships?: PolicySetRelationships;
-};
-
-type Policy = {
-  id: string;
-  attributes: {
-    name: string;
-    description?: string | null;
-    "enforcement-level"?: string;
-    policy?: string;
-    query?: string | null;
-  };
 };
 
 type Param = {
@@ -98,27 +82,15 @@ type Project = { id: string; attributes: { name: string } };
 
 type Tab = "overview" | "tags" | "policies" | "attachments" | "parameters" | "vcs";
 
-async function fetchPolicySetBundle(
-  requestedO: string,
-  requestedS: string,
-  signal: AbortSignal,
-): Promise<{
-  canManage: boolean;
-  policySet: PolicySet;
-}> {
-  const orgResponse = await fetchApi(`/organizations/${encodeURIComponent(requestedO)}`, { signal });
-  const setResponse = await fetchApi(`/api/v2/policy-sets/${encodeURIComponent(requestedS)}`, { signal });
-  // SAFETY: the endpoint contract returns the JSON:API envelope with this data shape.
-  const permissions = (
-    orgResponse as {
-      data?: { attributes?: { permissions?: { "can-manage-policies"?: boolean } } };
-    }
-  ).data?.attributes?.permissions;
-  // SAFETY: the fixture matches the JSON:API envelope the component consumes.
-  return {
-    canManage: permissions?.["can-manage-policies"] === true,
-    policySet: (setResponse as { data: PolicySet }).data,
-  };
+async function fetchPolicySet(orgName: string, setId: string, signal: AbortSignal): Promise<PolicySet> {
+  const { data: policySet } = await fetchApi<{ data: PolicySet }>(`/policy-sets/${encodeURIComponent(setId)}`, {
+    signal,
+  });
+  const owner = policySet.relationships?.organization?.data?.id;
+  if (policySet.id !== setId || (owner !== undefined && owner !== orgName)) {
+    throw new Error("Policy set not found in this organization.");
+  }
+  return policySet;
 }
 
 function hasSupportedPolicyEditor(kind: string): kind is "opa" | "sentinel" {
@@ -163,7 +135,6 @@ function PolicyEngineNotice({ policySet }: Readonly<{ policySet: PolicySet }>): 
 function policySetDerived(policySet: PolicySet): Readonly<{
   policyKind: string;
   matchingLogic: "any" | "all" | null;
-  enforcementOptions: readonly { readonly value: string; readonly label: string }[];
   isVcsBacked: boolean;
   isGlobal: boolean;
   attachedWorkspaceIds: string[];
@@ -178,7 +149,6 @@ function policySetDerived(policySet: PolicySet): Readonly<{
   return {
     policyKind: attrs.kind ?? "sentinel",
     matchingLogic: attrs["tag-selector-matching-logic"] === undefined ? "any" : attrs["tag-selector-matching-logic"],
-    enforcementOptions: attrs.kind === "opa" ? OPA_ENFORCEMENTS : SENTINEL_ENFORCEMENTS,
     isVcsBacked: attrs["vcs-repo"] !== null && attrs["vcs-repo"] !== undefined,
     isGlobal: attrs.global === true,
     attachedWorkspaceIds: (relationship.workspaces?.data ?? []).map((r): string => r.id),
@@ -210,8 +180,10 @@ function PolicySetHeader({
     <header className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-6">
       <div className="min-w-0">
         <Breadcrumbs items={crumbs} />
-        <div className="flex items-center gap-2">
-          <h1 className="text-balance text-3xl font-bold tracking-tight text-foreground">{attrs.name}</h1>
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="min-w-0 text-balance text-3xl font-bold tracking-tight text-foreground [overflow-wrap:anywhere]">
+            {attrs.name}
+          </h1>
           <Badge variant="outline">{(attrs.kind ?? "sentinel").toUpperCase()}</Badge>
           {isGlobal && <Badge>Global</Badge>}
           {isVcsBacked && (
@@ -221,7 +193,7 @@ function PolicySetHeader({
             </Badge>
           )}
         </div>
-        <p className="mt-1 max-w-3xl text-pretty text-sm text-muted-foreground">
+        <p className="mt-1 max-w-3xl text-pretty text-sm text-muted-foreground [overflow-wrap:anywhere]">
           {attrs.description ?? "No description provided."}
         </p>
       </div>
@@ -586,114 +558,6 @@ function TagsTab({
   );
 }
 
-function PoliciesTab({
-  policies,
-  policyKind,
-  isVcsBacked,
-  canManage,
-  onAddPolicy,
-  onEditPolicy,
-  onDeleteRequest,
-}: Readonly<{
-  policies: readonly Policy[];
-  policyKind: string;
-  isVcsBacked: boolean;
-  canManage: boolean;
-  onAddPolicy: () => void;
-  onEditPolicy: (policy: Policy) => void;
-  onDeleteRequest: (policy: Policy) => void;
-}>): React.JSX.Element | null {
-  if (!hasSupportedPolicyEditor(policyKind)) return null;
-  return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between">
-        <div>
-          <CardTitle>Policies</CardTitle>
-          <CardDescription>
-            {isVcsBacked
-              ? "Policies in this set are managed from the connected version control repository."
-              : `${policyKind === "opa" ? "OPA" : "Sentinel"} policies checked against every workspace plan and apply.`}
-          </CardDescription>
-        </div>
-        {canManage && !isVcsBacked && (
-          <Button onClick={onAddPolicy}>
-            <Plus className="mr-1.5 size-4" /> Add policy
-          </Button>
-        )}
-      </CardHeader>
-      <CardContent className="p-0">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Name</TableHead>
-              <TableHead>Description</TableHead>
-              <TableHead>Enforcement</TableHead>
-              {canManage && !isVcsBacked && <TableHead className="text-right">Actions</TableHead>}
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {policies.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={4} className="h-24 text-center text-muted-foreground">
-                  <div className="flex flex-col items-center gap-2">
-                    <FileText className="size-8 text-muted-foreground/60" />
-                    No policies yet.
-                  </div>
-                </TableCell>
-              </TableRow>
-            ) : (
-              policies.map(
-                (policy): React.JSX.Element => (
-                  <TableRow key={policy.id}>
-                    <TableCell className="font-medium">{policy.attributes.name}</TableCell>
-                    <TableCell className="max-w-[320px] text-sm text-muted-foreground">
-                      {policy.attributes.description ?? ""}
-                    </TableCell>
-                    <TableCell>
-                      <Badge
-                        variant={
-                          policy.attributes["enforcement-level"] === "hard-mandatory" ? "destructive" : "secondary"
-                        }
-                      >
-                        {(policy.attributes["enforcement-level"] ?? "soft-mandatory").replace("-", " ")}
-                      </Badge>
-                    </TableCell>
-                    {canManage && !isVcsBacked && (
-                      <TableCell className="text-right">
-                        <div className="flex justify-end gap-2">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={(): void => {
-                              onEditPolicy(policy);
-                            }}
-                          >
-                            Edit
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="text-destructive hover:text-destructive"
-                            onClick={(): void => {
-                              onDeleteRequest(policy);
-                            }}
-                          >
-                            <Trash2 className="size-3.5 mr-1" />
-                          </Button>
-                        </div>
-                      </TableCell>
-                    )}
-                  </TableRow>
-                ),
-              )
-            )}
-          </TableBody>
-        </Table>
-      </CardContent>
-    </Card>
-  );
-}
-
 function AttachmentsTab({
   isGlobal,
   attachedWorkspaceIds,
@@ -941,7 +805,7 @@ function VcsTab({
         <CardDescription>
           {isVcsBacked
             ? "This policy set is synced from a version control repository."
-            : "This policy set is managed in the UI; policies live in Terrence."}
+            : "No version control repository is connected."}
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-2 text-sm">
@@ -971,8 +835,7 @@ function VcsTab({
           </>
         ) : (
           <p className="text-muted-foreground">
-            Policies are authored directly in Terrence. To manage this set from a version control repository, create it
-            with a VCS connection from the{" "}
+            To manage policies from a repository, create a policy set with a connection from the{" "}
             <Link to={`${orgPath}/settings/vcs`} className="text-primary hover:underline">
               VCS providers
             </Link>{" "}
@@ -981,169 +844,6 @@ function VcsTab({
         )}
       </CardContent>
     </Card>
-  );
-}
-
-function PolicyDialog({
-  open,
-  onClose,
-  savingPolicy,
-  editingNull,
-  policyKind,
-  enforcementOptions,
-  policyName,
-  onPolicyNameInput,
-  policyDescription,
-  onPolicyDescriptionInput,
-  policyEnforcement,
-  onPolicyEnforcementChange,
-  policySource,
-  onPolicySourceInput,
-  policyQuery,
-  onPolicyQueryInput,
-  policyFormError,
-  onSubmit,
-}: Readonly<{
-  open: boolean;
-  onClose: () => void;
-  savingPolicy: boolean;
-  editingNull: boolean;
-  policyKind: "opa" | "sentinel";
-  enforcementOptions: readonly { readonly value: string; readonly label: string }[];
-  policyName: string;
-  onPolicyNameInput: (value: string) => void;
-  policyDescription: string;
-  onPolicyDescriptionInput: (value: string) => void;
-  policyEnforcement: string;
-  onPolicyEnforcementChange: (value: string) => void;
-  policySource: string;
-  onPolicySourceInput: (value: string) => void;
-  policyQuery: string;
-  onPolicyQueryInput: (value: string) => void;
-  policyFormError: string;
-  onSubmit: (event: React.SyntheticEvent) => Promise<void>;
-}>): React.JSX.Element {
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(dialogOpen: boolean): void => {
-        if (!dialogOpen && !savingPolicy) onClose();
-      }}
-    >
-      <DialogContent className="sm:max-w-[720px]">
-        <form onSubmit={onSubmit} noValidate>
-          <DialogHeader>
-            <DialogTitle>{editingNull ? "Add policy" : "Edit policy"}</DialogTitle>
-            <DialogDescription>
-              Write an {policyKind === "opa" ? "OPA/Rego" : "Sentinel"} policy and choose its enforcement level.
-            </DialogDescription>
-          </DialogHeader>
-          {policyFormError !== "" && (
-            <div role="alert" className="rounded bg-destructive/15 p-3 text-xs font-medium text-destructive">
-              {policyFormError}
-            </div>
-          )}
-          <div className="space-y-4 py-4">
-            <div className="space-y-2">
-              <label className="text-sm font-medium" htmlFor="policy-name">
-                Name
-              </label>
-              <Input
-                id="policy-name"
-                name="name"
-                value={policyName}
-                onInput={(e): void => {
-                  onPolicyNameInput(e.currentTarget.value);
-                }}
-                placeholder="runtime_version"
-                required
-              />
-            </div>
-            <div className="space-y-2">
-              <label className="text-sm font-medium" htmlFor="policy-description">
-                Description
-              </label>
-              <Input
-                id="policy-description"
-                name="description"
-                value={policyDescription}
-                onInput={(e): void => {
-                  onPolicyDescriptionInput(e.currentTarget.value);
-                }}
-                placeholder="Optional description"
-              />
-            </div>
-            <div className="space-y-2">
-              <label className="text-sm font-medium" htmlFor="policy-enforcement">
-                Enforcement level
-              </label>
-              <Select
-                id="policy-enforcement"
-                name="enforcement"
-                value={policyEnforcement}
-                onValueChange={onPolicyEnforcementChange}
-              >
-                {enforcementOptions.map(
-                  (lvl): React.JSX.Element => (
-                    <SelectItem key={lvl.value} value={lvl.value}>
-                      {lvl.label}
-                    </SelectItem>
-                  ),
-                )}
-              </Select>
-            </div>
-            {policyKind === "opa" && (
-              <div className="space-y-2">
-                <label className="text-sm font-medium" htmlFor="policy-query">
-                  OPA query
-                </label>
-                <Input
-                  id="policy-query"
-                  name="query"
-                  value={policyQuery}
-                  onInput={(e): void => {
-                    onPolicyQueryInput(e.currentTarget.value);
-                  }}
-                  placeholder="data"
-                  required
-                />
-              </div>
-            )}
-            <div className="space-y-2">
-              <label className="text-sm font-medium" htmlFor="policy-code">
-                Policy code{" "}
-                <span className="font-normal text-muted-foreground">
-                  ({policyKind === "opa" ? "Rego" : "Sentinel"})
-                </span>
-              </label>
-              <Textarea
-                id="policy-code"
-                name="policy-code"
-                rows={14}
-                spellCheck={false}
-                value={policySource}
-                onInput={(e): void => {
-                  onPolicySourceInput(e.currentTarget.value);
-                }}
-                placeholder={
-                  policyKind === "opa" ? "package terraform\n\ndefault allow := false" : "main = rule { true }"
-                }
-                className="bg-code-background font-mono text-xs leading-5 text-code-foreground"
-              />
-            </div>
-          </div>
-          <DialogFooter>
-            <Button type="button" variant="outline" disabled={savingPolicy} onClick={onClose}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={savingPolicy || policyName.trim() === ""}>
-              {savingPolicy && <Spinner data-icon="inline-start" className="size-4" />}
-              {savingPolicy ? "Saving policy…" : editingNull ? "Create policy" : "Save changes"}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
   );
 }
 
@@ -1352,73 +1052,80 @@ function AttachDialog({
   );
 }
 
-function PolicySetConfirms({
-  policyToDelete,
-  onClearPolicy,
-  onConfirmPolicy,
-  paramToDelete,
-  onClearParam,
-  onConfirmParam,
-}: Readonly<{
-  policyToDelete: Policy | null;
-  onClearPolicy: () => void;
-  onConfirmPolicy: (policy: Policy) => Promise<void>;
-  paramToDelete: Param | null;
-  onClearParam: () => void;
-  onConfirmParam: (param: Param) => Promise<void>;
-}>): React.JSX.Element {
+export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: Tab }>): React.JSX.Element {
+  const { orgName = "", policySetId: setId = "" } = useParams<{ orgName: string; policySetId: string }>();
+  const session = useNavigationSession();
+  const [retry, setRetry] = useState(0);
   return (
-    <>
-      <ConfirmDialog
-        open={policyToDelete !== null}
-        onOpenChange={(dialogOpen: boolean): void => {
-          if (!dialogOpen) onClearPolicy();
-        }}
-        title="Delete policy"
-        description={`Are you sure you want to delete policy "${policyToDelete?.attributes.name ?? ""}"?`}
-        confirmText="Delete policy"
-        confirmVariant="destructive"
-        onConfirm={async (): Promise<void> => {
-          if (policyToDelete !== null) await onConfirmPolicy(policyToDelete);
-        }}
-      />
-
-      <ConfirmDialog
-        open={paramToDelete !== null}
-        onOpenChange={(dialogOpen: boolean): void => {
-          if (!dialogOpen) onClearParam();
-        }}
-        title="Delete parameter"
-        description={`Are you sure you want to delete parameter "${paramToDelete?.attributes.key ?? ""}"?`}
-        confirmText="Delete parameter"
-        confirmVariant="destructive"
-        onConfirm={async (): Promise<void> => {
-          if (paramToDelete !== null) await onConfirmParam(paramToDelete);
-        }}
-      />
-    </>
+    <PolicySetPage
+      key={JSON.stringify([session, orgName, setId, section, retry])}
+      orgName={orgName}
+      setId={setId}
+      section={section}
+      retryAccess={(): void => {
+        setRetry((n): number => n + 1);
+      }}
+    />
   );
 }
 
-export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: Tab }>): React.JSX.Element {
-  const { orgName: rawOrgName, policySetId } = useParams<{ orgName: string; policySetId: string }>();
-  const orgName = rawOrgName ?? "";
-  const orgPath = `/app/${encodeURIComponent(orgName)}`;
-  const setId = policySetId ?? "";
-  const [activeTab, setActiveTab] = useState<Tab>(section);
-  const requestedOrg = useRef(orgName);
-  const requestedSet = useRef(setId);
-  requestedOrg.current = orgName;
-  requestedSet.current = setId;
+function PolicySetStatus({
+  loading,
+  access,
+  error,
+  reload,
+  retryAccess,
+}: Readonly<{
+  loading: boolean;
+  access: ReturnType<typeof useOrganizationPermissions>;
+  error: string;
+  reload: () => void;
+  retryAccess: () => void;
+}>): React.JSX.Element {
+  if (loading || (!access.loaded && access.error === null)) {
+    return (
+      <PageShell variant="standard">
+        <div role="status" aria-label="Loading policy set" className="flex flex-col gap-5">
+          <div className="h-3 w-40 animate-pulse rounded bg-muted" />
+          <div className="h-10 w-80 max-w-full animate-pulse rounded bg-muted" />
+          <div className="h-24 animate-pulse rounded-md border bg-muted/50" />
+          <div className="h-64 animate-pulse rounded-md border bg-muted/50" />
+        </div>
+      </PageShell>
+    );
+  }
 
+  return (
+    <PageShell variant="standard">
+      <div
+        role="alert"
+        className="rounded-md border border-destructive/30 bg-destructive/10 p-5 text-sm text-destructive"
+      >
+        <p className="font-medium">{access.error ?? (error !== "" ? error : "Policy set not found")}</p>
+        <Button className="mt-3" variant="outline" onClick={access.error === null ? reload : retryAccess}>
+          Try again
+        </Button>
+      </div>
+    </PageShell>
+  );
+}
+
+function PolicySetPage({
+  orgName,
+  setId,
+  section,
+  retryAccess,
+}: Readonly<{ orgName: string; setId: string; section: Tab; retryAccess: () => void }>): React.JSX.Element {
+  const orgPath = `/app/${encodeURIComponent(orgName)}`;
+  const [activeTab, setActiveTab] = useState<Tab>(section);
+  const access = useOrganizationPermissions(orgName);
+  const canManage = access.has("can-manage-policies");
   const [policySet, setPolicySet] = useState<PolicySet | null>(null);
-  const [policies, setPolicies] = useState<Policy[]>([]);
   const [params, setParams] = useState<Param[]>([]);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [canManage, setCanManage] = useState(false);
   const [loadNonce, setLoadNonce] = useState(0);
 
   const [overviewDirty, setOverviewDirty] = useState(false);
@@ -1427,17 +1134,6 @@ export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: T
   const [overGlobal, setOverGlobal] = useState(false);
   const [overOverridable, setOverOverridable] = useState(false);
   const [savingOverview, setSavingOverview] = useState(false);
-
-  const [policyDialogOpen, setPolicyDialogOpen] = useState(false);
-  const [editingPolicy, setEditingPolicy] = useState<Policy | null>(null);
-  const [policyFormError, setPolicyFormError] = useState("");
-  const [policyName, setPolicyName] = useState("");
-  const [policyDescription, setPolicyDescription] = useState("");
-  const [policyEnforcement, setPolicyEnforcement] = useState("soft-mandatory");
-  const [policySource, setPolicySource] = useState("");
-  const [policyQuery, setPolicyQuery] = useState("");
-  const [savingPolicy, setSavingPolicy] = useState(false);
-  const [policyToDelete, setPolicyToDelete] = useState<Policy | null>(null);
 
   const [attachWorkspaceOpen, setAttachWorkspaceOpen] = useState(false);
   const [attachProjectOpen, setAttachProjectOpen] = useState(false);
@@ -1468,32 +1164,25 @@ export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: T
 
   useEffect((): (() => void) => {
     const controller = new AbortController();
-    const requestedO = orgName;
-    const requestedS = setId;
     setPolicySet(null);
-    setPolicies([]);
     setParams([]);
     setLoading(true);
     setError("");
-    setCanManage(false);
     const load = async (): Promise<void> => {
       try {
-        const bundle = await fetchPolicySetBundle(requestedO, requestedS, controller.signal);
-        if (controller.signal.aborted || requestedOrg.current !== requestedO || requestedSet.current !== requestedS)
-          return;
-        setCanManage(bundle.canManage);
-        const data = bundle.policySet;
+        const data = await fetchPolicySet(orgName, setId, controller.signal);
+        if (controller.signal.aborted) return;
         setPolicySet(data);
         setOverName(data.attributes.name);
         setOverDescription(data.attributes.description ?? "");
         setOverGlobal(data.attributes.global === true);
         setOverOverridable(data.attributes.overridable === true);
       } catch (err: unknown) {
-        if (!controller.signal.aborted && requestedOrg.current === requestedO && requestedSet.current === requestedS) {
+        if (!controller.signal.aborted) {
           setError(err instanceof Error ? err.message : "Failed to load policy set");
         }
       } finally {
-        if (!controller.signal.aborted && requestedOrg.current === requestedO && requestedSet.current === requestedS) {
+        if (!controller.signal.aborted) {
           setLoading(false);
         }
       }
@@ -1505,85 +1194,49 @@ export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: T
   }, [orgName, setId, loadNonce]);
 
   useEffect((): (() => void) | undefined => {
-    if (orgName === "") return undefined;
+    if (activeTab !== "parameters" || policySet === null || !access.loaded) return undefined;
     const controller = new AbortController();
-    const o = orgName;
-    const s = setId;
-    void Promise.allSettled([
-      fetchApi(`/api/v2/policy-sets/${encodeURIComponent(s)}/policies`, { signal: controller.signal }),
-      fetchApi(`/api/v2/policy-sets/${encodeURIComponent(s)}/parameters`, { signal: controller.signal }),
-    ]).then(([policyResult, paramResult]): void => {
-      if (controller.signal.aborted || requestedOrg.current !== o || requestedSet.current !== s) return;
-      if (policyResult.status === "fulfilled") {
-        // SAFETY: the settled promises carry the JSON:API envelope per endpoint contract.
-        setPolicies((policyResult.value as { data?: Policy[] }).data ?? []);
-      }
-      if (paramResult.status === "fulfilled") {
-        // SAFETY: the settled promises carry the JSON:API envelope per endpoint contract.
-        setParams((paramResult.value as { data?: Param[] }).data ?? []);
-      }
-    });
+    void fetchAllApiPages<Param>(`/api/v2/policy-sets/${encodeURIComponent(setId)}/parameters`, controller.signal)
+      .then((data): void => {
+        if (!controller.signal.aborted) setParams(data);
+      })
+      .catch((reason: unknown): void => {
+        if (!controller.signal.aborted)
+          setError(reason instanceof Error ? reason.message : "Failed to load parameters");
+      });
     return (): void => {
       controller.abort();
     };
-  }, [orgName, setId, loadNonce]);
+  }, [activeTab, setId, policySet, access.loaded]);
 
   useEffect((): (() => void) | undefined => {
-    if (orgName === "") return undefined;
+    if (activeTab !== "attachments" || policySet === null || !access.loaded) return undefined;
     const controller = new AbortController();
     const o = orgName;
     void Promise.allSettled([
-      fetchApi(`/organizations/${encodeURIComponent(o)}/workspaces?page%5Bsize%5D=1000`, { signal: controller.signal }),
-      fetchApi(`/organizations/${encodeURIComponent(o)}/projects?page%5Bsize%5D=1000`, { signal: controller.signal }),
+      fetchAllApiPages<Workspace>(
+        `/organizations/${encodeURIComponent(o)}/workspaces?page[size]=100&fields[workspaces]=name`,
+        controller.signal,
+      ),
+      fetchAllApiPages<Project>(`/organizations/${encodeURIComponent(o)}/projects?page[size]=100`, controller.signal),
     ]).then(([wsResult, projResult]): void => {
-      if (controller.signal.aborted || requestedOrg.current !== o) return;
-      if (wsResult.status === "fulfilled") {
-        // SAFETY: the settled promises carry the JSON:API envelope per endpoint contract.
-        setWorkspaces((wsResult.value as { data?: Workspace[] }).data ?? []);
-      }
-      if (projResult.status === "fulfilled") {
-        // SAFETY: the settled promises carry the JSON:API envelope per endpoint contract.
-        setProjects((projResult.value as { data?: Project[] }).data ?? []);
-      }
+      if (controller.signal.aborted) return;
+      setWorkspaces(wsResult.status === "fulfilled" ? wsResult.value : []);
+      setProjects(projResult.status === "fulfilled" ? projResult.value : []);
     });
     return (): void => {
       controller.abort();
     };
-  }, [orgName, setId, loadNonce]);
+  }, [activeTab, orgName, policySet, access.loaded]);
 
-  if (loading) {
+  if (loading || !access.loaded || policySet === null) {
     return (
-      <PageShell variant="standard">
-        <div role="status" aria-label="Loading policy set" className="flex flex-col gap-5">
-          <div className="h-3 w-40 animate-pulse rounded bg-muted" />
-          <div className="h-10 w-80 animate-pulse rounded bg-muted" />
-          <div className="h-24 animate-pulse rounded-md border bg-muted/50" />
-          <div className="h-64 animate-pulse rounded-md border bg-muted/50" />
-        </div>
-      </PageShell>
-    );
-  }
-
-  if (policySet === null) {
-    return (
-      <PageShell variant="standard">
-        <div
-          role="alert"
-          className="rounded-md border border-destructive/30 bg-destructive/10 p-5 text-sm text-destructive"
-        >
-          <p className="font-medium">{error !== "" ? error : "Policy set not found"}</p>
-          <Button className="mt-3" variant="outline" onClick={reload}>
-            Try again
-          </Button>
-        </div>
-      </PageShell>
+      <PolicySetStatus loading={loading} access={access} error={error} reload={reload} retryAccess={retryAccess} />
     );
   }
 
   const derived = policySetDerived(policySet);
   const policyKind = derived.policyKind;
-  const hasPolicyEditor = hasSupportedPolicyEditor(policyKind);
-  const enforcementOptions = derived.enforcementOptions;
   const attachedWorkspaceIds = derived.attachedWorkspaceIds;
   const attachedProjectIds = derived.attachedProjectIds;
   const attachedExclusionIds = derived.attachedExclusionIds;
@@ -1616,42 +1269,15 @@ export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: T
     const relationshipKind = attachKind === "workspaces" && isGlobal ? "workspace-exclusions" : attachKind;
     const endpoint = `/api/v2/policy-sets/${encodeURIComponent(setId)}/relationships/${relationshipKind}`;
     try {
-      if (attachKind === "workspaces") {
-        const current = new Set(isGlobal ? attachedExclusionIds : attachedWorkspaceIds);
-        const toAdd = [...selectedWorkspaces].filter((id): boolean => !current.has(id));
-        const toRemove = [...current].filter((id): boolean => !selectedWorkspaces.has(id));
-        if (toAdd.length > 0)
-          await fetchApi(endpoint, {
-            method: "POST",
-            body: JSON.stringify({
-              data: toAdd.map((id): { id: string; type: string } => ({ id, type: "workspaces" })),
-            }),
-          });
-        if (toRemove.length > 0)
-          await fetchApi(endpoint, {
-            method: "DELETE",
-            body: JSON.stringify({
-              data: toRemove.map((id): { id: string; type: string } => ({ id, type: "workspaces" })),
-            }),
-          });
-      } else {
-        const current = new Set(attachedProjectIds);
-        const toAdd = [...selectedProjects].filter((id): boolean => !current.has(id));
-        const toRemove = [...current].filter((id): boolean => !selectedProjects.has(id));
-        if (toAdd.length > 0)
-          await fetchApi(endpoint, {
-            method: "POST",
-            body: JSON.stringify({ data: toAdd.map((id): { id: string; type: string } => ({ id, type: "projects" })) }),
-          });
-        if (toRemove.length > 0)
-          await fetchApi(endpoint, {
-            method: "DELETE",
-            body: JSON.stringify({
-              data: toRemove.map((id): { id: string; type: string } => ({ id, type: "projects" })),
-            }),
-          });
-      }
-      if (requestedSet.current !== setId) return;
+      const targetingWorkspaces = attachKind === "workspaces";
+      const current = new Set(
+        targetingWorkspaces ? (isGlobal ? attachedExclusionIds : attachedWorkspaceIds) : attachedProjectIds,
+      );
+      const selected = targetingWorkspaces ? selectedWorkspaces : selectedProjects;
+      const additions = [...selected].filter((id): boolean => !current.has(id));
+      const removals = [...current].filter((id): boolean => !selected.has(id));
+      if (additions.length > 0) await updateRelationship(endpoint, "POST", attachKind, additions);
+      if (removals.length > 0) await updateRelationship(endpoint, "DELETE", attachKind, removals);
       setAttachWorkspaceOpen(false);
       setAttachProjectOpen(false);
       toast.add({ title: `Policy set ${attachKind} updated`, type: "success" });
@@ -1817,15 +1443,15 @@ export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: T
         />
       )}
 
-      {activeTab === "policies" && (
-        <PoliciesTab
-          policies={policies}
-          policyKind={policyKind}
+      {activeTab === "policies" && hasSupportedPolicyEditor(policyKind) && (
+        <PolicyMembers
+          orgName={orgName}
+          setId={setId}
+          setName={policySet.attributes.name}
+          kind={policyKind}
           isVcsBacked={isVcsBacked}
           canManage={canManage}
-          onAddPolicy={openCreatePolicy}
-          onEditPolicy={openEditPolicy}
-          onDeleteRequest={setPolicyToDelete}
+          allowsManaged={policySet.attributes["allows-managed-policies"]}
         />
       )}
 
@@ -1860,31 +1486,6 @@ export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: T
           isVcsBacked={isVcsBacked}
           vcsRepoBranch={vcsRepoBranch}
           updatePatternsText={updatePatternsText}
-        />
-      )}
-
-      {hasPolicyEditor && (
-        <PolicyDialog
-          open={policyDialogOpen}
-          onClose={(): void => {
-            setPolicyDialogOpen(false);
-          }}
-          savingPolicy={savingPolicy}
-          editingNull={editingPolicy === null}
-          policyKind={policyKind}
-          enforcementOptions={enforcementOptions}
-          policyName={policyName}
-          onPolicyNameInput={setPolicyName}
-          policyDescription={policyDescription}
-          onPolicyDescriptionInput={setPolicyDescription}
-          policyEnforcement={policyEnforcement}
-          onPolicyEnforcementChange={setPolicyEnforcement}
-          policySource={policySource}
-          onPolicySourceInput={setPolicySource}
-          policyQuery={policyQuery}
-          onPolicyQueryInput={setPolicyQuery}
-          policyFormError={policyFormError}
-          onSubmit={submitPolicy}
         />
       )}
 
@@ -1924,17 +1525,18 @@ export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: T
         }}
       />
 
-      <PolicySetConfirms
-        policyToDelete={policyToDelete}
-        onClearPolicy={(): void => {
-          setPolicyToDelete(null);
+      <ConfirmDialog
+        open={paramToDelete !== null}
+        onOpenChange={(dialogOpen: boolean): void => {
+          if (!dialogOpen) setParamToDelete(null);
         }}
-        onConfirmPolicy={deletePolicy}
-        paramToDelete={paramToDelete}
-        onClearParam={(): void => {
-          setParamToDelete(null);
+        title="Delete parameter"
+        description={`Delete parameter "${paramToDelete?.attributes.key ?? ""}"?`}
+        confirmText="Delete parameter"
+        confirmVariant="destructive"
+        onConfirm={async (): Promise<void> => {
+          if (paramToDelete !== null) await deleteParam(paramToDelete);
         }}
-        onConfirmParam={deleteParam}
       />
     </PageShell>
   );
@@ -1948,7 +1550,6 @@ export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: T
         method: "PATCH",
         body: JSON.stringify({ data: { type: "policy-sets", attributes: { "tag-selector-matching-logic": value } } }),
       });
-      if (requestedSet.current !== setId) return;
       reload();
     } catch (err: unknown) {
       setSelectorError(err instanceof Error ? err.message : "Failed to update tag matching mode.");
@@ -1976,9 +1577,6 @@ export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: T
           },
         }),
       })) as { data: PolicySet };
-      if (requestedSet.current !== setId) {
-        return;
-      }
       setPolicySet((prev): PolicySet | null =>
         prev === null ? prev : { ...prev, attributes: { ...prev.attributes, ...response.data.attributes } },
       );
@@ -1988,100 +1586,6 @@ export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: T
       toast.add({ title: err instanceof Error ? err.message : "Failed to update policy set", type: "error" });
     } finally {
       setSavingOverview(false);
-    }
-  }
-
-  function openCreatePolicy(): void {
-    if (!hasPolicyEditor) return;
-    setEditingPolicy(null);
-    setPolicyName("");
-    setPolicyDescription("");
-    setPolicyEnforcement(policyKind === "opa" ? "mandatory" : "soft-mandatory");
-    setPolicySource("");
-    setPolicyQuery(policyKind === "opa" ? "data" : "");
-    setPolicyFormError("");
-    setPolicyDialogOpen(true);
-  }
-
-  function openEditPolicy(pol: Policy): void {
-    if (!hasPolicyEditor) return;
-    setEditingPolicy(pol);
-    setPolicyName(pol.attributes.name);
-    setPolicyDescription(pol.attributes.description ?? "");
-    setPolicyEnforcement(
-      pol.attributes["enforcement-level"] ?? (policyKind === "opa" ? "mandatory" : "soft-mandatory"),
-    );
-    setPolicySource(pol.attributes.policy ?? (policyKind === "sentinel" ? (pol.attributes.query ?? "") : ""));
-    setPolicyQuery(pol.attributes.query ?? (policyKind === "opa" ? "data" : ""));
-    setPolicyFormError("");
-    setPolicyDialogOpen(true);
-  }
-
-  async function submitPolicy(e: React.SyntheticEvent): Promise<void> {
-    e.preventDefault();
-    if (!canManage) return;
-    if (!hasPolicyEditor) return;
-    setSavingPolicy(true);
-    setPolicyFormError("");
-    try {
-      if (editingPolicy === null) {
-        await fetchApi(`/api/v2/policy-sets/${encodeURIComponent(setId)}/policies`, {
-          method: "POST",
-          body: JSON.stringify({
-            data: {
-              type: "policies",
-              attributes: {
-                name: policyName.trim(),
-                description: policyDescription.trim() === "" ? null : policyDescription.trim(),
-                kind: policyKind,
-                "enforcement-level": policyEnforcement,
-                policy: policySource,
-                ...(policyKind === "opa" ? { query: policyQuery.trim() === "" ? "data" : policyQuery.trim() } : {}),
-              },
-            },
-          }),
-        });
-        toast.add({ title: "Policy created", type: "success" });
-      } else {
-        await fetchApi(`/api/v2/policies/${encodeURIComponent(editingPolicy.id)}`, {
-          method: "PATCH",
-          body: JSON.stringify({
-            data: {
-              type: "policies",
-              attributes: {
-                name: policyName.trim(),
-                description: policyDescription.trim() === "" ? null : policyDescription.trim(),
-                kind: policyKind,
-                "enforcement-level": policyEnforcement,
-                policy: policySource,
-                ...(policyKind === "opa" ? { query: policyQuery.trim() === "" ? "data" : policyQuery.trim() } : {}),
-              },
-            },
-          }),
-        });
-        toast.add({ title: "Policy updated", type: "success" });
-      }
-      if (requestedSet.current !== setId) return;
-      setPolicyDialogOpen(false);
-      reload();
-    } catch (err: unknown) {
-      setPolicyFormError(err instanceof Error ? err.message : "Failed to save policy");
-    } finally {
-      setSavingPolicy(false);
-    }
-  }
-
-  async function deletePolicy(pol: Policy): Promise<void> {
-    if (!canManage) return;
-    try {
-      await fetchApi(`/api/v2/policies/${encodeURIComponent(pol.id)}`, { method: "DELETE" });
-      if (requestedSet.current !== setId) return;
-      setPolicies((prev): Policy[] => prev.filter((p): boolean => p.id !== pol.id));
-      setPolicyToDelete(null);
-      toast.add({ title: "Policy deleted", type: "success" });
-    } catch (err: unknown) {
-      toast.add({ title: err instanceof Error ? err.message : "Failed to delete policy", type: "error" });
-      setPolicyToDelete(null);
     }
   }
 
@@ -2128,7 +1632,6 @@ export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: T
         );
         toast.add({ title: "Parameter updated", type: "success" });
       }
-      if (requestedSet.current !== setId) return;
       setParamDialogOpen(false);
       reload();
     } catch (err: unknown) {
@@ -2144,7 +1647,6 @@ export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: T
       await fetchApi(`/api/v2/policy-sets/${encodeURIComponent(setId)}/parameters/${encodeURIComponent(p.id)}`, {
         method: "DELETE",
       });
-      if (requestedSet.current !== setId) return;
       setParams((prev): Param[] => prev.filter((x): boolean => x.id !== p.id));
       setParamToDelete(null);
       toast.add({ title: "Parameter deleted", type: "success" });

@@ -19,7 +19,7 @@ type PasswordKdfOptions = Readonly<{ ["N"]: number; r: number; p: number; maxmem
 // scrypt's memory cost is intentionally explicit. Node's default N=2^14 is
 // too small for a key protecting Terraform state; these parameters use the
 // current OWASP baseline while staying within a bounded 256 MiB allocation.
-export const PASSWORD_KDF_OPTIONS: PasswordKdfOptions = {
+const PASSWORD_KDF_OPTIONS: PasswordKdfOptions = {
   N: 2 ** 17,
   r: 8,
   p: 1,
@@ -287,8 +287,10 @@ function loadLegacyStaticKey(password: string): Buffer {
 }
 
 export function isEncryptedSecret(value: string): boolean {
-  const parts = value.split(":");
-  if (parts.length !== 5 || `${parts[0]}:${parts[1]}` !== ENCRYPTED_PREFIX) return false;
+  // Avoid splitting multi-megabyte plaintext states at every JSON colon.
+  if (!value.startsWith(`${ENCRYPTED_PREFIX}:`)) return false;
+  const parts = value.split(":", 6);
+  if (parts.length !== 5) return false;
   // Do not classify arbitrary user plaintext beginning with `enc:v1:` as a
   // ciphertext envelope. GCM envelopes always carry a 12-byte IV and 16-byte
   // authentication tag; an empty ciphertext is valid for an empty secret.
@@ -353,7 +355,15 @@ export async function decryptSecret(value: string): Promise<string> {
  * with a message naming the missing file.
  */
 export function decryptSecretSync(value: string, storageDir: string): string {
-  if (!isEncryptedSecret(value)) return value;
+  return openSecretSync(value, storageDir).text;
+}
+
+type OpenedSecret = Readonly<{ text: string; authentication: string | null }>;
+
+/** The nonce and tag identify an encrypted document only after successful
+ * authentication. Never let a caller use an unverified envelope header. */
+export function openSecretSync(value: string, storageDir: string): OpenedSecret {
+  if (!isEncryptedSecret(value)) return { text: value, authentication: null };
 
   const [, , ivEncoded, tagEncoded, ciphertextEncoded] = value.split(":");
   if (ivEncoded === undefined || tagEncoded === undefined || ciphertextEncoded === undefined) {
@@ -365,10 +375,15 @@ export function decryptSecretSync(value: string, storageDir: string): string {
   const ciphertext = Buffer.from(ciphertextEncoded, "base64");
 
   // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- node:crypto CipherKey requires a mutable Buffer
-  const decrypt = (key: Buffer): string => {
+  const decrypt = (key: Buffer): OpenedSecret => {
     const decipher = createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    const plaintext = decipher.update(ciphertext);
+    const tail = decipher.final();
+    return {
+      text: (tail.length === 0 ? plaintext : Buffer.concat([plaintext, tail])).toString("utf8"),
+      authentication: `${iv.toString("base64")}:${tag.toString("base64")}`,
+    };
   };
 
   const resolvedDir = resolve(storageDir);

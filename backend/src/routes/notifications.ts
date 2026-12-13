@@ -1,6 +1,6 @@
 import { newResourceId } from "../lib/resource-id";
 import { Elysia } from "elysia";
-import { and, asc, count, eq, gt, inArray, lt, sql } from "drizzle-orm";
+import { and, asc, count, eq, gt, inArray, lt, sql, type SQL } from "drizzle-orm";
 import { authPlugin } from "../auth";
 import { db } from "../db";
 import {
@@ -46,6 +46,7 @@ type ParamCtx = Readonly<{
 type NcItem = Readonly<
   Omit<typeof notificationConfigurations.$inferSelect, "triggers"> & { triggers: readonly string[] }
 >;
+type Scope = Readonly<{ workspaceId: string } | { projectId: string } | { teamId: string }>;
 type Subscription = Readonly<{ id: string; type: "workspaces" | "projects" | "teams"; orgId: string }>;
 
 function attributesFrom(body: unknown): Record<string, unknown> {
@@ -69,14 +70,6 @@ const EMAIL_ADDRESS_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function isEncryptedTokenInput(value: unknown): boolean {
   return typeof value === "string" && isEncryptedSecret(value);
-}
-
-function isValidEmailAddresses(value: unknown): value is readonly string[] {
-  return (
-    Array.isArray(value) &&
-    value.length > 0 &&
-    value.every((item): item is string => typeof item === "string" && EMAIL_ADDRESS_RE.test(item))
-  );
 }
 
 function isEmailAddressArray(value: unknown): value is readonly string[] {
@@ -103,6 +96,7 @@ function relationshipUserIds(body: unknown): readonly string[] | false | undefin
   if (data === undefined) return undefined;
   const relationships = recordField(data, "relationships");
   if (relationships === undefined) return undefined;
+  if (relationships === null || typeof relationships !== "object" || Array.isArray(relationships)) return false;
   const usersRelationship = (relationships as Record<string, unknown>)["users"];
   if (usersRelationship === undefined) return undefined;
   if (usersRelationship === null || typeof usersRelationship !== "object") return false;
@@ -117,11 +111,14 @@ function relationshipUserIds(body: unknown): readonly string[] | false | undefin
   return [...new Set(ids)];
 }
 
-function notificationUserIds(body: unknown, attributes: Readonly<Record<string, unknown>>): readonly string[] | false {
+function notificationUserIds(
+  body: unknown,
+  attributes: Readonly<Record<string, unknown>>,
+): readonly string[] | false | undefined {
   const relationshipIds = relationshipUserIds(body);
   if (relationshipIds !== undefined) return relationshipIds;
   const attributeIds = attributes["email-user-ids"];
-  if (attributeIds === undefined) return [];
+  if (attributeIds === undefined) return undefined;
   return Array.isArray(attributeIds) &&
     attributeIds.every((id: unknown): id is string => typeof id === "string" && id !== "")
     ? [...new Set(attributeIds)]
@@ -130,71 +127,22 @@ function notificationUserIds(body: unknown, attributes: Readonly<Record<string, 
 
 async function validNotificationUsers(orgId: string, userIds: readonly string[]): Promise<boolean> {
   if (userIds.length === 0) return true;
-  const rows = await db.query.organizationMemberships.findMany({
-    where: and(
-      eq(organizationMemberships.orgId, orgId),
-      eq(organizationMemberships.status, "active"),
-      inArray(organizationMemberships.userId, [...userIds]),
-    ),
-    columns: { userId: true },
-  });
-  return new Set(rows.map((row): string => row.userId)).size === new Set(userIds).size;
+  const [row] = await db
+    .select({ total: count() })
+    .from(organizationMemberships)
+    .where(
+      and(
+        eq(organizationMemberships.orgId, orgId),
+        eq(organizationMemberships.status, "active"),
+        inArray(organizationMemberships.userId, userIds),
+      ),
+    );
+  // Both input forms deduplicate and the database has a unique (orgId, userId) key.
+  return row?.total === userIds.length;
 }
 
-type FieldError = { status: string; title: string; detail: string; source: { pointer: string } };
-
-/**
- * Field-level validation detail for notification configuration creation
- * (26.9). Returns [] when the input is valid. Each error carries a
- * JSON:API source.pointer so consumers can render per-field feedback.
- */
-function createValidationErrors(
-  name: string,
-  url: string,
-  destinationType: string,
-  emailAddresses: unknown,
-  token: unknown,
-): FieldError[] {
-  const errors: FieldError[] = [];
-  if (isEncryptedTokenInput(token))
-    errors.push({
-      status: "422",
-      title: "Unprocessable Entity",
-      detail: "token must be plaintext",
-      source: { pointer: "/data/attributes/token" },
-    });
-  if (name === "")
-    errors.push({
-      status: "422",
-      title: "Unprocessable Entity",
-      detail: "Name is required",
-      source: { pointer: "/data/attributes/name" },
-    });
-  if (!isNotificationDestination(destinationType))
-    errors.push({
-      status: "422",
-      title: "Unprocessable Entity",
-      detail: "destination-type must be one of generic, slack, discord, microsoft-teams, or email",
-      source: { pointer: "/data/attributes/destination-type" },
-    });
-  if (destinationType === "email") {
-    if (!isValidEmailAddresses(emailAddresses)) {
-      errors.push({
-        status: "422",
-        title: "Unprocessable Entity",
-        detail: "email-addresses must contain at least one valid email address",
-        source: { pointer: "/data/attributes/email-addresses" },
-      });
-    }
-  } else if (!isWebhookUrl(url)) {
-    errors.push({
-      status: "422",
-      title: "Unprocessable Entity",
-      detail: "URL must be a valid http(s) webhook",
-      source: { pointer: "/data/attributes/url" },
-    });
-  }
-  return errors;
+function fieldError(pointer: string, detail: string) {
+  return { status: "422", title: "Unprocessable Entity", detail, source: { pointer: `/data/${pointer}` } };
 }
 
 function deliveryResource(delivery: Readonly<NotificationDelivery>): Record<string, unknown> {
@@ -231,7 +179,8 @@ function notificationResource(
       token: null,
       "delivery-responses": deliveryResponses.map(deliveryResource),
       "last-delivery": lastDeliveryForResource(configuration.id),
-      "email-all-members": configuration.emailAllMembers === true,
+      "email-all-members":
+        configuration.emailAllMembers && configuration.workspaceId === null && !configuration.emailUserIds?.length,
       "email-user-ids": configuration.emailUserIds ?? [],
     },
     relationships: {
@@ -248,15 +197,24 @@ function notificationResource(
 
 async function subscriptionFor(configuration: NcItem): Promise<Subscription | undefined> {
   if (configuration.workspaceId !== null) {
-    const workspace = await db.query.workspaces.findFirst({ where: eq(workspaces.id, configuration.workspaceId) });
+    const workspace = await db.query.workspaces.findFirst({
+      where: eq(workspaces.id, configuration.workspaceId),
+      columns: { id: true, orgId: true },
+    });
     return workspace === undefined ? undefined : { id: workspace.id, type: "workspaces", orgId: workspace.orgId };
   }
   if (configuration.projectId !== null) {
-    const project = await db.query.projects.findFirst({ where: eq(projects.id, configuration.projectId) });
+    const project = await db.query.projects.findFirst({
+      where: eq(projects.id, configuration.projectId),
+      columns: { id: true, orgId: true },
+    });
     return project === undefined ? undefined : { id: project.id, type: "projects", orgId: project.orgId };
   }
   if (configuration.teamId !== null) {
-    const team = await db.query.teams.findFirst({ where: eq(teams.id, configuration.teamId) });
+    const team = await db.query.teams.findFirst({
+      where: eq(teams.id, configuration.teamId),
+      columns: { id: true, orgId: true },
+    });
     return team === undefined ? undefined : { id: team.id, type: "teams", orgId: team.orgId };
   }
   return undefined;
@@ -311,157 +269,191 @@ export async function authorizedConfiguration(
   return configuration;
 }
 
-function isCreatePayload(body: unknown): boolean {
-  if (body === null || typeof body !== "object") return false;
-  const data = (body as Record<string, unknown>)["data"];
-  return (
-    data !== null &&
-    typeof data === "object" &&
-    (data as Record<string, unknown>)["type"] === "notification-configurations"
-  );
+function isNotificationPayload(body: unknown): boolean {
+  return recordField(recordField(body, "data"), "type") === "notification-configurations";
 }
 
-type CreateScalars = {
-  name: string;
-  url: string;
-  destinationType: string;
-  emailAddresses: unknown;
-};
-
-function parseCreateScalars(attributes: Record<string, unknown>): CreateScalars {
-  return {
-    name: typeof attributes["name"] === "string" ? attributes["name"].trim() : "",
-    url: typeof attributes["url"] === "string" ? attributes["url"] : "",
-    destinationType: typeof attributes["destination-type"] === "string" ? attributes["destination-type"] : "",
-    emailAddresses: attributes["email-addresses"],
-  };
+// API documentation uses email_all_members. Existing Terrence clients use
+// email-all-members. Treat null and conflicting values as invalid, so a bad
+// flag never silently opts a user into a broadcast.
+function allMembersAttribute(attributes: Record<string, unknown>): boolean | null | undefined {
+  const flag = attributes["email-all-members"];
+  const alias = attributes["email_all_members"];
+  if (flag !== undefined && alias !== undefined && flag !== alias) return null;
+  const value = flag === undefined ? alias : flag;
+  return value === undefined || typeof value === "boolean" ? value : null;
 }
 
-function resolveCreateEmails(
+type PatchUpdates = Partial<typeof notificationConfigurations.$inferInsert>;
+type FieldError = ReturnType<typeof fieldError>;
+type Fields = { updates: PatchUpdates } | { errors: FieldError[] };
+
+function parseRecipients(
   body: unknown,
   attributes: Record<string, unknown>,
-  scope: Readonly<{ workspaceId?: string; projectId?: string; teamId?: string }>,
-): { emailUserIds: readonly string[]; emailAllMembers: boolean } | undefined {
-  if (isEncryptedTokenInput(attributes["token"])) return undefined;
-  const emailUserIds = notificationUserIds(body, attributes);
-  if (emailUserIds === false) return undefined;
-  const emailAllMembers =
-    typeof attributes["email-all-members"] === "boolean"
-      ? attributes["email-all-members"]
-      : (scope.projectId !== undefined || scope.teamId !== undefined) && emailUserIds.length === 0;
-  return { emailUserIds, emailAllMembers };
+  workspace: boolean,
+  existing?: NcItem,
+): Fields {
+  const ids = notificationUserIds(body, attributes);
+  const explicit = allMembersAttribute(attributes);
+  if (ids === false)
+    return { errors: [fieldError("relationships/users/data", "users must contain valid user resource identifiers")] };
+  if (explicit === null)
+    return { errors: [fieldError("attributes/email-all-members", "email-all-members must be a boolean")] };
+  const addresses = attributes["email-addresses"];
+  if (addresses !== undefined && !isEmailAddressArray(addresses))
+    return {
+      errors: [fieldError("attributes/email-addresses", "email-addresses must contain only valid email addresses")],
+    };
+  if (existing !== undefined && ids === undefined && addresses === undefined && explicit === undefined)
+    return { updates: {} };
+
+  // A provider update replaces the entire users set. Clearing it returns
+  // team/project notifications to their default audience when no explicit
+  // address remains. A rename or other partial PATCH leaves it untouched.
+  const updates: PatchUpdates = { emailAllMembers: allMembersDefault(workspace, ids, addresses, explicit, existing) };
+  if (ids !== undefined) updates.emailUserIds = [...ids];
+  if (addresses !== undefined) updates.emailAddresses = [...addresses];
+  return { updates };
 }
 
-function resolveCreateTriggers(attributes: Record<string, unknown>): readonly string[] | null {
-  if (attributes["triggers"] === undefined) return [];
-  return Array.isArray(attributes["triggers"]) && attributes["triggers"].every(isNotificationTrigger)
-    ? [...attributes["triggers"]]
-    : null;
-}
-
-function createDestinationValid(
-  scalars: CreateScalars,
-  triggers: readonly string[] | null,
-  emailAllMembers: boolean,
-  emailUserIds: readonly string[],
+function allMembersDefault(
+  workspace: boolean,
+  ids: readonly string[] | undefined,
+  addresses: readonly string[] | undefined,
+  explicit: boolean | undefined,
+  existing?: NcItem,
 ): boolean {
-  if (scalars.name === "" || !isNotificationDestination(scalars.destinationType) || triggers === null) return false;
-  return scalars.destinationType === "email"
-    ? isValidEmailAddresses(scalars.emailAddresses) || emailAllMembers || emailUserIds.length > 0
-    : isWebhookUrl(scalars.url);
+  const selected = ids ?? existing?.emailUserIds ?? [];
+  const count = (addresses ?? existing?.emailAddresses)?.length ?? 0;
+  return !workspace && selected.length === 0 && (explicit ?? count === 0);
 }
 
-function buildCreateValues(
-  scalars: CreateScalars,
-  scope: Readonly<{ workspaceId?: string; projectId?: string; teamId?: string }>,
-  triggers: readonly string[],
-  emails: Readonly<{ emailUserIds: readonly string[]; emailAllMembers: boolean }>,
-  attributes: Record<string, unknown>,
-): typeof notificationConfigurations.$inferInsert {
-  return {
-    id: newResourceId("nc"),
-    workspaceId: scope.workspaceId ?? null,
-    projectId: scope.projectId ?? null,
-    teamId: scope.teamId ?? null,
-    name: scalars.name,
-    destinationType: scalars.destinationType,
-    url: scalars.destinationType === "email" ? "" : scalars.url,
-    emailAddresses:
-      scalars.destinationType === "email" && isEmailAddressArray(scalars.emailAddresses)
-        ? [...scalars.emailAddresses]
-        : null,
-    emailAllMembers: scalars.destinationType === "email" && emails.emailAllMembers,
-    emailUserIds: scalars.destinationType === "email" ? [...emails.emailUserIds] : [],
-    triggers: [...triggers],
-    enabled: typeof attributes["enabled"] === "boolean" ? attributes["enabled"] : true,
-    token: typeof attributes["token"] === "string" ? attributes["token"] : null,
-    createdAt: Date.now(),
-  };
-}
-
-function createValues(
+function parseFields(
   body: unknown,
-  scope: Readonly<{ workspaceId?: string; projectId?: string; teamId?: string }>,
-): typeof notificationConfigurations.$inferInsert | undefined {
-  if (!isCreatePayload(body)) return undefined;
-  const attributes = attributesFrom(body);
-  const scalars = parseCreateScalars(attributes);
-  const emails = resolveCreateEmails(body, attributes, scope);
-  if (emails === undefined) return undefined;
-  const triggers = resolveCreateTriggers(attributes);
-  if (triggers === null || !createDestinationValid(scalars, triggers, emails.emailAllMembers, emails.emailUserIds))
-    return undefined;
-  return buildCreateValues(scalars, scope, triggers, emails, attributes);
+  attributes: Record<string, unknown>,
+  workspace: boolean,
+  existing?: NcItem,
+): Fields {
+  const errors: FieldError[] = [];
+  const updates: PatchUpdates = {};
+  const name = attributes["name"];
+  if (existing === undefined || name !== undefined) {
+    if (typeof name !== "string" || !name.trim()) errors.push(fieldError("attributes/name", "Name is required"));
+    else updates.name = name.trim();
+  }
+  const destination = attributes["destination-type"];
+  if (existing === undefined || destination !== undefined) {
+    if (!isNotificationDestination(destination))
+      errors.push(
+        fieldError(
+          "attributes/destination-type",
+          "destination-type must be one of generic, slack, discord, microsoft-teams, or email",
+        ),
+      );
+    else updates.destinationType = destination;
+  }
+  const url = attributes["url"];
+  if (url !== undefined && !(url === null && destination === "email")) {
+    if (typeof url !== "string") errors.push(fieldError("attributes/url", "url must be a string"));
+    else updates.url = url;
+  }
+  const contacts = parseRecipients(body, attributes, workspace, existing);
+  if ("errors" in contacts) errors.push(...contacts.errors);
+  else Object.assign(updates, contacts.updates);
+  const options = parseOptions(attributes);
+  if ("errors" in options) errors.push(...options.errors);
+  else Object.assign(updates, options.updates);
+  if (errors.length > 0) return { errors };
+  return { updates };
 }
 
-async function insertConfiguration(values: typeof notificationConfigurations.$inferInsert): Promise<boolean> {
-  return db.transaction(async (tx: unknown): Promise<boolean> => {
-    const t = tx as typeof db;
-    if (values.workspaceId !== null && values.workspaceId !== undefined) {
-      const rows = await t
-        .select({ total: count() })
-        .from(notificationConfigurations)
-        .where(eq(notificationConfigurations.workspaceId, values.workspaceId));
-      const currentCount = rows[0]?.total ?? 0;
-      await t
-        .insert(notificationWorkspaceCounters)
-        .values({
-          workspaceId: values.workspaceId,
-          configurationCount: currentCount,
-          updatedAt: Date.now(),
-        })
-        .onConflictDoNothing();
-      await t
-        .update(notificationWorkspaceCounters)
-        .set({
-          configurationCount: currentCount,
-          updatedAt: Date.now(),
-        })
-        .where(
-          and(
-            eq(notificationWorkspaceCounters.workspaceId, values.workspaceId),
-            lt(notificationWorkspaceCounters.configurationCount, currentCount),
-          ),
-        );
-      const reserved = await t
-        .update(notificationWorkspaceCounters)
-        .set({
-          configurationCount: sql`${notificationWorkspaceCounters.configurationCount} + 1`,
-          updatedAt: Date.now(),
-        })
-        .where(
-          and(
-            eq(notificationWorkspaceCounters.workspaceId, values.workspaceId),
-            lt(notificationWorkspaceCounters.configurationCount, 20),
-          ),
-        )
-        .returning({ workspaceId: notificationWorkspaceCounters.workspaceId });
-      if (reserved.length === 0) return false;
-    }
-    await t
+function parseOptions(attributes: Record<string, unknown>): Fields {
+  const updates: PatchUpdates = {};
+  const triggers = attributes["triggers"];
+  if (triggers !== undefined) {
+    if (!Array.isArray(triggers) || !triggers.every(isNotificationTrigger))
+      return { errors: [fieldError("attributes/triggers", "triggers contains an unsupported notification trigger")] };
+    updates.triggers = [...triggers];
+  }
+  if (typeof attributes["enabled"] === "boolean") updates.enabled = attributes["enabled"];
+  const token = attributes["token"];
+  if (token !== undefined) {
+    if (isEncryptedTokenInput(token)) return { errors: [fieldError("attributes/token", "token must be plaintext")] };
+    updates.token = typeof token === "string" ? token : null;
+  }
+  return { updates };
+}
+
+function invalidFields(set: SetObj, errors: FieldError[]) {
+  (set as { status: number }).status = 422;
+  return { errors };
+}
+
+function invalidUsers(set: SetObj) {
+  return invalidFields(set, [
+    fieldError("relationships/users/data", "All notification users must be active organization members"),
+  ]);
+}
+
+async function insertConfiguration(
+  values: typeof notificationConfigurations.$inferInsert,
+): Promise<NcItem | undefined> {
+  const token = await encryptNotificationToken(values.token);
+  if (values.workspaceId === undefined || values.workspaceId === null) {
+    const [created] = await db
       .insert(notificationConfigurations)
-      .values({ ...values, token: await encryptNotificationToken(values.token) });
-    return true;
+      .values({ ...values, token })
+      .returning();
+    return created;
+  }
+  const workspaceId = values.workspaceId;
+  return db.transaction(async (tx: unknown): Promise<NcItem | undefined> => {
+    const t = tx as typeof db;
+    const rows = await t
+      .select({ total: count() })
+      .from(notificationConfigurations)
+      .where(eq(notificationConfigurations.workspaceId, workspaceId));
+    const currentCount = rows[0]?.total ?? 0;
+    await t
+      .insert(notificationWorkspaceCounters)
+      .values({
+        workspaceId,
+        configurationCount: currentCount,
+        updatedAt: Date.now(),
+      })
+      .onConflictDoNothing();
+    await t
+      .update(notificationWorkspaceCounters)
+      .set({
+        configurationCount: currentCount,
+        updatedAt: Date.now(),
+      })
+      .where(
+        and(
+          eq(notificationWorkspaceCounters.workspaceId, workspaceId),
+          lt(notificationWorkspaceCounters.configurationCount, currentCount),
+        ),
+      );
+    const reserved = await t
+      .update(notificationWorkspaceCounters)
+      .set({
+        configurationCount: sql`${notificationWorkspaceCounters.configurationCount} + 1`,
+        updatedAt: Date.now(),
+      })
+      .where(
+        and(
+          eq(notificationWorkspaceCounters.workspaceId, workspaceId),
+          lt(notificationWorkspaceCounters.configurationCount, 20),
+        ),
+      )
+      .returning({ workspaceId: notificationWorkspaceCounters.workspaceId });
+    if (reserved.length === 0) return undefined;
+    const [created] = await t
+      .insert(notificationConfigurations)
+      .values({ ...values, token })
+      .returning();
+    return created;
   });
 }
 
@@ -488,151 +480,22 @@ async function decryptedNotification(configuration: NcItem): Promise<NcItem> {
       };
 }
 
-function isPatchPayload(body: unknown): boolean {
-  const data = body !== null && typeof body === "object" ? (body as Record<string, unknown>)["data"] : undefined;
-  return (
-    data !== null &&
-    typeof data === "object" &&
-    (data as Record<string, unknown>)["type"] === "notification-configurations"
-  );
-}
-
-type PatchUpdates = Partial<typeof notificationConfigurations.$inferInsert>;
-type PatchField = { updates: PatchUpdates } | { error: unknown };
-
-function parsePatchScalars(attributes: Record<string, unknown>): PatchField {
-  const updates: PatchUpdates = {};
-  if (attributes["name"] !== undefined) {
-    if (typeof attributes["name"] !== "string" || attributes["name"].trim() === "") {
-      return {
-        error: {
-          errors: [{ status: "422", title: "Unprocessable Entity", detail: "name must be a non-empty string" }],
-        },
-      };
-    }
-    updates.name = attributes["name"].trim();
+function normalizeDestination(updates: PatchUpdates, existing?: NcItem): FieldError | undefined {
+  const candidate = { ...existing, ...updates };
+  if (candidate.destinationType === "email") {
+    if (!candidate.emailAddresses?.length && !candidate.emailUserIds?.length && !candidate.emailAllMembers)
+      return fieldError(
+        "attributes/email-addresses",
+        "Email notifications require users, email-all-members, or email-addresses",
+      );
+    updates.url = "";
+  } else {
+    if (!isWebhookUrl(candidate.url ?? "")) return fieldError("attributes/url", "URL must be a valid http(s) webhook");
+    updates.emailAddresses = null;
+    updates.emailAllMembers = false;
+    updates.emailUserIds = [];
   }
-  if (attributes["destination-type"] !== undefined) {
-    if (
-      typeof attributes["destination-type"] !== "string" ||
-      !isNotificationDestination(attributes["destination-type"])
-    ) {
-      return {
-        error: { errors: [{ status: "422", title: "Unprocessable Entity", detail: "destination-type is invalid" }] },
-      };
-    }
-    updates.destinationType = attributes["destination-type"];
-  }
-  if (attributes["url"] !== undefined) {
-    if (typeof attributes["url"] !== "string") {
-      return { error: { errors: [{ status: "422", title: "Unprocessable Entity", detail: "url must be a string" }] } };
-    }
-    updates.url = attributes["url"];
-  }
-  return { updates };
-}
-
-function parsePatchContactFields(attributes: Record<string, unknown>): PatchField {
-  const updates: PatchUpdates = {};
-  if (attributes["email-addresses"] !== undefined) {
-    if (!isEmailAddressArray(attributes["email-addresses"])) {
-      return {
-        error: {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "email-addresses must contain only valid email addresses",
-              source: { pointer: "/data/attributes/email-addresses" },
-            },
-          ],
-        },
-      };
-    }
-    updates.emailAddresses = [...attributes["email-addresses"]];
-  }
-  if (attributes["triggers"] !== undefined) {
-    if (!Array.isArray(attributes["triggers"]) || !attributes["triggers"].every(isNotificationTrigger)) {
-      return {
-        error: {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "triggers contains an unsupported notification trigger",
-            },
-          ],
-        },
-      };
-    }
-    updates.triggers = [...attributes["triggers"]];
-  }
-  if (typeof attributes["enabled"] === "boolean") updates.enabled = attributes["enabled"];
-  if (attributes["token"] !== undefined) {
-    if (isEncryptedTokenInput(attributes["token"])) {
-      return {
-        error: { errors: [{ status: "422", title: "Unprocessable Entity", detail: "token must be plaintext" }] },
-      };
-    }
-    updates.token = typeof attributes["token"] === "string" ? attributes["token"] : null;
-  }
-  if (typeof attributes["email-all-members"] === "boolean") updates.emailAllMembers = attributes["email-all-members"];
-  return { updates };
-}
-
-async function resolvePatchRecipients(
-  body: unknown,
-  attributes: Record<string, unknown>,
-  configuration: NcItem,
-): Promise<{ recipientIds: readonly string[] | undefined; emailAllMembers: boolean } | { error: unknown }> {
-  const relationshipIds = relationshipUserIds(body);
-  const recipientIds =
-    relationshipIds ?? (attributes["email-user-ids"] === undefined ? undefined : notificationUserIds(body, attributes));
-  if (recipientIds === false) {
-    return {
-      error: {
-        errors: [
-          {
-            status: "422",
-            title: "Unprocessable Entity",
-            detail: "users must contain valid user resource identifiers",
-          },
-        ],
-      },
-    };
-  }
-  if (recipientIds === undefined) return { recipientIds: undefined, emailAllMembers: false };
-  const subscription = await subscriptionFor(configuration);
-  if (subscription === undefined || !(await validNotificationUsers(subscription.orgId, recipientIds))) {
-    return {
-      error: {
-        errors: [
-          {
-            status: "422",
-            title: "Unprocessable Entity",
-            detail: "All notification users must be active organization members",
-          },
-        ],
-      },
-    };
-  }
-  const emailAllMembers =
-    recipientIds.length === 0 && configuration.workspaceId === null && attributes["email-all-members"] === undefined;
-  return { recipientIds, emailAllMembers };
-}
-
-function emailCandidateComplete(
-  candidate: Readonly<{
-    emailAddresses?: readonly string[] | null | undefined;
-    emailUserIds?: readonly string[] | null | undefined;
-    emailAllMembers?: boolean | null | undefined;
-  }>,
-): boolean {
-  return (
-    (candidate.emailAddresses?.length ?? 0) > 0 ||
-    (candidate.emailUserIds?.length ?? 0) > 0 ||
-    candidate.emailAllMembers === true
-  );
+  return undefined;
 }
 
 async function validatePatchCandidate(
@@ -648,36 +511,9 @@ async function validatePatchCandidate(
   const destinationChanged = ["destination-type", "url", "email-addresses", "token"].some(
     (key): boolean => attributes[key] !== undefined,
   );
+  const invalid = normalizeDestination(updates, configuration);
+  if (invalid !== undefined) return { status: 422, error: { errors: [invalid] } };
   const candidate = { ...configuration, ...updates } as typeof notificationConfigurations.$inferInsert;
-  if (candidate.destinationType === "email") {
-    if (!emailCandidateComplete(candidate)) {
-      return {
-        status: 422,
-        error: {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "Email notifications require users, email-all-members, or email-addresses",
-            },
-          ],
-        },
-      };
-    }
-    updates.url = "";
-  } else {
-    if (!isWebhookUrl(candidate.url)) {
-      return {
-        status: 422,
-        error: {
-          errors: [{ status: "422", title: "Unprocessable Entity", detail: "URL must be a valid http(s) webhook" }],
-        },
-      };
-    }
-    updates.emailAddresses = null;
-    updates.emailAllMembers = false;
-    updates.emailUserIds = [];
-  }
   if (
     candidate.enabled === true &&
     (updates.enabled === true || destinationChanged) &&
@@ -703,11 +539,65 @@ async function persistPatchUpdates(
   id: string,
   attributes: Record<string, unknown>,
   updates: PatchUpdates,
-): Promise<void> {
+): Promise<NcItem | undefined> {
   const persistedUpdates = { ...updates };
   if (attributes["token"] !== undefined)
     persistedUpdates.token = await encryptNotificationToken(persistedUpdates.token);
-  await db.update(notificationConfigurations).set(persistedUpdates).where(eq(notificationConfigurations.id, id));
+  const [updated] = await db
+    .update(notificationConfigurations)
+    .set(persistedUpdates)
+    .where(eq(notificationConfigurations.id, id))
+    .returning();
+  return updated;
+}
+
+async function listConfigurations(request: ParamCtx["request"], where: SQL): Promise<unknown> {
+  const { number, size } = pageRequest(request);
+  const [configurations, countRows] = await Promise.all([
+    db.query.notificationConfigurations.findMany({
+      where,
+      orderBy: [asc(notificationConfigurations.createdAt), asc(notificationConfigurations.id)],
+      limit: size,
+      offset: (number - 1) * size,
+    }),
+    db.select({ total: count() }).from(notificationConfigurations).where(where),
+  ]);
+  const totalCount = countRows[0]?.total ?? 0;
+  return {
+    data: configurations.map((configuration: NcItem): Record<string, unknown> => notificationResource(configuration)),
+    ...pagination(request, number, size, totalCount),
+  };
+}
+
+async function createConfiguration(body: unknown, scope: Scope, orgId: string, set: SetObj): Promise<unknown> {
+  if (!isNotificationPayload(body))
+    return invalidFields(set, [fieldError("type", "data.type must be notification-configurations")]);
+  const parsed = parseFields(body, attributesFrom(body), "workspaceId" in scope);
+  if ("errors" in parsed) return invalidFields(set, parsed.errors);
+  const values = parsed.updates;
+  const invalid = normalizeDestination(values);
+  if (invalid !== undefined) return invalidFields(set, [invalid]);
+  if (!(await validNotificationUsers(orgId, values.emailUserIds ?? []))) return invalidUsers(set);
+  const created = await insertConfiguration({
+    id: newResourceId("nc"),
+    ...scope,
+    name: values.name ?? "",
+    destinationType: values.destinationType ?? "",
+    url: values.url ?? "",
+    emailAddresses: values.emailAddresses ?? null,
+    emailUserIds: values.emailUserIds ?? [],
+    emailAllMembers: values.emailAllMembers === true,
+    triggers: values.triggers ?? [],
+    enabled: values.enabled ?? true,
+    token: values.token ?? null,
+    createdAt: Date.now(),
+  });
+  if (created === undefined)
+    return invalidFields(set, [
+      fieldError("relationships/subscribable", "A workspace can have at most 20 notification configurations"),
+    ]);
+  (set as { status: number }).status = 201;
+  return { data: notificationResource(created) };
 }
 
 export const notificationRoutes = new Elysia({ name: "notifications" })
@@ -718,24 +608,7 @@ export const notificationRoutes = new Elysia({ name: "notifications" })
       const workspaceId = params["workspace_id"] ?? "";
       if ((await findAuthorizedWorkspace(workspaceId, user?.id, tokenOrgId, tokenTeamId ?? null)) === undefined)
         return notFound(set);
-      const where = eq(notificationConfigurations.workspaceId, workspaceId);
-      const { number, size } = pageRequest(request);
-      const [configurations, countRows] = await Promise.all([
-        db.query.notificationConfigurations.findMany({
-          where,
-          orderBy: [asc(notificationConfigurations.createdAt), asc(notificationConfigurations.id)],
-          limit: size,
-          offset: (number - 1) * size,
-        }),
-        db.select({ total: count() }).from(notificationConfigurations).where(where),
-      ]);
-      const totalCount = countRows[0]?.total ?? 0;
-      return {
-        data: configurations.map(
-          (configuration: NcItem): Record<string, unknown> => notificationResource(configuration),
-        ),
-        ...pagination(request, number, size, totalCount),
-      };
+      return listConfigurations(request, eq(notificationConfigurations.workspaceId, workspaceId));
     },
   )
   .post(
@@ -744,96 +617,33 @@ export const notificationRoutes = new Elysia({ name: "notifications" })
       const workspaceId = params["workspace_id"] ?? "";
       const workspace = await findAuthorizedWorkspace(workspaceId, user?.id, tokenOrgId, tokenTeamId ?? null, "admin");
       if (workspace === undefined) return notFound(set);
-      const values = createValues(body, { workspaceId });
-      if (values === undefined) {
-        const attributes = attributesFrom(body);
-        const errors = createValidationErrors(
-          typeof attributes["name"] === "string" ? attributes["name"].trim() : "",
-          typeof attributes["url"] === "string" ? attributes["url"] : "",
-          typeof attributes["destination-type"] === "string" ? attributes["destination-type"] : "",
-          attributes["email-addresses"],
-          attributes["token"],
-        );
-        (set as { status: number }).status = 422;
-        return {
-          errors:
-            errors.length > 0
-              ? errors
-              : [
-                  {
-                    status: "422",
-                    title: "Unprocessable Entity",
-                    detail: "Valid name, url or email-addresses, and destination-type are required",
-                  },
-                ],
-        };
-      }
-      if (!(await validNotificationUsers(workspace.orgId, values.emailUserIds ?? []))) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "All notification users must be active organization members",
-            },
-          ],
-        };
-      }
-      if (!(await insertConfiguration(values))) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "A workspace can have at most 20 notification configurations",
-            },
-          ],
-        };
-      }
-      const created = await db.query.notificationConfigurations.findFirst({
-        where: eq(notificationConfigurations.id, values.id),
-      });
-      (set as { status: number }).status = 201;
-      return { data: notificationResource(created ?? (values as NcItem)) };
+      return createConfiguration(body, { workspaceId }, workspace.orgId, set);
     },
   )
   .get(
     "/api/v2/projects/:project_id/notification-configurations",
     async ({ params, request, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
       const projectId = params["project_id"] ?? "";
-      const project = await db.query.projects.findFirst({ where: eq(projects.id, projectId) });
+      const project = await db.query.projects.findFirst({
+        where: eq(projects.id, projectId),
+        columns: { id: true, orgId: true },
+      });
       if (
         project === undefined ||
         !(await checkOrganizationPermission(project.orgId, user?.id, tokenOrgId, tokenTeamId ?? null, "read-projects"))
       )
         return notFound(set);
-      const where = eq(notificationConfigurations.projectId, projectId);
-      const { number, size } = pageRequest(request);
-      const [configurations, countRows] = await Promise.all([
-        db.query.notificationConfigurations.findMany({
-          where,
-          orderBy: [asc(notificationConfigurations.createdAt), asc(notificationConfigurations.id)],
-          limit: size,
-          offset: (number - 1) * size,
-        }),
-        db.select({ total: count() }).from(notificationConfigurations).where(where),
-      ]);
-      const totalCount = countRows[0]?.total ?? 0;
-      return {
-        data: configurations.map(
-          (configuration: NcItem): Record<string, unknown> => notificationResource(configuration),
-        ),
-        ...pagination(request, number, size, totalCount),
-      };
+      return listConfigurations(request, eq(notificationConfigurations.projectId, projectId));
     },
   )
   .post(
     "/api/v2/projects/:project_id/notification-configurations",
     async ({ params, body, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
       const projectId = params["project_id"] ?? "";
-      const project = await db.query.projects.findFirst({ where: eq(projects.id, projectId) });
+      const project = await db.query.projects.findFirst({
+        where: eq(projects.id, projectId),
+        columns: { id: true, orgId: true },
+      });
       if (
         project === undefined ||
         !(await checkOrganizationPermission(
@@ -845,146 +655,33 @@ export const notificationRoutes = new Elysia({ name: "notifications" })
         ))
       )
         return notFound(set);
-      const values = createValues(body, { projectId });
-      if (values === undefined) {
-        const attributes = attributesFrom(body);
-        const errors = createValidationErrors(
-          typeof attributes["name"] === "string" ? attributes["name"].trim() : "",
-          typeof attributes["url"] === "string" ? attributes["url"] : "",
-          typeof attributes["destination-type"] === "string" ? attributes["destination-type"] : "",
-          attributes["email-addresses"],
-          attributes["token"],
-        );
-        (set as { status: number }).status = 422;
-        return {
-          errors:
-            errors.length > 0
-              ? errors
-              : [
-                  {
-                    status: "422",
-                    title: "Unprocessable Entity",
-                    detail: "Valid name, url or email-addresses, and destination-type are required",
-                  },
-                ],
-        };
-      }
-      if (!(await validNotificationUsers(project.orgId, values.emailUserIds ?? []))) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "All notification users must be active organization members",
-            },
-          ],
-        };
-      }
-      if (!(await insertConfiguration(values))) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "A workspace can have at most 20 notification configurations",
-            },
-          ],
-        };
-      }
-      const created = await db.query.notificationConfigurations.findFirst({
-        where: eq(notificationConfigurations.id, values.id),
-      });
-      (set as { status: number }).status = 201;
-      return { data: notificationResource(created ?? (values as NcItem)) };
+      return createConfiguration(body, { projectId }, project.orgId, set);
     },
   )
   .get(
     "/api/v2/teams/:team_id/notification-configurations",
     async ({ params, request, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
       const teamId = params["team_id"] ?? "";
-      const team = await db.query.teams.findFirst({ where: eq(teams.id, teamId) });
+      const team = await db.query.teams.findFirst({ where: eq(teams.id, teamId), columns: { id: true, orgId: true } });
       if (
         team === undefined ||
         !(await checkOrgPermission(user?.id, team.orgId, "member", tokenOrgId, tokenTeamId ?? null))
       )
         return notFound(set);
-      const where = eq(notificationConfigurations.teamId, teamId);
-      const { number, size } = pageRequest(request);
-      const [configurations, countRows] = await Promise.all([
-        db.query.notificationConfigurations.findMany({
-          where,
-          orderBy: [asc(notificationConfigurations.createdAt), asc(notificationConfigurations.id)],
-          limit: size,
-          offset: (number - 1) * size,
-        }),
-        db.select({ total: count() }).from(notificationConfigurations).where(where),
-      ]);
-      const totalCount = countRows[0]?.total ?? 0;
-      return {
-        data: configurations.map(
-          (configuration: NcItem): Record<string, unknown> => notificationResource(configuration),
-        ),
-        ...pagination(request, number, size, totalCount),
-      };
+      return listConfigurations(request, eq(notificationConfigurations.teamId, teamId));
     },
   )
   .post(
     "/api/v2/teams/:team_id/notification-configurations",
     async ({ params, body, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
       const teamId = params["team_id"] ?? "";
-      const team = await db.query.teams.findFirst({ where: eq(teams.id, teamId) });
+      const team = await db.query.teams.findFirst({ where: eq(teams.id, teamId), columns: { id: true, orgId: true } });
       if (
         team === undefined ||
         !(await checkOrganizationPermission(team.orgId, user?.id, tokenOrgId, tokenTeamId ?? null, "manage-teams"))
       )
         return notFound(set);
-      const values = createValues(body, { teamId });
-      if (values === undefined) {
-        const attributes = attributesFrom(body);
-        const errors = createValidationErrors(
-          typeof attributes["name"] === "string" ? attributes["name"].trim() : "",
-          typeof attributes["url"] === "string" ? attributes["url"] : "",
-          typeof attributes["destination-type"] === "string" ? attributes["destination-type"] : "",
-          attributes["email-addresses"],
-          attributes["token"],
-        );
-        (set as { status: number }).status = 422;
-        return {
-          errors:
-            errors.length > 0
-              ? errors
-              : [
-                  {
-                    status: "422",
-                    title: "Unprocessable Entity",
-                    detail: "Valid name, url or email-addresses, and destination-type are required",
-                  },
-                ],
-        };
-      }
-      if (!(await validNotificationUsers(team.orgId, values.emailUserIds ?? []))) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "All notification users must be active organization members",
-            },
-          ],
-        };
-      }
-      await db.insert(notificationConfigurations).values({
-        ...values,
-        token: await encryptNotificationToken(values.token),
-      });
-      const created = await db.query.notificationConfigurations.findFirst({
-        where: eq(notificationConfigurations.id, values.id),
-      });
-      (set as { status: number }).status = 201;
-      return { data: notificationResource(created ?? (values as NcItem)) };
+      return createConfiguration(body, { teamId }, team.orgId, set);
     },
   )
   .get(
@@ -1028,7 +725,10 @@ export const notificationRoutes = new Elysia({ name: "notifications" })
         "manage",
       );
       if (configuration === undefined || configuration.projectId === null) return notFound(set);
-      const project = await db.query.projects.findFirst({ where: eq(projects.id, configuration.projectId) });
+      const project = await db.query.projects.findFirst({
+        where: eq(projects.id, configuration.projectId),
+        columns: { id: true, orgId: true },
+      });
       const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
       const raw = Array.isArray(payload["data"]) ? payload["data"] : [];
       const validResources = raw.every(
@@ -1120,45 +820,23 @@ export const notificationRoutes = new Elysia({ name: "notifications" })
       if (configuration === undefined) return notFound(set);
 
       const attributes = attributesFrom(body);
-      if (!isPatchPayload(body)) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            { status: "422", title: "Unprocessable Entity", detail: "data.type must be notification-configurations" },
-          ],
-        };
+      if (!isNotificationPayload(body))
+        return invalidFields(set, [fieldError("type", "data.type must be notification-configurations")]);
+      const parsed = parseFields(body, attributes, configuration.workspaceId !== null, configuration);
+      if ("errors" in parsed) return invalidFields(set, parsed.errors);
+      const updates = parsed.updates;
+      if (updates.emailUserIds?.length) {
+        const subscription = await subscriptionFor(configuration);
+        if (subscription === undefined || !(await validNotificationUsers(subscription.orgId, updates.emailUserIds)))
+          return invalidUsers(set);
       }
-      const scalars = parsePatchScalars(attributes);
-      if ("error" in scalars) {
-        (set as { status: number }).status = 422;
-        return scalars.error;
+      if (Object.keys(updates).length === 0) return { data: notificationResource(configuration) };
+      const checked = await validatePatchCandidate(configuration, attributes, updates);
+      if ("error" in checked) {
+        (set as { status: number }).status = checked.status;
+        return checked.error;
       }
-      const contact = parsePatchContactFields(attributes);
-      if ("error" in contact) {
-        (set as { status: number }).status = 422;
-        return contact.error;
-      }
-      const updates: PatchUpdates = { ...scalars.updates, ...contact.updates };
-      const recipients = await resolvePatchRecipients(body, attributes, configuration);
-      if ("error" in recipients) {
-        (set as { status: number }).status = 422;
-        return recipients.error;
-      }
-      if (recipients.recipientIds !== undefined) {
-        updates.emailUserIds = [...recipients.recipientIds];
-        if (recipients.emailAllMembers) updates.emailAllMembers = true;
-      }
-      if (Object.keys(updates).length > 0) {
-        const checked = await validatePatchCandidate(configuration, attributes, updates);
-        if ("error" in checked) {
-          (set as { status: number }).status = checked.status;
-          return checked.error;
-        }
-        await persistPatchUpdates(id, attributes, updates);
-      }
-      const updated = await db.query.notificationConfigurations.findFirst({
-        where: eq(notificationConfigurations.id, id),
-      });
+      const updated = await persistPatchUpdates(id, attributes, updates);
       return updated === undefined ? notFound(set) : { data: notificationResource(updated) };
     },
   )
@@ -1170,8 +848,13 @@ export const notificationRoutes = new Elysia({ name: "notifications" })
       if (configuration === undefined) return notFound(set);
       await db.transaction(async (tx: unknown): Promise<void> => {
         const t = tx as typeof db;
-        await t.delete(notificationConfigurations).where(eq(notificationConfigurations.id, id));
-        if (configuration.workspaceId !== null) {
+        // Concurrent deletes can both pass authorization. Release the slot
+        // only in the transaction that actually removed the row.
+        const [deleted] = await t
+          .delete(notificationConfigurations)
+          .where(eq(notificationConfigurations.id, id))
+          .returning({ workspaceId: notificationConfigurations.workspaceId });
+        if (deleted !== undefined && deleted.workspaceId !== null) {
           await t
             .update(notificationWorkspaceCounters)
             .set({
@@ -1180,7 +863,7 @@ export const notificationRoutes = new Elysia({ name: "notifications" })
             })
             .where(
               and(
-                eq(notificationWorkspaceCounters.workspaceId, configuration.workspaceId),
+                eq(notificationWorkspaceCounters.workspaceId, deleted.workspaceId),
                 gt(notificationWorkspaceCounters.configurationCount, 0),
               ),
             );

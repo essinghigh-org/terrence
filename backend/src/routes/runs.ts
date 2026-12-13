@@ -1,12 +1,7 @@
-import {
-  isPolicyEvaluationCheckpoint,
-  overridableWorkspacePolicyChecks,
-  workspacePolicyExecutionError,
-} from "../lib/workspace-policy-gate";
+import { isPolicyEvaluationCheckpoint, overridableWorkspacePolicyChecks } from "../lib/workspace-policy-gate";
 import { log } from "../lib/log";
 import { normalizeRunVariables, type runVariablesForWrite } from "../lib/run-variables";
 import { newResourceId } from "../lib/resource-id";
-import { createHash } from "node:crypto";
 import { exists } from "node:fs/promises";
 import { statePayloadError } from "../lib/validation";
 import { join } from "node:path";
@@ -15,7 +10,6 @@ import { db } from "../db";
 import { storageDir } from "../db/driver";
 import {
   agentJobs,
-  agentPools,
   runs,
   runProvenanceCapsules,
   workspaces,
@@ -45,7 +39,7 @@ import {
 import { tfPolicyEvaluationResource, tfStageTypesForEvaluations } from "./policy-evaluations";
 import { configurationVersionResource, configurationVersionIngressResource } from "./configuration-versions";
 import { costEstimateResource } from "./misc";
-import { validateVersion, auditLog } from "../lib/utils";
+import { validateVersion, auditLog, notFound } from "../lib/utils";
 import { createConfigurationVersionFromVcs } from "../lib/webhooks";
 import { deleteRunLogArchive, parseLogSliceParams, readRunLogSlice, readRunLogsPage } from "../lib/run-logs";
 import {
@@ -56,15 +50,21 @@ import {
 } from "../lib/plan-json";
 import { readCostEstimateArtifact } from "../lib/cost-estimate";
 import { costEstimationEnabledForOrganization } from "../lib/settings";
-import { applyGateBlockReason } from "../lib/operations";
+import { confirmRunForApply, createRunComment, lockedWorkspaceDetail, stopRun } from "../lib/run-actions";
 import { preflightBinaryAvailability } from "../binaryManager";
 import { authPlugin } from "../auth";
 import { queueRunNotification } from "../lib/notifications";
-import { agentPoolAllowsWorkspace } from "../lib/agent-pool-scope";
-import { cancelAgentJobsForRun, insertAgentApplyJobTx } from "../lib/agent-jobs";
+import { cancelAgentJobsForRun } from "../lib/agent-jobs";
 import { revokeRunTokens } from "../lib/run-token";
 import { publish } from "../lib/event-bus";
-import { isPlanIncompleteRunStatus } from "../lib/run-status";
+import {
+  canForceCancelRun,
+  isPlanIncompleteRunStatus,
+  type RunAccess,
+  CONFIRMABLE_RUN_STATUSES,
+  DISCARDABLE_RUN_STATUSES,
+  FORCE_EXECUTABLE_RUN_STATUS,
+} from "../lib/run-status";
 import { AvatarService } from "../lib/avatars";
 import { cachedOrgByName } from "../lib/cached-lookups";
 import { scheduleExplorerInventory } from "../lib/explorer-inventory";
@@ -79,7 +79,13 @@ import { issueRunLogCapability, findLogCapability, signedApiURL, validSignedApiU
 import { authorizedRunCapability, authorizedStateAccess } from "../lib/authorized-resources";
 import { pageRequest, pagination, cursorPagination } from "../lib/pagination";
 import type { RequestWithUrl } from "../lib/types";
-import { checkOrgPermission, checkWorkspacePermission, workspaceIdsForPermission } from "../lib/authorization";
+import {
+  checkOrgPermission,
+  checkWorkspacePermission,
+  runAccessForWorkspaces,
+  workspacePermissionResolver,
+  workspaceFilterSql,
+} from "../lib/authorization";
 import { findAuthorizedWorkspace, findAuthorizedRun } from "../lib/authorized-resources";
 import {
   workspaceRunHistoryWhere,
@@ -88,9 +94,7 @@ import {
   CAPACITY_PENDING_STATUSES,
   CAPACITY_RUNNING_STATUSES,
   WORKSPACE_BLOCKING_RUN_STATUSES,
-  DISCARDABLE_RUN_STATUSES,
 } from "../lib/run-history";
-import type { WorkspacePermission } from "../lib/authorization";
 import type { DeepReadonly } from "../lib/types";
 import { inspectRecoveryCopy } from "../lib/recovery-files";
 import {
@@ -305,45 +309,37 @@ function requestedRunIncludes(request: ParamCtx["request"]): ReadonlySet<string>
   );
 }
 
-function includedWorkspaceResource(workspace: Readonly<typeof workspaces.$inferSelect>): Record<string, unknown> {
+type RunWorkspace = Readonly<
+  Pick<typeof workspaces.$inferSelect, "id" | "orgId" | "projectId" | "name" | "locked" | "structuredRunOutputEnabled">
+>;
+
+function includedWorkspaceResource(workspace: RunWorkspace): Record<string, unknown> {
   // Terraform's cloud backend only needs these fields while decoding a run
   // for `terraform show`: the workspace name for the header and its lock state
   // for the footer. Do not invent permission values or expose unrelated data
   // merely because the client requested the standard workspace relation.
-  // Audit finding 8: structured-run-output-enabled must match the full
-  // resource (always true) or the CLI never renders structured plan output.
+  // The CLI also uses the workspace's structured output preference to render the plan.
   return {
     id: workspace.id,
     type: "workspaces",
     attributes: {
       name: workspace.name,
       locked: workspace.locked === true,
-      "structured-run-output-enabled": true,
+      "structured-run-output-enabled": workspace.structuredRunOutputEnabled,
     },
     links: { self: `/api/v2/workspaces/${workspace.id}` },
   };
 }
 
-async function originsForRuns(runList: readonly RunItem[]): Promise<ReadonlyMap<string, RunOrigin>> {
-  const configurationIds = [
-    ...new Set(
-      runList.flatMap((run): string[] => (run.configurationVersionId === null ? [] : [run.configurationVersionId])),
-    ),
-  ];
-  if (configurationIds.length === 0) return new Map();
-  const configurations = await db.query.configurationVersions.findMany({
-    where: inArray(configurationVersions.id, configurationIds),
-  });
-  const byId = new Map(
-    configurations.map((configuration): [string, ConfigurationVersionItem] => [configuration.id, configuration]),
+async function configurationsForRuns(
+  runList: readonly RunItem[],
+): Promise<ReadonlyMap<string, ConfigurationVersionItem>> {
+  const ids = new Set(
+    runList.flatMap((run) => (run.configurationVersionId === null ? [] : [run.configurationVersionId])),
   );
-  return new Map(
-    runList.flatMap((run): [string, RunOrigin][] => {
-      const configuration = run.configurationVersionId === null ? undefined : byId.get(run.configurationVersionId);
-      const origin = originForConfiguration(configuration);
-      return origin === undefined ? [] : [[run.id, origin]];
-    }),
-  );
+  if (ids.size === 0) return new Map();
+  const rows = await db.query.configurationVersions.findMany({ where: inArray(configurationVersions.id, [...ids]) });
+  return new Map(rows.map((row) => [row.id, row]));
 }
 
 async function usernamesById(
@@ -361,14 +357,6 @@ async function usernamesById(
       { username: actor.username, email: actor.email },
     ]),
   );
-}
-
-function gravatarUrl(email: string | null | undefined): string | null {
-  const raw =
-    typeof email === "string" && email !== ""
-      ? `https://www.gravatar.com/avatar/${createHash("md5").update(email.toLowerCase().trim()).digest("hex")}?d=mp&s=80`
-      : `https://www.gravatar.com/avatar/00000000000000000000000000000000?d=mp&s=80&f=y`;
-  return AvatarService.resolveUrl("user-gravatar", raw);
 }
 
 function commentResource(
@@ -420,7 +408,7 @@ async function enrichCommentsWithActors(
     return {
       ...c,
       username: u?.username ?? null,
-      avatarUrl: u !== undefined ? gravatarUrl(u.email) : null,
+      avatarUrl: u !== undefined ? AvatarService.userUrl(u.email) : null,
     };
   });
 }
@@ -525,38 +513,6 @@ function validateRunInputs(
   return null;
 }
 
-/**
- * Persist a run comment and publish `comment.created` so SSE clients can
- * refresh the comment list without refetching the whole run. All run comment
- * inserts route through here so the event can never be missed. Returns the
- * persisted id and timestamp (callers that echo them in a response).
- */
-async function createRunComment(
-  input: Readonly<{
-    runId: string;
-    userId: string | null;
-    body: string;
-    workspaceId: string;
-    orgId: string;
-  }>,
-): Promise<Readonly<{ id: string; createdAt: number }>> {
-  const id = newResourceId("rc");
-  const createdAt = Date.now();
-  await db.insert(runComments).values({ id, runId: input.runId, userId: input.userId, body: input.body, createdAt });
-  await auditLog("create", "run-comments", id, input.userId, input.orgId, {
-    runId: input.runId,
-    workspaceId: input.workspaceId,
-    bodyBytes: Buffer.byteLength(input.body, "utf8"),
-  });
-  publish("comment.created", {
-    "run-id": input.runId,
-    "workspace-id": input.workspaceId,
-    "org-id": input.orgId,
-    "comment-id": id,
-  });
-  return { id, createdAt };
-}
-
 function actionComment(body: unknown): string {
   const payload = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
   const data = payload["data"] as Record<string, unknown> | undefined;
@@ -580,10 +536,17 @@ async function includedUsersForRuns(runList: readonly RunItem[]): Promise<Record
   return userList.map((u): Record<string, unknown> => userResource(u as Parameters<typeof userResource>[0]));
 }
 
-async function workspacesForRuns(runList: readonly RunItem[]): Promise<(typeof workspaces.$inferSelect)[]> {
-  const ids = [...new Set(runList.map((run: RunItem): string => run.workspaceId))];
+async function workspacesForRuns(runList: readonly RunItem[], known?: RunWorkspace): Promise<readonly RunWorkspace[]> {
+  const ids = [...new Set(runList.map((run): string => run.workspaceId))];
   if (ids.length === 0) return [];
-  return db.query.workspaces.findMany({ where: inArray(workspaces.id, ids) });
+  if (ids.length === 1 && known !== undefined && ids[0] === known.id) return [known];
+  const rows = await db.query.workspaces.findMany({
+    where: inArray(workspaces.id, ids),
+    columns: { id: true, orgId: true, projectId: true, name: true, locked: true, structuredRunOutputEnabled: true },
+  });
+  // Keep first-seen run order in the JSON:API includes.
+  const byId = new Map(rows.map((workspace) => [workspace.id, workspace]));
+  return ids.flatMap((id) => byId.get(id) ?? []);
 }
 
 function configurationVersionHasIngressData(configuration: ConfigurationVersionItem): boolean {
@@ -594,30 +557,14 @@ function configurationVersionHasIngressData(configuration: ConfigurationVersionI
   );
 }
 
-async function includedConfigurationVersionsForRuns(
-  runList: readonly RunItem[],
+function includedConfigurations(
+  configurations: readonly ConfigurationVersionItem[],
   request: ParamCtx["request"],
   includes: ReadonlySet<string>,
-): Promise<Record<string, unknown>[]> {
-  const ids = [
-    ...new Set(
-      runList
-        .map((run: RunItem): string | null => run.configurationVersionId)
-        .filter((id): id is string => id !== null),
-    ),
-  ];
-  if (ids.length === 0) return [];
-  const configurations = await db.query.configurationVersions.findMany({
-    where: inArray(configurationVersions.id, ids),
-  });
-  const byId = new Map(
-    configurations.map((configuration): [string, ConfigurationVersionItem] => [configuration.id, configuration]),
-  );
+): Record<string, unknown>[] {
+  if (!includes.has("configuration_version") && !includes.has("configuration_version.ingress_attributes")) return [];
   const resources: Record<string, unknown>[] = [];
-  for (const run of runList) {
-    if (run.configurationVersionId === null) continue;
-    const configuration = byId.get(run.configurationVersionId);
-    if (configuration === undefined) continue;
+  for (const configuration of configurations) {
     // A run include is a read representation. Upload capabilities are issued
     // by the configuration-version endpoints after checking planning access.
     resources.push(configurationVersionResource(configuration, request, false));
@@ -630,7 +577,7 @@ async function includedConfigurationVersionsForRuns(
 
 async function includedCostEstimatesForRuns(
   runList: readonly RunItem[],
-  workspaceList: readonly (typeof workspaces.$inferSelect)[],
+  workspaceList: readonly RunWorkspace[],
 ): Promise<Record<string, unknown>[]> {
   const workspacesById = new Map(
     workspaceList.map((workspace): [string, typeof workspace] => [workspace.id, workspace]),
@@ -659,42 +606,39 @@ async function includedCostEstimatesForRuns(
   return resources.filter((resource): resource is Record<string, unknown> => resource !== undefined);
 }
 
-function deduplicateIncludedResources(resources: readonly Record<string, unknown>[]): Record<string, unknown>[] {
-  const seen = new Set<string>();
-  return resources.filter((resource): boolean => {
-    const type = resource["type"];
-    const id = resource["id"];
-    if (typeof type !== "string" || typeof id !== "string") return true;
-    const key = `${type}:${id}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
+type RunRead = Readonly<{
+  workspaceRows: readonly RunWorkspace[];
+  origins: ReadonlyMap<string, RunOrigin>;
+  linkage: ReadonlyMap<string, RunRelationshipLinkage>;
+  included: readonly Record<string, unknown>[];
+}>;
 
-async function includedRunResources(
+/** Hydrate a single authorized page. Linkage and requested side-loads share
+ * the same rows, including on the detail endpoint. */
+async function readRunResources(
   runList: readonly RunItem[],
   request: ParamCtx["request"],
-  includes: ReadonlySet<string>,
-): Promise<Record<string, unknown>[]> {
-  const needsWorkspaceRows = includes.has("workspace") || includes.has("cost_estimate");
-  const includeConfiguration =
-    includes.has("configuration_version") || includes.has("configuration_version.ingress_attributes");
-  const [usersIncluded, workspaceList, configurationsIncluded, stagesIncluded, evaluationsIncluded] = await Promise.all(
-    [
-      includes.has("created_by") ? includedUsersForRuns(runList) : Promise.resolve([] as Record<string, unknown>[]),
-      needsWorkspaceRows ? workspacesForRuns(runList) : Promise.resolve([] as (typeof workspaces.$inferSelect)[]),
-      includeConfiguration
-        ? includedConfigurationVersionsForRuns(runList, request, includes)
-        : Promise.resolve([] as Record<string, unknown>[]),
-      includes.has("task_stages")
-        ? includedTaskStagesForRuns(runList)
-        : Promise.resolve([] as Record<string, unknown>[]),
-      includes.has("tf_policy_evaluations")
-        ? includedTFPolicyEvaluationsForRuns(runList)
-        : Promise.resolve([] as Record<string, unknown>[]),
-    ],
-  );
+  workspace?: RunWorkspace,
+): Promise<RunRead> {
+  const includes = requestedRunIncludes(request);
+  const [usersIncluded, configurations, relations] = await Promise.all([
+    includes.has("created_by") ? includedUsersForRuns(runList) : [],
+    configurationsForRuns(runList),
+    runRelations(runList, workspace, includes),
+  ]);
+  const origins = new Map<string, RunOrigin>();
+  const versions = new Map<string, ConfigurationVersionItem>();
+  for (const run of runList) {
+    if (run.configurationVersionId === null) continue;
+    const configuration = configurations.get(run.configurationVersionId);
+    if (configuration === undefined) continue;
+    versions.set(configuration.id, configuration);
+    const origin = originForConfiguration(configuration);
+    if (origin !== undefined) origins.set(run.id, origin);
+  }
+  const costEstimates = includes.has("cost_estimate")
+    ? await includedCostEstimatesForRuns(runList, relations.workspaceRows)
+    : [];
   const plans = includes.has("plan")
     ? runList.map(
         (run): Record<string, unknown> => planResource(run, request, authorizedRunCapability(run, "run-read")),
@@ -705,38 +649,26 @@ async function includedRunResources(
         (run): Record<string, unknown> => applyResource(run, request, authorizedRunCapability(run, "run-read")),
       )
     : [];
-  const workspacesIncluded = includes.has("workspace")
-    ? runList.flatMap((run): Record<string, unknown>[] => {
-        const workspace = workspaceList.find((candidate): boolean => candidate.id === run.workspaceId);
-        return workspace === undefined ? [] : [includedWorkspaceResource(workspace)];
-      })
-    : [];
-  const costEstimates = includes.has("cost_estimate") ? await includedCostEstimatesForRuns(runList, workspaceList) : [];
-  return deduplicateIncludedResources([
+  // Runs and stage rows are unique by primary key. Workspace, user and
+  // configuration rows were deduplicated by ID before serialization.
+  const included = [
     ...usersIncluded,
     ...plans,
     ...applies,
-    ...configurationsIncluded,
-    ...workspacesIncluded,
-    ...stagesIncluded,
-    ...evaluationsIncluded,
+    ...includedConfigurations([...versions.values()], request, includes),
+    ...(includes.has("workspace") ? relations.workspaceRows.map(includedWorkspaceResource) : []),
+    ...relations.stages,
+    ...relations.evaluations,
     ...costEstimates,
-  ]);
+  ];
+  return { workspaceRows: relations.workspaceRows, origins, linkage: relations.linkage, included };
 }
 
-/** Audit finding 6: batch-load relationship linkage IDs for a run page (one
- * query per relation, no N+1) so the CLI hydrates policy checks, cost
- * estimates, and task stages from run reads. */
-async function notificationConfigurationIdsForRuns(
-  runList: readonly RunItem[],
+async function notificationConfigurationIds(
+  workspaceRows: readonly RunWorkspace[],
 ): Promise<ReadonlyMap<string, readonly string[]>> {
-  const workspaceIds = [...new Set(runList.map((run): string => run.workspaceId))];
-  if (workspaceIds.length === 0) return new Map();
-
-  const workspaceRows = await db.query.workspaces.findMany({
-    where: inArray(workspaces.id, workspaceIds),
-    columns: { id: true, projectId: true },
-  });
+  if (workspaceRows.length === 0) return new Map();
+  const workspaceIds = workspaceRows.map((workspace) => workspace.id);
   const projectIds = [
     ...new Set(
       workspaceRows.flatMap((workspace): string[] => (workspace.projectId === null ? [] : [workspace.projectId])),
@@ -768,16 +700,9 @@ async function notificationConfigurationIdsForRuns(
           columns: { notificationConfigurationId: true, workspaceId: true },
         });
   const excluded = new Set(exclusions.map((row): string => `${row.notificationConfigurationId}:${row.workspaceId}`));
-  const workspaceById = new Map(
-    workspaceRows.map((workspace): [string, typeof workspace] => [workspace.id, workspace]),
-  );
-  const configurationIdsByRun = new Map<string, readonly string[]>();
-  for (const run of runList) {
-    const workspace = workspaceById.get(run.workspaceId);
-    if (workspace === undefined) {
-      configurationIdsByRun.set(run.id, []);
-      continue;
-    }
+  // A workspace's notification rules apply equally to every run on this page.
+  const idsByWorkspace = new Map<string, readonly string[]>();
+  for (const workspace of workspaceRows) {
     const ids = configurations
       .filter((configuration): boolean => {
         if (
@@ -795,27 +720,61 @@ async function notificationConfigurationIdsForRuns(
         );
       })
       .map((configuration): string => configuration.id);
-    configurationIdsByRun.set(run.id, ids);
+    idsByWorkspace.set(workspace.id, ids);
   }
-  return configurationIdsByRun;
+  return idsByWorkspace;
 }
 
-export async function linkageForRuns(
-  runList: readonly RunItem[],
-): Promise<ReadonlyMap<string, RunRelationshipLinkage>> {
-  const ids = runList.map((r: RunItem): string => r.id);
-  if (ids.length === 0) return new Map();
-  const [checks, stages, evals, notificationConfigurationIdsByRun] = await Promise.all([
-    db.query.policyChecks.findMany({
-      where: inArray(policyChecks.runId, [...ids]),
-      columns: { id: true, runId: true, policyId: true, policySetId: true, result: true },
-    }),
-    db.query.taskStages.findMany({ where: inArray(taskStages.runId, [...ids]), columns: { id: true, runId: true } }),
-    db.query.policyEvaluations.findMany({
-      where: inArray(policyEvaluations.runId, [...ids]),
-      columns: { id: true, runId: true },
-    }),
-    notificationConfigurationIdsForRuns(runList),
+async function stageRows(ids: readonly string[], include: boolean) {
+  const where = inArray(taskStages.runId, [...ids]);
+  if (!include) {
+    return { rows: await db.query.taskStages.findMany({ where, columns: { id: true, runId: true } }), included: [] };
+  }
+  const rows = await db.query.taskStages.findMany({ where });
+  return { rows, included: rows.map(taskStageResource) };
+}
+
+async function evaluationRows(ids: readonly string[], include: boolean) {
+  const where = inArray(policyEvaluations.runId, [...ids]);
+  if (!include) {
+    return {
+      rows: await db.query.policyEvaluations.findMany({ where, columns: { id: true, runId: true } }),
+      included: [],
+    };
+  }
+  const rows = await db.query.policyEvaluations.findMany({ where });
+  const types = await tfStageTypesForEvaluations(rows);
+  return { rows, included: rows.map((row) => tfPolicyEvaluationResource(row, types.get(row.id))) };
+}
+
+async function runWorkspaces(runList: readonly RunItem[], workspace?: RunWorkspace) {
+  const workspaceRows = await workspacesForRuns(runList, workspace);
+  return { workspaceRows, notifications: await notificationConfigurationIds(workspaceRows) };
+}
+
+async function runRelations(runList: readonly RunItem[], workspace?: RunWorkspace, includes?: ReadonlySet<string>) {
+  const ids = runList.map((r) => r.id);
+  if (ids.length === 0)
+    return { linkage: new Map<string, RunRelationshipLinkage>(), workspaceRows: [], stages: [], evaluations: [] };
+  const [checks, stages, evaluations, { workspaceRows, notifications }] = await Promise.all([
+    db
+      .select({
+        id: policyChecks.id,
+        runId: policyChecks.runId,
+        policyId: policyChecks.policyId,
+        policySetId: policyChecks.policySetId,
+        // Only unscoped rows can be internal checkpoints. Avoid transferring
+        // or decoding potentially large policy diagnostics on history pages.
+        result:
+          sql`case when ${policyChecks.policyId} is null and ${policyChecks.policySetId} is null then ${policyChecks.result} end`.mapWith(
+            policyChecks.result,
+          ),
+      })
+      .from(policyChecks)
+      .where(inArray(policyChecks.runId, ids)),
+    stageRows(ids, includes?.has("task_stages") === true),
+    evaluationRows(ids, includes?.has("tf_policy_evaluations") === true),
+    runWorkspaces(runList, workspace),
   ]);
   const linkage = new Map<
     string,
@@ -826,20 +785,27 @@ export async function linkageForRuns(
       notificationConfigurationIds: readonly string[];
     }
   >();
-  for (const id of ids)
-    linkage.set(id, {
+  for (const run of runList)
+    linkage.set(run.id, {
       policyCheckIds: [],
       taskStageIds: [],
       tfPolicyEvaluationIds: [],
-      notificationConfigurationIds: notificationConfigurationIdsByRun.get(id) ?? [],
+      notificationConfigurationIds: notifications.get(run.workspaceId) ?? [],
     });
   for (const check of checks)
     if (!isPolicyEvaluationCheckpoint(check)) linkage.get(check.runId)?.policyCheckIds.push(check.id);
-  for (const stage of stages) linkage.get(stage.runId)?.taskStageIds.push(stage.id);
-  for (const evalRecord of evals) {
+  for (const stage of stages.rows) linkage.get(stage.runId)?.taskStageIds.push(stage.id);
+  for (const evalRecord of evaluations.rows) {
     if (evalRecord.runId !== null) linkage.get(evalRecord.runId)?.tfPolicyEvaluationIds.push(evalRecord.id);
   }
-  return linkage;
+  return { linkage, workspaceRows, stages: stages.included, evaluations: evaluations.included };
+}
+
+export async function linkageForRuns(
+  runList: readonly RunItem[],
+  workspace?: RunWorkspace,
+): Promise<ReadonlyMap<string, RunRelationshipLinkage>> {
+  return (await runRelations(runList, workspace)).linkage;
 }
 
 async function actionRunResource(
@@ -849,36 +815,17 @@ async function actionRunResource(
   orgId: string | null,
   teamId: string | null,
 ): Promise<Record<string, unknown>> {
-  const [canApply, canOverridePolicy, canAdmin, origins, baseline, linkage] = await Promise.all([
-    checkWorkspacePermission(workspace, userId, orgId, teamId, "apply"),
-    checkWorkspacePermission(workspace, userId, orgId, teamId, "policy-override"),
-    checkWorkspacePermission(workspace, userId, orgId, teamId, "admin"),
-    originsForRuns([run]),
+  const [access, configurations, baseline, linkage] = await Promise.all([
+    runAccessForWorkspaces(workspace.orgId, userId, orgId, teamId, workspace.id),
+    configurationsForRuns([run]),
     runDurationBaseline(run),
-    linkageForRuns([run]),
+    linkageForRuns([run], workspace),
   ]);
-  return runResource(run, canApply, canOverridePolicy, origins.get(run.id), baseline, canAdmin, linkage.get(run.id));
-}
-
-/** Audit finding 6: task-stage resources for include=task_stages sideloads
- * (the CLI reads stages from the run include, then polls each via Read). */
-async function includedTaskStagesForRuns(runList: readonly RunItem[]): Promise<Record<string, unknown>[]> {
-  const ids = runList.map((r: RunItem): string => r.id);
-  if (ids.length === 0) return [];
-  const rows = await db.query.taskStages.findMany({ where: inArray(taskStages.runId, [...ids]) });
-  return rows.map((stage): Record<string, unknown> => taskStageResource(stage));
-}
-
-/** Audit finding 3: TF-policy evaluation resources for the
- * include=tf_policy_evaluations sideload the CLI renders per stage. */
-async function includedTFPolicyEvaluationsForRuns(runList: readonly RunItem[]): Promise<Record<string, unknown>[]> {
-  const ids = runList.map((r: RunItem): string => r.id);
-  if (ids.length === 0) return [];
-  const evals = await db.query.policyEvaluations.findMany({ where: inArray(policyEvaluations.runId, [...ids]) });
-  const stageTypes = await tfStageTypesForEvaluations(evals);
-  return evals.map(
-    (evalRecord): Record<string, unknown> => tfPolicyEvaluationResource(evalRecord, stageTypes.get(evalRecord.id)),
-  );
+  const origin =
+    run.configurationVersionId === null
+      ? undefined
+      : originForConfiguration(configurations.get(run.configurationVersionId));
+  return runResource(run, access.forWorkspace(workspace), origin, baseline, linkage.get(run.id));
 }
 
 function safeRunEventDetails(event: AuditItem): Readonly<Record<string, string>> {
@@ -918,21 +865,11 @@ function runHistoryPageOffset(page: Readonly<{ number: number; size: number }>, 
   return page.number <= totalPages ? (page.number - 1) * page.size : null;
 }
 
-async function authorizedOrgWorkspaces(
-  organizationId: string,
-  userId: string | undefined,
-  orgId: string | null,
-  teamId: string | null,
-  required: WorkspacePermission = "run-read",
-): Promise<(typeof workspaces.$inferSelect)[]> {
-  const ids = await workspaceIdsForPermission(organizationId, userId, orgId, teamId, required);
-  if (ids !== null && ids.length === 0) return [];
-  return db.query.workspaces.findMany({
-    where:
-      ids === null
-        ? eq(workspaces.orgId, organizationId)
-        : and(eq(workspaces.orgId, organizationId), inArray(workspaces.id, [...ids])),
-  });
+// Keep the organization boundary in the SQL statement. An unrestricted
+// reader should not need to transfer or bind one ID per workspace.
+function authorizedRunFilter(organizationId: string, visible: SQL | undefined): SQL {
+  const scope = and(eq(workspaces.orgId, organizationId), visible);
+  return inArray(runs.workspaceId, db.select({ id: workspaces.id }).from(workspaces).where(scope));
 }
 
 type RunOperationRequest = Readonly<{
@@ -1128,7 +1065,7 @@ async function resolveRunConfigurationVersion(
     // runs that have one).
     const latest = await db.query.configurationVersions.findFirst({
       where: and(eq(configurationVersions.workspaceId, workspaceId), eq(configurationVersions.status, "uploaded")),
-      orderBy: [desc(configurationVersions.createdAt)],
+      orderBy: [desc(configurationVersions.createdAt), desc(configurationVersions.id)],
     });
     if (latest !== undefined) {
       resolvedCvId = latest.id;
@@ -1229,7 +1166,7 @@ async function checkRunCreationGuards(
   }>,
   begin: IdempotencyBegin,
   set: SetObj,
-): Promise<Readonly<{ canApply: boolean } | { failure: Record<string, unknown> }>> {
+): Promise<Readonly<{ access: RunAccess } | { failure: Record<string, unknown> }>> {
   if (begin.kind === "replay") return { failure: begin.body };
   if (begin.kind === "error") return { failure: idempotencyError(begin) };
   if (workspace.locked === true) {
@@ -1272,16 +1209,18 @@ async function checkRunCreationGuards(
       },
     };
   }
-  const canApply = await checkWorkspacePermission(workspace, userId, null, teamId ?? null, "apply");
+  const access = (
+    await runAccessForWorkspaces(workspace.orgId, userId, null, teamId ?? null, workspace.id)
+  ).forWorkspace(workspace);
   if (
-    !canApply &&
+    !access.apply &&
     (guards.requestedAutoApply === true || guards.allowEmptyApply || guards.operation === "action_only")
   ) {
     await abandonReservedIdempotency(begin);
     (set as { status: number }).status = 403;
     return { failure: { errors: [{ status: "403", title: "Forbidden" }] } };
   }
-  return { canApply };
+  return { access };
 }
 
 function resolveRunDisplayFields(
@@ -1425,48 +1364,6 @@ async function authorizeRunAction(
   return { authorized };
 }
 
-async function resolveApplyAgentPool(
-  workspace: AuthorizedRun["workspace"],
-  set: SetObj,
-): Promise<Readonly<{ agentPoolId: string | null } | { failure: Record<string, unknown> }>> {
-  if (workspace.executionMode !== "agent") return { agentPoolId: null };
-  const pool =
-    workspace.agentPoolId === null
-      ? undefined
-      : await db.query.agentPools.findFirst({ where: eq(agentPools.id, workspace.agentPoolId) });
-  if (pool?.orgId !== workspace.orgId || !(await agentPoolAllowsWorkspace(pool, workspace.id, workspace.projectId))) {
-    (set as { status: number }).status = 409;
-    return {
-      failure: {
-        errors: [{ status: "409", title: "Conflict", detail: "The workspace does not have an allowed agent pool" }],
-      },
-    };
-  }
-  return { agentPoolId: pool.id };
-}
-
-async function logApplyConfirmation(
-  runId: string,
-  userId: string | null,
-  orgId: string,
-  workspaceId: string,
-  teamId: string | null | undefined,
-  fromStatus: string,
-  toStatus: string,
-  body: unknown,
-  workspace: AuthorizedRun["workspace"],
-): Promise<void> {
-  await auditLog("apply", "runs", runId, userId, orgId, {
-    workspaceId,
-    fromStatus,
-    toStatus,
-    ...(teamId !== null && teamId !== undefined ? { teamId } : {}),
-  });
-  const commentStr = actionComment(body);
-  if (commentStr !== "")
-    await createRunComment({ runId, userId, body: commentStr, workspaceId: workspace.id, orgId: workspace.orgId });
-}
-
 async function rejectMissingConfiguration(
   workspace: typeof workspaces.$inferSelect,
   cvId: string | undefined,
@@ -1511,13 +1408,10 @@ function parseRunQueueCursor(
 }
 
 function runQueueWhere(
-  workspaceIds: readonly string[],
+  visible: SQL,
   cursor: RunCursor | null,
 ): Readonly<{ base: SQL | undefined; where: SQL | undefined }> {
-  const base = and(
-    inArray(runs.workspaceId, [...workspaceIds]),
-    inArray(runs.status, [...CAPACITY_PENDING_STATUSES, ...CAPACITY_RUNNING_STATUSES]),
-  );
+  const base = and(visible, inArray(runs.status, [...CAPACITY_PENDING_STATUSES, ...CAPACITY_RUNNING_STATUSES]));
   return {
     base,
     where: and(
@@ -1529,14 +1423,14 @@ function runQueueWhere(
   };
 }
 
-async function countPendingBeforeQueue(workspaceIds: readonly string[], first: RunItem | undefined): Promise<number> {
+async function countPendingBeforeQueue(visible: SQL, first: RunItem | undefined): Promise<number> {
   if (first === undefined) return 0;
   const rowsBefore = await db
     .select({ total: count() })
     .from(runs)
     .where(
       and(
-        inArray(runs.workspaceId, [...workspaceIds]),
+        visible,
         inArray(runs.status, [...CAPACITY_PENDING_STATUSES]),
         or(lt(runs.createdAt, first.createdAt), and(eq(runs.createdAt, first.createdAt), lt(runs.id, first.id))),
       ),
@@ -1626,7 +1520,10 @@ async function stampRerunManifest(
   const afterCapsule =
     newRunId === null
       ? undefined
-      : await db.query.runProvenanceCapsules.findFirst({ where: eq(runProvenanceCapsules.runId, newRunId) });
+      : await db.query.runProvenanceCapsules.findFirst({
+          where: eq(runProvenanceCapsules.runId, newRunId),
+          columns: { id: true, publicManifest: true },
+        });
   const createdAttributes = data["attributes"];
   if (createdAttributes === null || typeof createdAttributes !== "object" || afterCapsule === undefined) return;
   const changedSinceSource = provenanceDiff(manifest, afterCapsule.publicManifest);
@@ -1734,7 +1631,10 @@ async function runRecoveryAttributes(storageRoot: string, runId: string): Promis
 }
 
 async function runProvenanceAttribute(runId: string): Promise<Record<string, unknown> | null> {
-  const provenance = await db.query.runProvenanceCapsules.findFirst({ where: eq(runProvenanceCapsules.runId, runId) });
+  const provenance = await db.query.runProvenanceCapsules.findFirst({
+    where: eq(runProvenanceCapsules.runId, runId),
+    columns: { schemaVersion: true, manifestSha256: true },
+  });
   return provenance === undefined
     ? null
     : {
@@ -1805,52 +1705,6 @@ async function publishScheduleConfirmation(
   });
   scheduleExplorerInventory(workspace.id);
   return { data: { id: runId, type: "runs", attributes: { status: "confirmed", "scheduled-at": scheduledAt } } };
-}
-
-async function confirmDirectApply(
-  runId: string,
-  before: typeof runs.$inferSelect,
-  userId: string | null,
-  teamId: string | null | undefined,
-  body: unknown,
-  authorized: AuthorizedRun,
-  set: SetObj,
-): Promise<unknown> {
-  const confirmed = await db
-    .update(runs)
-    .set({
-      status: "confirmed",
-      scheduledAt: null,
-      statusTimestamps: {
-        ...(before.statusTimestamps ?? {}),
-        "confirmed-at": new Date().toISOString(),
-      },
-    })
-    .where(and(eq(runs.id, runId), eq(runs.status, before.status)))
-    .returning({ id: runs.id });
-  if (confirmed.length === 0) {
-    (set as { status: number }).status = 409;
-    return { errors: [{ status: "409", title: "Conflict", detail: "Run apply is already queued" }] };
-  }
-  await logApplyConfirmation(
-    runId,
-    userId,
-    authorized.workspace.orgId,
-    authorized.workspace.id,
-    teamId,
-    before.status,
-    "confirmed",
-    body,
-    authorized.workspace,
-  );
-  const { executeApply } = await import("../worker");
-  executeApply(authorized.run.id).catch((err: unknown): void => {
-    if (err !== null && err !== undefined) {
-      console.error(err);
-    }
-  });
-  (set as { status: number }).status = 202;
-  return new Response(null, { status: 202 });
 }
 
 type RunCreateEnvelope = Readonly<{
@@ -2014,7 +1868,7 @@ function parseCommentCreateBody(body: unknown, set: SetObj): Readonly<{ text: st
 
 function commentActor(user: ParamCtx["user"]): { username?: string | null; avatarUrl?: string | null } {
   if (user === undefined || user === null) return {};
-  return { username: user.username, avatarUrl: gravatarUrl(user.email) };
+  return { username: user.username, avatarUrl: AvatarService.userUrl(user.email) };
 }
 
 function forceExecuteStatusLists(): Readonly<{ blocking: string[]; resting: string[] }> {
@@ -2177,127 +2031,52 @@ async function queuePendingRun(
   return { data: await actionRunResource(updatedRun, authorized.workspace, user?.id, orgId ?? null, teamId ?? null) };
 }
 
-const FORCE_CANCELABLE_RUN_STATUSES: readonly string[] = [
-  "pending",
-  "fetching",
-  "fetching_completed",
-  "pre_plan_running",
-  "pre_plan_completed",
-  "queuing",
-  "plan_queued",
-  "planning",
-  "cost_estimating",
-  "cost_estimated",
-  "policy_checking",
-  "policy_override",
-  "policy_checked",
-  "post_plan_running",
-  "post_plan_completed",
-  "confirmed",
-  "apply_queued",
-  "applying",
-  "canceled",
-];
-
-function requiresCancelBeforeForceCancel(
-  statusTimestamps: AuthorizedRun["run"]["statusTimestamps"],
-  status: string,
-): boolean {
-  const cancelRequestedAt = statusTimestamps?.["cancel-requested-at"];
-  return cancelRequestedAt === undefined || !FORCE_CANCELABLE_RUN_STATUSES.includes(status);
-}
-
-async function forceCancelActiveRun(
+async function stopAuthorizedRun(
   authorized: AuthorizedRun,
-  runId: string,
-  user: ParamCtx["user"],
-  teamId: string | null | undefined,
-  set: SetObj,
-): Promise<Readonly<{ ok: true } | { failure: unknown }>> {
-  const updated = await db
-    .update(runs)
-    .set({ status: "force_canceled" })
-    .where(
-      and(
-        eq(runs.id, runId),
-        eq(runs.status, authorized.run.status),
-        inArray(runs.status, [...FORCE_CANCELABLE_RUN_STATUSES]),
-      ),
-    )
-    .returning();
-  if (updated.length === 0) {
-    (set as { status: number }).status = 409;
-    return { failure: { errors: [{ status: "409", title: "Conflict", detail: "Run is not force-cancelable" }] } };
-  }
-  await revokeRunTokens(runId);
-  const { cancelRunExecution, cleanupSavedPlan, scheduleRunWorkDirCleanup } = await import("../worker");
-  cancelRunExecution(runId, true);
-  scheduleRunWorkDirCleanup(runId);
-  await cleanupSavedPlan(runId);
-  await cancelAgentJobsForRun(runId);
-  await auditLog("force-cancel", "runs", runId, user?.id ?? null, authorized.workspace.orgId, {
-    workspaceId: authorized.workspace.id,
-    fromStatus: authorized.run.status,
-    toStatus: "force_canceled",
-    ...(teamId !== null && teamId !== undefined ? { teamId } : {}),
+  action: "cancel" | "discard" | "force-cancel",
+  ctx: ParamCtx,
+): Promise<unknown> {
+  const { user, teamId, body, set } = ctx;
+  const stopped = await stopRun(authorized.run, authorized.workspace, action, {
+    source: "api",
+    userId: user?.id ?? null,
+    teamId: teamId ?? null,
+    comment: actionComment(body),
   });
-  queueRunNotification(runId, "run:errored", "force_canceled");
-  (set as { status: number }).status = 202;
-  return { ok: true as const };
+  if (!stopped) {
+    set.status = 409;
+    return { errors: [{ status: "409", title: "Conflict", detail: `Run is not ${action}able` }] };
+  }
+  set.status = 202;
+  return new Response(null, { status: 202 });
 }
 
 type RunActorLookup = ReadonlyMap<string, { username: string; email: string | null }>;
 
-function eventHistoryResource(
-  rowId: string,
-  eventById: ReadonlyMap<string, AuditItem>,
-  usernames: RunActorLookup,
-): Record<string, unknown>[] {
-  const event = eventById.get(rowId);
-  if (event === undefined) return [];
-  const details = safeRunEventDetails(event);
-  return [
-    {
-      id: event.id,
-      type: "run-events",
-      createdAt: event.createdAt,
-      attributes: {
-        action: event.action,
-        "created-at": new Date(event.createdAt).toISOString(),
-        "actor-username":
-          event.userId === null ? (details["actorUsername"] ?? null) : (usernames.get(event.userId)?.username ?? null),
-        "actor-avatar-url":
-          event.userId === null
-            ? AvatarService.resolveVcsUrl(details["actorProviderId"], details["actorAvatarUrl"] ?? null)
-            : gravatarUrl(usernames.get(event.userId)?.email ?? null),
-        details,
-      },
-    },
-  ];
-}
+// Comments have a synthetic event ID. Both the timeline and the related
+// link use the same projection, which deliberately omits the comment body.
+const commentEventColumns = { id: true, runId: true, userId: true, createdAt: true } as const;
+type CommentEvent = Pick<CommentItem, keyof typeof commentEventColumns>;
 
-function commentHistoryResource(
-  rowId: string,
-  commentById: ReadonlyMap<string, CommentItem>,
-  usernames: RunActorLookup,
-): Record<string, unknown>[] {
-  const comment = commentById.get(rowId);
-  if (comment === undefined) return [];
-  return [
-    {
-      id: `re-${comment.id}`,
-      type: "run-events",
-      createdAt: comment.createdAt,
-      attributes: {
-        action: "comment",
-        "created-at": new Date(comment.createdAt).toISOString(),
-        "actor-username": comment.userId === null ? null : (usernames.get(comment.userId)?.username ?? null),
-        "actor-avatar-url": comment.userId === null ? null : gravatarUrl(usernames.get(comment.userId)?.email ?? null),
-        details: { "comment-id": comment.id },
-      },
-      relationships: { comment: { data: { id: comment.id, type: "comments" } } },
+function runEventResource(event: AuditItem | CommentEvent, usernames: RunActorLookup): Record<string, unknown> {
+  const comment = "runId" in event;
+  const details: Readonly<Record<string, string>> = comment ? { "comment-id": event.id } : safeRunEventDetails(event);
+  const actor = event.userId === null ? undefined : usernames.get(event.userId);
+  return {
+    id: comment ? `re-${event.id}` : event.id,
+    type: "run-events",
+    attributes: {
+      action: comment ? "comment" : event.action,
+      "created-at": new Date(event.createdAt).toISOString(),
+      "actor-username": event.userId === null ? (details["actorUsername"] ?? null) : (actor?.username ?? null),
+      "actor-avatar-url":
+        event.userId === null
+          ? AvatarService.resolveVcsUrl(details["actorProviderId"], details["actorAvatarUrl"])
+          : AvatarService.userUrl(actor?.email),
+      details,
     },
-  ];
+    ...(comment ? { relationships: { comment: { data: { id: event.id, type: "comments" } } } } : {}),
+  };
 }
 
 async function authorizePolicyOverride(
@@ -2418,25 +2197,30 @@ async function commitPolicyOverride(input: PolicyOverrideInput): Promise<(typeof
   });
 }
 
+/** The run page already loaded these workspace rows for relationships. */
+function pageAccess(rows: readonly RunWorkspace[], accessFor: OrgRunsScope["accessFor"]): (id: string) => RunAccess {
+  const access = new Map(rows.map((row) => [row.id, accessFor(row)]));
+  return (id: string): RunAccess =>
+    access.get(id) ?? {
+      apply: false,
+      cancel: false,
+      discard: false,
+      admin: false,
+      comment: false,
+      overridePolicy: false,
+    };
+}
+
 function queuePositionResources(
   queue: readonly RunItem[],
-  applyIds: readonly string[] | null,
+  accessFor: (workspaceId: string) => RunAccess,
   origins: ReadonlyMap<string, RunOrigin>,
   linkage: ReadonlyMap<string, RunRelationshipLinkage>,
   startPosition: number,
 ): Record<string, unknown>[] {
   let position = startPosition;
-  const applySet = new Set(applyIds ?? []);
   return queue.map((r: RunItem): Record<string, unknown> => {
-    const resource = runResource(
-      r,
-      applyIds === null || applySet.has(r.workspaceId),
-      false,
-      origins.get(r.id),
-      undefined,
-      undefined,
-      linkage.get(r.id),
-    );
+    const resource = runResource(r, accessFor(r.workspaceId), origins.get(r.id), undefined, linkage.get(r.id));
     const isPending = CAPACITY_PENDING_STATUSES.some((s: string): boolean => s === r.status);
     if (isPending) {
       position += 1;
@@ -2449,22 +2233,9 @@ function queuePositionResources(
   });
 }
 
-function emptyOrgQueueResponse(
-  request: ParamCtx["request"],
-  cursorMode: boolean,
-  number: number,
-  size: number,
-): Record<string, unknown> {
-  return {
-    data: [],
-    ...(cursorMode ? cursorPagination(request, null, size, false) : pagination(request, number, size, 0)),
-  };
-}
-
 type OrgRunsScope = Readonly<{
-  organization: NonNullable<Awaited<ReturnType<typeof cachedOrgByName>>>;
-  orgWorkspaces: Awaited<ReturnType<typeof authorizedOrgWorkspaces>>;
-  applyIds: Awaited<ReturnType<typeof workspaceIdsForPermission>>;
+  visible: SQL;
+  accessFor: (workspace: RunWorkspace) => RunAccess;
   number: number;
   size: number;
 }>;
@@ -2477,41 +2248,36 @@ async function resolveOrgRunsScope(
   request: ParamCtx["request"],
   set: SetObj,
 ): Promise<OrgRunsScope | { failure: unknown }> {
-  const organization = await cachedOrgByName(orgName);
-  if (
-    organization === undefined ||
-    !(await checkOrgPermission(user?.id, organization.id, "member", orgId ?? null, teamId ?? null))
-  ) {
-    (set as { status: number }).status = 404;
-    return { failure: { errors: [{ status: "404", title: "Not Found" }] } };
-  }
-  const [orgWorkspaces, applyIds] = await Promise.all([
-    authorizedOrgWorkspaces(organization.id, user?.id, orgId ?? null, teamId ?? null),
-    workspaceIdsForPermission(organization.id, user?.id, orgId ?? null, teamId ?? null, "apply"),
-  ]);
+  const access = await authorizeOrgRunsAccess(orgName, user, orgId, teamId, set);
+  if ("failure" in access) return access;
+  const permissions = await runAccessForWorkspaces(access.organization.id, user?.id, orgId ?? null, teamId ?? null);
+  const visible = authorizedRunFilter(access.organization.id, permissions.visible);
   const { number, size } = pageRequest(request);
-  return { organization, orgWorkspaces, applyIds, number, size };
+  return { visible, accessFor: permissions.forWorkspace, number, size };
 }
 
-function orgRunsResources(
-  orgRuns: readonly RunItem[],
-  applyIds: readonly string[] | null,
-  origins: ReadonlyMap<string, RunOrigin>,
-  linkage: ReadonlyMap<string, RunRelationshipLinkage>,
-): Record<string, unknown>[] {
-  const applySet = new Set(applyIds ?? []);
-  return orgRuns.map(
-    (r: RunItem): Record<string, unknown> =>
-      runResource(
-        r,
-        applyIds === null || applySet.has(r.workspaceId),
-        false,
-        origins.get(r.id),
-        undefined,
-        undefined,
-        linkage.get(r.id),
-      ),
+async function runHistoryPage(
+  request: ParamCtx["request"],
+  where: SQL | undefined,
+  number: number,
+  size: number,
+  accessFor: OrgRunsScope["accessFor"],
+  workspace?: RunWorkspace,
+): Promise<Record<string, unknown>> {
+  const [page, countRows] = await Promise.all([
+    db.query.runs.findMany({ where, orderBy: parseRunSort(request), limit: size, offset: (number - 1) * size }),
+    db.select({ total: count() }).from(runs).where(where),
+  ]);
+  const { origins, linkage, included, workspaceRows } = await readRunResources(page, request, workspace);
+  const access = pageAccess(workspaceRows, accessFor);
+  const data = page.map((run) =>
+    runResource(run, access(run.workspaceId), origins.get(run.id), undefined, linkage.get(run.id)),
   );
+  return {
+    data,
+    ...(included.length > 0 ? { included } : {}),
+    ...pagination(request, number, size, countRows[0]?.total ?? 0),
+  };
 }
 
 export async function createRun(
@@ -2563,9 +2329,9 @@ export async function createRun(
     set,
   );
   if ("failure" in guardCheck) return guardCheck.failure;
-  const { canApply } = guardCheck;
+  const { access } = guardCheck;
   const { autoApply, autoApplySuppressed } = resolveRunAutoApply(
-    canApply,
+    access.apply,
     requestedAutoApply,
     workspace.autoApply === true,
     operation,
@@ -2708,16 +2474,8 @@ export async function createRun(
     softDeletedAt: null,
     createdAt,
   };
-  const createdLinkage = await linkageForRuns([createdRun]);
-  const createdResource = runResource(
-    createdRun,
-    canApply,
-    false,
-    origin,
-    undefined,
-    undefined,
-    createdLinkage.get(id),
-  );
+  const createdLinkage = await linkageForRuns([createdRun], workspace);
+  const createdResource = runResource(createdRun, access, origin, undefined, createdLinkage.get(id));
   return await completeRunCreationResponse({
     id,
     workspaceId,
@@ -2754,17 +2512,6 @@ function parseRunSort(request: RequestWithUrl): ReturnType<typeof desc>[] {
     return [descending ? desc(runs.createdAt) : asc(runs.createdAt), desc(runs.id)];
   }
   return [desc(runs.createdAt), desc(runs.id)];
-}
-
-/**
- * Human-readable detail for the workspace-locked rejection used by run
- * creation and apply. Mirrors the single-run detail payload's
- * workspace-locked-reason attribute (unit tests assert both places agree).
- */
-function lockedWorkspaceDetail(reason: string | null | undefined): string {
-  return reason !== undefined && reason !== null && reason !== ""
-    ? `Workspace is locked: ${reason}`
-    : "Workspace is locked";
 }
 
 type RunCursor = Readonly<{ createdAt: number; id: string }>;
@@ -2860,26 +2607,21 @@ export const runRoutes = new Elysia({ name: "runs" })
     "/api/v2/workspaces/:workspace_id/runs",
     async ({ params, user, orgId, teamId, request, set }: ParamCtx): Promise<unknown> => {
       const workspaceId = params["workspace_id"] ?? "";
-      const workspace = await findAuthorizedWorkspace(workspaceId, user?.id, orgId ?? null, teamId ?? null);
+      const workspace = await findAuthorizedWorkspace(workspaceId, user?.id, orgId ?? null, teamId ?? null, "run-read");
       if (workspace === undefined) {
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const canApply = await checkWorkspacePermission(workspace, user?.id, orgId ?? null, teamId ?? null, "apply");
+      const access = await runAccessForWorkspaces(
+        workspace.orgId,
+        user?.id,
+        orgId ?? null,
+        teamId ?? null,
+        workspace.id,
+      );
       const { number, size } = pageRequest(request);
       const where = workspaceRunHistoryWhere(request, workspaceId);
-      const [workspaceRuns, countRows] = await Promise.all([
-        db.query.runs.findMany({ where, orderBy: parseRunSort(request), limit: size, offset: (number - 1) * size }),
-        db.select({ total: count() }).from(runs).where(where),
-      ]);
-      const totalCount = countRows[0]?.total ?? 0;
-      const [origins, linkage] = await Promise.all([originsForRuns(workspaceRuns), linkageForRuns(workspaceRuns)]);
-      const data = workspaceRuns.map(
-        (r: RunItem): Record<string, unknown> =>
-          runResource(r, canApply, false, origins.get(r.id), undefined, undefined, linkage.get(r.id)),
-      );
-      const included = await includedRunResources(workspaceRuns, request, requestedRunIncludes(request));
-      return { data, ...(included.length > 0 ? { included } : {}), ...pagination(request, number, size, totalCount) };
+      return runHistoryPage(request, where, number, size, access.forWorkspace, workspace);
     },
   )
   .get(
@@ -2887,46 +2629,21 @@ export const runRoutes = new Elysia({ name: "runs" })
     async ({ params, user, orgId, teamId, request, set }: ParamCtx): Promise<unknown> => {
       const scope = await resolveOrgRunsScope(params["org_name"] ?? "", user, orgId, teamId, request, set);
       if ("failure" in scope) return scope.failure;
-      const { orgWorkspaces, applyIds, number, size } = scope;
-      if (orgWorkspaces.length === 0) {
-        return { data: [], ...pagination(request, number, size, 0) };
-      }
-      const where = organizationRunHistoryWhere(
-        request,
-        orgWorkspaces.map((w: Readonly<{ readonly id: string }>): string => w.id),
-      );
-      const [orgRuns, countRows] = await Promise.all([
-        db.query.runs.findMany({ where, orderBy: parseRunSort(request), limit: size, offset: (number - 1) * size }),
-        db.select({ total: count() }).from(runs).where(where),
-      ]);
-      const totalCount = countRows[0]?.total ?? 0;
-      const [origins, linkage] = await Promise.all([originsForRuns(orgRuns), linkageForRuns(orgRuns)]);
-      const data = orgRunsResources(orgRuns, applyIds, origins, linkage);
-      const included = await includedRunResources(orgRuns, request, requestedRunIncludes(request));
-      return { data, ...(included.length > 0 ? { included } : {}), ...pagination(request, number, size, totalCount) };
+      const { visible, accessFor, number, size } = scope;
+      const where = organizationRunHistoryWhere(request, visible);
+      return runHistoryPage(request, where, number, size, accessFor);
     },
   )
   .get(
     "/api/v2/organizations/:org_name/runs/queue",
     async ({ params, user, orgId, teamId, request, set }: ParamCtx): Promise<unknown> => {
-      const access = await authorizeOrgRunsAccess(params["org_name"] ?? "", user, orgId, teamId, set);
-      if ("failure" in access) return access.failure;
-      const { organization } = access;
-      const tokenOrgId = orgId ?? null;
-      const tokenTeamId = teamId ?? null;
-      const [orgWorkspaces, applyIds] = await Promise.all([
-        authorizedOrgWorkspaces(organization.id, user?.id, tokenOrgId, tokenTeamId),
-        workspaceIdsForPermission(organization.id, user?.id, tokenOrgId, tokenTeamId, "apply"),
-      ]);
-      const { number, size } = pageRequest(request);
+      const scope = await resolveOrgRunsScope(params["org_name"] ?? "", user, orgId, teamId, request, set);
+      if ("failure" in scope) return scope.failure;
+      const { visible, accessFor, number, size } = scope;
       const parsedCursor = parseRunQueueCursor(request, set);
       if ("failure" in parsedCursor) return parsedCursor.failure;
       const { cursorMode, cursor } = parsedCursor;
-      if (orgWorkspaces.length === 0) {
-        return emptyOrgQueueResponse(request, cursorMode, number, size);
-      }
-      const workspaceIds = orgWorkspaces.map((w: Readonly<{ readonly id: string }>): string => w.id);
-      const { base: baseQueueWhere, where: queueWhere } = runQueueWhere(workspaceIds, cursor);
+      const { base: baseQueueWhere, where: queueWhere } = runQueueWhere(visible, cursor);
       const window = queuePageWindow(cursorMode, size, number);
       const [queueWithCursor, countRows, runningRows] = await Promise.all([
         db.query.runs.findMany({
@@ -2943,16 +2660,17 @@ export const runRoutes = new Elysia({ name: "runs" })
       ]);
       const hasMore = cursorMode && queueWithCursor.length > size;
       const queue = hasMore ? queueWithCursor.slice(0, size) : queueWithCursor;
-      const pendingBefore = await countPendingBeforeQueue(workspaceIds, queue[0]);
-      const [origins, linkage] = await Promise.all([originsForRuns(queue), linkageForRuns(queue)]);
+      const [pendingBefore, { origins, linkage, included, workspaceRows }] = await Promise.all([
+        countPendingBeforeQueue(visible, queue[0]),
+        readRunResources(queue, request),
+      ]);
       const data = queuePositionResources(
         queue,
-        applyIds,
+        pageAccess(workspaceRows, accessFor),
         origins,
         linkage,
         (runningRows[0]?.total ?? 0) + pendingBefore,
       );
-      const included = await includedRunResources(queue, request, requestedRunIncludes(request));
       const pageMeta = runQueuePageMeta(request, cursorMode, hasMore, queue.at(-1), size, number, countRows);
       return { data, ...(included.length > 0 ? { included } : {}), ...pageMeta };
     },
@@ -2963,23 +2681,17 @@ export const runRoutes = new Elysia({ name: "runs" })
       const access = await authorizeOrgRunsAccess(params["org_name"] ?? "", user, orgId, teamId, set);
       if ("failure" in access) return access.failure;
       const { organization } = access;
-      const orgWorkspaces = await authorizedOrgWorkspaces(organization.id, user?.id, orgId ?? null, teamId ?? null);
-      const counts =
-        orgWorkspaces.length === 0
-          ? []
-          : await db
-              .select({ status: runs.status, total: count() })
-              .from(runs)
-              .where(
-                and(
-                  inArray(
-                    runs.workspaceId,
-                    orgWorkspaces.map((w: Readonly<{ readonly id: string }>): string => w.id),
-                  ),
-                  inArray(runs.status, [...CAPACITY_PENDING_STATUSES, ...CAPACITY_RUNNING_STATUSES]),
-                ),
-              )
-              .groupBy(runs.status);
+      const visible = authorizedRunFilter(
+        organization.id,
+        workspaceFilterSql(
+          (await workspacePermissionResolver(organization.id, user?.id, orgId ?? null, teamId ?? null))("run-read"),
+        ),
+      );
+      const counts = await db
+        .select({ status: runs.status, total: count() })
+        .from(runs)
+        .where(and(visible, inArray(runs.status, [...CAPACITY_PENDING_STATUSES, ...CAPACITY_RUNNING_STATUSES])))
+        .groupBy(runs.status);
       const totalFor = (statuses: readonly string[]): number =>
         counts.filter((row): boolean => statuses.includes(row.status)).reduce((sum, row): number => sum + row.total, 0);
       return {
@@ -3033,24 +2745,22 @@ export const runRoutes = new Elysia({ name: "runs" })
     }
     const tokenOrgId = orgId ?? null;
     const tokenTeamId = teamId ?? null;
-    const [canApply, canOverridePolicy, canAdmin, origins, baseline] = await Promise.all([
-      checkWorkspacePermission(authorized.workspace, user?.id, tokenOrgId, tokenTeamId, "apply"),
-      checkWorkspacePermission(authorized.workspace, user?.id, tokenOrgId, tokenTeamId, "policy-override"),
-      checkWorkspacePermission(authorized.workspace, user?.id, tokenOrgId, tokenTeamId, "admin"),
-      originsForRuns([authorized.run]),
+    const [access, { origins, linkage, included }, baseline, recovery, provenance] = await Promise.all([
+      runAccessForWorkspaces(authorized.workspace.orgId, user?.id, tokenOrgId, tokenTeamId, authorized.workspace.id),
+      readRunResources([authorized.run], request, authorized.workspace),
       runDurationBaseline(authorized.run),
+      runRecoveryAttributes(storageDir, runId),
+      runProvenanceAttribute(runId),
     ]);
-    const linkage = await linkageForRuns([authorized.run]);
     const data = runResource(
       authorized.run,
-      canApply,
-      canOverridePolicy,
+      access.forWorkspace(authorized.workspace),
       origins.get(authorized.run.id),
       baseline,
-      canAdmin,
       linkage.get(authorized.run.id),
     );
     const detailAttributes = data["attributes"] as Record<string, unknown>;
+    detailAttributes["structured-run-output-enabled"] = authorized.workspace.structuredRunOutputEnabled;
     // Mirror lockedWorkspaceDetail: an absent or empty reason reads as
     // manually locked rather than leaking a bare empty string.
     Object.assign(
@@ -3060,10 +2770,8 @@ export const runRoutes = new Elysia({ name: "runs" })
     // Issue #580/#761: run-page recovery signal. A verified recovery copy
     // (capture completion marker present) may be the only record of the
     // infrastructure state after an interrupted apply.
-    Object.assign(detailAttributes, await runRecoveryAttributes(storageDir, runId));
-    const includes = requestedRunIncludes(request);
-    const included = await includedRunResources([authorized.run], request, includes);
-    detailAttributes["provenance"] = await runProvenanceAttribute(runId);
+    Object.assign(detailAttributes, recovery);
+    detailAttributes["provenance"] = provenance;
     return { data, ...(included.length > 0 ? { included } : {}) };
   })
   .get("/api/v2/runs/:run_id/provenance", async ({ params, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {
@@ -3073,7 +2781,10 @@ export const runRoutes = new Elysia({ name: "runs" })
       (set as { status: number }).status = 404;
       return { errors: [{ status: "404", title: "Not Found" }] };
     }
-    const capsule = await db.query.runProvenanceCapsules.findFirst({ where: eq(runProvenanceCapsules.runId, runId) });
+    const capsule = await db.query.runProvenanceCapsules.findFirst({
+      where: eq(runProvenanceCapsules.runId, runId),
+      columns: { id: true, publicManifest: true, schemaVersion: true, manifestSha256: true },
+    });
     if (capsule === undefined) {
       (set as { status: number }).status = 404;
       return { errors: [{ status: "404", title: "Not Found" }] };
@@ -3101,7 +2812,10 @@ export const runRoutes = new Elysia({ name: "runs" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const capsule = await db.query.runProvenanceCapsules.findFirst({ where: eq(runProvenanceCapsules.runId, runId) });
+      const capsule = await db.query.runProvenanceCapsules.findFirst({
+        where: eq(runProvenanceCapsules.runId, runId),
+        columns: { publicManifest: true, manifestSha256: true },
+      });
       if (capsule === undefined) {
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
@@ -3280,6 +2994,17 @@ export const runRoutes = new Elysia({ name: "runs" })
       return new Response(null, { status: 307, headers: { Location: location } });
     },
   )
+  .get("/api/v2/run-events/:run_event_id", async ({ params, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {
+    const id = params["run_event_id"] ?? "";
+    const event = id.startsWith("re-")
+      ? await db.query.runComments.findFirst({ where: eq(runComments.id, id.slice(3)), columns: commentEventColumns })
+      : await db.query.auditLogs.findFirst({ where: and(eq(auditLogs.resourceType, "runs"), eq(auditLogs.id, id)) });
+    if (event === undefined) return notFound(set);
+    const runId = "runId" in event ? event.runId : event.resourceId;
+    if (runId === null || !(await findAuthorizedRun(runId, user?.id, orgId ?? null, teamId ?? null)))
+      return notFound(set);
+    return { data: runEventResource(event, await usernamesById([event.userId])) };
+  })
   .get(
     "/api/v2/runs/:run_id/run-events",
     async ({ params, user, orgId, teamId, request, set }: ParamCtx): Promise<unknown> => {
@@ -3333,25 +3058,19 @@ export const runRoutes = new Elysia({ name: "runs" })
           ? Promise.resolve([] as AuditItem[])
           : db.query.auditLogs.findMany({ where: and(eventWhere, inArray(auditLogs.id, eventIds)) }),
         commentIds.length === 0
-          ? Promise.resolve([] as CommentItem[])
-          : db.query.runComments.findMany({ where: and(commentWhere, inArray(runComments.id, commentIds)) }),
+          ? Promise.resolve([] as CommentEvent[])
+          : db.query.runComments.findMany({
+              columns: commentEventColumns,
+              where: and(commentWhere, inArray(runComments.id, commentIds)),
+            }),
       ]);
-      const usernames = await usernamesById([
-        ...events.map((event: AuditItem): string | null => event.userId),
-        ...comments.map((comment: CommentItem): string | null => comment.userId),
-      ]);
-      const eventById = new Map(events.map((event): [string, AuditItem] => [event.id, event]));
-      const commentById = new Map(comments.map((comment): [string, CommentItem] => [comment.id, comment]));
-      const eventResources = historyRows
-        .flatMap((row): Record<string, unknown>[] => {
-          if (row.kind === "event") return eventHistoryResource(row.id, eventById, usernames);
-          if (row.kind !== "comment") return [];
-          return commentHistoryResource(row.id, commentById, usernames);
-        })
-        .map(
-          (resource): Record<string, unknown> =>
-            Object.fromEntries(Object.entries(resource).filter(([key]): boolean => key !== "createdAt")),
-        );
+      const usernames = await usernamesById([...events, ...comments].map((event) => event.userId));
+      const eventById = new Map(events.map((event) => [event.id, event]));
+      const commentById = new Map(comments.map((comment) => [comment.id, comment]));
+      const eventResources = historyRows.flatMap((row) => {
+        const event = row.kind === "event" ? eventById.get(row.id) : commentById.get(row.id);
+        return event === undefined ? [] : [runEventResource(event, usernames)];
+      });
       return {
         data: eventResources,
         ...pagination(request, page.number, page.size, totalCount),
@@ -3497,79 +3216,28 @@ export const runRoutes = new Elysia({ name: "runs" })
       const runId = params["run_id"] ?? "";
       const access = await authorizeRunAction(runId, user, orgId, teamId, set);
       if ("failure" in access) return access.failure;
-      const { authorized } = access;
-      if (authorized.workspace.locked === true) {
-        (set as { status: number }).status = 422;
+      const result = await confirmRunForApply(runId, {
+        source: "api",
+        workspaceId: access.authorized.workspace.id,
+        userId: user?.id ?? null,
+        teamId: teamId ?? null,
+        comment: actionComment(body),
+      });
+      if (!result.ok) {
+        const status = result.locked === true ? 422 : 409;
+        set.status = status;
         return {
           errors: [
             {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: lockedWorkspaceDetail(authorized.workspace.lockedReason),
+              status: String(status),
+              title: status === 422 ? "Unprocessable Entity" : "Conflict",
+              detail: result.reason,
             },
           ],
         };
       }
-      const before = await db.query.runs.findFirst({
-        where: and(eq(runs.id, runId), inArray(runs.status, ["planned", "planned_and_saved"])),
-      });
-      if (before === undefined) {
-        (set as { status: number }).status = 409;
-        return {
-          errors: [{ status: "409", title: "Conflict", detail: "Run must have a completed saved plan before apply" }],
-        };
-      }
-      const policyError = await workspacePolicyExecutionError(db, authorized.workspace, runId);
-      if (policyError !== null) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict", detail: policyError }] };
-      }
-      const gateBlockReason = await applyGateBlockReason(new Date());
-      if (gateBlockReason !== null) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict", detail: gateBlockReason }] };
-      }
-      const pool = await resolveApplyAgentPool(authorized.workspace, set);
-      if ("failure" in pool) return pool.failure;
-      const { agentPoolId } = pool;
-      if (agentPoolId !== null) {
-        const confirmedTimestamps = {
-          ...(before.statusTimestamps ?? {}),
-          "confirmed-at": new Date().toISOString(),
-        };
-        const job = await db.transaction(async (transaction) => {
-          const tx = transaction as unknown as typeof db;
-          const confirmed = await tx
-            .update(runs)
-            .set({
-              status: "confirmed",
-              scheduledAt: null,
-              statusTimestamps: confirmedTimestamps,
-            })
-            .where(and(eq(runs.id, runId), eq(runs.status, before.status)))
-            .returning({ id: runs.id });
-          if (confirmed.length === 0) return undefined;
-          return insertAgentApplyJobTx(tx, runId, agentPoolId, confirmedTimestamps);
-        });
-        if (job === undefined) {
-          (set as { status: number }).status = 409;
-          return { errors: [{ status: "409", title: "Conflict", detail: "Run apply is already queued" }] };
-        }
-        await logApplyConfirmation(
-          runId,
-          user?.id ?? null,
-          authorized.workspace.orgId,
-          authorized.workspace.id,
-          teamId,
-          before.status,
-          "apply_queued",
-          body,
-          authorized.workspace,
-        );
-        (set as { status: number }).status = 202;
-        return new Response(null, { status: 202 });
-      }
-      return await confirmDirectApply(runId, before, user?.id ?? null, teamId, body, authorized, set);
+      set.status = 202;
+      return new Response(null, { status: 202 });
     },
   )
   .post(
@@ -3597,7 +3265,7 @@ export const runRoutes = new Elysia({ name: "runs" })
       const before = await db.query.runs.findFirst({
         where: and(
           eq(runs.id, runId),
-          inArray(runs.status, ["planned", "planned_and_saved"]),
+          inArray(runs.status, CONFIRMABLE_RUN_STATUSES),
           // A saved plan is specifically intended to be scheduled later. Only
           // speculative/plan-only runs are excluded from apply scheduling.
           eq(runs.planOnly, false),
@@ -3640,140 +3308,36 @@ export const runRoutes = new Elysia({ name: "runs" })
       );
     },
   )
-  .post(
-    "/api/v2/runs/:run_id/actions/discard",
-    async ({ params, body, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {
-      const runId = params["run_id"] ?? "";
-      const access = await authorizeRunAction(runId, user, orgId, teamId, set, "discard");
-      if ("failure" in access) return access.failure;
-      const { authorized } = access;
-      const updated = await db
-        .update(runs)
-        .set({ status: "discarded" })
-        .where(
-          and(
-            eq(runs.id, runId),
-            eq(runs.status, authorized.run.status),
-            inArray(runs.status, DISCARDABLE_RUN_STATUSES),
-          ),
-        )
-        .returning();
-      if (updated.length === 0) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict", detail: "Run is not discardable" }] };
-      }
-      await revokeRunTokens(runId);
-      const { cleanupRunWorkDir, cleanupSavedPlan } = await import("../worker");
-      await cleanupSavedPlan(runId);
-      await cleanupRunWorkDir(runId);
-      const commentStr = actionComment(body);
-      if (commentStr !== "")
-        await createRunComment({
-          runId,
-          userId: user?.id ?? null,
-          body: commentStr,
-          workspaceId: authorized.workspace.id,
-          orgId: authorized.workspace.orgId,
-        });
-      await auditLog("discard", "runs", runId, user?.id ?? null, authorized.workspace.orgId, {
-        workspaceId: authorized.workspace.id,
-        fromStatus: authorized.run.status,
-        toStatus: "discarded",
-        ...(teamId !== null && teamId !== undefined ? { teamId } : {}),
-      });
-      queueRunNotification(runId, "run:errored", "discarded");
-      (set as { status: number }).status = 202;
-      return new Response(null, { status: 202 });
-    },
-  )
-  .post(
-    "/api/v2/runs/:run_id/actions/cancel",
-    async ({ params, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {
-      const runId = params["run_id"] ?? "";
-      const access = await authorizeRunAction(runId, user, orgId, teamId, set, "cancel");
-      if ("failure" in access) return access.failure;
-      const { authorized } = access;
-      const canceledAt = new Date().toISOString();
-      const updated = await db
-        .update(runs)
-        .set({
-          status: "canceled",
-          statusTimestamps: {
-            ...(authorized.run.statusTimestamps ?? {}),
-            "cancel-requested-at": canceledAt,
-            "canceled-at": canceledAt,
-          },
-        })
-        .where(
-          and(
-            eq(runs.id, runId),
-            eq(runs.status, authorized.run.status),
-            inArray(runs.status, [
-              "pending",
-              "fetching",
-              "fetching_completed",
-              "pre_plan_running",
-              "pre_plan_completed",
-              "queuing",
-              "plan_queued",
-              "planning",
-              "cost_estimating",
-              "cost_estimated",
-              "policy_checking",
-              "policy_override",
-              "policy_checked",
-              "post_plan_running",
-              "post_plan_completed",
-              "confirmed",
-              "apply_queued",
-              "applying",
-            ]),
-          ),
-        )
-        .returning();
-      if (updated.length === 0) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict", detail: "Run is not cancelable" }] };
-      }
-      await revokeRunTokens(runId);
-      const { cancelRunExecution, cleanupSavedPlan, scheduleRunWorkDirCleanup } = await import("../worker");
-      cancelRunExecution(runId);
-      scheduleRunWorkDirCleanup(runId);
-      await cleanupSavedPlan(runId);
-      await cancelAgentJobsForRun(runId);
-      await auditLog("cancel", "runs", runId, user?.id ?? null, authorized.workspace.orgId, {
-        workspaceId: authorized.workspace.id,
-        fromStatus: authorized.run.status,
-        toStatus: "canceled",
-        ...(teamId !== null && teamId !== undefined ? { teamId } : {}),
-      });
-      queueRunNotification(runId, "run:errored", "canceled");
-      (set as { status: number }).status = 202;
-      return new Response(null, { status: 202 });
-    },
-  )
-  .post(
-    "/api/v2/runs/:run_id/actions/force-cancel",
-    async ({ params, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {
-      const runId = params["run_id"] ?? "";
-      const authorized = await findAuthorizedRun(runId, user?.id, orgId ?? null, teamId ?? null);
-      if (authorized === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (!(await checkWorkspacePermission(authorized.workspace, user?.id, orgId ?? null, teamId ?? null, "admin"))) {
-        (set as { status: number }).status = 403;
-        return { errors: [{ status: "403", title: "Forbidden" }] };
-      }
-      if (requiresCancelBeforeForceCancel(authorized.run.statusTimestamps, authorized.run.status)) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict", detail: "Cancel the run before force-canceling it" }] };
-      }
-      const canceled = await forceCancelActiveRun(authorized, runId, user, teamId, set);
-      if ("failure" in canceled) return canceled.failure;
-      return new Response(null, { status: 202 });
-    },
-  )
+  .post("/api/v2/runs/:run_id/actions/discard", async (ctx: ParamCtx): Promise<unknown> => {
+    const { params, user, orgId, teamId, set } = ctx;
+    const access = await authorizeRunAction(params["run_id"] ?? "", user, orgId, teamId, set, "discard");
+    if ("failure" in access) return access.failure;
+    return stopAuthorizedRun(access.authorized, "discard", ctx);
+  })
+  .post("/api/v2/runs/:run_id/actions/cancel", async (ctx: ParamCtx): Promise<unknown> => {
+    const { params, user, orgId, teamId, set } = ctx;
+    const access = await authorizeRunAction(params["run_id"] ?? "", user, orgId, teamId, set, "cancel");
+    if ("failure" in access) return access.failure;
+    return stopAuthorizedRun(access.authorized, "cancel", ctx);
+  })
+  .post("/api/v2/runs/:run_id/actions/force-cancel", async (ctx: ParamCtx): Promise<unknown> => {
+    const { params, user, orgId, teamId, set } = ctx;
+    const runId = params["run_id"] ?? "";
+    const authorized = await findAuthorizedRun(runId, user?.id, orgId ?? null, teamId ?? null);
+    if (authorized === undefined) {
+      (set as { status: number }).status = 404;
+      return { errors: [{ status: "404", title: "Not Found" }] };
+    }
+    if (!(await checkWorkspacePermission(authorized.workspace, user?.id, orgId ?? null, teamId ?? null, "admin"))) {
+      (set as { status: number }).status = 403;
+      return { errors: [{ status: "403", title: "Forbidden" }] };
+    }
+    if (!canForceCancelRun(authorized.run)) {
+      (set as { status: number }).status = 409;
+      return { errors: [{ status: "409", title: "Conflict", detail: "Cancel the run before force-canceling it" }] };
+    }
+    return stopAuthorizedRun(authorized, "force-cancel", ctx);
+  })
   .post(
     "/api/v2/runs/:run_id/actions/override-policy",
     async ({ params, body, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {
@@ -3826,7 +3390,7 @@ export const runRoutes = new Elysia({ name: "runs" })
         (set as { status: number }).status = 403;
         return { errors: [{ status: "403", title: "Forbidden" }] };
       }
-      if (authorized.run.status !== "pending") {
+      if (authorized.run.status !== FORCE_EXECUTABLE_RUN_STATUS) {
         (set as { status: number }).status = 409;
         return { errors: [{ status: "409", title: "Conflict", detail: "Run must be pending to force-execute" }] };
       }

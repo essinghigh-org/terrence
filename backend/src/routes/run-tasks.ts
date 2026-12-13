@@ -27,12 +27,8 @@ type ParamCtx = Readonly<{
   set: SetObj;
 }>;
 
-type BindingItem = Readonly<{
-  readonly id: string;
-  readonly stage: string;
-  readonly enforcementLevel: string;
-  readonly runTaskId: string;
-}>;
+type BindingItem = Readonly<typeof workspaceRunTasks.$inferSelect>;
+type BindingUpdates = Partial<Pick<typeof workspaceRunTasks.$inferSelect, "stage" | "stages" | "enforcementLevel">>;
 
 type ResultItem = Readonly<typeof runTaskResults.$inferSelect>;
 
@@ -398,6 +394,28 @@ const deleteRunTask = async ({
   return new Response(null, { status: 204 });
 };
 
+function workspaceRunTaskResource(
+  binding: BindingItem,
+  task: Readonly<RunTaskRow> | undefined,
+): Record<string, unknown> {
+  return {
+    id: binding.id,
+    type: "workspace-tasks",
+    attributes: {
+      stage: binding.stage,
+      stages: binding.stages ?? [binding.stage],
+      "enforcement-level": binding.enforcementLevel,
+      "run-task-name": task?.name ?? binding.runTaskId,
+      "run-task-description": task?.description ?? null,
+      "run-task-enabled": task?.enabled ?? false,
+    },
+    relationships: {
+      task: { data: { id: binding.runTaskId, type: "tasks" } },
+      workspace: { data: { id: binding.workspaceId, type: "workspaces" } },
+    },
+  };
+}
+
 const listWorkspaceRunTasks = async ({
   params,
   request,
@@ -438,25 +456,7 @@ const listWorkspaceRunTasks = async ({
         });
   const tasksById = new Map(attachedTasks.map((task): [string, typeof task] => [task.id, task]));
   return {
-    data: bindings.map((binding: BindingItem): Record<string, unknown> => {
-      const task = tasksById.get(binding.runTaskId);
-      return {
-        id: binding.id,
-        type: "workspace-tasks",
-        attributes: {
-          stage: binding.stage,
-          stages: [binding.stage],
-          "enforcement-level": binding.enforcementLevel,
-          "run-task-name": task?.name ?? binding.runTaskId,
-          "run-task-description": task?.description ?? null,
-          "run-task-enabled": task?.enabled ?? false,
-        },
-        relationships: {
-          task: { data: { id: binding.runTaskId, type: "tasks" } },
-          workspace: { data: { id: workspaceId, type: "workspaces" } },
-        },
-      };
-    }),
+    data: bindings.map((binding) => workspaceRunTaskResource(binding, tasksById.get(binding.runTaskId))),
     ...pagination(request, page.number, page.size, total),
   };
 };
@@ -486,94 +486,45 @@ const getWorkspaceRunTask = async ({
     return { errors: [{ status: "404", title: "Not Found" }] };
   }
   const task = await db.query.runTasks.findFirst({ where: eq(runTasks.id, binding.runTaskId) });
-  return {
-    data: {
-      id: binding.id,
-      type: "workspace-tasks",
-      attributes: {
-        stage: binding.stage,
-        stages: [binding.stage],
-        "enforcement-level": binding.enforcementLevel,
-        "run-task-name": task?.name ?? binding.runTaskId,
-        "run-task-description": task?.description ?? null,
-        "run-task-enabled": task?.enabled ?? false,
-      },
-      relationships: {
-        task: { data: { id: binding.runTaskId, type: "tasks" } },
-        workspace: { data: { id: workspaceId, type: "workspaces" } },
-      },
-    },
-  };
+  return { data: workspaceRunTaskResource(binding, task) };
 };
+
+const bindingStages = ["pre_plan", "post_plan", "pre_apply", "post_apply"];
+
+function validBindingStages(stages: unknown): stages is [string, ...string[]] {
+  return (
+    Array.isArray(stages) &&
+    stages.length > 0 &&
+    stages.length <= bindingStages.length &&
+    stages.every((stage: unknown): boolean => typeof stage === "string" && bindingStages.includes(stage)) &&
+    new Set(stages).size === stages.length
+  );
+}
 
 function parseBindingUpdates(
   attrs: Record<string, unknown>,
   set: SetObj,
-): { updates: Partial<typeof workspaceRunTasks.$inferInsert> } | { error: unknown } {
-  const updates: Partial<typeof workspaceRunTasks.$inferInsert> = {};
-  if (typeof attrs["enforcement-level"] === "string") {
-    const level = attrs["enforcement-level"];
-    if (!["advisory", "mandatory", "must_pass"].includes(level)) {
-      (set as { status: number }).status = 422;
-      return {
-        error: {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "enforcement-level must be advisory, mandatory, or must_pass",
-            },
-          ],
-        },
-      };
-    }
+): { updates: BindingUpdates } | { error: unknown } {
+  const invalid = (detail: string): { error: unknown } => {
+    (set as { status: number }).status = 422;
+    return { error: { errors: [{ status: "422", title: "Unprocessable Entity", detail }] } };
+  };
+  const updates: BindingUpdates = {};
+  const level = attrs["enforcement-level"];
+  if (level !== undefined) {
+    if (typeof level !== "string" || !["advisory", "mandatory", "must_pass"].includes(level))
+      return invalid("enforcement-level must be advisory, mandatory, or must_pass");
     updates.enforcementLevel = level;
   }
-  const rawStages = attrs["stages"];
-  if (Array.isArray(rawStages) && (rawStages as unknown[]).some((s): boolean => typeof s !== "string")) {
-    (set as { status: number }).status = 422;
-    return {
-      error: { errors: [{ status: "422", title: "Unprocessable Entity", detail: "stages must contain only strings" }] },
-    };
-  }
-  // The provider sends either a singular `stage` or the `stages` array; honor
-  // whichever is present (single-stage binding, so >1 is rejected).
-  const requestedStages = Array.isArray(rawStages)
-    ? (rawStages as unknown[]).filter((s): s is string => typeof s === "string")
-    : typeof attrs["stage"] === "string" && attrs["stage"] !== ""
-      ? [attrs["stage"]]
-      : [];
-  if (requestedStages.length > 1) {
-    (set as { status: number }).status = 422;
-    return {
-      error: {
-        errors: [
-          {
-            status: "422",
-            title: "Unprocessable Entity",
-            detail: "this binding stores a single stage; provide exactly one",
-          },
-        ],
-      },
-    };
-  }
-  if (requestedStages.length === 1) {
-    const stage = requestedStages[0] ?? "";
-    if (!["pre_plan", "post_plan", "pre_apply", "post_apply"].includes(stage)) {
-      (set as { status: number }).status = 422;
-      return {
-        error: {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "stage must be one of pre_plan, post_plan, pre_apply, post_apply",
-            },
-          ],
-        },
-      };
-    }
-    updates.stage = stage;
+  const stage = attrs["stage"];
+  if (stage !== undefined || attrs["stages"] !== undefined) {
+    const stages = attrs["stages"] === undefined ? [stage] : attrs["stages"];
+    if (!validBindingStages(stages))
+      return invalid(`stages must contain one or more unique values from ${bindingStages.join(", ")}`);
+    if (stage !== undefined && stage !== stages[0]) return invalid("stage must match the first entry in stages");
+    // The provider preserves list order. Legacy clients only use the first stage.
+    updates.stage = stages[0];
+    updates.stages = stages.length > 1 ? stages : null;
   }
   return { updates };
 }
@@ -607,36 +558,15 @@ function parseAttachTaskId(body: unknown): { taskId: string; attrs: Record<strin
   return { taskId, attrs };
 }
 
-function resolveAttachOptions(
-  attrs: Record<string, unknown>,
-): { stage: string; enforcementLevel: string } | { error: unknown } {
-  const requestedStages = Array.isArray(attrs["stages"])
-    ? (attrs["stages"] as unknown[]).filter((s): s is string => typeof s === "string")
-    : [];
-  if (requestedStages.length > 1) {
-    return {
-      error: { errors: [{ status: "422", title: "Unprocessable Entity", detail: "Only a single stage is supported" }] },
-    };
-  }
-  const stage =
-    typeof attrs["stage"] === "string" && attrs["stage"] !== "" ? attrs["stage"] : (requestedStages[0] ?? "post_plan");
-  const enforcementLevel =
-    typeof attrs["enforcement-level"] === "string" && attrs["enforcement-level"] !== ""
-      ? attrs["enforcement-level"]
-      : "advisory";
-  return { stage, enforcementLevel };
-}
-
 async function insertWorkspaceBinding(
   workspaceId: string,
   taskId: string,
-  stage: string,
-  enforcementLevel: string,
+  options: BindingUpdates,
   set: SetObj,
 ): Promise<{ id: string } | { error: unknown }> {
   const id = newResourceId("wrt");
   try {
-    await db.insert(workspaceRunTasks).values({ id, workspaceId, runTaskId: taskId, stage, enforcementLevel });
+    await db.insert(workspaceRunTasks).values({ id, workspaceId, runTaskId: taskId, ...options });
   } catch (error: unknown) {
     if (!isUniqueConstraintError(error)) throw error;
     (set as { status: number }).status = 409;
@@ -691,7 +621,7 @@ function parseCallbackUrl(
 
 async function persistBindingUpdates(
   bindingId: string,
-  updates: Partial<typeof workspaceRunTasks.$inferInsert>,
+  updates: BindingUpdates,
 ): Promise<typeof workspaceRunTasks.$inferSelect | undefined> {
   if (Object.keys(updates).length > 0)
     await db.update(workspaceRunTasks).set(updates).where(eq(workspaceRunTasks.id, bindingId));
@@ -735,24 +665,7 @@ const updateWorkspaceRunTask = async ({
     return { errors: [{ status: "404", title: "Not Found" }] };
   }
   const task = await db.query.runTasks.findFirst({ where: eq(runTasks.id, updated.runTaskId) });
-  return {
-    data: {
-      id: updated.id,
-      type: "workspace-tasks",
-      attributes: {
-        stage: updated.stage,
-        stages: [updated.stage],
-        "enforcement-level": updated.enforcementLevel,
-        "run-task-name": task?.name ?? updated.runTaskId,
-        "run-task-description": task?.description ?? null,
-        "run-task-enabled": task?.enabled ?? false,
-      },
-      relationships: {
-        task: { data: { id: updated.runTaskId, type: "tasks" } },
-        workspace: { data: { id: workspaceId, type: "workspaces" } },
-      },
-    },
-  };
+  return { data: workspaceRunTaskResource(updated, task) };
 };
 
 const attachWorkspaceRunTask = async ({
@@ -774,54 +687,24 @@ const attachWorkspaceRunTask = async ({
     (set as { status: number }).status = 422;
     return parsed.error;
   }
-  const options = resolveAttachOptions(parsed.attrs);
-  if ("error" in options) {
-    (set as { status: number }).status = 422;
-    return options.error;
-  }
+  const options = parseBindingUpdates(parsed.attrs, set);
+  if ("error" in options) return options.error;
   const task = await db.query.runTasks.findFirst({ where: eq(runTasks.id, parsed.taskId) });
   if (task?.orgId !== ws.orgId) {
     (set as { status: number }).status = 404;
     return { errors: [{ status: "404", title: "Not Found" }] };
   }
-  if (
-    !["pre_plan", "post_plan", "pre_apply", "post_apply"].includes(options.stage) ||
-    !["advisory", "mandatory", "must_pass"].includes(options.enforcementLevel)
-  ) {
-    (set as { status: number }).status = 422;
-    return { errors: [{ status: "422", title: "Unprocessable Entity" }] };
-  }
-  const inserted = await insertWorkspaceBinding(
-    workspaceId,
-    parsed.taskId,
-    options.stage,
-    options.enforcementLevel,
-    set,
-  );
+  const inserted = await insertWorkspaceBinding(workspaceId, parsed.taskId, options.updates, set);
   if ("error" in inserted) return inserted.error;
   const persisted = await db.query.workspaceRunTasks.findFirst({
-    where: and(eq(workspaceRunTasks.workspaceId, workspaceId), eq(workspaceRunTasks.runTaskId, parsed.taskId)),
+    where: eq(workspaceRunTasks.id, inserted.id),
   });
   if (persisted === undefined) {
     (set as { status: number }).status = 500;
     return { errors: [{ status: "500", title: "Internal Server Error" }] };
   }
   (set as { status: number }).status = 201;
-  return {
-    data: {
-      id: persisted.id,
-      type: "workspace-tasks",
-      attributes: {
-        stage: persisted.stage,
-        stages: [persisted.stage],
-        "enforcement-level": persisted.enforcementLevel,
-      },
-      relationships: {
-        task: { data: { id: parsed.taskId, type: "tasks" } },
-        workspace: { data: { id: workspaceId, type: "workspaces" } },
-      },
-    },
-  };
+  return { data: workspaceRunTaskResource(persisted, task) };
 };
 
 const detachWorkspaceRunTask = async ({
@@ -926,26 +809,34 @@ export const runTaskRoutes = new Elysia({ name: "runTasks" })
         return parsed.error;
       }
       const { attrs, status } = parsed;
-      const result = await db.query.runTaskResults.findFirst({ where: eq(runTaskResults.id, resultId) });
-      if (result === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (["passed", "failed"].includes(result.status) && status !== result.status) {
-        (set as { status: number }).status = 409;
-        return { errors: [{ status: "409", title: "Conflict" }] };
-      }
       const parsedUrl = parseCallbackUrl(attrs, set);
       if ("error" in parsedUrl) return parsedUrl.error;
       const resultUrl = parsedUrl.url;
-      await db
+      // A retry of the same verdict is idempotent. Check at write time so a
+      // delayed callback cannot reopen a cancellation or replace a verdict.
+      const updated = await db
         .update(runTaskResults)
         .set({
           status: String(status),
           ...(typeof attrs["message"] === "string" ? { message: attrs["message"] } : {}),
           ...(resultUrl !== undefined ? { url: resultUrl } : {}),
         })
-        .where(eq(runTaskResults.id, resultId));
+        .where(
+          and(eq(runTaskResults.id, resultId), inArray(runTaskResults.status, ["pending", "running", String(status)])),
+        )
+        .returning({ id: runTaskResults.id });
+      if (updated.length === 0) {
+        const result = await db.query.runTaskResults.findFirst({
+          where: eq(runTaskResults.id, resultId),
+          columns: { id: true },
+        });
+        if (result === undefined) {
+          (set as { status: number }).status = 404;
+          return { errors: [{ status: "404", title: "Not Found" }] };
+        }
+        (set as { status: number }).status = 409;
+        return { errors: [{ status: "409", title: "Conflict" }] };
+      }
       (set as { status: number }).status = 200;
       return {};
     },

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import { apiTokens, organizationMemberships, organizations, systemApiTokens, users } from "../../src/db/schema";
@@ -14,6 +14,15 @@ describe("account and system compatibility", () => {
   let userId = "";
   let token = "";
 
+  const register = (name: string, email: string): Promise<Response> =>
+    app.handle(
+      new Request("http://localhost/api/v2/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/vnd.api+json" },
+        body: JSON.stringify({ data: { type: "users", attributes: { username: name, password, email } } }),
+      }),
+    );
+
   beforeAll(async () => {
     await db.insert(systemApiTokens).values({
       id: systemTokenId,
@@ -21,15 +30,7 @@ describe("account and system compatibility", () => {
       description: "account system compatibility test",
       expiresAt: Date.now() + 7_200_000,
     });
-    const registration = await app.handle(
-      new Request("http://localhost/api/v2/users", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({
-          data: { type: "users", attributes: { username, password, email: "owner@example.test" } },
-        }),
-      }),
-    );
+    const registration = await register(username, "owner@example.test");
     expect(registration.status).toBe(201);
     const registered = (await registration.json()).data;
     expect(registered.attributes.email).toBe("owner@example.test");
@@ -82,6 +83,43 @@ describe("account and system compatibility", () => {
       }),
     );
     expect(response.status).toBe(422);
+  });
+
+  // Regression: 240ae81
+  it("validates the trimmed signup address before creating an account", async () => {
+    const candidate = `${username}-email`;
+    const label = "a".repeat(63);
+    const longest = `${"x".repeat(64)}@${label}.${label}.${"b".repeat(56)}.test`;
+    expect(longest).toHaveLength(254);
+    const boundary = `${candidate}-boundary`;
+    const account = (name: string) => db.query.users.findFirst({ where: eq(users.username, name) });
+    try {
+      for (const email of [
+        "user@example.x",
+        "user@example.123",
+        "user name@example.test",
+        "user@@example.test",
+        `${longest}x`,
+        `${"x.".repeat(4096)}user@example.test`,
+      ]) {
+        const rejected = await register(candidate, email);
+        expect(rejected.status).toBe(422);
+        expect((await rejected.json()).errors[0].detail).toContain("valid email address");
+        expect(await account(candidate)).toBeUndefined();
+      }
+      for (const [name, email] of [
+        [candidate, ` \t${candidate}+Tag@Example.TEST \n`],
+        [boundary, longest],
+      ] as const) {
+        const accepted = await register(name, email);
+        expect(accepted.status).toBe(201);
+        const expected = email.trim().toLowerCase();
+        expect((await accepted.json()).data.attributes.email).toBe(expected);
+        expect((await account(name))?.email).toBe(expected);
+      }
+    } finally {
+      await db.delete(users).where(inArray(users.username, [candidate, boundary]));
+    }
   });
 
   it("returns the current Terraform account identity", async () => {

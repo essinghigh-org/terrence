@@ -1,11 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
-  decodePersistedArtifact,
-  decodePersistedJobPayload,
-  decodePersistedRunInputs,
-  encodePersistedArtifact,
-  encodePersistedJobPayload,
-  encodePersistedRunInputs,
+  parsePersistedArtifact,
+  parsePersistedJobPayload,
   parsePersistedRunInputs,
   parsePersistedStatusMetadata,
 } from "../../src/lib/validation";
@@ -22,13 +18,14 @@ function persistedError(action: () => unknown): PersistedJsonValidationError {
 }
 
 describe("versioned persisted JSON adapters", () => {
-  test("upgrade the oldest raw run input representation and isolate extensions", () => {
+  test("upgrades the oldest raw run input representation and isolates extensions", () => {
     const value = parsePersistedRunInputs(
       {
         targetAddrs: [],
         replaceAddrs: null,
         invokeActionAddrs: null,
         variables: [{ key: "region", value: "eu", futureFlag: true }],
+        extensions: { declared: true },
         futureField: { retained: true },
       },
       0,
@@ -43,7 +40,7 @@ describe("versioned persisted JSON adapters", () => {
       sensitive: false,
       extensions: { futureFlag: true },
     });
-    expect(value.extensions).toEqual({ futureField: { retained: true } });
+    expect(value.extensions).toEqual({ declared: true, futureField: { retained: true } });
   });
 
   test("distinguishes missing, null, and empty values", () => {
@@ -61,34 +58,27 @@ describe("versioned persisted JSON adapters", () => {
     ).toEqual([]);
   });
 
-  test("round trips supported values and unknown envelope extensions", () => {
-    const run = {
-      targetAddrs: null,
-      replaceAddrs: [],
-      invokeActionAddrs: null,
-      variables: [],
-    } as const;
-    const encoded = encodePersistedRunInputs(run, { future: { preserve: "yes" } });
-    const decoded = decodePersistedRunInputs({ ...encoded, futureEnvelopeField: "also-preserve" }, "run-round-trip");
-    expect(decoded.value).toEqual(run);
-    expect(decoded.extensions).toEqual({ future: { preserve: "yes" }, futureEnvelopeField: "also-preserve" });
+  test("job extensions cannot supply or replace the workspace selected for execution", () => {
+    const extensions = { workspaceId: "ws-other" };
+    for (const version of [0, 1]) {
+      expect(
+        parsePersistedJobPayload("explorer-inventory", { workspaceId: "ws-1", extensions, extra: true }, version),
+      ).toEqual({ workspaceId: "ws-1", extensions: { ...extensions, extra: true } });
+      expect(
+        persistedError(() => parsePersistedJobPayload("explorer-inventory", { extensions }, version, "job-1")),
+      ).toMatchObject({ field: "durableJobs.explorer-inventory.payload.workspaceId", rowId: "job-1" });
+    }
   });
 
-  test("keeps artifact and job payload extensions out of execution parsing", () => {
-    const artifact = decodePersistedArtifact(
-      encodePersistedArtifact({ resources: [] }, { futureArtifact: { value: 1 } }),
-      "artifact-1",
-    );
-    expect(artifact.value).toEqual({ resources: [] });
-    expect(artifact.extensions).toEqual({ futureArtifact: { value: 1 } });
-
-    const job = decodePersistedJobPayload(
-      "explorer-inventory",
-      encodePersistedJobPayload({ workspaceId: "ws-1" }, { futureInstruction: "ignore" }),
-      "job-1",
-    );
-    expect(job.value).toEqual({ workspaceId: "ws-1" });
-    expect(job.extensions).toEqual({ futureInstruction: "ignore" });
+  test("assessment reads preserve opaque artifact fields and reject malformed records", () => {
+    const artifact = { resources: [], futureArtifact: { value: 1 } };
+    expect(parsePersistedArtifact(artifact, 1)).toEqual(artifact);
+    expect(parsePersistedArtifact(null, 1)).toBeNull();
+    expect(persistedError(() => parsePersistedArtifact([], 1, "assessment-1"))).toMatchObject({
+      code: "type",
+      field: "assessmentResults.artifact",
+      rowId: "assessment-1",
+    });
   });
 
   test("reports unsupported stored schema versions with row context", () => {

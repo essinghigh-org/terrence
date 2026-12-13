@@ -1,9 +1,10 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { RunDetail } from "../src/views/RunDetail";
 import { isString } from "../src/lib/type-guards";
 import type { JsonValue } from "../src/lib/json";
+import { anyPhaseLog } from "./support/run-log-fixture";
 
 const originalFetch = globalThis.fetch;
 const originalCreateObjectURL = URL.createObjectURL.bind(URL);
@@ -41,7 +42,7 @@ function runFixture(runId: string, extraAttributes: Record<string, JsonValue> = 
           "can-cancel": false,
           "can-comment": true,
         },
-        "created-at": "2026-07-29T10:00:00.000Z",
+        "created-at": "2026-07-29T09:00:00.000Z",
         "status-timestamps": { "applying-at": "2026-07-29T09:05:00.000Z" },
         ...extraAttributes,
       },
@@ -52,10 +53,10 @@ function runFixture(runId: string, extraAttributes: Record<string, JsonValue> = 
   };
 }
 
-function recoveryReviewFixture(): JsonValue {
+function recoveryReviewFixture(runId: string, promoted = false): JsonValue {
   return {
     data: {
-      id: "run-rec",
+      id: runId,
       type: "recovery-reviews",
       attributes: {
         capture: { status: "candidate", "marker-present": true, "manifest-present": true },
@@ -90,7 +91,7 @@ function recoveryReviewFixture(): JsonValue {
           { id: "state-write", status: "pass", detail: "The caller has state-write permission." },
         ],
         "execution-owner": { terminated: true },
-        promotion: { allowed: true, "already-promoted": false, blockers: [] },
+        promotion: { allowed: true, "already-promoted": promoted, blockers: [] },
         "relevant-logs": [],
       },
     },
@@ -111,14 +112,16 @@ function installFetch(
     const handled = extra(url, init);
     if (handled !== null) return handled;
     if (url === `/api/v2/runs/${runId}`) return json(run);
-    if (url === `/api/v2/runs/${runId}/recovery`) return json(recoveryReviewFixture());
+    if (url === `/api/v2/runs/${runId}/recovery`) return json(recoveryReviewFixture(runId));
     if (url === `/api/v2/runs/${runId}/plan`) return json({ data: { attributes: { status: "finished" } } });
     if (url === `/api/v2/applies/apply-${runId}`) return json({ data: { attributes: { status: "errored" } } });
-    if (url === `/api/v2/runs/${runId}/logs`) return json({ data: [] });
+    const phaseLog = anyPhaseLog(url);
+    if (phaseLog !== null) return phaseLog;
+    if (url.endsWith("/json-output")) return json({ resource_changes: [] });
     if (url.endsWith("/cost-estimate")) return json({ data: null });
     return json({ data: [] });
   };
-  globalThis.fetch = mock(handler) as unknown as typeof fetch;
+  globalThis.fetch = Object.assign(handler, originalFetch);
 }
 
 function renderDetail(runId: string): ReturnType<typeof render> {
@@ -138,49 +141,43 @@ afterEach((): void => {
   URL.revokeObjectURL = originalRevokeObjectURL;
 });
 
-// Issue #580: the run page must surface an interrupted-apply recovery copy
-// with download and recover actions instead of leaving it invisible.
-test("shows the recovery section only when a verified copy exists", async () => {
+test("a failed run without captured state offers no recovery actions or review request", async () => {
   const seen: string[] = [];
-  installFetch("run-rec", runFixture("run-rec", { "has-recovery-state": true }), () => null, seen);
-  const view = renderDetail("run-rec");
-  await view.findByText("Recovery state available");
-  expect(view.getByRole("button", { name: "Download recovery state" })).toBeTruthy();
-  expect(view.getByRole("button", { name: "Recover into new state version" })).toBeTruthy();
-  cleanup();
-
-  const seenBare: string[] = [];
-  installFetch("run-plain", runFixture("run-plain"), () => null, seenBare);
-  const plain = renderDetail("run-plain");
-  await waitFor((): void => {
-    expect(plain.queryByText("Recovery state available")).toBeNull();
-  });
-  expect(plain.queryByRole("button", { name: "Download recovery state" })).toBeNull();
+  installFetch("run-plain", runFixture("run-plain"), () => null, seen);
+  const view = renderDetail("run-plain");
+  await view.findByRole("heading", { name: "Recovery run" });
+  expect(view.queryByText("Recovery state available")).toBeNull();
+  expect(view.queryByRole("button", { name: "Download recovery state" })).toBeNull();
+  expect(view.queryByRole("button", { name: "Recover into new state version" })).toBeNull();
+  expect(seen).not.toContain("GET /api/v2/runs/run-plain/recovery");
 });
 
-test("recover posts the recover-state action and refreshes", async () => {
+test("recovery refreshes the review and acknowledges a promoted state version", async () => {
   const seen: string[] = [];
+  let promoted = false;
   installFetch(
     "run-rec",
     runFixture("run-rec", { "has-recovery-state": true }),
     (url) => {
       if (url === "/api/v2/runs/run-rec/actions/recover-state") {
+        promoted = true;
         return json({ data: { id: "sv-1", type: "state-versions" } }, 201);
       }
+      if (url === "/api/v2/runs/run-rec/recovery") return json(recoveryReviewFixture("run-rec", promoted));
       return null;
     },
     seen,
   );
   const view = renderDetail("run-rec");
-  await view.findByText("Recovery state available");
-  const recover = view.getByRole("button", { name: "Recover into new state version" });
-  await waitFor((): void => {
-    expect((recover as HTMLButtonElement).disabled).toBe(false);
-  });
-  fireEvent.click(recover);
-  await waitFor((): void => {
-    expect(seen).toContain("POST /api/v2/runs/run-rec/actions/recover-state");
-  });
+  await view.findByText("Ready");
+  fireEvent.click(view.getByRole("button", { name: "Recover into new state version" }));
+  expect(await view.findByText("Promoted")).toBeTruthy();
+  expect(view.getByRole("button", { name: "Recover again (idempotent)" })).toBeTruthy();
+  expect(seen.filter((request) => request.includes("/recover"))).toEqual([
+    "GET /api/v2/runs/run-rec/recovery",
+    "POST /api/v2/runs/run-rec/actions/recover-state",
+    "GET /api/v2/runs/run-rec/recovery",
+  ]);
 });
 
 test("client-encrypted recovery remains downloadable but cannot be promoted", async () => {
@@ -197,9 +194,10 @@ test("client-encrypted recovery remains downloadable but cannot be promoted", as
   );
   const view = renderDetail("run-encrypted");
   await view.findByText("Recovery state available");
-  const recover = view.getByRole("button", { name: "Recover into new state version" }) as HTMLButtonElement;
-  expect(recover.disabled).toBe(true);
-  expect((view.getByRole("button", { name: "Download recovery state" }) as HTMLButtonElement).disabled).toBe(false);
+  await view.findByText("Blocked");
+  const recover = view.getByRole("button", { name: "Recover into new state version" });
+  expect(recover.hasAttribute("disabled")).toBe(true);
+  expect(view.getByRole("button", { name: "Download recovery state" }).hasAttribute("disabled")).toBe(false);
   expect(view.getByText(/Client-encrypted state requires its original keys/)).toBeTruthy();
   fireEvent.click(recover);
   expect(seen.some((entry) => entry.startsWith("POST"))).toBe(false);
@@ -222,7 +220,7 @@ test("recover explains the workspace lock requirement on conflict", async () => 
   await view.findByText("Recovery state available");
   const recover = view.getByRole("button", { name: "Recover into new state version" });
   await waitFor((): void => {
-    expect((recover as HTMLButtonElement).disabled).toBe(false);
+    expect(recover.hasAttribute("disabled")).toBe(false);
   });
   fireEvent.click(recover);
   await view.findByText(
@@ -234,11 +232,12 @@ test("download fetches the recovery copy", async () => {
   const seen: string[] = [];
   let downloaded: Blob | undefined;
   const rawState = '{ "version": 4, "serial": 7, "large": 123456789012345678901234567890 }\n';
-  URL.createObjectURL = mock((blob: Blob): string => {
+  URL.createObjectURL = (blob): string => {
+    if (!(blob instanceof Blob)) throw new Error("Expected a recovery file");
     downloaded = blob;
     return "#recovery";
-  }) as unknown as typeof URL.createObjectURL;
-  URL.revokeObjectURL = mock((): boolean => true) as unknown as typeof URL.revokeObjectURL;
+  };
+  URL.revokeObjectURL = (): void => undefined;
   installFetch(
     "run-rec",
     runFixture("run-rec", { "has-recovery-state": true }),

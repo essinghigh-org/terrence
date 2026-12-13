@@ -236,7 +236,7 @@ export async function cancelLocalNodeDrain(): Promise<NodeDrainSnapshot> {
     requestedBy = null;
     reason = null;
     drainedAt = null;
-    resumeControlPlaneCoordinator();
+    void resumeControlPlaneCoordinator();
     log.info("Control-plane node drain canceled; resuming normal work", { nodeId: controlPlaneNodeId() });
   }
   return nodeDrainSnapshot();

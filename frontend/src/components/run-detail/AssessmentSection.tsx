@@ -15,16 +15,16 @@ export function AssessmentSection({
       className="group overflow-hidden rounded-lg border border-border bg-card"
     >
       <summary className="cursor-pointer list-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-        <div className="flex items-center justify-between gap-3 px-5 py-4 group-open:border-b group-open:border-border">
-          <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 group-open:border-b group-open:border-border">
+          <div className="flex items-center gap-2">
             <ChevronRight
-              className="size-4 text-muted-foreground/70 transition-transform group-open:rotate-90"
+              className="size-4 text-muted-foreground transition-transform group-open:rotate-90"
               aria-hidden="true"
             />
             <div>
-              <h3 id="assessment-heading" className="font-semibold text-foreground">
+              <h2 id="assessment-heading" className="font-semibold text-foreground">
                 Health checks
-              </h3>
+              </h2>
               <p className="mt-1 text-xs text-muted-foreground">
                 Terraform checks and drift validation reported for this run.
               </p>

@@ -1,12 +1,7 @@
 import { db } from "../db";
 import type { stateVersions } from "../db/schema";
 import { assertRunExecutionFenceTx, type RunExecutionLease } from "./execution-lease";
-import {
-  CLIENT_ENCRYPTED_STATE_ERROR,
-  decodeStatePayload,
-  isClientEncryptedState,
-  isUniqueConstraintError,
-} from "./validation";
+import { decodeStatePayload, isUniqueConstraintError } from "./validation";
 import { commitStateVersionAtSerialTx, nextStateSerialTx } from "./state-commit";
 
 type StateInsert = Omit<typeof stateVersions.$inferInsert, "serial">;
@@ -17,13 +12,13 @@ export async function insertStateVersionWithSerialTx(
   values: Readonly<StateInsert>,
 ): Promise<number> {
   const tx = transaction as typeof db;
-  const statePayload =
-    values.statePayload === null || values.statePayload === undefined ? null : decodeStatePayload(values.statePayload);
-  if (isClientEncryptedState(statePayload)) throw new Error(CLIENT_ENCRYPTED_STATE_ERROR);
-  const jsonState =
-    values.jsonState === null || values.jsonState === undefined ? null : decodeStatePayload(values.jsonState);
+  // The indexer checks the raw document (or the JSON fallback). Verify
+  // a second, distinct representation too when the producer supplied one.
+  if (values.statePayload != null && values.jsonState != null && values.jsonState !== values.statePayload) {
+    decodeStatePayload(values.jsonState);
+  }
   const serial = await nextStateSerialTx(tx, values.workspaceId);
-  await commitStateVersionAtSerialTx(tx, { ...values, serial }, statePayload, jsonState);
+  await commitStateVersionAtSerialTx(tx, { ...values, serial });
   return serial;
 }
 

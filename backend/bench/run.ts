@@ -9,7 +9,7 @@
 // The environment is set BEFORE the app/db modules load (they read env at
 // import time). The worker poll loop is disabled so no background queries
 // leak into measurements.
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -23,6 +23,11 @@ process.env.RATE_LIMIT_SSO_GET_MAX = "1000000";
 const benchDir = mkdtempSync(join(tmpdir(), "terrence-bench-"));
 process.env.DATABASE_URL = `file:${join(benchDir, "bench.db")}`;
 process.env.STORAGE_DIR = join(benchDir, "storage");
+process.env.TERRENCE_BINARY_CACHE_DIR = join(benchDir, "binaries");
+mkdirSync(process.env.TERRENCE_BINARY_CACHE_DIR);
+process.on("exit", () => {
+  rmSync(benchDir, { recursive: true, force: true });
+});
 
 function parseArgs(): {
   iterations: number;
@@ -64,7 +69,8 @@ type ScenarioResult = {
   maxMs: number;
   reqPerSec: number;
   queriesPerReq: number;
-  queryCounts: number[];
+  cpuMsPerReq: number;
+  bytesPerReq: number;
 };
 
 function percentile(sorted: readonly number[], p: number): number {
@@ -120,7 +126,7 @@ async function runOneRequest(
   deps: BenchDeps,
   scenario: BenchScenario,
   iteration: number,
-): Promise<{ status: number; ms: number; queries: number }> {
+): Promise<{ status: number; ms: number; queries: number; bytes: number }> {
   const token = deps.tokenFor(deps.ctx, scenario.token);
   const path = scenario.path(deps.ctx, iteration);
   const method = scenario.method ?? "GET";
@@ -132,12 +138,16 @@ async function runOneRequest(
     headers["Content-Type"] = "application/vnd.api+json";
     init = JSON.stringify(body);
   }
-  const request = new Request(`http://bench.local${path}`, { method, headers, body: init });
+  const request = new Request(`http://localhost${path}`, { method, headers, body: init });
   const started = performance.now();
   const response = await deps.app.handle(request);
-  await response.text(); // force full body serialization
+  const bytes = (await response.arrayBuffer()).byteLength; // force full body serialization
   const ms = performance.now() - started;
-  return { status: response.status, ms, queries: deps.dbMod.getQueryCount() };
+  const expected = scenario.expectedStatus ?? 200;
+  if (response.status !== expected) {
+    throw new Error(`${scenario.name}: expected HTTP ${expected}, received ${response.status}`);
+  }
+  return { status: response.status, ms, queries: deps.dbMod.getQueryCount(), bytes };
 }
 
 /** Query-log breakdown mode: report the most-repeated normalized statements. */
@@ -154,18 +164,7 @@ async function runQueryBreakdownMode(
   deps.dbMod.setQueryLogging(true);
   const perStatement = new Map<string, number>();
   for (let i = 0; i < Math.max(iterations, 10); i += 1) {
-    deps.dbMod.resetQueryCount();
-    const body = target.body?.(deps.ctx, i);
-    const request = new Request(`http://bench.local${target.path(deps.ctx, i)}`, {
-      method: target.method ?? "GET",
-      headers: {
-        Authorization: `Bearer ${deps.tokenFor(deps.ctx, target.token)}`,
-        ...(body !== undefined ? { "Content-Type": "application/vnd.api+json" } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    const response = await deps.app.handle(request);
-    await response.text();
+    await runOneRequest(deps, target, i);
     for (const sql of deps.dbMod.getQueryLog()) {
       const key = normalizeSql(sql);
       perStatement.set(key, (perStatement.get(key) ?? 0) + 1);
@@ -199,17 +198,21 @@ async function runScenarioMeasurements(
       await runOneRequest(deps, scenario, i);
     }
     const latencies: number[] = [];
-    const queryCounts: number[] = [];
+    let queries = 0;
+    let bytes = 0;
+    const cpuStart = process.cpuUsage();
     let status = 0;
     for (let i = 0; i < iterations; i += 1) {
       const outcome = await runOneRequest(deps, scenario, warmup + i);
       status = outcome.status;
       latencies.push(outcome.ms);
-      queryCounts.push(outcome.queries);
+      queries += outcome.queries;
+      bytes += outcome.bytes;
       if (memory) {
         peakRss = Math.max(peakRss, process.memoryUsage().rss);
       }
     }
+    const cpu = process.cpuUsage(cpuStart);
     latencies.sort((a, b): number => a - b);
     const avgMs = latencies.reduce((sum, value): number => sum + value, 0) / latencies.length;
     results.push({
@@ -221,8 +224,9 @@ async function runScenarioMeasurements(
       p95Ms: percentile(latencies, 95),
       maxMs: latencies[latencies.length - 1] ?? 0,
       reqPerSec: 1000 / avgMs,
-      queriesPerReq: queryCounts.reduce((sum, value): number => sum + value, 0) / queryCounts.length,
-      queryCounts,
+      queriesPerReq: queries / iterations,
+      cpuMsPerReq: (cpu.user + cpu.system) / 1000 / iterations,
+      bytesPerReq: bytes / iterations,
     });
   }
   return { results, peakRss };
@@ -237,11 +241,8 @@ async function writeJsonReport(
   peakRss: number,
 ): Promise<void> {
   const { writeFile } = await import("node:fs/promises");
-  const git = await import("node:child_process");
-  const commit = git
-    .execSync("git rev-parse --short HEAD", { stdio: ["ignore", "pipe", "ignore"] })
-    .toString()
-    .trim();
+  const git = Bun.spawnSync(["git", "rev-parse", "--short", "HEAD"]);
+  const commit = git.success ? git.stdout.toString().trim() : "archive";
   await writeFile(
     jsonOut,
     JSON.stringify(
@@ -249,8 +250,9 @@ async function writeJsonReport(
         commit,
         timestamp: new Date().toISOString(),
         iterations,
+        runsPerWorkspace: (await import("./seed")).RUNS_PER_WORKSPACE,
         ...(memory ? { peakRssMb: Math.round(peakRss / 1024 / 1024) } : {}),
-        results: results.map(({ queryCounts: _queryCounts, ...rest }): Omit<ScenarioResult, "queryCounts"> => rest),
+        results,
       },
       null,
       2,
@@ -268,14 +270,14 @@ function printResultsTable(
 ): void {
   const pad = (value: string, width: number): string => value.padEnd(width);
   console.log(
-    `\n${"scenario".padEnd(36)} ${"m".padEnd(4)} ${"status".padEnd(6)} ${"avg ms".padStart(9)} ${"p50".padStart(9)} ${"p95".padStart(9)} ${"max".padStart(9)} ${"rps".padStart(8)} ${"sql/req".padStart(8)}`,
+    `\n${"scenario".padEnd(36)} ${"m".padEnd(4)} ${"status".padEnd(6)} ${"avg ms".padStart(9)} ${"p50".padStart(9)} ${"p95".padStart(9)} ${"max".padStart(9)} ${"rps".padStart(8)} ${"sql/req".padStart(8)} ${"CPU ms".padStart(9)} ${"bytes".padStart(9)}`,
   );
   console.log("-".repeat(110));
   for (const result of results) {
     console.log(
       `${pad(result.name, 36)} ${pad(scenarios.find((s): boolean => s.name === result.name)?.method ?? "GET", 4)} ${pad(String(result.status), 6)} ${pad(result.avgMs.toFixed(2), 9)} ` +
         `${pad(result.p50Ms.toFixed(2), 9)} ${pad(result.p95Ms.toFixed(2), 9)} ${pad(result.maxMs.toFixed(2), 9)} ` +
-        `${pad(result.reqPerSec.toFixed(1), 8)} ${pad(result.queriesPerReq.toFixed(1), 8)}`,
+        `${pad(result.reqPerSec.toFixed(1), 8)} ${pad(result.queriesPerReq.toFixed(1), 8)} ${pad(result.cpuMsPerReq.toFixed(2), 9)} ${pad(result.bytesPerReq.toFixed(0), 9)}`,
     );
   }
   console.log("-".repeat(110));

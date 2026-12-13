@@ -4,6 +4,20 @@ import {
   workspacePolicyExecutionError,
   policyFailureIsOverridable,
 } from "../lib/workspace-policy-gate";
+import {
+  type PolicyDatabase,
+  detachManualPolicies,
+  hasManualLinks,
+  inPolicySet,
+  lockPolicies,
+  lockPolicySets,
+  policyInOrganization,
+  policyLinksForSets,
+  policySetIdsByPolicy,
+  policyTransactionOptions,
+  shareablePolicy,
+  versionedPolicySetIds,
+} from "../lib/policy-membership";
 import { auditLogValues } from "../lib/audit-trail";
 import { parseAzureDevOpsRepository } from "../lib/azure-devops";
 import { newResourceId } from "../lib/resource-id";
@@ -12,6 +26,7 @@ import { db } from "../db";
 import {
   policySets,
   policySetVersions,
+  policySetPolicies,
   policySetWorkspaces,
   policySetProjects,
   policySetStacks,
@@ -32,7 +47,24 @@ import {
   githubAppInstallations,
   type users,
 } from "../db/schema";
-import { eq, and, inArray, asc, isNull, like, ilike, count, exists, notExists, or, type SQL } from "drizzle-orm";
+import {
+  eq,
+  and,
+  inArray,
+  asc,
+  isNull,
+  isNotNull,
+  like,
+  ilike,
+  count,
+  exists,
+  notExists,
+  or,
+  not,
+  getTableColumns,
+  sql,
+  type SQL,
+} from "drizzle-orm";
 import { isPostgres } from "../db/driver";
 import {
   checkOrganizationPermission,
@@ -42,7 +74,6 @@ import {
   pageRequest,
   pagination,
   type DeepReadonly,
-  type OrganizationPermission,
 } from "../lib/utils";
 import { organizationName } from "../lib/response";
 import { authPlugin } from "../auth";
@@ -107,12 +138,23 @@ function policyCheckResource(
   };
 }
 
-async function policySetAttributes(policySet: PsItem): Promise<Record<string, unknown>> {
+function allowsManagedPolicies(set: PsItem, versioned: ReadonlySet<string>): boolean {
+  return set.vcsRepo === null && set.kind !== "tfpolicy" && !versioned.has(set.id);
+}
+
+async function policySetAttributes(
+  policySet: PsItem,
+  versioned?: ReadonlySet<string>,
+): Promise<Record<string, unknown>> {
   const selectors = await db.query.policySetTagSelectors.findMany({
     where: eq(policySetTagSelectors.policySetId, policySet.id),
   });
   return {
     name: policySet.name,
+    "allows-managed-policies": allowsManagedPolicies(
+      policySet,
+      versioned ?? (await versionedPolicySetIds(db, [policySet.id])),
+    ),
     description: policySet.description,
     kind: policySet.kind,
     global: policySet.global,
@@ -142,7 +184,7 @@ async function policySetRelationships(policySet: PsItem): Promise<Record<string,
     db.query.policySetProjects.findMany({ where: eq(policySetProjects.policySetId, policySet.id) }),
     db.query.policySetExclusions.findMany({ where: eq(policySetExclusions.policySetId, policySet.id) }),
     db.query.policySetProjectExclusions.findMany({ where: eq(policySetProjectExclusions.policySetId, policySet.id) }),
-    db.query.policies.findMany({ where: eq(policies.policySetId, policySet.id), columns: { id: true } }),
+    policyLinksForSets(db, [policySet.id], policySet.orgId),
     db.query.policySetStacks.findMany({ where: eq(policySetStacks.policySetId, policySet.id) }),
   ]);
   const orgName = await organizationName(policySet.orgId);
@@ -320,14 +362,18 @@ function extractVcsCredentialRefs(
   };
 }
 
-async function verifyVcsCredentialRefs(orgId: string, refs: VcsCredentialRefs): Promise<string | null> {
+async function verifyVcsCredentialRefs(
+  database: PolicyDatabase,
+  orgId: string,
+  refs: VcsCredentialRefs,
+): Promise<string | null> {
   const oauthTokenId = refs.oauthTokenId;
   if (refs.hasOAuthToken && oauthTokenId !== undefined) {
-    const token = await db.query.oauthTokens.findFirst({ where: eq(oauthTokens.id, oauthTokenId) });
+    const token = await database.query.oauthTokens.findFirst({ where: eq(oauthTokens.id, oauthTokenId) });
     const client =
       token === undefined
         ? undefined
-        : await db.query.oauthClients.findFirst({
+        : await database.query.oauthClients.findFirst({
             where: and(eq(oauthClients.id, token.oauthClientId), eq(oauthClients.orgId, orgId)),
           });
     if (
@@ -340,7 +386,7 @@ async function verifyVcsCredentialRefs(orgId: string, refs: VcsCredentialRefs): 
   }
   const githubAppInstallationId = refs.githubAppInstallationId;
   if (refs.hasInstallation && githubAppInstallationId !== undefined) {
-    const installation = await db.query.githubAppInstallations.findFirst({
+    const installation = await database.query.githubAppInstallations.findFirst({
       where: and(eq(githubAppInstallations.id, githubAppInstallationId), eq(githubAppInstallations.orgId, orgId)),
     });
     if (installation === undefined) return "vcs-repo GitHub App installation is not available in this organization";
@@ -382,6 +428,7 @@ async function normalizePolicySetVcsRepo(
   input: unknown,
   orgId: string,
   existing?: DeepReadonly<PolicySetVcsRepo>,
+  database: PolicyDatabase = db,
 ): Promise<Readonly<{ value: PolicySetVcsRepo | null }> | Readonly<{ error: string }>> {
   if (input === null) return { value: null };
   if (input === undefined) return { value: existing === undefined ? null : { ...existing } };
@@ -392,7 +439,7 @@ async function normalizePolicySetVcsRepo(
   if ("error" in identifier) return identifier;
   const credentials = extractVcsCredentialRefs(raw, existing);
   if ("error" in credentials) return credentials;
-  const verificationError = await verifyVcsCredentialRefs(orgId, credentials.value);
+  const verificationError = await verifyVcsCredentialRefs(database, orgId, credentials.value);
   if (verificationError !== null) return { error: verificationError };
   const options = resolveVcsRepoOptions(raw, existing);
   if ("error" in options) return options;
@@ -479,21 +526,6 @@ function policySetVersionResource(
   };
 }
 
-type PolicyRow = Readonly<{
-  id: string;
-  orgId: string | null;
-  policySetId: string | null;
-  policySetVersionId: string | null;
-  name: string;
-  description: string | null;
-  kind: string;
-  enforcementLevel: string | null;
-  query: string | null;
-  source: string | null;
-  sourcePath: string | null;
-  createdAt: number;
-}>;
-
 function requestedPolicyEnforcementLevel(attributes: Record<string, unknown>): string | undefined {
   const levels: unknown[] = [];
   for (const key of ["enforcement-level", "enforce_mode"]) {
@@ -530,7 +562,29 @@ function policyEnforcementLevels(kind: string): readonly string[] {
   return kind === "opa" ? ["advisory", "mandatory"] : ["advisory", "soft-mandatory", "hard-mandatory"];
 }
 
-async function policyResource(pol: PolicyRow, orgName: string | null): Promise<Record<string, unknown>> {
+function policyFields(includeSource: boolean) {
+  const fields = getTableColumns(policies);
+  const owned = or(
+    isNotNull(policies.policySetVersionId),
+    isNotNull(policies.sourcePath),
+    inArray(
+      policies.policySetId,
+      db.select({ id: policySets.id }).from(policySets).where(isNotNull(policySets.vcsRepo)),
+    ),
+  );
+  return {
+    ...fields,
+    source: includeSource ? fields.source : sql<null>`null`,
+    sourceManaged: sql<number>`case when ${owned} then 1 else 0 end`,
+  };
+}
+
+function policyResource(
+  pol: PolItem & Readonly<{ sourceManaged?: number }>,
+  orgName: string | null,
+  setIds: readonly string[],
+  includeSource = true,
+): Record<string, unknown> {
   return {
     id: pol.id,
     type: "policies",
@@ -538,24 +592,54 @@ async function policyResource(pol: PolicyRow, orgName: string | null): Promise<R
       name: pol.name,
       description: pol.description,
       kind: pol.kind,
-      policy: pol.source ?? "",
+      ...(includeSource ? { policy: pol.source ?? "" } : {}),
+      "source-managed": pol.sourceManaged === 1,
       ...(pol.kind === "opa" ? { query: pol.query ?? "data" } : {}),
       "enforcement-level": pol.enforcementLevel ?? "soft-mandatory",
       // `enforce` is deprecated in the reference format; go-tfe still decodes it into a
       // []*Enforcement array, so it must be an array (empty = no per-policy
       // overrides) or the provider's jsonapi unmarshal fails entirely.
       enforce: [],
-      "policy-set-count": pol.policySetId === null ? 0 : 1,
+      "policy-set-count": setIds.length,
       "created-at": new Date(pol.createdAt).toISOString(),
       "updated-at": new Date(pol.createdAt).toISOString(),
     },
     relationships: {
       organization: { data: { id: orgName ?? pol.orgId ?? "", type: "organizations" } },
       "policy-sets": {
-        data: pol.policySetId === null ? [] : [{ id: pol.policySetId, type: "policy-sets" }],
+        data: setIds.map((id) => ({ id, type: "policy-sets" })),
       },
     },
     links: { self: `/api/v2/policies/${pol.id}` },
+  };
+}
+
+async function policyPage(
+  request: ParamCtx["request"],
+  orgId: string,
+  orgName: string | null,
+  where: SQL | undefined,
+  includeSource = true,
+): Promise<Record<string, unknown>> {
+  const { number, size } = pageRequest(request);
+  const [rows, counts] = await Promise.all([
+    db
+      .select(policyFields(includeSource))
+      .from(policies)
+      .where(where)
+      .orderBy(asc(policies.name), asc(policies.id))
+      .limit(size)
+      .offset((number - 1) * size),
+    db.select({ total: count() }).from(policies).where(where),
+  ]);
+  const memberships = await policySetIdsByPolicy(
+    db,
+    rows.map((row) => row.id),
+    orgId,
+  );
+  return {
+    data: rows.map((row) => policyResource(row, orgName, memberships.get(row.id) ?? [], includeSource)),
+    ...pagination(request, number, size, counts[0]?.total ?? 0),
   };
 }
 
@@ -587,10 +671,16 @@ type PolicySetPatchContent = Readonly<{
 }>;
 
 async function resolvePolicySetPatchContent(
+  database: PolicyDatabase,
   ps: PsItem,
   attributes: Record<string, unknown>,
 ): Promise<Readonly<{ value: PolicySetPatchContent }> | Readonly<{ error: string }>> {
-  const normalizedVcsRepo = await normalizePolicySetVcsRepo(attributes["vcs-repo"], ps.orgId, ps.vcsRepo ?? undefined);
+  const normalizedVcsRepo = await normalizePolicySetVcsRepo(
+    attributes["vcs-repo"],
+    ps.orgId,
+    ps.vcsRepo ?? undefined,
+    database,
+  );
   if ("error" in normalizedVcsRepo) return normalizedVcsRepo;
   const normalizedPath =
     attributes["policies-path"] === undefined
@@ -614,28 +704,36 @@ async function resolvePolicySetPatchContent(
 }
 
 async function resolvePolicySetPatchLinks(
+  database: PolicyDatabase,
   data: Record<string, unknown> | undefined,
   policySetId: string,
   vcsRepo: PolicySetVcsRepo | null,
   vcsRepoProvided: boolean,
   hadVcsRepo: boolean,
 ): Promise<string | null> {
-  const relationships =
-    data?.["relationships"] !== null && typeof data?.["relationships"] === "object"
-      ? (data["relationships"] as Record<string, unknown>)
-      : {};
-  const policyRelationship =
-    relationships["policies"] !== null && typeof relationships["policies"] === "object"
-      ? (relationships["policies"] as Record<string, unknown>)
-      : {};
+  const policyRelationship = extractPolicyRelationship(data);
   if (vcsRepo !== null && Array.isArray(policyRelationship["data"]) && policyRelationship["data"].length > 0) {
     return "vcs-repo and policies relationships are mutually exclusive";
   }
-  if (vcsRepoProvided && vcsRepo !== null && !hadVcsRepo) {
-    const attachedPolicy = await db.query.policies.findFirst({ where: eq(policies.policySetId, policySetId) });
-    if (attachedPolicy !== undefined) {
+  if (vcsRepoProvided && hadVcsRepo !== (vcsRepo !== null)) {
+    const manual = await database.query.policies.findFirst({
+      where: and(
+        eq(policies.policySetId, policySetId),
+        isNull(policies.policySetVersionId),
+        isNull(policies.sourcePath),
+      ),
+      columns: { id: true },
+    });
+    // Very old VCS rows have no version or path. Removing their last
+    // ownership marker would turn repository content into editable policies.
+    if (hadVcsRepo) return manual === undefined ? null : "Synchronize legacy policies before disconnecting vcs-repo";
+    if (manual !== undefined || (await hasManualLinks(database, policySetId)))
       return "Remove individually managed policies before configuring vcs-repo";
-    }
+    const upload = await database.query.policySetVersions.findFirst({
+      where: and(eq(policySetVersions.policySetId, policySetId), eq(policySetVersions.source, "tfe-api")),
+      columns: { id: true },
+    });
+    if (upload !== undefined) return "Uploaded policy set versions cannot be combined with vcs-repo";
   }
   return null;
 }
@@ -650,17 +748,23 @@ function validateTFPolicySetAttributes(kind: string, attributes: Record<string, 
 }
 
 async function checkPolicySetKindChange(
+  database: PolicyDatabase,
   kind: string,
   currentKind: string,
   policySetId: string,
 ): Promise<string | null> {
   if (!["sentinel", "opa", "tfpolicy"].includes(kind)) return "kind must be sentinel, opa, or tfpolicy";
   if (kind !== currentKind) {
-    const attached = await db.query.policies.findFirst({
+    const attached = await database.query.policies.findFirst({
       where: eq(policies.policySetId, policySetId),
       columns: { id: true },
     });
-    if (attached !== undefined) return "Remove policies before changing the policy set kind";
+    if (
+      attached !== undefined ||
+      (await hasManualLinks(database, policySetId)) ||
+      (await versionedPolicySetIds(database, [policySetId])).has(policySetId)
+    )
+      return "Remove policies and versions before changing the policy set kind";
   }
   return null;
 }
@@ -682,11 +786,12 @@ function applyTagMatchLogic(
 }
 
 async function hasIncompatibleStackScope(
+  database: PolicyDatabase,
   attributes: Record<string, unknown>,
   ps: PsItem,
   kind: string | undefined,
 ): Promise<boolean> {
-  const links = await db.query.policySetStacks.findMany({ where: eq(policySetStacks.policySetId, ps.id) });
+  const links = await database.query.policySetStacks.findMany({ where: eq(policySetStacks.policySetId, ps.id) });
   const nextKind = kind ?? ps.kind;
   const nextGlobal = typeof attributes["global"] === "boolean" ? attributes["global"] : ps.global;
   return links.some((link) => nextKind !== "tfpolicy" || link.isExclude !== nextGlobal);
@@ -714,6 +819,7 @@ function applyPolicySetPatchScalars(
 }
 
 async function applyPolicySetPatchFields(
+  database: PolicyDatabase,
   attributes: Record<string, unknown>,
   ps: PsItem,
   policySetId: string,
@@ -734,45 +840,31 @@ async function applyPolicySetPatchFields(
   if (attributes["description"] !== undefined)
     updates.description = typeof attributes["description"] === "string" ? attributes["description"] : null;
   if (typeof attributes["kind"] === "string") {
-    const kindError = await checkPolicySetKindChange(attributes["kind"], ps.kind, policySetId);
+    const kindError = await checkPolicySetKindChange(database, attributes["kind"], ps.kind, policySetId);
     if (kindError !== null) return kindError;
     updates.kind = attributes["kind"];
   }
-  if (await hasIncompatibleStackScope(attributes, ps, updates.kind))
+  if (await hasIncompatibleStackScope(database, attributes, ps, updates.kind))
     return "Remove incompatible stack associations before changing policy set kind or global scope";
   applyPolicySetPatchScalars(attributes, effectiveKind, content, updates);
   return null;
 }
 
-type PolicyPatchScope = Readonly<{
-  pol: typeof policies.$inferSelect;
-  org: typeof organizations.$inferSelect;
-  ps: typeof policySets.$inferSelect | undefined;
-}>;
-
-async function loadPolicyPatchScope(
+async function policyManagementOrg(
   policyId: string,
   userId: string | undefined,
   tokenOrgId: string | null,
-  tokenTeamId: string | null | undefined,
-  permission: OrganizationPermission,
-): Promise<Readonly<{ value: PolicyPatchScope }> | Readonly<{ notFound: true }>> {
-  const pol = await db.query.policies.findFirst({ where: eq(policies.id, policyId) });
-  if (pol === undefined) return { notFound: true as const };
-  const resolvedOrgId = await resolvePolicyOrgId(pol);
-  if (resolvedOrgId === null) return { notFound: true as const };
-  const org = await db.query.organizations.findFirst({ where: eq(organizations.id, resolvedOrgId) });
-  if (
-    org === undefined ||
-    !(await checkOrganizationPermission(org.id, userId, tokenOrgId, tokenTeamId ?? null, permission))
-  ) {
-    return { notFound: true as const };
-  }
-  const ps =
-    pol.policySetId !== null
-      ? await db.query.policySets.findFirst({ where: eq(policySets.id, pol.policySetId) })
-      : undefined;
-  return { value: { pol, org, ps } };
+  tokenTeamId: string | null,
+): Promise<typeof organizations.$inferSelect | undefined> {
+  const pol = await db.query.policies.findFirst({
+    where: eq(policies.id, policyId),
+    columns: { orgId: true, policySetId: true },
+  });
+  if (pol === undefined) return undefined;
+  const orgId = await resolvePolicyOrgId(pol);
+  if (orgId === null || !(await checkOrganizationPermission(orgId, userId, tokenOrgId, tokenTeamId, "manage-policies")))
+    return undefined;
+  return db.query.organizations.findFirst({ where: eq(organizations.id, orgId) });
 }
 
 function parsePatchPayload(
@@ -785,15 +877,6 @@ function parsePatchPayload(
       ? (data["attributes"] as Record<string, unknown>)
       : {};
   return { data, attributes };
-}
-
-function checkPolicyPatchable(
-  ps: { vcsRepo: unknown } | undefined,
-  dataType: unknown,
-): Readonly<{ detail?: string }> | null {
-  if (ps !== undefined && ps.vcsRepo !== null) return {};
-  if (dataType !== "policies") return { detail: "data.type must be policies" };
-  return null;
 }
 
 function applyPolicyPatchScalars(
@@ -842,13 +925,13 @@ function applyDefaultPolicyEnforcement(
 
 function resolvePolicyPatchEnforcement(
   attributes: Record<string, unknown>,
-  pol: Pick<PolicyRow, "kind" | "query" | "enforcementLevel">,
-  ps: Readonly<{ kind: string }> | undefined,
+  pol: PolItem,
+  attached: boolean,
   updates: Partial<typeof policies.$inferInsert>,
 ): string | null {
   const requestedEnforcementLevel = requestedPolicyEnforcementLevel(attributes);
   const policyKind = typeof updates.kind === "string" ? updates.kind : pol.kind;
-  if (ps !== undefined && policyKind !== ps.kind) {
+  if (attached && policyKind !== pol.kind) {
     return "A policy kind must match its policy set kind";
   }
   const queryError = policyQueryError(policyKind, attributes);
@@ -968,53 +1051,83 @@ function policyAttachmentData(body: unknown): unknown {
   return extractPolicyRelationship(data as Record<string, unknown>)["data"];
 }
 
-function validatePolicyReferenceIds(policyData: unknown): Readonly<{ ids: string[] }> | Readonly<{ error: string }> {
-  if (!Array.isArray(policyData)) return { error: "policies relationship data must be an array" };
-  const ids: string[] = [];
+function validatePolicyReferenceIds(
+  policyData: unknown,
+  type = "policies",
+): Readonly<{ ids: string[] }> | Readonly<{ error: string }> {
+  if (!Array.isArray(policyData)) return { error: `${type} relationship data must be an array` };
+  const ids = new Set<string>();
   for (const ref of policyData as unknown[]) {
-    if (ref === null || typeof ref !== "object")
-      return { error: "Each policy reference must identify a policies resource" };
-    const resource = ref as Record<string, unknown>;
-    if (
-      typeof resource["id"] !== "string" ||
-      resource["id"] === "" ||
-      (resource["type"] !== undefined && resource["type"] !== "policies")
-    )
-      return { error: "Each policy reference must identify a policies resource" };
-    ids.push(resource["id"]);
+    const resource = ref as Record<string, unknown> | null;
+    const id = resource?.["id"];
+    if (typeof id !== "string" || id.trim() === "" || (resource?.["type"] !== undefined && resource["type"] !== type))
+      return { error: `Each reference must identify a ${type} resource` };
+    ids.add(id);
   }
-  return { ids: [...new Set(ids)] };
+  return { ids: [...ids].sort() };
 }
 
 async function validatePolicyAttachments(
-  policyData: unknown,
-  orgId: string,
-  kind: string,
+  database: PolicyDatabase,
+  ids: readonly string[],
+  target: Pick<PsItem, "id" | "orgId" | "kind">,
+  remove = false,
 ): Promise<Readonly<{ ids: string[] }> | Readonly<{ error: string }>> {
-  if (!Array.isArray(policyData)) return { error: "policies relationship data must be an array" };
-  if (policyData.length > 0 && kind === "tfpolicy")
-    return { error: "tfpolicy does not support individually managed policies" };
-  const references = validatePolicyReferenceIds(policyData);
-  if ("error" in references) return references;
-  const uniqueIds = references.ids;
-  if (uniqueIds.length === 0) return { ids: uniqueIds };
-  const referenced = await db.query.policies.findMany({
-    where: and(eq(policies.orgId, orgId), inArray(policies.id, uniqueIds)),
-    columns: { id: true, kind: true },
-  });
-  if (referenced.length !== uniqueIds.length)
-    return { error: "Every policy must exist in the policy set organization" };
-  if (referenced.some((policy): boolean => policy.kind !== kind))
+  if (ids.length === 0) return { ids: [] };
+  if (target.kind === "tfpolicy") return { error: "tfpolicy does not support individually managed policies" };
+  const referenced = await lockPolicies(database, ids, target.orgId);
+  if (referenced.length !== ids.length)
+    return { error: "Every policy must be individually managed and belong to the policy set organization" };
+  if (!remove && referenced.some((policy) => policy.kind !== target.kind))
     return { error: "Every policy kind must match its policy set kind" };
-  return { ids: uniqueIds };
+  // Adding a legacy member again must not write a second physical association.
+  return { ids: referenced.filter((policy) => remove || policy.policySetId !== target.id).map((policy) => policy.id) };
 }
 
-async function attachPoliciesToSet(policyIds: string[], orgId: string, policySetId: string): Promise<void> {
-  if (policyIds.length === 0) return;
-  await db
-    .update(policies)
-    .set({ policySetId })
-    .where(and(eq(policies.orgId, orgId), inArray(policies.id, policyIds)));
+async function attachPolicies(
+  database: PolicyDatabase,
+  setIds: readonly string[],
+  policyIds: readonly string[],
+): Promise<void> {
+  if (!setIds.length || !policyIds.length) return;
+  await database
+    .insert(policySetPolicies)
+    .values(
+      setIds.flatMap((policySetId) =>
+        policyIds.map((policyId) => ({ id: crypto.randomUUID(), policySetId, policyId })),
+      ),
+    )
+    .onConflictDoNothing({ target: [policySetPolicies.policySetId, policySetPolicies.policyId] });
+}
+
+function invalidPolicy(set: SetObj, detail: string) {
+  (set as { status: number }).status = 422;
+  return { errors: [{ status: "422", title: "Unprocessable Entity", detail }] };
+}
+
+async function changePolicyMembership(ctx: ParamCtx, remove: boolean): Promise<unknown> {
+  const { params, user, orgId, teamId, body, set } = ctx;
+  const id = params["policy_set_id"] ?? "";
+  const ps = await db.query.policySets.findFirst({ where: eq(policySets.id, id) });
+  if (ps === undefined || !(await checkOrganizationPermission(ps.orgId, user?.id, orgId, teamId, "manage-policies"))) {
+    (set as { status: number }).status = 404;
+    return { errors: [{ status: "404", title: "Not Found" }] };
+  }
+  const refs = validatePolicyReferenceIds(policyAttachmentData(body));
+  if ("error" in refs) return invalidPolicy(set, refs.error);
+  const error = await db.transaction(async (tx) => {
+    const [current] = await lockPolicySets(tx, [id], ps.orgId);
+    if (current === undefined || !allowsManagedPolicies(current, await versionedPolicySetIds(tx, [id])))
+      return "This policy set does not support individually managed policies";
+    const checked = await validatePolicyAttachments(tx, refs.ids, current, remove);
+    if ("error" in checked) return checked.error;
+    if (remove) await detachManualPolicies(tx, current, checked.ids);
+    else await attachPolicies(tx, [id], checked.ids);
+    return null;
+  }, policyTransactionOptions);
+  if (error !== null) return invalidPolicy(set, error);
+  (set as { status: number }).status = 204;
+  return {};
 }
 
 type PolicyCreateScalars = Readonly<{
@@ -1060,33 +1173,38 @@ function resolvePolicyCreateScalars(
   };
 }
 
-async function resolvePolicySetAttachment(
-  data: Record<string, unknown> | undefined,
+function policyCreationSetIds(
+  data: Record<string, unknown>,
+): Readonly<{ ids: string[] }> | Readonly<{ error: string }> {
+  const rels = data["relationships"] as Record<string, unknown> | undefined;
+  const sets = rels?.["policy-sets"] as Record<string, unknown> | undefined;
+  return sets === undefined ? { ids: [] } : validatePolicyReferenceIds(sets?.["data"], "policy-sets");
+}
+
+async function createManualPolicy(
   orgId: string,
-): Promise<Readonly<{ value: string | null }> | Readonly<{ error: string }>> {
-  const rels =
-    typeof data?.["relationships"] === "object" && data["relationships"] !== null
-      ? (data["relationships"] as Record<string, unknown>)
-      : {};
-  const psRel =
-    typeof rels["policy-sets"] === "object" && rels["policy-sets"] !== null
-      ? (rels["policy-sets"] as Record<string, unknown>)
-      : {};
-  const psData = Array.isArray(psRel["data"]) ? (psRel["data"] as Record<string, string>[]) : [];
-  if (psData.length > 1) {
-    return { error: "a policy can belong to at most one policy set" };
-  }
-  if (psData.length > 0 && typeof psData[0]?.["id"] === "string") {
-    const targetSet = await db.query.policySets.findFirst({ where: eq(policySets.id, psData[0]["id"]) });
-    if (targetSet === undefined || targetSet.orgId !== orgId) {
-      return { error: "policy-sets relationship must reference a policy set in this organization" };
-    }
-    if (targetSet.vcsRepo !== null) {
-      return { error: "VCS-backed policy sets cannot have uploaded policies attached" };
-    }
-    return { value: targetSet.id };
-  }
-  return { value: null };
+  orgName: string | null,
+  setIds: readonly string[],
+  scalars: PolicyCreateScalars,
+  set: SetObj,
+): Promise<unknown> {
+  const created = await db.transaction(async (tx) => {
+    const sets = await lockPolicySets(tx, setIds, orgId);
+    if (sets.length !== setIds.length) return { error: "Every policy set must belong to this organization" };
+    const versioned = await versionedPolicySetIds(tx, setIds);
+    if (sets.some((ps) => !allowsManagedPolicies(ps, versioned) || ps.kind !== scalars.kind))
+      return { error: "Every policy set must support individually managed policies of the same kind" };
+    const [policy] = await tx
+      .insert(policies)
+      .values({ id: newResourceId("pol"), orgId, ...scalars, createdAt: Date.now() })
+      .returning();
+    if (!policy) throw new Error("Policy disappeared after creation");
+    await attachPolicies(tx, setIds, [policy.id]);
+    return { policy };
+  }, policyTransactionOptions);
+  if (created.error !== undefined) return invalidPolicy(set, created.error);
+  (set as { status: number }).status = 201;
+  return { data: policyResource(created.policy, orgName, setIds) };
 }
 
 async function resolveParameterValueUpdate(
@@ -1148,41 +1266,6 @@ function groupByPolicySetId<T extends { policySetId: string | null }>(rows: read
     bySet.set(row.policySetId, list);
   }
   return bySet;
-}
-
-function resolveSetPolicyCreateScalars(
-  attributes: Record<string, unknown>,
-  setKind: string,
-): Readonly<{ value: PolicyCreateScalars }> | Readonly<{ error: string }> {
-  const name = typeof attributes["name"] === "string" ? attributes["name"] : "";
-  if (name === "") return { error: "Name is required" };
-  if (setKind === "tfpolicy") return { error: "tfpolicy policies must be managed through policy set versions" };
-  const kind = setKind === "opa" ? "opa" : "sentinel";
-  const source =
-    typeof attributes["policy"] === "string"
-      ? attributes["policy"]
-      : typeof attributes["source"] === "string"
-        ? attributes["source"]
-        : null;
-  const query = policyQueryValue(kind, attributes);
-  const queryError = policyQueryError(kind, attributes);
-  if (queryError !== null) return { error: queryError };
-  const enforcementLevel =
-    requestedPolicyEnforcementLevel(attributes) ?? (kind === "opa" ? "mandatory" : "soft-mandatory");
-  const allowedLevels = policyEnforcementLevels(kind);
-  if (!allowedLevels.includes(enforcementLevel)) {
-    return { error: `enforcement-level must be ${allowedLevels.join(", ")}` };
-  }
-  return {
-    value: {
-      name,
-      description: typeof attributes["description"] === "string" ? attributes["description"] : null,
-      kind,
-      source,
-      query,
-      enforcementLevel,
-    },
-  };
 }
 
 // Elysia has already consumed the raw request body into `body`; coerce it
@@ -1331,7 +1414,7 @@ function resolveParameterCreateFields(
 }
 
 function policyListWhere(orgId: string, kind: string | null, searchName: string | undefined): SQL | undefined {
-  const conditions = [eq(policies.orgId, orgId)];
+  const conditions = [policyInOrganization(db, orgId)];
   if (kind === "sentinel" || kind === "opa") conditions.push(eq(policies.kind, kind));
   if (searchName !== undefined && searchName !== "") {
     // SQLite LIKE is ASCII case-insensitive; Postgres LIKE is not — use
@@ -1342,23 +1425,47 @@ function policyListWhere(orgId: string, kind: string | null, searchName: string 
   return and(...conditions);
 }
 
-async function resolvePolicyCheckContext(
-  pc: Pick<typeof policyChecks.$inferSelect, "policyId" | "policySetId" | "status">,
-): Promise<Readonly<{ policy: typeof policies.$inferSelect | undefined; isOverridable: boolean }>> {
-  const policy =
-    pc.policyId === null ? undefined : await db.query.policies.findFirst({ where: eq(policies.id, pc.policyId) });
-  const setId = pc.policySetId ?? policy?.policySetId ?? null;
-  const pset =
-    setId === null
-      ? undefined
-      : await db.query.policySets.findFirst({
-          where: eq(policySets.id, setId),
-          columns: { kind: true, overridable: true },
+// Legacy checks did not always record the set. Inferring one from a shared
+// policy would apply the wrong override rules to a historical denial.
+async function policyCheckContexts(checks: readonly PcItem[], orgId: string) {
+  const ids = [...new Set(checks.flatMap((check) => (check.policyId === null ? [] : [check.policyId])))];
+  const policiesById = new Map<string, PolItem>();
+  if (ids.length) {
+    const rows = await db
+      .select()
+      .from(policies)
+      .where(and(inArray(policies.id, ids), policyInOrganization(db, orgId)));
+    for (const row of rows) policiesById.set(row.id, row);
+  }
+  const legacy = checks.flatMap((check) =>
+    check.policySetId === null && check.policyId !== null ? [check.policyId] : [],
+  );
+  const memberships = await policySetIdsByPolicy(db, legacy, orgId);
+  const setIdFor = (check: PcItem): string | undefined => {
+    if (check.policySetId !== null) return check.policySetId;
+    // A checkpointed check loses its set ID on set deletion. Never infer
+    // another set's override rules from the remaining assignments.
+    if (check.result?.["policyEvaluationId"] !== undefined || check.policyId === null) return undefined;
+    const direct = policiesById.get(check.policyId)?.policySetId;
+    const setIds = memberships.get(check.policyId);
+    return setIds?.length === 1 && setIds[0] === direct ? direct : undefined;
+  };
+  const setIds = [...new Set(checks.flatMap((check) => setIdFor(check) ?? []))];
+  const sets =
+    setIds.length === 0
+      ? []
+      : await db.query.policySets.findMany({
+          where: and(inArray(policySets.id, setIds), eq(policySets.orgId, orgId)),
+          columns: { id: true, kind: true, overridable: true },
         });
-  return {
-    policy,
-    isOverridable:
-      policy !== undefined && ["failed", "soft_failed"].includes(pc.status) && policyFailureIsOverridable(policy, pset),
+  const byId = new Map(sets.map((row) => [row.id, row]));
+  return (check: PcItem) => {
+    const policy = policiesById.get(check.policyId ?? "");
+    const isOverridable =
+      policy !== undefined &&
+      ["failed", "soft_failed"].includes(check.status) &&
+      policyFailureIsOverridable(policy, byId.get(setIdFor(check) ?? ""));
+    return { policy, isOverridable };
   };
 }
 
@@ -1380,26 +1487,26 @@ export const policyRoutes = new Elysia({ name: "policies" })
       // the reference format list filters (policies.mdx): filter[kind]=sentinel|opa, and a
       // name search. the reference format documents search[name]; the legacy q alias is kept
       // for backward compatibility (matches the workspaces list endpoint).
-      const { kind, searchName, number, size } = resolvePolicySetListQuery(request);
+      const { kind, searchName } = resolvePolicySetListQuery(request);
       const where = policyListWhere(org.id, kind, searchName);
-      const [polList, countRows] = await Promise.all([
-        db.query.policies.findMany({
-          where,
-          orderBy: [asc(policies.name), asc(policies.id)],
-          limit: size,
-          offset: (number - 1) * size,
-        }),
-        db.select({ total: count() }).from(policies).where(where),
-      ]);
-      const totalCount = countRows[0]?.total ?? 0;
-      return {
-        data: await Promise.all(
-          (polList as unknown as PolicyRow[]).map(
-            async (pol): Promise<Record<string, unknown>> => policyResource(pol, org.name),
-          ),
-        ),
-        ...pagination(request, number, size, totalCount),
-      };
+      const target = new URL(request.url).searchParams.get("filter[available-for-policy-set]");
+      if (target === null) return policyPage(request, org.id, org.name, where);
+      const ps = await db.query.policySets.findFirst({
+        where: and(eq(policySets.id, target), eq(policySets.orgId, org.id)),
+      });
+      if (!ps) {
+        (set as { status: number }).status = 404;
+        return { errors: [{ status: "404", title: "Not Found" }] };
+      }
+      if (!allowsManagedPolicies(ps, await versionedPolicySetIds(db, [target])))
+        return invalidPolicy(set, "This policy set does not support individually managed policies");
+      return policyPage(
+        request,
+        org.id,
+        org.name,
+        and(where, eq(policies.kind, ps.kind), shareablePolicy(db, org.id), not(inPolicySet(db, target, org.id))),
+        false,
+      );
     },
   )
   .post(
@@ -1424,47 +1531,9 @@ export const policyRoutes = new Elysia({ name: "policies" })
         (set as { status: number }).status = 422;
         return { errors: [{ status: "422", title: "Unprocessable Entity", detail: scalars.error }] };
       }
-      const id = newResourceId("pol");
-      const attachment = await resolvePolicySetAttachment(data, org.id);
-      if ("error" in attachment) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: attachment.error }] };
-      }
-      const createdAt = Date.now();
-      const { name, description, kind, enforcementLevel, query, source } = scalars.value;
-      const policySetId = attachment.value;
-      await db.insert(policies).values({
-        id,
-        orgId: org.id,
-        policySetId,
-        name,
-        description,
-        kind,
-        enforcementLevel,
-        query,
-        source,
-        createdAt,
-      });
-      (set as { status: number }).status = 201;
-      return {
-        data: await policyResource(
-          {
-            id,
-            orgId: org.id,
-            policySetId,
-            policySetVersionId: null,
-            name,
-            description,
-            kind,
-            enforcementLevel,
-            query,
-            source,
-            sourcePath: null,
-            createdAt,
-          },
-          org.name,
-        ),
-      };
+      const attachment = policyCreationSetIds(data);
+      if ("error" in attachment) return invalidPolicy(set, attachment.error);
+      return createManualPolicy(org.id, org.name, attachment.ids, scalars.value, set);
     },
   )
   .put(
@@ -1473,18 +1542,10 @@ export const policyRoutes = new Elysia({ name: "policies" })
       // go-tfe Policies.Upload PUTs the raw policy content to
       // /policies/:id/upload; store the uploaded policy source separately from an OPA query.
       const policyId = params["policy_id"] ?? "";
-      const scope = await loadPolicyPatchScope(policyId, user?.id, tokenOrgId, tokenTeamId, "manage-policies");
-      if ("notFound" in scope) {
+      const org = await policyManagementOrg(policyId, user?.id, tokenOrgId, tokenTeamId);
+      if (org === undefined) {
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      // VCS-backed policy sets own their policy content in the repository.
-      const parentSet = scope.value.ps;
-      if (parentSet !== undefined && parentSet.vcsRepo !== null) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [{ status: "422", title: "Unprocessable Entity", detail: "Policy content is managed by VCS" }],
-        };
       }
       const content = coerceUploadText(body);
       if (content === null) {
@@ -1499,10 +1560,16 @@ export const policyRoutes = new Elysia({ name: "policies" })
           ],
         };
       }
-      await db
-        .update(policies)
-        .set({ source: content.trim() === "" ? null : content })
-        .where(eq(policies.id, policyId));
+      const written = await db.transaction(async (tx) => {
+        const [current] = await lockPolicies(tx, [policyId], org.id);
+        if (!current) return false;
+        await tx
+          .update(policies)
+          .set({ source: content.trim() === "" ? null : content })
+          .where(eq(policies.id, policyId));
+        return true;
+      }, policyTransactionOptions);
+      if (!written) return invalidPolicy(set, "Policy content is managed by its source");
       (set as { status: number }).status = 204;
       return new Response(null, { status: 204 });
     },
@@ -1603,7 +1670,7 @@ export const policyRoutes = new Elysia({ name: "policies" })
       if (effectiveSets.length === 0) return { data: [], ...pagination(request, number, size, totalCount) };
 
       const effectiveIds = effectiveSets.map((policySet: PsItem): string => policySet.id);
-      const [directLinks, projectLinks, effectivePolicies] = await Promise.all([
+      const [directLinks, projectLinks, effectivePolicies, versioned] = await Promise.all([
         db.query.policySetWorkspaces.findMany({
           where: and(
             eq(policySetWorkspaces.workspaceId, workspaceId),
@@ -1618,7 +1685,8 @@ export const policyRoutes = new Elysia({ name: "policies" })
                 inArray(policySetProjects.policySetId, effectiveIds),
               ),
             }),
-        db.query.policies.findMany({ where: inArray(policies.policySetId, effectiveIds) }),
+        policyLinksForSets(db, effectiveIds, workspace.orgId),
+        versionedPolicySetIds(db, effectiveIds),
       ]);
       const directIds = new Set(directLinks.map((link: Readonly<{ policySetId: string }>): string => link.policySetId));
       const projectIds = new Set(
@@ -1626,8 +1694,7 @@ export const policyRoutes = new Elysia({ name: "policies" })
       );
       const policyCounts = new Map<string, number>();
       for (const policy of effectivePolicies) {
-        if (policy.policySetId !== null)
-          policyCounts.set(policy.policySetId, (policyCounts.get(policy.policySetId) ?? 0) + 1);
+        policyCounts.set(policy.policySetId, (policyCounts.get(policy.policySetId) ?? 0) + 1);
       }
 
       return {
@@ -1637,7 +1704,7 @@ export const policyRoutes = new Elysia({ name: "policies" })
               id: policySet.id,
               type: "policy-sets",
               attributes: {
-                ...(await policySetAttributes(policySet)),
+                ...(await policySetAttributes(policySet, versioned)),
                 "policy-count": policyCounts.get(policySet.id) ?? 0,
                 scope:
                   policySet.global === true
@@ -1687,15 +1754,13 @@ export const policyRoutes = new Elysia({ name: "policies" })
       if (filters.length === 0) return { data: [], ...pagination(request, number, size, totalCount) };
       const psIds = filters.map((ps: PsItem): string => ps.id);
       // Batch the per-set relationships (workspaces/projects/exclusions/policies).
-      const [wsRows, projRows, exclRows, policyRows, stackRows] = await Promise.all([
+      const [wsRows, projRows, exclRows, policyRows, stackRows, versioned] = await Promise.all([
         db.query.policySetWorkspaces.findMany({ where: inArray(policySetWorkspaces.policySetId, psIds) }),
         db.query.policySetProjects.findMany({ where: inArray(policySetProjects.policySetId, psIds) }),
         db.query.policySetExclusions.findMany({ where: inArray(policySetExclusions.policySetId, psIds) }),
-        db.query.policies.findMany({
-          where: inArray(policies.policySetId, psIds),
-          columns: { id: true, policySetId: true },
-        }),
+        policyLinksForSets(db, psIds, org.id),
         db.query.policySetStacks.findMany({ where: inArray(policySetStacks.policySetId, psIds) }),
+        versionedPolicySetIds(db, psIds),
       ]);
       const stackBySet = groupByPolicySetId(stackRows);
       const projBySet = groupByPolicySetId(projRows);
@@ -1707,7 +1772,7 @@ export const policyRoutes = new Elysia({ name: "policies" })
           async (ps: PsItem): Promise<Record<string, unknown>> => ({
             id: ps.id,
             type: "policy-sets",
-            attributes: await policySetAttributes(ps),
+            attributes: await policySetAttributes(ps, versioned),
             relationships: {
               organization: { data: { id: org.name, type: "organizations" } },
               workspaces: {
@@ -1776,36 +1841,40 @@ export const policyRoutes = new Elysia({ name: "policies" })
         (set as { status: number }).status = 422;
         return { errors: [{ status: "422", title: "Unprocessable Entity", detail: content.error }] };
       }
-      const attachment = await validatePolicyAttachments(
-        content.value.policyRelationship["data"] ?? [],
-        org.id,
-        scalars.value.kind,
-      );
-      if ("error" in attachment) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: attachment.error }] };
-      }
-      await db.insert(policySets).values({
-        id,
-        orgId: org.id,
-        ...scalars.value,
-        policiesPath: content.value.policiesPath,
-        vcsRepo: content.value.vcsRepo,
-        policyUpdatePatterns: content.value.patterns,
-        createdAt: Date.now(),
-      });
-      if (initialWorkspaces.ids.length > 0) {
-        await db
-          .insert(policySetWorkspaces)
-          .values(
-            initialWorkspaces.ids.map((workspaceId) => ({ id: newResourceId("psw"), policySetId: id, workspaceId })),
-          );
-      }
-      const created = await db.query.policySets.findFirst({ where: eq(policySets.id, id) });
-      if (created === undefined) throw new Error("Policy set disappeared after creation");
-      // Attach any policy_ids supplied at create so the policies relationship
-      // round-trips (otherwise the provider sees drift on every re-apply).
-      await attachPoliciesToSet(attachment.ids, org.id, id);
+      const relationship = content.value.policyRelationship;
+      const attachment = validatePolicyReferenceIds("data" in relationship ? relationship["data"] : []);
+      if ("error" in attachment) return invalidPolicy(set, attachment.error);
+      const result = await db.transaction(async (tx) => {
+        const checked = await validatePolicyAttachments(tx, attachment.ids, {
+          id,
+          orgId: org.id,
+          kind: scalars.value.kind,
+        });
+        if ("error" in checked) return checked;
+        const [created] = await tx
+          .insert(policySets)
+          .values({
+            id,
+            orgId: org.id,
+            ...scalars.value,
+            policiesPath: content.value.policiesPath,
+            vcsRepo: content.value.vcsRepo,
+            policyUpdatePatterns: content.value.patterns,
+            createdAt: Date.now(),
+          })
+          .returning();
+        if (!created) throw new Error("Policy set disappeared after creation");
+        if (initialWorkspaces.ids.length > 0)
+          await tx
+            .insert(policySetWorkspaces)
+            .values(
+              initialWorkspaces.ids.map((workspaceId) => ({ id: newResourceId("psw"), policySetId: id, workspaceId })),
+            );
+        await attachPolicies(tx, [id], checked.ids);
+        return { created };
+      }, policyTransactionOptions);
+      if ("error" in result) return invalidPolicy(set, result.error);
+      const { created } = result;
       (set as { status: number }).status = 201;
       return {
         data: {
@@ -1852,31 +1921,36 @@ export const policyRoutes = new Elysia({ name: "policies" })
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
       const { data, attributes } = parsePatchPayload(body);
-      const updates: Partial<typeof policySets.$inferInsert> = {};
-      const content = await resolvePolicySetPatchContent(ps, attributes);
-      if ("error" in content) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: content.error }] };
-      }
-      const linksError = await resolvePolicySetPatchLinks(
-        data,
-        policySetId,
-        content.value.vcsRepo,
-        attributes["vcs-repo"] !== undefined,
-        ps.vcsRepo !== null,
-      );
-      if (linksError !== null) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: linksError }] };
-      }
-      const fieldsError = await applyPolicySetPatchFields(attributes, ps, policySetId, content.value, updates);
-      if (fieldsError !== null) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: fieldsError }] };
-      }
-      if (Object.keys(updates).length > 0)
-        await db.update(policySets).set(updates).where(eq(policySets.id, policySetId));
-      const updated = await db.query.policySets.findFirst({ where: eq(policySets.id, policySetId) });
+      const result = await db.transaction(async (tx) => {
+        const [current] = await lockPolicySets(tx, [policySetId], ps.orgId);
+        if (current === undefined) return { updated: undefined };
+        const updates: Partial<typeof policySets.$inferInsert> = {};
+        const content = await resolvePolicySetPatchContent(tx, current, attributes);
+        if ("error" in content) return content;
+        const linksError = await resolvePolicySetPatchLinks(
+          tx,
+          data,
+          policySetId,
+          content.value.vcsRepo,
+          attributes["vcs-repo"] !== undefined,
+          current.vcsRepo !== null,
+        );
+        if (linksError !== null) return { error: linksError };
+        const fieldsError = await applyPolicySetPatchFields(
+          tx,
+          attributes,
+          current,
+          policySetId,
+          content.value,
+          updates,
+        );
+        if (fieldsError !== null) return { error: fieldsError };
+        if (Object.keys(updates).length > 0)
+          await tx.update(policySets).set(updates).where(eq(policySets.id, policySetId));
+        return { updated: await tx.query.policySets.findFirst({ where: eq(policySets.id, policySetId) }) };
+      }, policyTransactionOptions);
+      if ("error" in result) return invalidPolicy(set, result.error);
+      const { updated } = result;
       if (updated === undefined) {
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
@@ -1909,10 +1983,16 @@ export const policyRoutes = new Elysia({ name: "policies" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const versions = await db.query.policySetVersions.findMany({
-        where: eq(policySetVersions.policySetId, policySetId),
-      });
-      await db.delete(policySets).where(eq(policySets.id, policySetId));
+      const versions = await db.transaction(async (tx) => {
+        const [current] = await lockPolicySets(tx, [policySetId], ps.orgId);
+        if (!current) return [];
+        const archives = await tx.query.policySetVersions.findMany({
+          where: eq(policySetVersions.policySetId, policySetId),
+        });
+        await detachManualPolicies(tx, current);
+        await tx.delete(policySets).where(eq(policySets.id, policySetId));
+        return archives;
+      }, policyTransactionOptions);
       await Promise.all(
         versions.map(async (version: PolicySetVersionItem): Promise<void> => {
           if (version.archivePath !== null) await rm(version.archivePath, { force: true });
@@ -1941,19 +2021,6 @@ export const policyRoutes = new Elysia({ name: "policies" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const attachedPolicy = await db.query.policies.findFirst({ where: eq(policies.policySetId, policySetId) });
-      if (policySet.vcsRepo !== null || attachedPolicy !== undefined) {
-        (set as { status: number }).status = 422;
-        return {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail: "Policy set does not support direct version uploads",
-            },
-          ],
-        };
-      }
       const now = Date.now();
       const version = {
         id: newResourceId("polsetver"),
@@ -1968,7 +2035,18 @@ export const policyRoutes = new Elysia({ name: "policies" })
         createdAt: now,
         updatedAt: now,
       } satisfies typeof policySetVersions.$inferInsert;
-      await db.insert(policySetVersions).values(version);
+      const uploaded = await db.transaction(async (tx) => {
+        const [current] = await lockPolicySets(tx, [policySetId], policySet.orgId);
+        if (!current || current.vcsRepo !== null || (await hasManualLinks(tx, policySetId))) return false;
+        const owned = await tx.query.policies.findFirst({
+          where: eq(policies.policySetId, policySetId),
+          columns: { id: true },
+        });
+        if (owned !== undefined) return false;
+        await tx.insert(policySetVersions).values(version);
+        return true;
+      }, policyTransactionOptions);
+      if (!uploaded) return invalidPolicy(set, "Policy set does not support direct version uploads");
       (set as { status: number }).status = 201;
       return { data: policySetVersionResource(version, request, true) };
     },
@@ -2066,77 +2144,11 @@ export const policyRoutes = new Elysia({ name: "policies" })
     },
   )
   // --- Policy Set Relationships ---
-  .post(
-    "/api/v2/policy-sets/:policy_set_id/relationships/policies",
-    async ({
-      params,
-      body,
-      user,
-      orgId: tokenOrgId,
-      teamId: tokenTeamId,
-      set,
-    }: ParamCtx): Promise<Record<string, never> | { errors: { status: string; title: string; detail?: string }[] }> => {
-      const policySetId = params["policy_set_id"] ?? "";
-      const ps = await db.query.policySets.findFirst({ where: eq(policySets.id, policySetId) });
-      if (
-        ps === undefined ||
-        !(await checkOrganizationPermission(ps.orgId, user?.id, tokenOrgId, tokenTeamId ?? null, "manage-policies"))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (ps.vcsRepo !== null) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity" }] };
-      }
-      const attachment = await validatePolicyAttachments(policyAttachmentData(body), ps.orgId, ps.kind);
-      if ("error" in attachment) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: attachment.error }] };
-      }
-      await attachPoliciesToSet(attachment.ids, ps.orgId, policySetId);
-      (set as { status: number }).status = 204;
-      return {};
-    },
+  .post("/api/v2/policy-sets/:policy_set_id/relationships/policies", async (ctx: ParamCtx) =>
+    changePolicyMembership(ctx, false),
   )
-  .delete(
-    "/api/v2/policy-sets/:policy_set_id/relationships/policies",
-    async ({
-      params,
-      body,
-      user,
-      orgId: tokenOrgId,
-      teamId: tokenTeamId,
-      set,
-    }: ParamCtx): Promise<Record<string, never> | { errors: { status: string; title: string }[] }> => {
-      const policySetId = params["policy_set_id"] ?? "";
-      const ps = await db.query.policySets.findFirst({ where: eq(policySets.id, policySetId) });
-      if (
-        ps === undefined ||
-        !(await checkOrganizationPermission(ps.orgId, user?.id, tokenOrgId, tokenTeamId ?? null, "manage-policies"))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      if (ps.vcsRepo !== null) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity" }] };
-      }
-      const references = validatePolicyReferenceIds(policyAttachmentData(body));
-      if ("error" in references) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity" }] };
-      }
-      // Empty removal sets are a no-op, never shorthand for detach-all.
-      if (references.ids.length > 0) {
-        await db
-          .update(policies)
-          .set({ policySetId: null })
-          .where(and(eq(policies.policySetId, policySetId), inArray(policies.id, references.ids)));
-      }
-      (set as { status: number }).status = 204;
-      return {};
-    },
+  .delete("/api/v2/policy-sets/:policy_set_id/relationships/policies", async (ctx: ParamCtx) =>
+    changePolicyMembership(ctx, true),
   )
   .post(
     "/api/v2/policy-sets/:policy_set_id/relationships/workspaces",
@@ -2607,25 +2619,7 @@ export const policyRoutes = new Elysia({ name: "policies" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const { number, size } = pageRequest(request);
-      const where = eq(policies.policySetId, policySetId);
-      const [polList, countRows] = await Promise.all([
-        db.query.policies.findMany({
-          where,
-          orderBy: [asc(policies.name), asc(policies.id)],
-          limit: size,
-          offset: (number - 1) * size,
-        }),
-        db.select({ total: count() }).from(policies).where(where),
-      ]);
-      const totalCount = countRows[0]?.total ?? 0;
-      const orgName = await organizationName(ps.orgId);
-      return {
-        data: await Promise.all(
-          polList.map(async (p: PolItem): Promise<Record<string, unknown>> => policyResource(p, orgName)),
-        ),
-        ...pagination(request, number, size, totalCount),
-      };
+      return policyPage(request, ps.orgId, await organizationName(ps.orgId), inPolicySet(db, policySetId, ps.orgId));
     },
   )
   .post(
@@ -2649,53 +2643,20 @@ export const policyRoutes = new Elysia({ name: "policies" })
         (set as { status: number }).status = 422;
         return { errors: [{ status: "422", title: "Unprocessable Entity", detail: "data.type must be policies" }] };
       }
-      const scalars = resolveSetPolicyCreateScalars(attributes, ps.kind);
-      if ("error" in scalars) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: scalars.error }] };
-      }
-      const id = newResourceId("pol");
-      const createdAt = Date.now();
-      const { name, description, kind, enforcementLevel, query, source } = scalars.value;
-      await db.insert(policies).values({
-        id,
-        orgId: ps.orgId,
-        policySetId,
-        name,
-        description,
-        kind,
-        enforcementLevel,
-        query,
-        source,
-        createdAt,
-      });
-      (set as { status: number }).status = 201;
-      return {
-        data: await policyResource(
-          {
-            id,
-            orgId: ps.orgId,
-            policySetId,
-            policySetVersionId: null,
-            name,
-            description,
-            kind,
-            enforcementLevel,
-            query,
-            source,
-            sourcePath: null,
-            createdAt,
-          },
-          await organizationName(ps.orgId),
-        ),
-      };
+      if (attributes["kind"] !== undefined && attributes["kind"] !== ps.kind)
+        return invalidPolicy(set, "A policy kind must match its policy set kind");
+      if (ps.kind === "tfpolicy")
+        return invalidPolicy(set, "tfpolicy policies must be managed through policy set versions");
+      const scalars = resolvePolicyCreateScalars({ ...attributes, kind: ps.kind });
+      if ("error" in scalars) return invalidPolicy(set, scalars.error);
+      return createManualPolicy(ps.orgId, await organizationName(ps.orgId), [ps.id], scalars.value, set);
     },
   )
   .get(
     "/api/v2/policies/:policy_id",
     async ({ params, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
       const policyId = params["policy_id"] ?? "";
-      const pol = await db.query.policies.findFirst({ where: eq(policies.id, policyId) });
+      const [pol] = await db.select(policyFields(true)).from(policies).where(eq(policies.id, policyId)).limit(1);
       if (pol === undefined) {
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
@@ -2713,45 +2674,40 @@ export const policyRoutes = new Elysia({ name: "policies" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      return { data: await policyResource(pol, org.name) };
+      const memberships = await policySetIdsByPolicy(db, [policyId], org.id);
+      return { data: policyResource(pol, org.name, memberships.get(policyId) ?? []) };
     },
   )
   .patch(
     "/api/v2/policies/:policy_id",
     async ({ params, body, user, orgId: tokenOrgId, teamId: tokenTeamId, set }: ParamCtx): Promise<unknown> => {
       const policyId = params["policy_id"] ?? "";
-      const scope = await loadPolicyPatchScope(policyId, user?.id, tokenOrgId, tokenTeamId, "manage-policies");
-      if ("notFound" in scope) {
+      const org = await policyManagementOrg(policyId, user?.id, tokenOrgId, tokenTeamId);
+      if (org === undefined) {
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const { pol, org, ps } = scope.value;
       const { data, attributes } = parsePatchPayload(body);
-      const patchable = checkPolicyPatchable(ps, data?.["type"]);
-      if (patchable !== null) {
-        (set as { status: number }).status = 422;
-        return patchable.detail === undefined
-          ? { errors: [{ status: "422", title: "Unprocessable Entity" }] }
-          : { errors: [{ status: "422", title: "Unprocessable Entity", detail: patchable.detail }] };
-      }
+      if (data?.["type"] !== "policies") return invalidPolicy(set, "data.type must be policies");
       const updates: Partial<typeof policies.$inferInsert> = {};
       const scalarsError = applyPolicyPatchScalars(attributes, updates);
-      if (scalarsError !== null) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: scalarsError }] };
-      }
-      const enforcementError = resolvePolicyPatchEnforcement(attributes, pol, ps, updates);
-      if (enforcementError !== null) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: enforcementError }] };
-      }
-      if (Object.keys(updates).length > 0) await db.update(policies).set(updates).where(eq(policies.id, policyId));
-      const updated = await db.query.policies.findFirst({ where: eq(policies.id, policyId) });
-      if (updated === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      return { data: await policyResource(updated, org.name) };
+      if (scalarsError !== null) return invalidPolicy(set, scalarsError);
+      const result = await db.transaction(async (tx) => {
+        const [locked] = await lockPolicies(tx, [policyId], org.id);
+        if (locked === undefined) return { error: "Policy content is managed by its source" };
+        const current = await tx.query.policies.findFirst({ where: eq(policies.id, policyId) });
+        if (!current) throw new Error("Policy disappeared during update");
+        const setIds = (await policySetIdsByPolicy(tx, [policyId], org.id)).get(policyId) ?? [];
+        const error = resolvePolicyPatchEnforcement(attributes, current, setIds.length > 0, updates);
+        if (error !== null) return { error };
+        const [updated] =
+          Object.keys(updates).length === 0
+            ? [current]
+            : await tx.update(policies).set(updates).where(eq(policies.id, policyId)).returning();
+        if (!updated) throw new Error("Policy disappeared during update");
+        return { data: policyResource(updated, org.name, setIds) };
+      }, policyTransactionOptions);
+      return result.error === undefined ? result : invalidPolicy(set, result.error);
     },
   )
   .delete(
@@ -2764,33 +2720,18 @@ export const policyRoutes = new Elysia({ name: "policies" })
       set,
     }: ParamCtx): Promise<Record<string, never> | { errors: { status: string; title: string }[] }> => {
       const policyId = params["policy_id"] ?? "";
-      const pol = await db.query.policies.findFirst({ where: eq(policies.id, policyId) });
-      if (pol === undefined) {
+      const org = await policyManagementOrg(policyId, user?.id, tokenOrgId, tokenTeamId);
+      if (org === undefined) {
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const resolvedOrgId = await resolvePolicyOrgId(pol);
-      if (resolvedOrgId === null) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const org = await db.query.organizations.findFirst({ where: eq(organizations.id, resolvedOrgId) });
-      if (
-        org === undefined ||
-        !(await checkOrganizationPermission(org.id, user?.id, tokenOrgId, tokenTeamId ?? null, "manage-policies"))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-      const ps =
-        pol.policySetId !== null
-          ? await db.query.policySets.findFirst({ where: eq(policySets.id, pol.policySetId) })
-          : undefined;
-      if (ps !== undefined && ps.vcsRepo !== null) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity" }] };
-      }
-      await db.delete(policies).where(eq(policies.id, policyId));
+      const deleted = await db.transaction(async (tx) => {
+        const [current] = await lockPolicies(tx, [policyId], org.id);
+        if (!current) return false;
+        await tx.delete(policies).where(eq(policies.id, policyId));
+        return true;
+      }, policyTransactionOptions);
+      if (!deleted) return invalidPolicy(set, "Policy content is managed by its source");
       (set as { status: number }).status = 204;
       return {};
     },
@@ -2816,28 +2757,7 @@ export const policyRoutes = new Elysia({ name: "policies" })
       const pcList = (await db.query.policyChecks.findMany({ where: eq(policyChecks.runId, runId) })).filter(
         (check) => !isPolicyEvaluationCheckpoint(check),
       );
-      const policyIds = [
-        ...new Set(pcList.flatMap((check): string[] => (check.policyId === null ? [] : [check.policyId]))),
-      ];
-      const policyList =
-        policyIds.length === 0 ? [] : await db.query.policies.findMany({ where: inArray(policies.id, policyIds) });
-      const policiesById = new Map(policyList.map((policy): [string, PolItem] => [policy.id, policy]));
-      const setIds = [
-        ...new Set(
-          pcList.flatMap((check): string[] => {
-            const setId = check.policySetId ?? policiesById.get(check.policyId ?? "")?.policySetId ?? null;
-            return setId === null ? [] : [setId];
-          }),
-        ),
-      ];
-      const setList =
-        setIds.length === 0
-          ? []
-          : await db.query.policySets.findMany({
-              where: inArray(policySets.id, setIds),
-              columns: { id: true, kind: true, overridable: true },
-            });
-      const setsById = new Map(setList.map((row) => [row.id, row]));
+      const contextFor = await policyCheckContexts(pcList, ws.orgId);
       const canOverride = await checkWorkspacePermission(
         ws,
         user?.id,
@@ -2847,13 +2767,9 @@ export const policyRoutes = new Elysia({ name: "policies" })
       );
       return {
         data: pcList.map((check: PcItem): Record<string, unknown> => {
-          const policy = check.policyId === null ? undefined : policiesById.get(check.policyId);
-          const setId = check.policySetId ?? policy?.policySetId ?? null;
+          const { policy, isOverridable } = contextFor(check);
           return policyCheckResource(check, policy, {
-            isOverridable:
-              policy !== undefined &&
-              ["failed", "soft_failed"].includes(check.status) &&
-              policyFailureIsOverridable(policy, setsById.get(setId ?? "")),
+            isOverridable,
             canOverride: canOverride && ["failed", "soft_failed"].includes(check.status),
           });
         }),
@@ -2882,7 +2798,7 @@ export const policyRoutes = new Elysia({ name: "policies" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const { policy, isOverridable } = await resolvePolicyCheckContext(pc);
+      const { policy, isOverridable } = (await policyCheckContexts([pc], ws.orgId))(pc);
       const canOverride = await checkWorkspacePermission(
         ws,
         user?.id,

@@ -41,8 +41,8 @@ describe("Organization create/update defaults (ORG-010)", () => {
   afterAll(async () => {
     await db.delete(organizationMemberships).where(eq(organizationMemberships.userId, userId));
     // Clean up all orgs created in this run by name.
-    for (const name of [`${prefix}defaults`, `${prefix}update`, `${prefix}badbin`, `${prefix}badmode`]) {
-      await db.delete(organizations).where(eq(organizations.name, name));
+    for (const name of ["defaults", "update", "badbin", "badmode", "agent", "badpool", "foreign"]) {
+      await db.delete(organizations).where(eq(organizations.name, `${prefix}${name}`));
     }
     await db.delete(apiTokens).where(eq(apiTokens.token, token));
     await db.delete(users).where(eq(users.id, userId));
@@ -90,6 +90,11 @@ describe("Organization create/update defaults (ORG-010)", () => {
     });
     expect(created.status).toBe(201);
 
+    const projects = await request(`/api/v2/organizations/${orgName}/projects`);
+    expect((await projects.json()).data[0].attributes).toMatchObject({
+      "is-default": true,
+      "default-execution-mode": "local",
+    });
     // PATCH only the email — everything else must be preserved.
     const patched = await request(`/api/v2/organizations/${orgName}`, "PATCH", {
       data: {
@@ -108,6 +113,80 @@ describe("Organization create/update defaults (ORG-010)", () => {
     expect(attrs["user-tokens-enabled"]).toBe(true);
     expect(attrs["allow-force-delete-workspaces"]).toBe(true);
     expect(attrs["aggregated-commit-status-enabled"]).toBe(true);
+  });
+
+  async function organizationWithPool(name: string) {
+    const endpoint = `/api/v2/organizations/${name}`;
+    const created = await request("/api/v2/organizations", "POST", {
+      data: { type: "organizations", attributes: { name } },
+    });
+    expect(created.status).toBe(201);
+    const pool = await request(`${endpoint}/agent-pools`, "POST", {
+      data: { type: "agent-pools", attributes: { name: "default-pool" } },
+    });
+    expect(pool.status).toBe(201);
+    return { endpoint, id: (await pool.json()).data.id as string };
+  }
+
+  async function expectDefaults(response: Response, mode: string, poolId: string | null) {
+    expect(response.status).toBe(200);
+    const { data } = await response.json();
+    expect(data.attributes["default-execution-mode"]).toBe(mode);
+    expect(data.relationships["default-agent-pool"].data).toEqual(
+      poolId === null ? null : { type: "agent-pools", id: poolId },
+    );
+  }
+
+  it("assigns the provider's default agent pool and clears it on a mode-only reset", async () => {
+    const { endpoint, id } = await organizationWithPool(`${prefix}agent`);
+    const assigned = await request(endpoint, "PATCH", {
+      data: {
+        type: "organizations",
+        attributes: { "default-execution-mode": "agent" },
+        relationships: { "default-agent-pool": { data: { type: "agent-pools", id } } },
+      },
+    });
+    await expectDefaults(assigned, "agent", id);
+    await expectDefaults(await request(endpoint), "agent", id);
+    const unrelated = await request(endpoint, "PATCH", {
+      data: { type: "organizations", attributes: { email: "agent@homelab.local" } },
+    });
+    await expectDefaults(unrelated, "agent", id);
+    const reset = await request(endpoint, "PATCH", {
+      data: { type: "organizations", attributes: { "default-execution-mode": "remote" } },
+    });
+    await expectDefaults(reset, "remote", null);
+    await expectDefaults(await request(endpoint), "remote", null);
+
+    const legacy = await request(endpoint, "PATCH", {
+      data: { type: "organizations", attributes: { "default-execution-mode": "agent", "default-agent-pool-id": id } },
+    });
+    await expectDefaults(legacy, "agent", id);
+    const local = await request(endpoint, "PATCH", {
+      data: { type: "organizations", attributes: { "default-execution-mode": "local" } },
+    });
+    await expectDefaults(local, "local", null);
+  });
+
+  it("rejects malformed, foreign or incompatible pool assignments without changing the organization", async () => {
+    const { endpoint, id } = await organizationWithPool(`${prefix}badpool`);
+    const foreign = await organizationWithPool(`${prefix}foreign`);
+    for (const [mode, linkage] of [
+      ["agent", { type: "workspaces", id }],
+      ["agent", { type: "agent-pools" }],
+      ["agent", { type: "agent-pools", id: foreign.id }],
+      ["remote", { type: "agent-pools", id }],
+    ]) {
+      const rejected = await request(endpoint, "PATCH", {
+        data: {
+          type: "organizations",
+          attributes: { "default-execution-mode": mode },
+          relationships: { "default-agent-pool": { data: linkage } },
+        },
+      });
+      expect(rejected.status).toBe(422);
+    }
+    await expectDefaults(await request(endpoint), "remote", null);
   });
 
   it("rejects an invalid default-iac-binary on create (strict allowlist)", async () => {

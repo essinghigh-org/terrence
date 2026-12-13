@@ -1,3 +1,4 @@
+import { matchesStateMd5 } from "../state-checksum";
 import { createHash } from "node:crypto";
 import { and, desc, eq, isNull, or } from "drizzle-orm";
 import { db } from "../../db";
@@ -10,7 +11,7 @@ import {
   statePayloadError,
 } from "../validation";
 import { fenceStateWorkspace, stateReservationObsolete } from "../state-reservations";
-import { replaceStateOutputIndex } from "../state-output-index";
+import { prepareStateIndex, replaceStateOutputIndex } from "../state-output-index";
 import type { DeepReadonly } from "../utils";
 
 type StateVersion = Readonly<typeof stateVersions.$inferSelect>;
@@ -36,7 +37,7 @@ export type CommitStateVersionResult = Readonly<
     }
 >;
 
-function stateLineageError(
+export function stateLineageError(
   previousState: Readonly<{ statePayload: string | null }> | undefined,
   incomingState: Readonly<Record<string, unknown>>,
 ): string | null {
@@ -44,12 +45,7 @@ function stateLineageError(
   if (typeof previousState.statePayload !== "string" || previousState.statePayload === "") {
     return "State lineage cannot be validated because the workspace history has no state payload";
   }
-  let previous: Record<string, unknown> | null;
-  try {
-    previous = parseTerraformStatePayload(decodeStatePayload(previousState.statePayload));
-  } catch {
-    previous = null;
-  }
+  const previous = parseTerraformStatePayload(previousState.statePayload);
   if (previous === null) {
     return "State lineage cannot be validated because the workspace history contains an invalid state payload";
   }
@@ -58,11 +54,6 @@ function stateLineageError(
 
 function sha256(payload: string): string {
   return createHash("sha256").update(payload).digest("hex");
-}
-
-function md5Matches(rawState: string, expected: string): boolean {
-  const digest = createHash("md5").update(rawState).digest();
-  return expected === digest.toString("base64") || expected.toLowerCase() === digest.toString("hex");
 }
 
 function conflict(
@@ -101,7 +92,7 @@ function validateReservationPayload(reservation: StateVersion, rawState: string)
   }
   if (
     (reservation.expectedLineage !== null && parsedTerraformState["lineage"] !== reservation.expectedLineage) ||
-    (reservation.expectedMd5 !== null && !md5Matches(rawState, reservation.expectedMd5))
+    (reservation.expectedMd5 !== null && !matchesStateMd5(rawState, reservation.expectedMd5))
   ) {
     return {
       ok: false,
@@ -141,7 +132,6 @@ async function commitPendingReservation(
   workspace: Workspace,
   parsedTerraformState: Readonly<Record<string, unknown>>,
   rawState: string,
-  incomingSha256: string,
   now: number,
 ): Promise<CommitStateVersionResult> {
   const workspaceRow = workspace as WorkspaceRow;
@@ -155,6 +145,7 @@ async function commitPendingReservation(
   const current = await tx.query.stateVersions.findFirst({
     where: and(eq(stateVersions.workspaceId, reservation.workspaceId), eq(stateVersions.status, "finalized")),
     orderBy: [desc(stateVersions.serial)],
+    columns: { serial: true, statePayload: true },
   });
   if (current !== undefined && current.serial >= reservation.serial) {
     return conflict("content-already-uploaded", "State content was already uploaded");
@@ -165,13 +156,13 @@ async function commitPendingReservation(
   }
 
   const encrypted = await encryptStatePayload(rawState);
-  const decodedJsonState = reservation.jsonState === null ? null : decodeStatePayload(reservation.jsonState);
+  const index = prepareStateIndex(reservation.id, reservation.workspaceId, rawState, null);
   const finalized = await tx
     .update(stateVersions)
     .set({
       statePayload: encrypted,
       status: "finalized",
-      uploadSha256: incomingSha256,
+      ...index.columns,
     })
     .where(
       and(
@@ -185,7 +176,7 @@ async function commitPendingReservation(
     return conflict("content-already-uploaded", "State content was already uploaded");
   }
 
-  await replaceStateOutputIndex(tx, reservation.id, reservation.workspaceId, decodedJsonState, rawState);
+  await replaceStateOutputIndex(tx, reservation.id, index.rows);
   return { kind: "committed", stateVersionId: reservation.id };
 }
 
@@ -229,7 +220,7 @@ export async function commitStateVersion(input: CommitStateVersionInput): Promis
       }
       const payload = validateReservationPayload(reservation, input.rawState);
       if (!payload.ok) return payload.result;
-      return commitPendingReservation(tx, reservation, workspace, payload.parsed, input.rawState, incomingSha256, now);
+      return commitPendingReservation(tx, reservation, workspace, payload.parsed, input.rawState, now);
     });
   } catch (error: unknown) {
     if (isUniqueConstraintError(error)) {

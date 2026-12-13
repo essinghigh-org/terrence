@@ -1,7 +1,8 @@
 import { newResourceId } from "./resource-id";
-import { and, asc, eq, gt, inArray, lt, lte, or } from "drizzle-orm";
+import { and, asc, eq, exists, gt, inArray, lt, lte, or, sql } from "drizzle-orm";
 import { envFlag } from "./env";
-import { db } from "../db";
+import { db, sqliteWritesPaused } from "../db";
+import { isMaintenanceActive } from "./maintenance";
 import { durableJobs } from "../db/schema";
 import { log } from "./log";
 import { jitteredPollDelay } from "./poll-jitter";
@@ -22,15 +23,17 @@ import { PERSISTED_JOB_PAYLOAD_SCHEMA_VERSION, parsePersistedJobPayload } from "
 import { createOperationContext } from "./operation-context";
 import type { DeepReadonly } from "./types";
 
-export type DurableJobKind =
-  | "module-test"
-  | "stack-configuration"
-  | "stack-deployment"
-  | "explorer-inventory"
-  | "explorer-catalog"
-  | "plan-explanation"
-  | "vcs-webhook"
-  | "outbox-delivery";
+const DURABLE_JOB_KINDS = [
+  "module-test",
+  "stack-configuration",
+  "stack-deployment",
+  "explorer-inventory",
+  "explorer-catalog",
+  "plan-explanation",
+  "vcs-webhook",
+  "outbox-delivery",
+] as const;
+export type DurableJobKind = (typeof DURABLE_JOB_KINDS)[number];
 export type DurableJob = Readonly<typeof durableJobs.$inferSelect>;
 export type DurableJobContext = Readonly<{
   heartbeat: () => Promise<boolean>;
@@ -221,22 +224,22 @@ async function enqueueExistingDurableJob(
   return requeueExistingDurableJob(existing, payload, options, runAfter);
 }
 
-export async function enqueueDurableJob(
+/** Build a validated row for a new job, including when the owning change
+ * and its work must commit in one transaction. Existing jobs still use the
+ * normal enqueue path for admission, deduplication and rescheduling. */
+export function newDurableJob(
   kind: DurableJobKind,
   payload: Readonly<Record<string, unknown>>,
-  options: EnqueueDurableJobOptions = {},
-): Promise<DurableJob> {
-  const durablePayload = payloadWithBudgetMetadata(payload, options.budget);
-  parsePersistedJobPayload(kind, durablePayload, PERSISTED_JOB_PAYLOAD_SCHEMA_VERSION);
-  const existing = await enqueueExistingDurableJob(kind, durablePayload, options);
-  if (existing !== NO_EXISTING_DURABLE_JOB) return existing;
+  options: Pick<EnqueueDurableJobOptions, "dedupeKey" | "runAfter">,
+): typeof durableJobs.$inferSelect {
+  parsePersistedJobPayload(kind, payload, PERSISTED_JOB_PAYLOAD_SCHEMA_VERSION);
   const now = Date.now();
-  const row: typeof durableJobs.$inferInsert = {
+  return {
     id: newResourceId("job"),
     kind,
     dedupeKey: options.dedupeKey ?? null,
     status: "queued",
-    payload: durablePayload,
+    payload: { ...payload },
     payloadSchemaVersion: PERSISTED_JOB_PAYLOAD_SCHEMA_VERSION,
     attempts: 0,
     runAfter: options.runAfter ?? now,
@@ -248,20 +251,20 @@ export async function enqueueDurableJob(
     createdAt: now,
     updatedAt: now,
   };
-  if (options.budget !== undefined) {
-    await assertDurableJobBudget(
-      resourceBudgetJobFromInsert({
-        id: row.id,
-        kind: row.kind,
-        payload: durablePayload,
-        runAfter: row.runAfter ?? now,
-        createdAt: row.createdAt ?? now,
-      }),
-    );
-  }
+}
+
+export async function enqueueDurableJob(
+  kind: DurableJobKind,
+  payload: Readonly<Record<string, unknown>>,
+  options: EnqueueDurableJobOptions = {},
+): Promise<DurableJob> {
+  const row = newDurableJob(kind, payloadWithBudgetMetadata(payload, options.budget), options);
+  const existing = await enqueueExistingDurableJob(kind, row.payload, options);
+  if (existing !== NO_EXISTING_DURABLE_JOB) return existing;
+  if (options.budget !== undefined) await assertDurableJobBudget(resourceBudgetJobFromInsert(row));
   try {
     await db.insert(durableJobs).values(row);
-    return row as DurableJob;
+    return row;
   } catch (error: unknown) {
     if (options.dedupeKey === undefined) throw error;
     const existing = await db.query.durableJobs.findFirst({
@@ -271,6 +274,35 @@ export async function enqueueDurableJob(
     return existing;
   }
 }
+
+// This used to take a SQLite writer lock on every idle poll. A read checks
+// both ways work may become due, including leases for kinds owned by another
+// worker. Recheck the deadline in the UPDATE in case a heartbeat won the race.
+const durableActivity = db
+  .select({
+    expired: exists(
+      db
+        .select({ status: durableJobs.status })
+        .from(durableJobs)
+        .where(and(eq(durableJobs.status, "running"), lt(durableJobs.leaseExpiresAt, sql.placeholder("now")))),
+    ).mapWith(Boolean),
+    ready: exists(
+      db
+        .select({ status: durableJobs.status })
+        .from(durableJobs)
+        .where(
+          and(
+            // Use the (kind, status, run_after) index even when a large
+            // backlog consists entirely of jobs scheduled for later.
+            inArray(durableJobs.kind, DURABLE_JOB_KINDS),
+            eq(durableJobs.status, "queued"),
+            lte(durableJobs.runAfter, sql.placeholder("now")),
+          ),
+        ),
+    ).mapWith(Boolean),
+  })
+  .from(sql`(select 1) as activity`)
+  .prepare();
 
 async function requeueExpiredJobs(now: number): Promise<void> {
   await db
@@ -332,7 +364,9 @@ export async function claimDurableJob(
   now = Date.now(),
 ): Promise<DurableJob | undefined> {
   if (kinds.length === 0) return undefined;
-  await requeueExpiredJobs(now);
+  const [activity] = await durableActivity.execute({ now });
+  if (activity?.expired === true) await requeueExpiredJobs(now);
+  else if (activity?.ready !== true) return undefined;
   const config = parseResourceBudgetConfig();
   // Candidate reads are page-bounded but scan the admitted queue boundary so
   // older budget-blocked work cannot hide a later protected job.
@@ -656,7 +690,7 @@ export function startDurableJobWorker(handlers: Readonly<Partial<Record<DurableJ
       // Keeping this edge lazy avoids importing the execution sandbox while
       // standalone helpers (including agent authentication) use this module.
       const { workerQueueDraining } = await import("../worker");
-      if (workerQueueDraining()) return;
+      if (workerQueueDraining() || sqliteWritesPaused || isMaintenanceActive()) return;
 
       activeDurableClaims += 1;
       claimCounted = true;

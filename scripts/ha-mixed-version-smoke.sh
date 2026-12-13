@@ -8,12 +8,10 @@ set -euo pipefail
 protocol_1_fixture_sha="${HA_PROTOCOL_1_FIXTURE_SHA:-cd0037c6dcfc8532c7d4c1bf0ed52c503b41f534}"
 
 root="$(git rev-parse --show-toplevel)"
-base_dir="${RUNNER_TEMP:-/tmp}/terrence-ha-protocol1-$$"
-storage_dir="${RUNNER_TEMP:-/tmp}/terrence-ha-storage-$$"
-log_dir="${RUNNER_TEMP:-/tmp}/terrence-ha-logs-$$"
-old_port=38181
-new_port=38182
-cluster_public_url="http://127.0.0.1:38180"
+scratch="$(mktemp -d "${RUNNER_TEMP:-/tmp}/terrence-ha.XXXXXXXX")"
+base_dir="$scratch/protocol1"
+storage_dir="$scratch/storage"
+log_dir="$scratch/logs"
 old_pid=""
 new_pid=""
 started_pid=""
@@ -33,19 +31,18 @@ cleanup_process() {
 cleanup() {
   cleanup_process "$new_pid"
   cleanup_process "$old_pid"
-  git -C "$root" worktree remove --force "$base_dir" >/dev/null 2>&1 || true
-  rm -rf "$storage_dir" "$log_dir"
+  rm -rf "$scratch"
 }
 trap cleanup EXIT
 
-mkdir -p "$storage_dir" "$log_dir"
+mkdir -p "$base_dir" "$storage_dir" "$log_dir"
 if ! git -C "$root" cat-file -e "$protocol_1_fixture_sha^{commit}"; then
   echo "Pinned HA protocol-1 fixture is unavailable: $protocol_1_fixture_sha" >&2
   exit 1
 fi
 # The protocol-1 fixture predates explicit protocol columns; HA-3 deliberately
 # interprets missing/null protocol metadata as protocol 1 during first upgrade.
-git -C "$root" worktree add --detach "$base_dir" "$protocol_1_fixture_sha" >/dev/null
+git -C "$root" archive "$protocol_1_fixture_sha" | tar -x -C "$base_dir"
 (
   cd "$base_dir"
   bun install --frozen-lockfile >/dev/null
@@ -58,9 +55,21 @@ if [[ ! "$base_version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
 fi
 next_version="${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0"
 
+# Ask the kernel for distinct ports together. Deriving the system listeners
+# from the HTTP ports can collide with other jobs or the database connection.
+read -r old_port old_system_port new_port new_system_port < <(bun --no-env-file -e '
+  const sockets = Array.from({ length: 4 }, () =>
+    Bun.listen({ hostname: "0.0.0.0", port: 0, socket: { data() {} } })
+  );
+  console.log(sockets.map(s => s.port).join(" "));
+  for (const socket of sockets) socket.stop(true);
+')
+
 common_env=(
   "DATABASE_URL=$DATABASE_URL"
   "TERRENCE_HA_ENABLED=true"
+  "PUBLIC_URL=http://127.0.0.1:$old_port"
+  "SYSTEM_API_HOST=127.0.0.1"
   "STORAGE_DIR=$storage_dir"
   "ENCRYPTION_PASSWORD=mixed-version-encryption-password-123456"
   "TERRENCE_TOKEN_HASH_SECRET=mixed-version-token-hash-secret-123456"
@@ -77,17 +86,17 @@ start_node() {
   local node_id="$2"
   local version="$3"
   local port="$4"
-  local log="$5"
+  local system_port="$5"
+  local log="$6"
 
   (
     cd "$checkout/backend"
     exec env "${common_env[@]}" \
       "TERRENCE_NODE_ID=$node_id" \
       "BUILD_VERSION=$version" \
-      "PUBLIC_URL=$cluster_public_url" \
       "PORT=$port" \
-      "SYSTEM_API_PORT=$((port + 100))" \
-      bun index.ts >"$log" 2>&1
+      "SYSTEM_API_PORT=$system_port" \
+      bun --no-env-file index.ts >"$log" 2>&1
   ) &
   started_pid=$!
 }
@@ -115,7 +124,7 @@ wait_health() {
 create_system_token() {
   (
     cd "$root/backend"
-    env "${common_env[@]}" bun -e '
+    env "${common_env[@]}" bun --no-env-file -e '
       const { createSystemApiToken } = await import("./src/lib/system-api");
       const created = await createSystemApiToken("HA mixed-version smoke", 1);
       process.stdout.write(created.token);
@@ -126,7 +135,7 @@ create_system_token() {
 protocol_rows_json() {
   (
     cd "$root/backend"
-    env DATABASE_URL="$DATABASE_URL" bun -e '
+    env DATABASE_URL="$DATABASE_URL" bun --no-env-file -e '
       const { SQL } = await import("bun");
       const client = new SQL(process.env.DATABASE_URL);
       try {
@@ -152,11 +161,11 @@ assert_system_readiness() {
     jq -e --arg node_id "$node_id" '.data | any(.id == $node_id and .attributes.status == "OK")' >/dev/null
 }
 
-start_node "$base_dir" "ha-n-1" "$base_version" "$old_port" "$log_dir/old.log"
+start_node "$base_dir" "ha-n-1" "$base_version" "$old_port" "$old_system_port" "$log_dir/old.log"
 old_pid=$started_pid
 wait_health "$old_port" "$log_dir/old.log" "$old_pid"
 
-start_node "$root" "ha-n" "$next_version" "$new_port" "$log_dir/new.log"
+start_node "$root" "ha-n" "$next_version" "$new_port" "$new_system_port" "$log_dir/new.log"
 new_pid=$started_pid
 wait_health "$new_port" "$log_dir/new.log" "$new_pid"
 
@@ -174,7 +183,7 @@ if ! jq -e '
 fi
 
 system_token="$(create_system_token)"
-assert_system_readiness "$((old_port + 100))" "ha-n-1" "$system_token"
-assert_system_readiness "$((new_port + 100))" "ha-n" "$system_token"
+assert_system_readiness "$old_system_port" "ha-n-1" "$system_token"
+assert_system_readiness "$new_system_port" "ha-n" "$system_token"
 
 echo "Mixed-version HA smoke passed: $protocol_1_fixture_sha ($base_version/protocol 1) and HEAD ($next_version/protocol 2)."

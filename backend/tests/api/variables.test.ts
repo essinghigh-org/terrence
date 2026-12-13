@@ -1,230 +1,82 @@
-import { describe, expect, it, beforeAll } from "bun:test";
-import { app } from "../../src/app";
-import { db } from "../../src/db";
-import { users, apiTokens, workspaces, workspaceVariables } from "../../src/db/schema";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { eq } from "drizzle-orm";
+import { db } from "../../src/db";
+import { workspaceVariables, workspaces } from "../../src/db/schema";
+import { variableValueForRead } from "../../src/lib/variable-crypto";
+import {
+  cleanupSeed,
+  expectCollection,
+  expectErrorResponse,
+  expectNoContent,
+  expectSuccessResponse,
+  jsonHeaders,
+  type OrgSeed,
+  persistSeed,
+  request,
+  seedOrg,
+} from "./compat_contract_helpers";
 
-describe("the reference format API v2 - Variables", () => {
-  let userToken: string;
-  let workspaceId: string;
+describe("workspace variables", () => {
+  let seed: OrgSeed;
+  let collection: string;
+  beforeEach(async () => {
+    seed = seedOrg("vars");
+    await persistSeed(seed);
+    const id = `ws-${seed.suffix}`;
+    await db.insert(workspaces).values({ id, orgId: seed.orgId, name: "variables" });
+    collection = `/api/v2/workspaces/${id}/vars`;
+  });
+  afterEach(() => cleanupSeed(seed));
 
-  beforeAll(async () => {
-    // Need to clean up everything that references orgs/users to avoid FK constraint errors
-    const { stateVersions, runs, organizationMemberships, configurationVersions, logs, workspaceTags, organizations } =
-      await import("../../src/db/schema");
-    await db.delete(logs);
-    await db.delete(runs);
-    await db.delete(configurationVersions);
-    await db.delete(stateVersions);
-    await db.delete(workspaceVariables);
-    await db.delete(workspaceTags);
-    await db.delete(workspaces);
-    await db.delete(organizationMemberships);
-
-    await db.delete(apiTokens);
-    await db.delete(users).where(eq(users.username, "var-owner"));
-
-    const res = await app.handle(
-      new Request("http://localhost/api/v2/users", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({
-          data: { type: "users", attributes: { username: "var-owner", password: "securepassword" } },
-        }),
-      }),
-    );
-    expect(res.status).toBe(201);
-
-    const loginRes = await app.handle(
-      new Request("http://localhost/api/v2/users/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({
-          data: { attributes: { username: "var-owner", password: "securepassword" } },
-        }),
-      }),
-    );
-    userToken = (await loginRes.json()).data.attributes.token;
-
-    const orgName = `var-homelab-${Date.now()}`;
-    const orgRes = await app.handle(
-      new Request("http://localhost/api/v2/organizations", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          Authorization: `Bearer ${userToken}`,
-        },
-        body: JSON.stringify({
-          data: { type: "organizations", attributes: { name: orgName } },
-        }),
-      }),
-    );
-    expect(orgRes.status).toBe(201);
-    const orgId = (await db.query.organizations.findFirst({ where: eq(organizations.name, orgName) }))?.id ?? "";
-
-    workspaceId = crypto.randomUUID();
-    await db.insert(workspaces).values({
-      id: workspaceId,
-      name: "var-workspace",
-      orgId: orgId,
+  const send = (path: string, method = "GET", attributes?: Record<string, unknown>) =>
+    request(path, {
+      method,
+      headers: jsonHeaders(seed.token),
+      body: attributes === undefined ? null : JSON.stringify({ data: { type: "vars", attributes } }),
     });
+  const create = async (attributes: Record<string, unknown>) =>
+    expectSuccessResponse(await send(collection, "POST", attributes), 201, "vars");
+  const list = async () => {
+    const response = await send(collection);
+    expect(response.status).toBe(200);
+    return expectCollection(await response.json(), "vars");
+  };
+
+  it("lists the created environment variable and removes it by ID", async () => {
+    const attributes = { key: "AWS_REGION", value: "us-east-1", category: "env", sensitive: false };
+    const created = await create(attributes);
+    expect(created.attributes).toMatchObject(attributes);
+    expect(await list()).toEqual([created]);
+    const path = `${collection}/${created.id}`;
+    await expectNoContent(await send(path, "DELETE"));
+    await expectErrorResponse(await send(path), 404);
+    expect(await list()).toEqual([]);
   });
 
-  it("should create a variable", async () => {
-    const res = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/vars`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          Authorization: `Bearer ${userToken}`,
-        },
-        body: JSON.stringify({
-          data: {
-            type: "vars",
-            attributes: {
-              key: "AWS_REGION",
-              value: "us-east-1",
-              category: "env",
-              sensitive: false,
-            },
-          },
-        }),
-      }),
-    );
-    expect(res.status).toBe(201);
-    const data = await res.json();
-    expect(data.data.type).toBe("vars");
-    expect(data.data.attributes.key).toBe("AWS_REGION");
-    expect(data.data.attributes.value).toBe("us-east-1");
+  it("persists HCL, description and value changes without replacing the key or category", async () => {
+    const initial = { key: "REGION", value: "us-east-1", category: "terraform", sensitive: false };
+    const created = await create(initial);
+    const path = `${collection}/${created.id}`;
+    const changes = { hcl: true, description: "Primary region", value: "us-west-2" };
+    const updated = await expectSuccessResponse(await send(path, "PATCH", changes), 200, "vars");
+    expect(updated).toMatchObject({ id: created.id, attributes: { ...initial, ...changes } });
+    expect(await expectSuccessResponse(await send(path), 200, "vars")).toEqual(updated);
   });
 
-  it("should list variables", async () => {
-    const res = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/vars`, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(res.status).toBe(200);
-    const data = await res.json();
-    expect(Array.isArray(data.data)).toBe(true);
-    expect(data.data.length).toBe(1);
-  });
-
-  it("should hide the value of a sensitive variable", async () => {
-    const createRes = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/vars`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          Authorization: `Bearer ${userToken}`,
-        },
-        body: JSON.stringify({
-          data: {
-            type: "vars",
-            attributes: {
-              key: "SECRET_KEY",
-              value: "supersecret",
-              category: "terraform",
-              sensitive: true,
-            },
-          },
-        }),
-      }),
-    );
-    expect(createRes.status).toBe(201);
-    const createData = await createRes.json();
-    expect(createData.data.attributes.value).toBeNull();
-
-    const getRes = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/vars`, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    const getData = await getRes.json();
-    const sensitiveVar = getData.data.find((v: any) => v.attributes.key === "SECRET_KEY");
-    expect(sensitiveVar).toBeDefined();
-    expect(sensitiveVar.attributes.value).toBeNull();
-  });
-
-  it("should PATCH a variable to update hcl, description, and value (VAR-005/006/007)", async () => {
-    // Create a non-sensitive tf variable to PATCH.
-    const createRes = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/vars`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          Authorization: `Bearer ${userToken}`,
-        },
-        body: JSON.stringify({
-          data: {
-            type: "vars",
-            attributes: { key: "REGION", value: "us-east-1", category: "terraform", sensitive: false },
-          },
-        }),
-      }),
-    );
-    expect(createRes.status).toBe(201);
-    const varId = (await createRes.json()).data.id;
-
-    // Flip hcl on and add a description (these were never asserted on update).
-    const patchRes = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/vars/${varId}`, {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          Authorization: `Bearer ${userToken}`,
-        },
-        body: JSON.stringify({
-          data: {
-            type: "vars",
-            attributes: { hcl: true, description: "primary region variable", value: "us-west-2" },
-          },
-        }),
-      }),
-    );
-    expect(patchRes.status).toBe(200);
-    const body: { data: { attributes: { hcl: boolean; description: string; value: string } } } = await patchRes.json();
-    expect(body.data.attributes.hcl).toBe(true);
-    expect(body.data.attributes.description).toBe("primary region variable");
-    expect(body.data.attributes.value).toBe("us-west-2");
-  });
-
-  it("protects against silent value loss when downgrading sensitivity without a value (VAR-006)", async () => {
-    // the reference format silently discards the stored value when a PATCH sets sensitive: false
-    // without providing a new value. Terrence protects the user: when the
-    // previous variable was sensitive AND no new value is supplied in the
-    // downgrade PATCH, the server keeps `sensitive = true` to prevent the
-    // secret value from being exposed as plaintext to users who could see it.
-    // This test documents the protective guard.
-    const createRes = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/vars`, {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json", Authorization: `Bearer ${userToken}` },
-        body: JSON.stringify({
-          data: {
-            type: "vars",
-            attributes: { key: "KEEP_ME", value: "secret-val", category: "terraform", sensitive: true },
-          },
-        }),
-      }),
-    );
-    expect(createRes.status).toBe(201);
-    const varId = (await createRes.json()).data.id;
-
-    const patchRes = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/vars/${varId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/vnd.api+json", Authorization: `Bearer ${userToken}` },
-        body: JSON.stringify({ data: { type: "vars", attributes: { sensitive: false } } }),
-      }),
-    );
-    expect(patchRes.status).toBe(200);
-    const body: { data: { attributes: { sensitive: boolean; value: unknown } } } = await patchRes.json();
-    // Guard: server keeps sensitive=true to avoid exposing the secret value.
-    expect(body.data.attributes.sensitive).toBe(true);
-    // Masked because still sensitive.
-    expect(body.data.attributes.value).toBeNull();
+  it("keeps secrets masked until a downgrade provides a replacement value", async () => {
+    const created = await create({ key: "SECRET_KEY", value: "private-value", category: "terraform", sensitive: true });
+    const path = `${collection}/${created.id}`;
+    const patch = async (attributes: Record<string, unknown>) =>
+      expectSuccessResponse(await send(path, "PATCH", attributes), 200, "vars");
+    expect(created.attributes).toMatchObject({ sensitive: true, value: null });
+    const guarded = await patch({ sensitive: false });
+    expect(guarded.attributes).toMatchObject({ sensitive: true, value: null });
+    expect(await list()).toEqual([guarded]);
+    const stored = await db.query.workspaceVariables.findFirst({ where: eq(workspaceVariables.id, created.id) });
+    if (!stored) throw new Error("Missing variable after a sensitivity change");
+    expect(await variableValueForRead(stored)).toBe("private-value");
+    const replacement = await patch({ sensitive: false, value: "public-value" });
+    expect(replacement.attributes).toMatchObject({ sensitive: false, value: "public-value" });
+    expect(await list()).toEqual([replacement]);
   });
 });

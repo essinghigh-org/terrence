@@ -33,7 +33,7 @@ import { variableValueForWrite, variableValueForRead } from "../lib/variable-cry
 import { validVariableAttributes } from "../lib/validation";
 import { enqueueVcsWebhookJob, vcsWebhookDeliveryId, type VcsWebhookProvider } from "../lib/webhook-jobs";
 import { costEstimationEnabledForOrganization, getSettings, getSiteCapabilities } from "../lib/settings";
-import { confirmRunForApply } from "../lib/operations";
+import { confirmRunForApply } from "../lib/run-actions";
 import {
   emptyCostEstimate,
   readCostEstimateArtifact,
@@ -61,13 +61,8 @@ type ParamCtx = Readonly<{
   params: Readonly<Record<string, string>>;
   body?: unknown;
   user?: Readonly<typeof users.$inferSelect> | null;
-  token?: Readonly<{
-    id: string;
-    orgId: string | null;
-    teamId: string | null;
-    tokenType?: string;
-    scopes?: string | null;
-  }> | null;
+  token?: Readonly<{ id: string }> | null;
+  auditToken?: Readonly<{ orgId: string }>;
   orgId: string | null;
   teamId: string | null;
   request: Readonly<{ url: string }>;
@@ -218,8 +213,13 @@ async function durableWebhookEnqueue(
     deliveryId: string | null;
     authenticatedClientId?: string;
   }>,
+  claimProviderId = false,
 ): Promise<void> {
-  if (input.deliveryId !== null) {
+  // A provider UUID identifies one delivery. A synthesized ref/change key
+  // can describe a later, legitimate push after a branch is reset.
+  if (claimProviderId && input.deliveryId !== null) {
+    if (!(await claimProviderDelivery(input.deliveryId))) return;
+  } else if (input.deliveryId !== null && (input.provider === "gitlab" || input.provider === "bitbucket")) {
     await db
       .insert(githubWebhookDeliveries)
       .values({ id: input.deliveryId, status: "queued", receivedAt: Date.now() })
@@ -227,26 +227,14 @@ async function durableWebhookEnqueue(
   }
   if (envFlag("TERRENCE_DISABLE_WORKER")) {
     const { processVcsWebhookPayload } = await import("../lib/webhook-jobs");
-    await processVcsWebhookPayload({
-      provider: input.provider,
-      eventName: input.eventName,
-      payload: input.payload,
-      deliveryId: input.deliveryId,
-      ...(input.authenticatedClientId === undefined ? {} : { authenticatedClientId: input.authenticatedClientId }),
-    });
+    await processVcsWebhookPayload(input, 1, claimProviderId);
     return;
   }
-  await enqueueVcsWebhookJob({
-    provider: input.provider,
-    eventName: input.eventName,
-    payload: input.payload,
-    deliveryId: input.deliveryId,
-    ...(input.authenticatedClientId === undefined ? {} : { authenticatedClientId: input.authenticatedClientId }),
-  });
+  await enqueueVcsWebhookJob(input);
 }
 
 /** Recover a claim/enqueue crash gap without dispatching an existing delivery twice. */
-async function claimAzureDevOpsDelivery(deliveryId: string): Promise<boolean> {
+async function claimProviderDelivery(deliveryId: string): Promise<boolean> {
   const claimed = await db
     .insert(githubWebhookDeliveries)
     .values({ id: deliveryId, status: "queued", receivedAt: Date.now() })
@@ -380,27 +368,13 @@ async function auditLogOrgIdsForUser(user: Readonly<typeof users.$inferSelect>):
 }
 
 async function auditLogsForPrincipal(
-  user: Readonly<typeof users.$inferSelect> | null | undefined,
-  token:
-    | Readonly<{ id: string; orgId: string | null; teamId: string | null; tokenType?: string; scopes?: string | null }>
-    | null
-    | undefined,
+  { user, token, auditToken }: Pick<ParamCtx, "user" | "token" | "auditToken">,
   page: AuditLogPage,
 ): Promise<AuditLogResult> {
   let orgIds: string[];
-  if (user === null || user === undefined) {
-    // The dedicated organization audit-trails token intentionally has no user
-    // principal. It is scoped to exactly one organization by the token row.
-    if (token === null || token === undefined) return null;
-    if (
-      token.orgId === null ||
-      token.orgId === undefined ||
-      token.teamId !== null ||
-      token.tokenType !== "audit-trails"
-    ) {
-      return AUDIT_LOG_ACCESS_DENIED;
-    }
-    orgIds = [token.orgId];
+  if (user == null) {
+    if (auditToken === undefined) return token == null ? null : AUDIT_LOG_ACCESS_DENIED;
+    orgIds = [auditToken.orgId];
   } else {
     orgIds = await auditLogOrgIdsForUser(user);
   }
@@ -409,9 +383,10 @@ async function auditLogsForPrincipal(
   return pagedAuditLogs(inArray(auditLogs.orgId, uniqueOrgIds), page);
 }
 
-async function auditTrailAliasResponse({ user, token, request, set }: ParamCtx): Promise<unknown> {
+async function auditTrailAliasResponse(context: ParamCtx): Promise<unknown> {
+  const { request, set } = context;
   const page = pageRequest(request);
-  const result = await auditLogsForPrincipal(user, token, page);
+  const result = await auditLogsForPrincipal(context, page);
   if (result === null || result === AUDIT_LOG_ACCESS_DENIED) {
     const status = result === AUDIT_LOG_ACCESS_DENIED ? 403 : 401;
     (set as { status: number }).status = status;
@@ -593,7 +568,7 @@ async function confirmRunApplyForWebhook(runId: string, set: SetObj): Promise<un
   // The HMAC is the actor for this path; do not leave the event looking like
   // an anonymous browser request merely because the webhook has no bearer.
   setAuditPrincipal({ userId: null, credentialClass: "system-token", authenticated: true });
-  const outcome = await confirmRunForApply(runId, { isWebhookApproval: true });
+  const outcome = await confirmRunForApply(runId, { source: "approval-webhook" });
   if (!outcome.ok) {
     await auditLog(
       "apply",
@@ -798,22 +773,21 @@ export const miscRoutes = new Elysia({ name: "misc" })
       if (eventName === null || eventName === "") return webhookUnprocessable(set, "Missing GitLab event header");
       const parsed = webhookPayload(body);
       if (parsed === undefined) return webhookUnprocessable(set, "Invalid webhook payload");
-      await durableWebhookEnqueue({
-        provider: "gitlab",
-        eventName,
-        payload: parsed.payload,
-        deliveryId: vcsWebhookDeliveryId(
-          "gitlab",
+      const headerId = firstWebhookHeader(request, [
+        "x-gitlab-event-uuid",
+        "x-gitlab-webhook-uuid",
+        "webhook-id",
+        "idempotency-key",
+      ]);
+      await durableWebhookEnqueue(
+        {
+          provider: "gitlab",
           eventName,
-          parsed.payload,
-          firstWebhookHeader(request, [
-            "x-gitlab-event-uuid",
-            "x-gitlab-webhook-uuid",
-            "webhook-id",
-            "idempotency-key",
-          ]),
-        ),
-      });
+          payload: parsed.payload,
+          deliveryId: vcsWebhookDeliveryId("gitlab", eventName, parsed.payload, headerId),
+        },
+        headerId !== null,
+      );
       return webhookAcknowledged;
     },
   )
@@ -831,17 +805,16 @@ export const miscRoutes = new Elysia({ name: "misc" })
       if (!sameSecret(signature, expected)) return webhookUnauthorized(set, "Invalid Bitbucket webhook signature");
       const eventName = request.headers.get("x-event-key");
       if (eventName === null || eventName === "") return webhookUnprocessable(set, "Missing Bitbucket event header");
-      await durableWebhookEnqueue({
-        provider: "bitbucket",
-        eventName,
-        payload: parsed.payload,
-        deliveryId: vcsWebhookDeliveryId(
-          "bitbucket",
+      const headerId = firstWebhookHeader(request, ["x-request-uuid"]);
+      await durableWebhookEnqueue(
+        {
+          provider: "bitbucket",
           eventName,
-          parsed.payload,
-          firstWebhookHeader(request, ["x-request-uuid"]),
-        ),
-      });
+          payload: parsed.payload,
+          deliveryId: vcsWebhookDeliveryId("bitbucket", eventName, parsed.payload, headerId),
+        },
+        headerId !== null,
+      );
       return webhookAcknowledged;
     },
   )
@@ -871,7 +844,7 @@ export const miscRoutes = new Elysia({ name: "misc" })
       )
     )
       return webhookUnauthorized(set, "Azure DevOps webhook organization does not match the connection");
-    if (!(await claimAzureDevOpsDelivery(deliveryId))) return webhookAcknowledged;
+    if (!(await claimProviderDelivery(deliveryId))) return webhookAcknowledged;
     try {
       await durableWebhookEnqueue({
         provider: "azure_devops",
@@ -1071,7 +1044,8 @@ export const miscRoutes = new Elysia({ name: "misc" })
   })
   .get(
     "/api/v2/organizations/:org_name/audit-logs",
-    async ({ params, user, orgId: tokenOrgId, request, set }: ParamCtx): Promise<unknown> => {
+    async ({ params, user, orgId, auditToken, request, set }: ParamCtx): Promise<unknown> => {
+      const tokenOrgId = auditToken?.orgId ?? orgId;
       if ((user === null || user === undefined) && tokenOrgId === null) {
         (set as { status: number }).status = 401;
         return { errors: [{ status: "401", title: "Unauthorized" }] };

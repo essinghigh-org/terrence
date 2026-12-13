@@ -58,5 +58,5 @@ Their confirmation text should name what is retained and what is removed. A
 retry message should identify the failed check and the next safe action without
 implying that permission or infrastructure has changed.
 
-See [Core concepts](concepts) for the object model and [Runs](runs) for the
+See [Core concepts](concepts.md) for the object model and [Runs](runs.md) for the
 complete lifecycle and action table.

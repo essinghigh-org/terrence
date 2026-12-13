@@ -1,10 +1,10 @@
 import { Link } from "react-router-dom";
 import { formatDate, formatDurationSeconds, timestampMilliseconds } from "@/lib/run-detail-format";
 import type { PlanCountSource } from "@/lib/run-detail-model";
-import { formatRunStatus } from "@/lib/run-labels";
+import { compareRunTimestampKeys, formatRunStatus } from "@/lib/run-labels";
 import { isNumber } from "@/lib/type-guards";
 import type { RunAttributes } from "@/lib/run-view-state";
-import { Avatar, AvatarFallback, AvatarImage } from "../ui/avatar";
+import { UserAvatar } from "../ui/avatar";
 import { Disclosure } from "../ui/disclosure";
 import { MetaList } from "../ui/meta-list";
 import { ResourceCounts } from "./phase-bits";
@@ -41,7 +41,7 @@ function RunTimeline({
       const at = timestampMilliseconds(key, value);
       return at === undefined ? [] : [[key, value, at]];
     })
-    .sort(([, , left], [, , right]): number => left - right);
+    .sort(([a, , left], [b, , right]): number => (left === right ? compareRunTimestampKeys(a, b) : left - right));
   const isNumericSerial = inputStateSerial !== undefined && /^\d+$/.test(inputStateSerial);
   if (timestampEntries.length === 0 && !isNumericSerial) return null;
   return (
@@ -55,7 +55,7 @@ function RunTimeline({
             </div>
           ),
         )}
-        {inputStateSerial !== undefined && /^\d+$/.test(inputStateSerial) && (
+        {isNumericSerial && (
           <div>
             <dt className="text-muted-foreground">Input state serial</dt>
             <dd className="mt-0.5 text-foreground" title="The workspace state snapshot used as this run's plan input.">
@@ -86,13 +86,8 @@ export function RunDetailsCard(props: RunDetailsCardProps): React.JSX.Element {
       </h2>
       <MetaList
         columns={2}
-        className="grid-cols-1 px-5 py-4 sm:grid-cols-1"
+        className="grid-cols-2 gap-x-3 gap-y-4 px-5 py-4 [&>div:nth-child(-n+2)]:col-span-full [&>div>dd]:wrap-anywhere [&_dt]:normal-case [&_dt]:tracking-normal [&_dt]:font-medium"
         items={[
-          {
-            label: props.durationLabel,
-            value: props.duration,
-            ...(slowRunNote === null ? {} : { note: slowRunNote }),
-          },
           {
             label: "Resources changed",
             value: (
@@ -104,6 +99,19 @@ export function RunDetailsCard(props: RunDetailsCardProps): React.JSX.Element {
                 status={props.applyStatus === "finished" ? props.applyStatus : props.planStatus}
               />
             ),
+          },
+          {
+            label: "Workspace",
+            value: (
+              <Link to={props.workspacePath} className="wrap-anywhere text-primary hover:underline">
+                {props.workspaceName}
+              </Link>
+            ),
+          },
+          {
+            label: props.durationLabel,
+            value: props.duration,
+            ...(slowRunNote === null ? {} : { note: slowRunNote }),
           },
           {
             label: "Actions",
@@ -119,33 +127,18 @@ export function RunDetailsCard(props: RunDetailsCardProps): React.JSX.Element {
                 {
                   label: "Created by",
                   value: (
-                    <span className="flex items-center gap-2">
-                      <Avatar className="size-6 rounded-full">
-                        {props.creatorAvatarUrl !== "" ? (
-                          <AvatarImage
-                            src={props.creatorAvatarUrl}
-                            alt={props.creatorUsername}
-                            className="rounded-full object-cover"
-                          />
-                        ) : (
-                          <AvatarFallback className="rounded-full bg-muted text-2xs text-muted-foreground">
-                            {props.creatorUsername.slice(0, 2).toUpperCase()}
-                          </AvatarFallback>
-                        )}
-                      </Avatar>
+                    <span className="flex items-center gap-2 wrap-anywhere">
+                      <UserAvatar
+                        name={props.creatorUsername}
+                        src={props.creatorAvatarUrl}
+                        vcs={props.creatorAvatarUrl === attributes["triggered-by-avatar-url"]}
+                        className="size-6 text-2xs"
+                      />
                       {props.creatorUsername}
                     </span>
                   ),
                 },
               ]),
-          {
-            label: "Workspace",
-            value: (
-              <Link to={props.workspacePath} className="break-all text-primary hover:underline">
-                {props.workspaceName}
-              </Link>
-            ),
-          },
           { label: "Operation", value: formatRunStatus(attributes.operation ?? "plan_and_apply") },
           { label: "Auto apply", value: attributes["auto-apply"] === true ? "Enabled" : "Disabled" },
           { label: "Engine version", value: attributes["terraform-version"] ?? "Workspace default" },

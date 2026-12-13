@@ -10,7 +10,7 @@ export async function withWebViewDeadline<T>(
   operation: () => Promise<T>,
   label: string | (() => string),
   timeout: number,
-  retire: () => void,
+  retire?: () => void,
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -21,7 +21,7 @@ export async function withWebViewDeadline<T>(
           // A timed-out WebView can retain a pending native operation. Never
           // reuse it, and attach the race handler before close rejects it.
           reject(new WebViewTimeoutError(typeof label === "function" ? label() : label, timeout));
-          retire();
+          retire?.();
         }, timeout);
       }),
     ]);
@@ -45,9 +45,6 @@ export async function startWebView<T extends { close(): void; startupStage?: str
       () => initialize(page),
       () => `startup handshake${page.startupStage ? ` (${page.startupStage})` : ""}`,
       timeout,
-      () => {
-        page.close();
-      },
     );
     return page;
   } catch (error) {

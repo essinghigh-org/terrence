@@ -1,501 +1,248 @@
-import { describe, expect, test, beforeAll } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
-import { eq } from "drizzle-orm";
 import {
   agentJobs,
-  agentPools,
+  apiTokens,
+  organizationMemberships,
   organizations,
+  runs,
   stackAgentJobs,
   stackRecords,
   stackStateLocks,
   stacks,
-  runs,
+  users,
 } from "../../src/db/schema";
+import { hashAuthenticationToken } from "../../src/lib/token-service";
 
-describe("the reference format API v2 - Agent Pools & Agents", () => {
-  let userToken: string;
+type Input = Readonly<{ attributes?: Record<string, unknown>; type?: string; token?: string }>;
+type Resource = { id: string; attributes: Record<string, unknown> };
+
+describe("Agent pools and registration", () => {
+  const userId = `agent-user-${crypto.randomUUID()}`;
+  const userToken = `user-${crypto.randomUUID()}`;
+  const orgId = `org-${crypto.randomUUID()}`;
   const orgName = `agent-org-${crypto.randomUUID()}`;
-  let poolId: string;
-  let agentId: string;
-  let workspaceId: string;
+  const organization = `/organizations/${orgName}`;
 
   beforeAll(async () => {
-    // Register user & login
-    const username = `agentuser_${crypto.randomUUID().slice(0, 8)}`;
-    await app.handle(
-      new Request("http://localhost/api/v2/users", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({
-          data: { attributes: { username, password: "Password123!" } },
-        }),
-      }),
-    );
-
-    const loginRes = await app.handle(
-      new Request("http://localhost/api/v2/users/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({
-          data: { attributes: { username, password: "Password123!" } },
-        }),
-      }),
-    );
-    const loginData = await loginRes.json();
-    userToken = loginData.data.attributes.token;
-
-    // Create organization
-    await app.handle(
-      new Request("http://localhost/api/v2/organizations", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: { type: "organizations", attributes: { name: orgName } },
-        }),
-      }),
-    );
+    await db.insert(users).values({ id: userId, username: userId, passwordHash: "unused" });
+    await db.insert(apiTokens).values({ id: crypto.randomUUID(), userId, token: hashAuthenticationToken(userToken) });
+    await db.insert(organizations).values({ id: orgId, name: orgName });
+    await db.insert(organizationMemberships).values({ id: crypto.randomUUID(), orgId, userId, role: "owner" });
   });
 
-  test("should create an agent pool", async () => {
-    const res = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/agent-pools`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: {
-            attributes: {
-              name: "homelab-agents",
-              "organization-scoped": true,
-            },
-          },
-        }),
-      }),
-    );
-
-    expect(res.status).toBe(201);
-    const body = await res.json();
-    expect(body.data.id).toBeDefined();
-    expect(body.data.attributes.name).toBe("homelab-agents");
-    expect(body.data.attributes["agent-count"]).toBe(0);
-    expect(body.data.relationships.workspaces.data).toEqual([]);
-    expect(body.data.relationships["authentication-tokens"].links.related).toContain("/authentication-tokens");
-    poolId = body.data.id;
+  afterAll(async () => {
+    await db.delete(organizations).where(eq(organizations.id, orgId));
+    await db.delete(users).where(eq(users.id, userId));
   });
 
-  test("agent pool exposes assigned workspace and related-resource relationships", async () => {
-    const createWorkspace = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/workspaces`, {
-        method: "POST",
+  function request(
+    method: string,
+    path: string,
+    { token = userToken, attributes, type }: Input = {},
+  ): Promise<Response> {
+    return app.handle(
+      new Request(`http://terrence.test/api/v2${path}`, {
+        method,
         headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
+          Authorization: `Bearer ${token}`,
+          ...(attributes ? { "Content-Type": "application/vnd.api+json" } : {}),
         },
-        body: JSON.stringify({
-          data: {
-            type: "workspaces",
-            attributes: {
-              name: `agent-workspace-${crypto.randomUUID().slice(0, 8)}`,
-              "execution-mode": "agent",
-              "agent-pool-id": poolId,
-            },
-          },
-        }),
+        body: attributes ? JSON.stringify({ data: { type, attributes } }) : null,
       }),
     );
-    expect(createWorkspace.status).toBe(201);
-    workspaceId = (await createWorkspace.json()).data.id;
+  }
 
-    const showPool = await app.handle(
-      new Request(`http://localhost/api/v2/agent-pools/${poolId}`, {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(showPool.status).toBe(200);
-    const pool = (await showPool.json()).data;
-    expect(pool.relationships.workspaces.data).toContainEqual({
-      id: workspaceId,
+  async function resource(method: "POST" | "GET", path: string, input?: Input): Promise<Resource> {
+    const response = await request(method, path, input);
+    expect(response.status, `${method} ${path}`).toBe(method === "POST" ? 201 : 200);
+    const { data } = await response.json();
+    expect(data.id).toBeString();
+    return data as Resource;
+  }
+
+  async function list(path: string): Promise<Resource[]> {
+    const response = await request("GET", path);
+    expect(response.status, path).toBe(200);
+    return (await response.json()).data as Resource[];
+  }
+
+  async function createPool(name: string) {
+    const pool = await resource("POST", `${organization}/agent-pools`, {
+      type: "agent-pools",
+      attributes: { name, "organization-scoped": true },
+    });
+    const path = `/agent-pools/${pool.id}`;
+    const credential = await resource("POST", `${path}/authentication-tokens`, {
+      attributes: { description: "worker registration" },
+    });
+    const token = credential.attributes["token"];
+    if (typeof token !== "string" || !token) throw new Error("Missing agent registration token");
+    return { pool, path, token, credential };
+  }
+
+  test("assigns a workspace, registers a worker and retires it only after its claim completes", async () => {
+    const { pool, path, token, credential } = await createPool("homelab-agents");
+    expect(pool).toMatchObject({
+      attributes: { name: "homelab-agents", "agent-count": 0 },
+      relationships: {
+        organization: { data: { id: orgName, type: "organizations" } },
+        workspaces: { data: [] },
+        "authentication-tokens": { links: { related: `/api/v2${path}/authentication-tokens` } },
+      },
+    });
+    const workspace = await resource("POST", `${organization}/workspaces`, {
       type: "workspaces",
+      attributes: { name: "dns", "execution-mode": "agent", "agent-pool-id": pool.id },
     });
-    expect(pool.relationships.agents.links.related).toBe(`/api/v2/agent-pools/${poolId}/agents`);
-    expect(pool.links.self).toBe(`/api/v2/agent-pools/${poolId}`);
-  });
-
-  test("team tokens require manage-agent-pools for pool mutations", async () => {
-    const createTeam = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/teams`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: {
-            type: "teams",
-            attributes: { name: `agent-managers-${crypto.randomUUID().slice(0, 8)}` },
-          },
-        }),
-      }),
-    );
-    expect(createTeam.status).toBe(201);
-    const teamId = (await createTeam.json()).data.id as string;
-    const createToken = await app.handle(
-      new Request(`http://localhost/api/v2/teams/${teamId}/authentication-tokens`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({ data: { attributes: { description: "agent pool manager" } } }),
-      }),
-    );
-    expect(createToken.status).toBe(201);
-    const teamToken = (await createToken.json()).data.attributes.token as string;
-    const poolPayload = JSON.stringify({
-      data: { type: "agent-pools", attributes: { name: `scoped-${crypto.randomUUID().slice(0, 8)}` } },
+    const attributes = {
+      name: "worker-node-1",
+      status: "idle",
+      "ip-address": "192.168.1.50",
+      version: "1.4.0",
+      architecture: "linux-amd64",
+    };
+    const agent = await resource("POST", `${path}/agents`, { token, attributes });
+    const agentPath = `/agents/${agent.id}`;
+    // Existing agents that omit capability negotiation run Terraform only.
+    expect(agent.attributes).toMatchObject({ ...attributes, "iac-binaries": ["terraform"] });
+    expect(await list(`${path}/agents`)).toMatchObject([{ id: agent.id }]);
+    expect(await resource("GET", agentPath)).toMatchObject({ id: agent.id, attributes });
+    expect(await resource("GET", path)).toMatchObject({
+      attributes: { "agent-count": 1 },
+      relationships: {
+        workspaces: { data: [{ id: workspace.id, type: "workspaces" }] },
+        agents: { links: { related: `/api/v2${path}/agents` } },
+      },
+      links: { self: `/api/v2${path}` },
     });
+    const tokens = await list(`${path}/authentication-tokens`);
+    expect(tokens).toMatchObject([{ id: credential.id, attributes: { "last-used-at": expect.any(String) } }]);
+    expect(tokens[0]?.attributes).not.toHaveProperty("token");
 
-    const denied = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/agent-pools`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${teamToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: poolPayload,
-      }),
-    );
-    expect(denied.status).toBe(404);
-
-    const grant = await app.handle(
-      new Request(`http://localhost/api/v2/teams/${teamId}`, {
-        method: "PATCH",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: {
-            type: "teams",
-            attributes: { "organization-access": { "manage-agent-pools": true } },
-          },
-        }),
-      }),
-    );
-    expect(grant.status).toBe(200);
-
-    const allowed = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/agent-pools`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${teamToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: poolPayload,
-      }),
-    );
-    expect(allowed.status).toBe(201);
-    const teamPoolId = (await allowed.json()).data.id as string;
-    const removed = await app.handle(
-      new Request(`http://localhost/api/v2/agent-pools/${teamPoolId}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${teamToken}` },
-      }),
-    );
-    expect(removed.status).toBe(204);
-  });
-
-  test("should register/create an agent in pool", async () => {
-    const tokenResponse = await app.handle(
-      new Request(`http://localhost/api/v2/agent-pools/${poolId}/authentication-tokens`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({ data: { attributes: { description: "worker registration" } } }),
-      }),
-    );
-    expect(tokenResponse.status).toBe(201);
-    const tokenData = (await tokenResponse.json()).data;
-
-    const res = await app.handle(
-      new Request(`http://localhost/api/v2/agent-pools/${poolId}/agents`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${tokenData.attributes.token}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: {
-            attributes: {
-              name: "worker-node-1",
-              status: "idle",
-              "ip-address": "192.168.1.50",
-              version: "1.4.0",
-              architecture: "linux-amd64",
-            },
-          },
-        }),
-      }),
-    );
-
-    expect(res.status).toBe(201);
-    const body = await res.json();
-    expect(body.data.id).toBeDefined();
-    expect(body.data.attributes.name).toBe("worker-node-1");
-    expect(body.data.attributes.status).toBe("idle");
-    expect(body.data.attributes["ip-address"]).toBe("192.168.1.50");
-    // tfc-agent sends no iac-binaries: defaults to terraform-only.
-    expect(body.data.attributes["iac-binaries"]).toEqual(["terraform"]);
-    agentId = body.data.id;
-
-    const tokensResponse = await app.handle(
-      new Request(`http://localhost/api/v2/agent-pools/${poolId}/authentication-tokens`, {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    const usedToken = (await tokensResponse.json()).data.find(
-      (token: { id: string }): boolean => token.id === tokenData.id,
-    );
-    expect(usedToken.attributes["last-used-at"]).not.toBeNull();
-  });
-
-  test("should list agents in pool and reflect updated agent-count on pool", async () => {
-    const listRes = await app.handle(
-      new Request(`http://localhost/api/v2/agent-pools/${poolId}/agents`, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-
-    expect(listRes.status).toBe(200);
-    const listBody = await listRes.json();
-    expect(listBody.data.length).toBe(1);
-    expect(listBody.data[0].id).toBe(agentId);
-
-    const poolRes = await app.handle(
-      new Request(`http://localhost/api/v2/agent-pools/${poolId}`, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(poolRes.status).toBe(200);
-    const poolBody = await poolRes.json();
-    expect(poolBody.data.attributes["agent-count"]).toBe(1);
-  });
-
-  test("should fetch individual agent details", async () => {
-    const res = await app.handle(
-      new Request(`http://localhost/api/v2/agents/${agentId}`, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.data.id).toBe(agentId);
-    expect(body.data.attributes.name).toBe("worker-node-1");
-  });
-
-  test("generic authentication-token endpoints support agent pool tokens", async () => {
-    const createResponse = await app.handle(
-      new Request(`http://localhost/api/v2/agent-pools/${poolId}/authentication-tokens`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({ data: { attributes: { description: "generic endpoint test" } } }),
-      }),
-    );
-    expect(createResponse.status).toBe(201);
-    const token = (await createResponse.json()).data;
-
-    const showResponse = await app.handle(
-      new Request(`http://localhost/api/v2/authentication-tokens/${token.id}`, {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(showResponse.status).toBe(200);
-    const shown = (await showResponse.json()).data;
-    expect(shown.id).toBe(token.id);
-    expect(shown.attributes.description).toBe("generic endpoint test");
-    expect(shown.attributes.token).toBeUndefined();
-    expect(shown.relationships["agent-pool"].data.id).toBe(poolId);
-
-    const deleteResponse = await app.handle(
-      new Request(`http://localhost/api/v2/authentication-tokens/${token.id}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(deleteResponse.status).toBe(204);
-
-    const revokedResponse = await app.handle(
-      new Request(`http://localhost/api/v2/authentication-tokens/${token.id}`, {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(revokedResponse.status).toBe(200);
-    const revoked = (await revokedResponse.json()).data;
-    expect(revoked.attributes["revoked-at"]).not.toBeNull();
-    expect(typeof revoked.attributes["revoked-at"]).toBe("string");
-  });
-
-  test("should reject deleting an agent with a claimed job", async () => {
-    const runId = `claimed-agent-run-${crypto.randomUUID()}`;
-    const jobId = `claimed-agent-job-${crypto.randomUUID()}`;
+    // Seed the worker-owned transition without starting a real scheduler.
     const now = Date.now();
-    await db.insert(runs).values({ id: runId, workspaceId, agentPoolId: poolId, status: "planning", createdAt: now });
+    const runId = crypto.randomUUID();
+    const jobId = crypto.randomUUID();
+    await db.insert(runs).values({
+      id: runId,
+      workspaceId: workspace.id,
+      agentPoolId: pool.id,
+      agentId: agent.id,
+      status: "planning",
+      createdAt: now,
+    });
     await db.insert(agentJobs).values({
       id: jobId,
       runId,
-      agentPoolId: poolId,
-      agentId,
+      agentPoolId: pool.id,
+      agentId: agent.id,
       phase: "plan",
       status: "claimed",
       fencingToken: 1,
       claimedAt: now,
       createdAt: now,
     });
-    const response = await app.handle(
-      new Request(`http://localhost/api/v2/agents/${agentId}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(response.status).toBe(409);
-    expect((await db.query.agentJobs.findFirst({ where: eq(agentJobs.id, jobId) }))?.status).toBe("claimed");
-    await db.delete(agentJobs).where(eq(agentJobs.id, jobId));
-    await db.delete(runs).where(eq(runs.id, runId));
+    expect((await request("DELETE", agentPath)).status).toBe(409);
+    expect(await db.query.agentJobs.findFirst({ where: eq(agentJobs.id, jobId) })).toMatchObject({
+      status: "claimed",
+      agentId: agent.id,
+      fencingToken: 1,
+    });
+    await db.update(agentJobs).set({ status: "completed", completedAt: Date.now() }).where(eq(agentJobs.id, jobId));
+    await db.update(runs).set({ status: "planned" }).where(eq(runs.id, runId));
+    expect((await request("DELETE", agentPath)).status).toBe(204);
+    expect((await request("GET", agentPath)).status).toBe(404);
+    expect((await resource("GET", path)).attributes["agent-count"]).toBe(0);
   });
 
-  test("should delete agent and decrease agent-count", async () => {
-    const delRes = await app.handle(
-      new Request(`http://localhost/api/v2/agents/${agentId}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(delRes.status).toBe(204);
-
-    const fetchRes = await app.handle(
-      new Request(`http://localhost/api/v2/agents/${agentId}`, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(fetchRes.status).toBe(404);
+  test("revocation through the generic token API prevents registration and retains redacted metadata", async () => {
+    const { pool, path, credential, token } = await createPool("rotating");
+    const tokenPath = `/authentication-tokens/${credential.id}`;
+    const shown = await resource("GET", tokenPath);
+    expect(shown).toMatchObject({
+      id: credential.id,
+      attributes: { description: "worker registration" },
+      relationships: { "agent-pool": { data: { id: pool.id } } },
+    });
+    expect(shown.attributes).not.toHaveProperty("token");
+    expect((await request("DELETE", tokenPath)).status).toBe(204);
+    const revoked = await resource("GET", tokenPath);
+    expect(revoked.attributes["revoked-at"]).toBeString();
+    expect(revoked.attributes).not.toHaveProperty("token");
+    expect(await list(`${path}/authentication-tokens`)).toEqual([]);
+    const denied = await request("POST", `${path}/agents`, { token, attributes: { name: "retired" } });
+    expect(denied.status).toBe(404);
+    expect(await list(`${path}/agents`)).toEqual([]);
   });
 
-  test("agent registration accepts declared iac-binaries capabilities", async () => {
-    const poolRes = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/agent-pools`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: { attributes: { name: `capability-pool-${crypto.randomUUID().slice(0, 8)}` } },
-        }),
-      }),
-    );
-    expect(poolRes.status).toBe(201);
-    const capabilityPoolId = (await poolRes.json()).data.id as string;
+  test("a team token can manage pools only while its organization grants permission", async () => {
+    const team = await resource("POST", `${organization}/teams`, { type: "teams", attributes: { name: "operators" } });
+    const credential = await resource("POST", `/teams/${team.id}/authentication-tokens`, {
+      attributes: { description: "agent pool manager" },
+    });
+    const token = credential.attributes["token"];
+    if (typeof token !== "string" || !token) throw new Error("Missing team token");
+    const collection = `${organization}/agent-pools`;
+    const input = { token, type: "agent-pools", attributes: { name: "scoped" } };
+    const setPermission = async (allowed: boolean) => {
+      const response = await request("PATCH", `/teams/${team.id}`, {
+        type: "teams",
+        attributes: { "organization-access": { "manage-agent-pools": allowed } },
+      });
+      expect(response.status).toBe(200);
+    };
+    expect((await request("POST", collection, input)).status).toBe(404);
+    await setPermission(true);
+    const pool = await resource("POST", collection, input);
+    await setPermission(false);
+    const path = `/agent-pools/${pool.id}`;
+    expect((await request("DELETE", path, { token })).status).toBe(404);
+    await setPermission(true);
+    expect((await request("DELETE", path, { token })).status).toBe(204);
+  });
 
-    const tokenRes = await app.handle(
-      new Request(`http://localhost/api/v2/agent-pools/${capabilityPoolId}/authentication-tokens`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({ data: { attributes: { description: "capability registration" } } }),
-      }),
-    );
-    expect(tokenRes.status).toBe(201);
-    const poolToken = (await tokenRes.json()).data.attributes.token as string;
-
-    const register = async (attributes: Record<string, unknown>): Promise<Response> =>
-      app.handle(
-        new Request(`http://localhost/api/v2/agent-pools/${capabilityPoolId}/agents`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${poolToken}`,
-            "Content-Type": "application/vnd.api+json",
-          },
-          body: JSON.stringify({ data: { attributes } }),
+  test("preserves declared engines on each agent and rejects invalid capabilities without creating an agent", async () => {
+    const { path, token } = await createPool("capabilities");
+    const agentsPath = `${path}/agents`;
+    for (const binaries of [["golang"], ["tofu", "golang"], [], "tofu"]) {
+      const result = await request("POST", agentsPath, {
+        token,
+        attributes: { name: "invalid", "iac-binaries": binaries },
+      });
+      expect(result.status).toBe(422);
+    }
+    expect(await list(agentsPath)).toEqual([]);
+    for (const binaries of [["tofu", "terraform"], ["tofu"]]) {
+      const attributes = { name: binaries.join("-"), "iac-binaries": binaries };
+      const registered = await resource("POST", agentsPath, { token, attributes });
+      expect(registered.attributes).toMatchObject(attributes);
+      expect(await resource("GET", `/agents/${registered.id}`)).toMatchObject({ id: registered.id, attributes });
+      expect(await list(agentsPath)).toContainEqual(
+        expect.objectContaining({
+          id: registered.id,
+          attributes: expect.objectContaining(attributes),
         }),
       );
-
-    const tofuAgent = await register({
-      name: "tofu-node",
-      "iac-binaries": ["tofu", "terraform"],
-    });
-    expect(tofuAgent.status).toBe(201);
-    expect((await tofuAgent.json()).data.attributes["iac-binaries"]).toEqual(["tofu", "terraform"]);
-
-    const tofuOnly = await register({
-      name: "tofu-only",
-      "iac-binaries": ["tofu"],
-    });
-    expect(tofuOnly.status).toBe(201);
-    expect((await tofuOnly.json()).data.attributes["iac-binaries"]).toEqual(["tofu"]);
-
-    // The stored capabilities are echoed on list and single-agent reads.
-    const listRes = await app.handle(
-      new Request(`http://localhost/api/v2/agent-pools/${capabilityPoolId}/agents`, {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(listRes.status).toBe(200);
-    const listed = (await listRes.json()).data as { id: string; attributes: Record<string, unknown> }[];
-    expect(listed.map((a) => a.attributes["iac-binaries"])).toEqual(
-      expect.arrayContaining([["tofu", "terraform"], ["tofu"]]),
-    );
-    expect(listed.length).toBeGreaterThanOrEqual(2);
-    const bothBinaryAgent = listed.find(
-      (a): boolean =>
-        Array.isArray(a.attributes["iac-binaries"]) &&
-        (a.attributes["iac-binaries"] as readonly string[]).includes("tofu") &&
-        (a.attributes["iac-binaries"] as readonly string[]).includes("terraform"),
-    );
-    if (bothBinaryAgent === undefined) throw new Error("Expected a tofu+terraform agent to be listed");
-
-    const showRes = await app.handle(
-      new Request(`http://localhost/api/v2/agents/${bothBinaryAgent.id}`, {
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(showRes.status).toBe(200);
-    expect((await showRes.json()).data.attributes["iac-binaries"]).toEqual(["tofu", "terraform"]);
+    }
+    expect(await list(agentsPath)).toHaveLength(2);
   });
 
-  test("deleting a pool fails active stack runs and releases their state locks", async () => {
-    const stackPoolId = `stack-delete-pool-${crypto.randomUUID()}`;
+  test("pool deletion fails active stack runs and releases their state locks", async () => {
+    const { pool, path, token } = await createPool("deployments");
+    const agent = await resource("POST", `${path}/agents`, { token, attributes: { name: "stack-runner" } });
+    const stackPoolId = pool.id;
     const stackRecordId = `stack-delete-stack-${crypto.randomUUID()}`;
     const deploymentRunId = `stack-delete-run-${crypto.randomUUID()}`;
     const stepId = `stack-delete-step-${crypto.randomUUID()}`;
     const stackJobId = `stack-delete-job-${crypto.randomUUID()}`;
     const lockId = `stack-delete-lock-${crypto.randomUUID()}`;
     const now = Date.now();
-    const organization = await db.query.organizations.findFirst({ where: eq(organizations.name, orgName) });
-    if (organization === undefined) throw new Error("Agent test organization was not created");
-    await db
-      .insert(agentPools)
-      .values({ id: stackPoolId, orgId: organization.id, name: stackPoolId, organizationScoped: true, createdAt: now });
     await db.insert(stacks).values({
       id: stackRecordId,
-      orgId: organization.id,
+      orgId,
       agentPoolId: stackPoolId,
       executionMode: "agent",
       name: stackRecordId,
@@ -532,7 +279,9 @@ describe("the reference format API v2 - Agent Pools & Agents", () => {
       deploymentRunId,
       stepId,
       agentPoolId: stackPoolId,
-      agentId: null,
+      agentId: agent.id,
+      claimedAt: now,
+      fencingToken: 1,
       phase: "apply",
       status: "claimed",
       createdAt: now,
@@ -549,71 +298,23 @@ describe("the reference format API v2 - Agent Pools & Agents", () => {
       updatedAt: now,
     });
 
-    const response = await app.handle(
-      new Request(`http://localhost/api/v2/agent-pools/${stackPoolId}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(response.status).toBe(204);
-    expect((await db.query.stackRecords.findFirst({ where: eq(stackRecords.id, deploymentRunId) }))?.status).toBe(
-      "failed",
-    );
-    expect((await db.query.stackRecords.findFirst({ where: eq(stackRecords.id, stepId) }))?.status).toBe("failed");
-    expect((await db.query.stackStateLocks.findFirst({ where: eq(stackStateLocks.id, lockId) }))?.runId).toBeNull();
-    const detachedStack = await db.query.stacks.findFirst({ where: eq(stacks.id, stackRecordId) });
-    expect(detachedStack?.agentPoolId).toBeNull();
-    expect(detachedStack?.executionMode).toBe("remote");
-    expect(await db.query.stackAgentJobs.findFirst({ where: eq(stackAgentJobs.id, stackJobId) })).toBeUndefined();
-    await db.delete(stacks).where(eq(stacks.id, stackRecordId));
-  });
-
-  test("agent registration rejects invalid iac-binaries", async () => {
-    const poolRes = await app.handle(
-      new Request(`http://localhost/api/v2/organizations/${orgName}/agent-pools`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({
-          data: { attributes: { name: `invalid-pool-${crypto.randomUUID().slice(0, 8)}` } },
-        }),
-      }),
-    );
-    expect(poolRes.status).toBe(201);
-    const invalidPoolId = (await poolRes.json()).data.id as string;
-
-    const tokenRes = await app.handle(
-      new Request(`http://localhost/api/v2/agent-pools/${invalidPoolId}/authentication-tokens`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: JSON.stringify({ data: { attributes: { description: "invalid registration" } } }),
-      }),
-    );
-    const poolToken = (await tokenRes.json()).data.attributes.token as string;
-
-    const invalidPayloads: Record<string, unknown>[] = [
-      { name: "bad-value", "iac-binaries": ["golang"] },
-      { name: "mixed-bad", "iac-binaries": ["tofu", "golang"] },
-      { name: "empty", "iac-binaries": [] },
-      { name: "not-array", "iac-binaries": "tofu" },
-    ];
-    for (const attributes of invalidPayloads) {
-      const res = await app.handle(
-        new Request(`http://localhost/api/v2/agent-pools/${invalidPoolId}/agents`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${poolToken}`,
-            "Content-Type": "application/vnd.api+json",
-          },
-          body: JSON.stringify({ data: { attributes } }),
-        }),
-      );
-      expect(res.status).toBe(422);
+    expect((await request("DELETE", `/agents/${agent.id}`)).status).toBe(409);
+    expect((await request("DELETE", path)).status).toBe(204);
+    for (const id of [deploymentRunId, stepId]) {
+      expect(await db.query.stackRecords.findFirst({ where: eq(stackRecords.id, id) })).toMatchObject({
+        status: "failed",
+        payload: { error: "Agent pool was deleted" },
+      });
     }
+    expect(await db.query.stackStateLocks.findFirst({ where: eq(stackStateLocks.id, lockId) })).toMatchObject({
+      runId: null,
+      leaseExpiresAt: null,
+      releasedAt: expect.any(Number),
+    });
+    expect(await db.query.stacks.findFirst({ where: eq(stacks.id, stackRecordId) })).toMatchObject({
+      agentPoolId: null,
+      executionMode: "remote",
+    });
+    expect(await db.query.stackAgentJobs.findFirst({ where: eq(stackAgentJobs.id, stackJobId) })).toBeUndefined();
   });
 });

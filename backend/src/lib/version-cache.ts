@@ -1,4 +1,6 @@
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { rename, rm, writeFile } from "node:fs/promises";
+import { withCacheLock } from "./cache-lock";
 import type { DeepReadonly } from "./types";
 
 // Persistent version-discovery cache (kanban 6.10). Kept in its own tiny
@@ -41,6 +43,7 @@ export function loadVersionCacheFile(filePath: string): VersionCacheFile {
     const entry = parsed[tool];
     if (entry === undefined) continue;
     if (
+      entry === null ||
       !Array.isArray(entry.versions) ||
       !entry.versions.every((v: unknown): boolean => typeof v === "string") ||
       typeof entry.fetchedAt !== "number" ||
@@ -52,30 +55,24 @@ export function loadVersionCacheFile(filePath: string): VersionCacheFile {
   return parsed;
 }
 
-/** Persist one tool's entry, preserving other tools' entries. Best-effort:
- * a failing write must never break version discovery. */
-export function saveVersionCacheFile(
+/** The release catalog is shared by the controller, workers and admin dashboard. */
+export async function saveVersionCacheFile(
   filePath: string,
   tool: VersionCacheTool,
-  // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- entry is stored into the mutable cache-file structure by design
-  entry: VersionCacheEntry,
-): void {
-  const tmpPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  entry: DeepReadonly<VersionCacheEntry>,
+): Promise<void> {
   try {
-    const existing = loadVersionCacheFile(filePath);
-    existing[tool] = entry;
-    // Atomic write: unique temp name + rename, so a concurrent reader never
-    // sees a torn file and the unpredictable suffix keeps the window closed
-    // against symlink pre-creation in shared directories.
-    writeFileSync(tmpPath, JSON.stringify(existing), { mode: 0o600 });
-    renameSync(tmpPath, filePath);
+    await withCacheLock(`${filePath}.lock`, { waitMs: 500, staleMs: 30_000, retryMs: 5 }, async () => {
+      const tmpPath = `${filePath}.${crypto.randomUUID()}.tmp`;
+      const updated = { ...loadVersionCacheFile(filePath), [tool]: entry };
+      try {
+        await writeFile(tmpPath, JSON.stringify(updated), { mode: 0o600, flag: "wx" });
+        await rename(tmpPath, filePath);
+      } catch {
+        await rm(tmpPath, { force: true });
+      }
+    });
   } catch {
-    // Remove a partially-written temp so failed attempts cannot accumulate.
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Best-effort cleanup.
-    }
-    // Swallow: persistence is best-effort.
+    // Read-only or busy storage must not block discovery.
   }
 }

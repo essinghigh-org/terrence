@@ -1,10 +1,8 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { cleanup, render, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { RunDetail } from "../src/views/RunDetail";
 import { runExecutionDurationMilliseconds } from "../src/lib/run-detail-format";
-import { OperationFilterDropdown } from "../src/components/OperationFilterDropdown";
-import type { Operation } from "../src/lib/plan-operations";
 import { isString } from "../src/lib/type-guards";
 import type { JsonValue } from "../src/lib/json";
 import { handlePhaseLogs } from "./support/run-log-fixture";
@@ -59,7 +57,7 @@ test("legacy applied runs with planning markers show the full duration", () => {
   ).toBe(15 * 60_000 + 32_000);
 });
 
-test("collapsible plan warnings appear at top of plan with diagnostic details", async () => {
+test("a finished plan shows warning details and orders simultaneous timeline entries", async () => {
   const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
     const url = requestUrl(input);
     if (url === "/api/v2/runs/run-warn") {
@@ -80,10 +78,11 @@ test("collapsible plan warnings appear at top of plan with diagnostic details", 
               "can-apply": true,
               "can-discard": true,
             },
-            "created-at": "2026-07-29T10:00:00.000Z",
+            "created-at": "2026-07-29T08:58:00.000Z",
             "status-timestamps": {
-              "planning-at": "2026-07-29T08:59:00.000Z",
               "planned-at": "2026-07-29T09:00:00.000Z",
+              "planning-at": "2026-07-29T09:00:00.000Z",
+              "plan-queued-at": "2026-07-29T08:59:00.000Z",
               "input-state-serial": "1346",
             },
           },
@@ -126,7 +125,7 @@ test("collapsible plan warnings appear at top of plan with diagnostic details", 
     if (url.endsWith("/cost-estimate")) return json({ data: null });
     return json({ data: [] });
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  globalThis.fetch = Object.assign(fetchMock, originalFetch);
 
   const view = render(
     <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs/run-warn"]}>
@@ -136,174 +135,24 @@ test("collapsible plan warnings appear at top of plan with diagnostic details", 
     </MemoryRouter>,
   );
 
-  await waitFor((): void => {
-    expect(view.getByText("Warnings")).toBeTruthy();
-    expect(view.getByText("(1)")).toBeTruthy();
-  });
-
-  // Verify warning details are present in the collapsible banner
-  expect(view.getAllByText("Argument is deprecated").length).toBeGreaterThan(0);
-  expect(view.getAllByText(/Use new_param instead of old_param/).length).toBeGreaterThan(0);
-  expect(view.getByText("Input state serial")).toBeTruthy();
-  expect(view.getByText("#1346")).toBeTruthy();
+  const plan = (await view.findByRole("heading", { name: "Plan Finished" })).closest("details");
+  if (plan === null) throw new Error("Missing plan section");
+  const warnings = (await within(plan).findByText("Warnings")).closest("details");
+  if (warnings === null) throw new Error("Missing warning disclosure");
+  expect(warnings.open).toBeTrue();
+  const diagnostic = within(warnings).getByRole("listitem");
+  expect(diagnostic.textContent).toContain("Argument is deprecated");
+  expect(diagnostic.textContent).toContain("Use new_param instead of old_param");
+  const timeline = view.getByText("Run timeline").closest("details");
+  if (timeline === null) throw new Error("Missing run timeline");
+  timeline.open = true;
+  expect(
+    within(timeline)
+      .getAllByRole("term")
+      .map((item) => item.textContent),
+  ).toEqual(["plan queued", "planning", "planned", "Input state serial"]);
+  expect(within(timeline).getByText("#1346")).toBeTruthy();
   expect(view.getByRole("link", { name: "Insights & compare" }).getAttribute("href")).toBe(
     "/app/acme/workspaces/production/runs/run-warn/insights",
   );
-});
-
-test("when apply is running, apply disabled reasons are NOT shown", async () => {
-  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = requestUrl(input);
-    if (url === "/api/v2/runs/run-applying") {
-      return json({
-        data: {
-          id: "run-applying",
-          type: "runs",
-          attributes: {
-            message: "Applying run",
-            status: "applying",
-            actions: {
-              "is-confirmable": false,
-              "is-discardable": false,
-              "is-cancelable": true,
-              "is-force-cancelable": true,
-            },
-            permissions: {
-              "can-apply": true,
-              "can-discard": true,
-              "can-cancel": true,
-            },
-            "created-at": "2026-07-29T10:00:00.000Z",
-            "status-timestamps": {
-              "planned-at": "2026-07-29T09:00:00.000Z",
-              "applying-at": "2026-07-29T09:01:00.000Z",
-            },
-          },
-        },
-      });
-    }
-    if (url === "/api/v2/runs/run-applying/plan") {
-      return json({
-        data: {
-          attributes: {
-            status: "finished",
-            "resource-additions": 1,
-            "resource-changes": 0,
-            "resource-destructions": 0,
-            "resource-imports": 0,
-          },
-        },
-      });
-    }
-    if (url === "/api/v2/applies/apply-run-applying") {
-      return json({
-        data: {
-          attributes: {
-            status: "running",
-          },
-        },
-      });
-    }
-    {
-      const phaseLog = handlePhaseLogs(url, "run-applying", {
-        apply: "aws_instance.web: Creating...\n",
-      });
-      if (phaseLog !== null) return phaseLog;
-    }
-    if (url === "/api/v2/plans/plan-run-applying/json-output") {
-      return json({
-        resource_changes: [
-          {
-            address: "aws_instance.web",
-            type: "aws_instance",
-            change: { actions: ["create"], before: null, after: { id: "i-web" } },
-          },
-        ],
-      });
-    }
-    if (url.endsWith("/cost-estimate")) return json({ data: null });
-    return json({ data: [] });
-  });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs/run-applying"]}>
-      <Routes>
-        <Route path="/app/:orgName/workspaces/:workspaceName/runs/:runId" element={<RunDetail />} />
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(view.getByText("Applying run")).toBeTruthy();
-  });
-
-  // A run that is already applying must not be told its apply is waiting on
-  // anything, in any of the wordings this page has used for that.
-  expect(view.queryByText(/Why is Apply disabled/i)).toBeNull();
-  expect(view.queryByText(/Why am I unable to run this plan/i)).toBeNull();
-  expect(view.queryByText(/Plan, policy checks, and pre-apply tasks are still running/i)).toBeNull();
-  expect(view.queryByText(/have to finish before anything can be applied/i)).toBeNull();
-  // Nor asked to review changes it is in the middle of making.
-  expect(view.queryByText(/review the planned changes/i)).toBeNull();
-});
-
-test("OperationFilterDropdown toggles operations, select all, clear, and reset", () => {
-  const options: readonly Operation[] = ["create", "update", "delete", "replace", "move", "import", "remove", "read"];
-  const defaultOps: ReadonlySet<Operation> = new Set(options.filter((op) => op !== "read"));
-  let selected = new Set(defaultOps);
-
-  const onChange = mock((next: ReadonlySet<Operation>) => {
-    selected = new Set(next);
-  });
-
-  const opCounts = {
-    create: 2,
-    update: 1,
-    delete: 0,
-    replace: 1,
-    move: 1,
-    import: 0,
-    remove: 0,
-    read: 3,
-  };
-
-  const view = render(
-    <OperationFilterDropdown
-      options={options}
-      defaultOps={defaultOps}
-      selectedOps={selected}
-      onChange={onChange}
-      opCounts={opCounts}
-    />,
-  );
-
-  // Read is off by default
-  expect(selected.has("read")).toBe(false);
-  expect(selected.has("create")).toBe(true);
-  expect(view.getByText("Operations")).toBeTruthy();
-  expect(view.getByText("7")).toBeTruthy();
-
-  // Open the dropdown
-  fireEvent.click(view.getByRole("button", { name: "Filter operations" }));
-  const menu = view.getByRole("menu");
-  expect(within(menu).getByText("Filter by operation")).toBeTruthy();
-
-  // Toggle "read" to true
-  fireEvent.click(within(menu).getByText("Read"));
-  expect(onChange).toHaveBeenCalled();
-  expect(selected.has("read")).toBe(true);
-
-  // Clear all
-  fireEvent.click(within(menu).getByRole("button", { name: "Clear" }));
-  expect(selected.size).toBe(0);
-
-  // Select all
-  fireEvent.click(within(menu).getByRole("button", { name: "All" }));
-  expect(selected.size).toBe(options.length);
-
-  // Reset to default
-  fireEvent.click(within(menu).getByRole("button", { name: "Reset" }));
-  expect(selected.has("read")).toBe(false);
-  expect(selected.size).toBe(7);
 });

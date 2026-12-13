@@ -542,7 +542,9 @@ export async function withRunExecutionLease<T>(
     claimConfirmedAt,
     claimConfirmationStartedAt,
   );
-  if (initialRemainingMs <= 0) {
+  // Drain can start while the claim or confirmation is in flight. Hand
+  // back both leases before starting work. Inherited phases returned above.
+  if (initialRemainingMs <= 0 || nodeDrainRequested()) {
     await releaseRunExecutionLease(claimedLease).catch((): void => undefined);
     throw new RunExecutionLeaseUnavailableError(runId);
   }

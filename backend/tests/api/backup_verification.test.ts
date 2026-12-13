@@ -1,9 +1,10 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { eq, inArray } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import { apiTokens, controlPlaneNodes, durableJobs, users } from "../../src/db/schema";
 import { BACKUP_REHEARSAL_RECORD_KIND } from "../../src/lib/backup-rehearsal-jobs";
+import * as verification from "../../src/lib/backup-verification";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { decryptSecret, isEncryptedSecret } from "../../src/lib/secrets";
 
@@ -13,6 +14,8 @@ describe("admin backup verification API", () => {
   const memberId = `backup-member-${suffix}`;
   const adminToken = `backup-admin-token-${suffix}`;
   const memberToken = `backup-member-token-${suffix}`;
+  const rehearsalId = `backup-rehearsal-${suffix}`;
+  const jobIds = [rehearsalId];
 
   beforeAll(async () => {
     await db.insert(users).values([
@@ -26,7 +29,7 @@ describe("admin backup verification API", () => {
   });
 
   afterAll(async () => {
-    await db.delete(durableJobs).where(eq(durableJobs.kind, BACKUP_REHEARSAL_RECORD_KIND));
+    await db.delete(durableJobs).where(inArray(durableJobs.id, jobIds));
     await db.delete(controlPlaneNodes).where(eq(controlPlaneNodes.id, `backup-remote-node-${suffix}`));
     await db.delete(apiTokens).where(inArray(apiTokens.userId, [adminId, memberId]));
     await db.delete(users).where(inArray(users.id, [adminId, memberId]));
@@ -60,7 +63,9 @@ describe("admin backup verification API", () => {
     };
     expect(body.data.attributes.manifest.version).toBe(1);
     expect(body.data.attributes.manifest.manifestSha256).toMatch(/^[a-f0-9]{64}$/);
-    expect(JSON.stringify(body)).not.toContain(process.env["ENCRYPTION_PASSWORD"] ?? "definitely-not-a-password");
+    for (const secret of [process.env["ENCRYPTION_PASSWORD"], process.env["ENCRYPTION_KEY"]]) {
+      if (secret) expect(JSON.stringify(body)).not.toContain(secret);
+    }
     expect(body.data.attributes["manifest-path"]).toBeNull();
 
     const status = await request("/api/v2/admin/backups/status");
@@ -78,47 +83,10 @@ describe("admin backup verification API", () => {
     expect(response.status).toBe(422);
   });
 
-  test("encrypts PostgreSQL target credentials in durable jobs and omits them from polling", async () => {
-    const target = "postgresql://fixture:backup-fixture-password@localhost:1/restored_backup";
-    const response = await request("/api/v2/admin/backups/restore-rehearsals", adminToken, "POST", {
-      data: { attributes: { "backup-path": "/definitely/missing/credentials-fixture", "postgres-target-url": target } },
-    });
-    expect(response.status).toBe(202);
-    const created = await response.json();
-    const row = await db.query.durableJobs.findFirst({ where: eq(durableJobs.id, created.data.id) });
-    expect(row).toBeDefined();
-    expect(JSON.stringify(row?.payload)).not.toContain("backup-fixture-password");
-    const encrypted = row?.payload["postgresTargetUrlEncrypted"];
-    if (row?.status === "running") {
-      expect(typeof encrypted).toBe("string");
-      if (typeof encrypted !== "string") throw new Error("Expected encrypted target URL");
-      expect(isEncryptedSecret(encrypted)).toBe(true);
-      expect(await decryptSecret(encrypted)).toBe(target);
-    } else {
-      expect(encrypted).toBeUndefined();
-    }
-    let terminal = false;
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      const polled = await request(`/api/v2/admin/backups/restore-rehearsals/${created.data.id}`);
-      expect(polled.status).toBe(200);
-      const body = await polled.json();
-      expect(JSON.stringify(body)).not.toContain("backup-fixture-password");
-      if (body.data.attributes.status === "failed") {
-        terminal = true;
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    expect(terminal).toBe(true);
-    const finished = await db.query.durableJobs.findFirst({ where: eq(durableJobs.id, created.data.id) });
-    expect(finished?.payload["postgresTargetUrlEncrypted"]).toBeUndefined();
-  });
-
-  test("shares rehearsal status and singleton admission across replicas, then exposes owner interruption", async () => {
+  test("blocks concurrent rehearsals, then securely retries after the remote owner goes offline", async () => {
     const now = Date.now();
     const remoteNodeId = `backup-remote-node-${suffix}`;
     const remoteInstanceId = `backup-remote-instance-${suffix}`;
-    const rehearsalId = `backup-rehearsal-${suffix}`;
     await db.insert(controlPlaneNodes).values({
       id: remoteNodeId,
       hostname: remoteNodeId,
@@ -168,9 +136,55 @@ describe("admin backup verification API", () => {
     expect(interruptedBody.data.attributes.status).toBe("interrupted");
     expect(interruptedBody.data.attributes.error.code).toBe("owner-interrupted");
 
-    const retry = await request("/api/v2/admin/backups/restore-rehearsals", adminToken, "POST", {
-      data: { attributes: { "backup-path": "/definitely/missing/backup.tar" } },
+    // Pause the filesystem check so even a fast failure leaves time to inspect the active job.
+    const target = "postgresql://fixture:backup-fixture-password@localhost:1/restored_backup";
+    const gate = Promise.withResolvers<undefined>();
+    const run = verification.runRestoreRehearsal;
+    const rehearsal = spyOn(verification, "runRestoreRehearsal").mockImplementationOnce(async (options) => {
+      await gate.promise;
+      return run(options);
     });
-    expect(retry.status).toBe(202);
+    let jobId: string;
+    try {
+      const retry = await request("/api/v2/admin/backups/restore-rehearsals", adminToken, "POST", {
+        data: { attributes: { "backup-path": "/definitely/missing/backup.tar", "postgres-target-url": target } },
+      });
+      expect(retry.status).toBe(202);
+      const created = await retry.json();
+      expect(JSON.stringify(created)).not.toContain("backup-fixture-password");
+      jobId = created.data.id;
+      jobIds.push(jobId);
+      const row = await db.query.durableJobs.findFirst({ where: eq(durableJobs.id, jobId) });
+      expect(row?.status).toBe("running");
+      expect(JSON.stringify(row?.payload)).not.toContain("backup-fixture-password");
+      const encrypted = row?.payload["postgresTargetUrlEncrypted"];
+      if (typeof encrypted !== "string") throw new Error("Expected encrypted target URL");
+      expect(isEncryptedSecret(encrypted)).toBe(true);
+      expect(JSON.stringify(created)).not.toContain(encrypted);
+      expect(await decryptSecret(encrypted)).toBe(target);
+      const active = await request(`/api/v2/admin/backups/restore-rehearsals/${jobId}`);
+      expect(active.status).toBe(200);
+      const current = await active.json();
+      expect(current.data.attributes.status).toBe("running");
+      expect(JSON.stringify(current)).not.toContain("backup-fixture-password");
+      expect(JSON.stringify(current)).not.toContain(encrypted);
+    } finally {
+      gate.resolve(undefined);
+      rehearsal.mockRestore();
+    }
+    const deadline = Date.now() + 2000;
+    while (true) {
+      const polled = await request(`/api/v2/admin/backups/restore-rehearsals/${jobId}`);
+      expect(polled.status).toBe(200);
+      const body = await polled.json();
+      expect(JSON.stringify(body)).not.toContain("backup-fixture-password");
+      if (body.data.attributes.status === "failed") break;
+      expect(body.data.attributes.status).toBe("running");
+      if (Date.now() >= deadline) throw new Error("Timed out waiting for the missing backup to fail");
+      await Bun.sleep(5);
+    }
+    const finished = await db.query.durableJobs.findFirst({ where: eq(durableJobs.id, jobId) });
+    expect(finished?.status).toBe("failed");
+    expect(finished?.payload["postgresTargetUrlEncrypted"]).toBeUndefined();
   });
 });

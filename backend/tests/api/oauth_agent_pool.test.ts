@@ -1,167 +1,125 @@
-import { createHash } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
-import { app } from "../../src/app";
 import { db } from "../../src/db";
+import { agentPools, oauthClients, organizations } from "../../src/db/schema";
 import {
-  agentPools,
-  apiTokens,
-  oauthClients,
-  organizationMemberships,
-  organizations,
-  users,
-} from "../../src/db/schema";
+  cleanupSeed,
+  expectErrorResponse,
+  expectSuccessResponse,
+  jsonHeaders,
+  persistSeed,
+  request,
+  seedOrg,
+} from "./compat_contract_helpers";
 
 describe("OAuth client agent-pool relationship", () => {
-  const suffix = crypto.randomUUID();
-  const userId = `usr-oauth-pool-${suffix}`;
-  const orgId = `org-oauth-pool-${suffix}`;
-  const orgName = `oauth-pool-${suffix}`;
+  const seed = seedOrg("oauth-pool");
+  const { suffix, orgId, orgName } = seed;
+  const headers = jsonHeaders(seed.token);
   const otherOrgId = `org-oauth-pool-other-${suffix}`;
-  const token = `oauth-pool-token-${suffix}`;
   const firstPoolId = `apool-oauth-first-${suffix}`;
   const secondPoolId = `apool-oauth-second-${suffix}`;
   const otherPoolId = `apool-oauth-other-${suffix}`;
-  let clientId = "";
-
-  const request = (method: string, path: string, body?: unknown): Promise<Response> =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/vnd.api+json",
-        },
-        body: body === undefined ? null : JSON.stringify(body),
+  const collection = `/api/v2/organizations/${orgName}/oauth-clients`;
+  const save = (path: string, method: string, fields: object) =>
+    request(path, {
+      method,
+      headers,
+      body: JSON.stringify({ data: { type: "oauth-clients", ...fields } }),
+    });
+  const pool = (id: string | null) => ({ "agent-pool": { data: id === null ? null : { id, type: "agent-pools" } } });
+  const create = async (poolId: string | null) =>
+    expectSuccessResponse(
+      await save(collection, "POST", {
+        attributes: { name: "Private GitLab", "service-provider": "gitlab_ee", "organization-scoped": true },
+        relationships: pool(poolId),
       }),
+      201,
+      "oauth-clients",
     );
+  const show = async (path: string) => expectSuccessResponse(await request(path, { headers }), 200, "oauth-clients");
 
-  beforeAll(async () => {
-    await db.insert(users).values({ id: userId, username: userId, passwordHash: "unused" });
-    await db.insert(organizations).values([
-      { id: orgId, name: orgName },
-      { id: otherOrgId, name: `other-${orgName}` },
-    ]);
-    await db.insert(organizationMemberships).values({
-      id: `orgmem-oauth-pool-${suffix}`,
-      userId,
-      orgId,
-      role: "owner",
-    });
-    await db.insert(apiTokens).values({
-      id: `api-oauth-pool-${suffix}`,
-      token: createHash("sha256").update(token).digest("hex"),
-      userId,
-    });
+  beforeEach(async () => {
+    await persistSeed(seed);
+    await db.insert(organizations).values({ id: otherOrgId, name: `other-${orgName}` });
     await db.insert(agentPools).values([
       { id: firstPoolId, orgId, name: "Private VCS pool" },
       { id: secondPoolId, orgId, name: "Replacement pool" },
       { id: otherPoolId, orgId: otherOrgId, name: "Other organization pool" },
     ]);
   });
-
-  afterAll(async () => {
-    await db.delete(oauthClients).where(eq(oauthClients.orgId, orgId));
-    await db.delete(agentPools).where(eq(agentPools.orgId, orgId));
-    await db.delete(agentPools).where(eq(agentPools.orgId, otherOrgId));
-    await db.delete(apiTokens).where(eq(apiTokens.userId, userId));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, orgId));
-    await db.delete(organizations).where(eq(organizations.id, orgId));
+  afterEach(async () => {
+    await cleanupSeed(seed);
     await db.delete(organizations).where(eq(organizations.id, otherOrgId));
-    await db.delete(users).where(eq(users.id, userId));
   });
 
-  test("creates, returns, replaces, and clears an organization-scoped agent pool", async () => {
-    const createdResponse = await request("POST", `/api/v2/organizations/${orgName}/oauth-clients`, {
-      data: {
-        type: "oauth-clients",
-        attributes: { name: "Private GitLab", "service-provider": "gitlab_ee", "organization-scoped": true },
-        relationships: {
-          "agent-pool": { data: { id: firstPoolId, type: "agent-pools" } },
-        },
-      },
-    });
-    expect(createdResponse.status).toBe(201);
-    const created = await createdResponse.json();
-    clientId = created.data.id;
-    expect(created.data.attributes["organization-scoped"]).toBe(true);
-    for (const scoped of [false, true]) {
-      const updated = await request("PATCH", `/api/v2/oauth-clients/${clientId}`, {
-        data: { attributes: { "organization-scoped": scoped } },
-      });
-      expect(updated.status).toBe(200);
-      const refreshed = await request("GET", `/api/v2/oauth-clients/${clientId}`);
-      expect((await refreshed.json()).data.attributes["organization-scoped"]).toBe(scoped);
-    }
-    expect(created.data.relationships["agent-pool"]).toEqual({
+  test("retains the pool through scope changes, then replaces and clears it", async () => {
+    const created = await create(firstPoolId);
+    const { id } = created;
+    const path = `/api/v2/oauth-clients/${id}`;
+    expect(created.attributes["organization-scoped"]).toBe(true);
+    const original = {
       data: { id: firstPoolId, type: "agent-pools" },
       links: { related: `/api/v2/agent-pools/${firstPoolId}` },
-    });
-    expect(
-      (
-        await db.query.oauthClients.findFirst({
-          where: eq(oauthClients.id, clientId),
-        })
-      )?.agentPoolId,
-    ).toBe(firstPoolId);
-
-    const replaced = await request("PATCH", `/api/v2/oauth-clients/${clientId}`, {
-      data: {
-        type: "oauth-clients",
-        id: clientId,
-        relationships: {
-          "agent-pool": { data: { id: secondPoolId, type: "agent-pools" } },
-        },
-      },
-    });
-    expect(replaced.status).toBe(200);
-    expect((await replaced.json()).data.relationships["agent-pool"].data.id).toBe(secondPoolId);
-
-    const cleared = await request("PATCH", `/api/v2/oauth-clients/${clientId}`, {
-      data: {
-        type: "oauth-clients",
-        id: clientId,
-        relationships: { "agent-pool": { data: null } },
-      },
-    });
-    expect(cleared.status).toBe(200);
-    expect((await cleared.json()).data.relationships["agent-pool"]).toEqual({ data: null, links: {} });
-    expect(
-      (
-        await db.query.oauthClients.findFirst({
-          where: eq(oauthClients.id, clientId),
-        })
-      )?.agentPoolId,
-    ).toBeNull();
+    };
+    expect(created.relationships?.["agent-pool"]).toEqual(original);
+    for (const scoped of [false, true]) {
+      const patched = await request(path, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ data: { attributes: { "organization-scoped": scoped } } }),
+      });
+      expect(patched.status).toBe(200);
+      const refreshed = await show(path);
+      expect(refreshed.attributes["organization-scoped"]).toBe(scoped);
+      expect(refreshed.relationships?.["agent-pool"]).toEqual(original);
+    }
+    const stored = () =>
+      db.query.oauthClients.findFirst({ where: eq(oauthClients.id, id), columns: { agentPoolId: true } });
+    expect(await stored()).toEqual({ agentPoolId: firstPoolId });
+    for (const poolId of [secondPoolId, null]) {
+      const updated = await expectSuccessResponse(
+        await save(path, "PATCH", { id, relationships: pool(poolId) }),
+        200,
+        "oauth-clients",
+      );
+      for (const resource of [updated, await show(path)]) {
+        expect(resource.relationships?.["agent-pool"]).toEqual({
+          data: poolId ? { id: poolId, type: "agent-pools" } : null,
+          links: poolId ? { related: `/api/v2/agent-pools/${poolId}` } : {},
+        });
+      }
+      expect(await stored()).toEqual({ agentPoolId: poolId });
+    }
   });
 
   test("rejects malformed and cross-organization agent-pool references without partial updates", async () => {
-    const malformed = await request("POST", `/api/v2/organizations/${orgName}/oauth-clients`, {
-      data: {
-        type: "oauth-clients",
-        attributes: { name: "Malformed relationship" },
-        relationships: {
-          "agent-pool": { data: { id: firstPoolId, type: "workspaces" } },
-        },
-      },
+    const malformed = await save(collection, "POST", {
+      attributes: { name: "Malformed relationship", "service-provider": "gitlab_ee" },
+      relationships: { "agent-pool": { data: { id: firstPoolId, type: "workspaces" } } },
     });
-    expect(malformed.status).toBe(422);
+    await expectErrorResponse(malformed, 422);
+    expect(
+      await db.query.oauthClients.findMany({ where: eq(oauthClients.orgId, orgId), columns: { id: true } }),
+    ).toEqual([]);
 
-    const crossOrganization = await request("PATCH", `/api/v2/oauth-clients/${clientId}`, {
-      data: {
-        type: "oauth-clients",
-        id: clientId,
-        attributes: { name: "Must not be persisted" },
-        relationships: {
-          "agent-pool": { data: { id: otherPoolId, type: "agent-pools" } },
-        },
-      },
+    const { id } = await create(null);
+    const path = `/api/v2/oauth-clients/${id}`;
+    const invalid = await save(path, "PATCH", {
+      id,
+      attributes: { name: "Must not be persisted" },
+      relationships: pool(otherPoolId),
     });
-    expect(crossOrganization.status).toBe(422);
+    await expectErrorResponse(invalid, 422);
+    expect(await show(path)).toMatchObject({
+      attributes: { name: "Private GitLab" },
+      relationships: { "agent-pool": { data: null } },
+    });
     expect(
       await db.query.oauthClients.findFirst({
-        where: eq(oauthClients.id, clientId),
+        where: eq(oauthClients.id, id),
+        columns: { name: true, agentPoolId: true },
       }),
-    ).toMatchObject({ name: "Private GitLab", agentPoolId: null });
+    ).toEqual({ name: "Private GitLab", agentPoolId: null });
   });
 });

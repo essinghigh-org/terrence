@@ -1,9 +1,11 @@
 import type { InsightTableRow } from "../insights/InsightUI";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Button } from "../ui/button";
+import { Disclosure } from "../ui/disclosure";
 import { Input } from "../ui/input";
 import { ConfirmDialog } from "../ui/confirm-dialog";
+import { useJobRefresh } from "./useJobRefresh";
 import {
   record,
   records,
@@ -12,7 +14,9 @@ import {
   numberValue,
   useInsightAction,
   useInsightResource,
+  type InsightLoad,
   type InsightRecord,
+  type InsightResource,
 } from "../../lib/insights-api";
 import {
   InsightDate,
@@ -32,18 +36,23 @@ const LABELS: Readonly<Record<BackupAction, string>> = {
   "restore-rehearsals": "Rehearse restore",
 };
 
-function BackupFreshness(): React.JSX.Element {
-  const load = useInsightResource("/admin/operations-center", resourceDocument);
+function databaseName(driver: unknown): string {
+  return driver === "postgres" ? "PostgreSQL" : driver === "sqlite" ? "SQLite" : "Unknown";
+}
+
+function BackupFreshness({ load }: Readonly<{ load: InsightLoad<InsightResource> }>): React.JSX.Element {
   const action = useInsightAction("backup-freshness");
   const [days, setDays] = useState<string | null>(null);
   const backup = record(load.data?.attributes["backup"]);
   const configured = numberValue(load.data?.attributes["rehearsal-max-age-days"]);
   const input = days ?? (configured === null ? "" : String(configured));
-  const valid = Number.isInteger(Number(input)) && Number(input) >= 1 && Number(input) <= 3650;
+  const threshold = Number(input);
+  const canSave =
+    Number.isInteger(threshold) && threshold >= 1 && threshold <= 3650 && threshold !== configured && !action.busy;
   return (
     <InsightSection
-      title="Restore confidence"
-      description="A verified rehearsal is evidence of recoverability, not a backup schedule or an RPO guarantee."
+      title="Last verified restore"
+      description="Choose how many days a verified restore stays current before Terrence marks it overdue."
     >
       <InsightError error={load.error} retry={load.reload} />
       <InsightError error={action.error} />
@@ -52,22 +61,12 @@ function BackupFreshness(): React.JSX.Element {
         <>
           <div className="flex flex-wrap items-center gap-3 text-sm">
             <InsightStatus value={backup["status"]} />
-            <span>
-              Last verified restore: <InsightDate value={backup["last-verified-restore-at"]} />
-            </span>
-            <span>
-              Verified backend:{" "}
-              {backup["last-verified-database-driver"] === "postgres"
-                ? "PostgreSQL"
-                : backup["last-verified-database-driver"] === "sqlite"
-                  ? "SQLite"
-                  : "Unknown"}
-            </span>
+            <InsightDate value={backup["last-verified-restore-at"]} />
+            <span>Verified backend: {databaseName(backup["last-verified-database-driver"])}</span>
           </div>
           {backup["status"] === "unknown" && (
             <InsightNotice>
-              No successful restore rehearsal is recorded for the active database backend. A newly created manifest does
-              not count as a verified restore.
+              No successful restore rehearsal is recorded for this database. Rehearse a restore to verify your copy.
             </InsightNotice>
           )}
           {backup["status"] === "overdue" && (
@@ -77,12 +76,12 @@ function BackupFreshness(): React.JSX.Element {
             </InsightNotice>
           )}
           <form
-            className="flex flex-wrap items-end gap-3"
+            className="flex flex-wrap items-end gap-3 border-t pt-4"
             onSubmit={(event): void => {
               event.preventDefault();
-              if (!valid) return;
+              if (!canSave) return;
               void action
-                .execute("/admin/operations-center/settings", { "rehearsal-max-age-days": Number(input) }, "PATCH")
+                .execute("/admin/operations-center/settings", { "rehearsal-max-age-days": threshold }, "PATCH")
                 .then((result): void => {
                   if (result !== null) {
                     setDays(null);
@@ -91,12 +90,13 @@ function BackupFreshness(): React.JSX.Element {
                 });
             }}
           >
-            <label className="space-y-1 text-sm">
+            <label className="flex flex-col gap-1.5 text-sm font-medium">
               Warn after (days)
               <Input
                 type="number"
                 min={1}
                 max={3650}
+                disabled={action.busy}
                 value={input}
                 onInput={(event): void => {
                   setDays(event.currentTarget.value);
@@ -104,11 +104,11 @@ function BackupFreshness(): React.JSX.Element {
                 required
               />
             </label>
-            <Button type="submit" variant="outline" disabled={action.busy || !valid}>
-              Save rehearsal threshold
+            <Button type="submit" variant="outline" disabled={!canSave}>
+              Save threshold
             </Button>
           </form>
-          {action.result !== null && (
+          {action.result !== null && days === null && (
             <p role="status" className="text-sm text-muted-foreground">
               Rehearsal threshold saved.
             </p>
@@ -152,24 +152,26 @@ function BackupReport({ attributes }: Readonly<{ attributes: InsightRecord }>): 
   );
 }
 
-function RehearsalProgress({ id, onFinished }: Readonly<{ id: string; onFinished: () => void }>): React.JSX.Element {
+function RehearsalProgress({
+  id,
+  submitted,
+  onFinished,
+}: Readonly<{ id: string; submitted: boolean; onFinished: () => void }>): React.JSX.Element {
   const load = useInsightResource(`/admin/backups/restore-rehearsals/${encodeURIComponent(id)}`, resourceDocument);
   const status = load.data?.attributes["status"];
-  useEffect((): (() => void) | undefined => {
-    if (status !== "running") return undefined;
-    const timer = setTimeout(load.reload, 2000);
-    return (): void => {
-      clearTimeout(timer);
-    };
-  }, [status, load.checkedAt, load.reload]);
+  // Opening a link to a finished job already fetches the latest verification
+  // summary. Only a rehearsal that completes here can change that summary.
+  const pending = useRef(submitted);
+  useJobRefresh(status === "running", load.checkedAt, load.reload, 2000);
   useEffect((): void => {
-    if (status === "done" || status === "failed") onFinished();
+    if (status === "running") pending.current = true;
+    if (status === "done" && pending.current) {
+      pending.current = false;
+      onFinished();
+    }
   }, [status, onFinished]);
   return (
-    <InsightSection
-      title="Restore rehearsal"
-      description={`Rehearsal ${id}. The live database and volume are never replaced.`}
-    >
+    <InsightSection title="Restore rehearsal" description={`Rehearsal ${id}`}>
       <InsightError error={load.error} retry={load.reload} />
       {load.loading && <InsightLoading />}
       {status === "running" && (
@@ -178,10 +180,7 @@ function RehearsalProgress({ id, onFinished }: Readonly<{ id: string; onFinished
         </p>
       )}
       {load.data !== null && <BackupReport attributes={load.data.attributes} />}
-      <InsightNotice>
-        Rehearsal results are shared across API replicas. An interrupted job remains interrupted; only a successful
-        rehearsal updates the durable verification timestamp.
-      </InsightNotice>
+      <InsightNotice>Only a successful rehearsal updates the last verified restore.</InsightNotice>
     </InsightSection>
   );
 }
@@ -212,41 +211,35 @@ function BackupTools({ onFinished }: Readonly<{ onFinished: () => void }>): Reac
   const confirm = async (): Promise<void> => {
     if (confirmation === null) return;
     const result = await action.execute(`/admin/backups/${confirmation.kind}`, confirmation.attributes);
-    if (result !== null) {
-      if (confirmation.kind === "restore-rehearsals")
-        setParams((current): URLSearchParams => {
-          const next = new URLSearchParams(current);
-          next.set("rehearsal", result.id);
-          return next;
-        });
-      setConfirmation(null);
-    }
+    setConfirmation(null);
+    if (result !== null && confirmation.kind === "restore-rehearsals")
+      setParams((current): URLSearchParams => {
+        const next = new URLSearchParams(current);
+        next.set("rehearsal", result.id);
+        return next;
+      });
   };
   return (
     <>
       <InsightSection
-        title="Verify an operator backup"
-        description="Paths refer to files on the Terrence host. Supply a consistent SQLite copy, or backup storage plus an operator-restored PostgreSQL database with a distinct name."
+        title="Verify a backup"
+        description="Use a consistent SQLite copy or a separate PostgreSQL restore with its own database name. Enter paths on the Terrence host."
       >
-        <InsightNotice>
-          These actions create evidence and test a disposable copy. They do not create a backup, restore production,
-          decrypt files for download, or change the live execution state.
-        </InsightNotice>
-        <label className="block space-y-1 text-sm">
+        <label className="flex flex-col gap-1.5 text-sm font-medium">
           Backup path
           <Input
             value={path}
             onInput={(event): void => {
               setPath(event.currentTarget.value);
             }}
-            placeholder="/var/backups/terrence/2026-09-19"
+            placeholder="/backups/terrence/weekly"
+            spellCheck={false}
             disabled={action.busy}
           />
         </label>
-        <details className="text-sm">
-          <summary className="cursor-pointer font-medium">Advanced source paths</summary>
-          <div className="mt-3 grid gap-3 md:grid-cols-2">
-            <label>
+        <Disclosure label="Advanced source paths">
+          <div className="grid gap-4 p-4 @xl/verification:grid-cols-2">
+            <label className="flex flex-col gap-1.5">
               SQLite database path (optional)
               <Input
                 value={databasePath}
@@ -256,7 +249,17 @@ function BackupTools({ onFinished }: Readonly<{ onFinished: () => void }>): Reac
                 disabled={action.busy}
               />
             </label>
-            <label className="md:col-span-2">
+            <label className="flex flex-col gap-1.5">
+              Storage path (optional)
+              <Input
+                value={storagePath}
+                onInput={(event): void => {
+                  setStoragePath(event.currentTarget.value);
+                }}
+                disabled={action.busy}
+              />
+            </label>
+            <label className="flex flex-col gap-1.5 @xl/verification:col-span-2">
               Isolated PostgreSQL target URL (optional)
               <Input
                 type="password"
@@ -268,29 +271,22 @@ function BackupTools({ onFinished }: Readonly<{ onFinished: () => void }>): Reac
                 disabled={action.busy}
                 placeholder="postgresql://user:password@restore-host/terrence_rehearsal"
               />
-              <span className="text-muted-foreground">
+              <span className="text-xs leading-relaxed text-muted-foreground">
                 Restore the database separately. Verification uses read-only queries and requires a different database
                 name from production.
               </span>
             </label>
-            <label>
-              Storage path (optional)
-              <Input
-                value={storagePath}
-                onInput={(event): void => {
-                  setStoragePath(event.currentTarget.value);
-                }}
-                disabled={action.busy}
-              />
-            </label>
           </div>
-        </details>
-        <div className="flex flex-wrap gap-2">
+        </Disclosure>
+        <p className="text-sm text-muted-foreground">
+          These checks use an existing backup. They leave the live database and storage untouched.
+        </p>
+        <div className="grid gap-2 @xl/verification:flex @xl/verification:flex-wrap">
           {(Object.keys(LABELS) as BackupAction[]).map(
             (kind): React.JSX.Element => (
               <Button
                 key={kind}
-                variant="outline"
+                variant={kind === "integrity-checks" ? "default" : "outline"}
                 disabled={action.busy || path.trim() === ""}
                 onClick={(): void => {
                   prepare(kind);
@@ -329,20 +325,24 @@ function BackupTools({ onFinished }: Readonly<{ onFinished: () => void }>): Reac
           onConfirm={confirm}
         />
       </InsightSection>
-      {rehearsal !== "" && <RehearsalProgress key={rehearsal} id={rehearsal} onFinished={onFinished} />}
+      {rehearsal !== "" && (
+        <RehearsalProgress
+          key={rehearsal}
+          id={rehearsal}
+          submitted={action.result?.id === rehearsal}
+          onFinished={onFinished}
+        />
+      )}
     </>
   );
 }
 
 export function OperationsBackups(): React.JSX.Element {
-  const [revision, setRevision] = useState(0);
-  const refreshed = useCallback((): void => {
-    setRevision((value): number => value + 1);
-  }, []);
+  const load = useInsightResource("/admin/operations-center", resourceDocument);
   return (
-    <div className="space-y-6">
-      <BackupFreshness key={revision} />
-      <BackupTools onFinished={refreshed} />
+    <div className="@container/verification space-y-6">
+      <BackupFreshness load={load} />
+      <BackupTools onFinished={load.reload} />
     </div>
   );
 }

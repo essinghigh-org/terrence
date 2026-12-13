@@ -41,7 +41,7 @@ test("encrypted state keeps raw download available and explains unavailable insp
   expect(view.getByText(/Raw downloads may contain secrets/)).toBeTruthy();
 });
 
-test("loads every state-version page without showing a false empty state", async () => {
+test("loads one page at a time and keeps older versions reachable without a false empty state", async () => {
   let resolveFirstPage: ((response: Response) => void) | undefined;
   const firstPage = new Promise<Response>((resolve): void => {
     resolveFirstPage = resolve;
@@ -78,15 +78,20 @@ test("loads every state-version page without showing a false empty state", async
     await firstPage;
   });
 
-  await waitFor((): void => {
-    expect(view.getByText("sv-2")).toBeTruthy();
-    expect(view.getByText("sv-1")).toBeTruthy();
-  });
-  expect(fetchMock).toHaveBeenCalledTimes(2);
-  expect(view.getAllByRole("button", { name: "Download raw state" })).toHaveLength(2);
-
-  fireEvent.click(view.getAllByRole("button", { name: "View JSON" })[0]!);
+  await view.findByText("sv-2");
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(view.getByRole("button", { name: "Download raw state" })).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "View JSON" }));
   expect(view.getByRole("dialog").textContent).toContain('"name": "primary"');
+  fireEvent.click(view.getByRole("button", { name: "Close" }));
+  fireEvent.click(view.getByRole("button", { name: "Older versions" }));
+  await view.findByText("sv-1");
+  expect(view.queryByText("sv-2")).toBeNull();
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(view.getByRole("button", { name: "Download raw state" })).toBeTruthy();
+  expect(view.getByRole("button", { name: "Older versions" }).hasAttribute("disabled")).toBe(true);
+  fireEvent.click(view.getByRole("button", { name: "View JSON" }));
+  expect(view.getByRole("dialog").textContent).toContain('"name": "secondary"');
 });
 
 test("shows a retryable error separately from the empty state", async () => {
@@ -246,9 +251,7 @@ test("unreadable state files error without opening the confirm dialog", async ()
   });
   fireEvent.change(view.getByLabelText("Upload Terraform/OpenTofu state"), { target: { files: [file] } });
 
-  await new Promise((resolve): void => {
-    setTimeout(resolve, 100);
-  });
+  await view.findByRole("button", { name: "Upload state" });
   expect(view.queryByRole("dialog")).toBeNull();
   expect(seen.some((entry: string): boolean => entry.includes("state-versions/upload"))).toBe(false);
 });
@@ -315,4 +318,167 @@ test("uses the canonical run status label in state history", async () => {
     expect(view.getByText("Needs confirmation")).toBeTruthy();
   });
   expect(view.queryByText("Planned")).toBeNull();
+});
+
+test("distinguishes the current snapshot from the serial used to validate an upload", async () => {
+  globalThis.fetch = mock(
+    async (): Promise<Response> =>
+      json({
+        data: [
+          { id: "sv-discarded", attributes: { serial: 10, status: "discarded", intermediate: false } },
+          { id: "sv-temporary", attributes: { serial: 9, status: "finalized", intermediate: true, lineage: "lab" } },
+          {
+            id: "sv-current",
+            attributes: { serial: 8, status: "finalized", intermediate: false, lineage: "lab", "resource-count": 0 },
+          },
+          { id: "sv-old", attributes: { serial: 7, status: "finalized", intermediate: false, lineage: "lab" } },
+        ],
+      }),
+  ) as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter>
+      <StateHistory workspaceId="ws-1" workspaceName="storage" canRollback />
+    </MemoryRouter>,
+  );
+  await view.findByText("sv-current");
+  expect(view.getByText("Current").closest("li")?.textContent).toContain("sv-current");
+  expect(view.getByText("0 resources")).toBeTruthy();
+  expect(view.getByText("State data unavailable").closest("li")?.querySelector("button")).toBeNull();
+
+  const raw = JSON.stringify({ version: 4, serial: 11, lineage: "somewhere-else", resources: [] });
+  const file = new File([raw], "terraform.tfstate", { type: "application/json" });
+  fireEvent.change(view.getByLabelText("Upload Terraform/OpenTofu state"), { target: { files: [file] } });
+  const dialog = await view.findByRole("dialog");
+  expect(dialog.textContent).toContain("storage");
+  expect(dialog.textContent).toContain("next serial in this history is 10");
+  expect(dialog.textContent).toContain("lineage does not match");
+});
+
+test("switching workspaces discards the preview immediately and keeps large identifiers exact", async () => {
+  const raw = '{"customer":12345678901234567890}';
+  globalThis.fetch = mock(
+    async (input: string | URL | Request): Promise<Response> =>
+      requestUrl(input).includes("/ws-a/")
+        ? json({ data: [{ id: "sv-a", attributes: { serial: 5, state: raw } }] })
+        : json({ data: [] }),
+  ) as unknown as typeof fetch;
+  const renderWorkspace = (workspaceId: string): React.JSX.Element => (
+    <MemoryRouter>
+      <StateHistory workspaceId={workspaceId} />
+    </MemoryRouter>
+  );
+  const view = render(renderWorkspace("ws-a"));
+  fireEvent.click(await view.findByRole("button", { name: "View JSON" }));
+  expect(view.getByRole("dialog").textContent).toContain("12345678901234567890");
+  view.rerender(renderWorkspace("ws-b"));
+  expect(view.queryByRole("dialog")).toBeNull();
+  expect(view.queryByText("sv-a")).toBeNull();
+  await view.findByText("No state versions recorded yet.");
+});
+
+test("an older page failure preserves the previous results and retries only that page", async () => {
+  let attempts = 0;
+  const requests: string[] = [];
+  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+    const url = requestUrl(input);
+    requests.push(url);
+    if (url === "/api/v2/workspaces/ws-1/state-versions") {
+      return json({
+        data: [{ id: "sv-a", attributes: { serial: 2 } }],
+        meta: { pagination: { "next-page": 2, "total-pages": 2 } },
+      });
+    }
+    attempts += 1;
+    if (attempts === 1) return json({ errors: [{ status: "503", detail: "Unavailable" }] }, 503);
+    return json({
+      data: [{ id: "sv-b", attributes: { serial: 1 } }],
+      meta: { pagination: { "next-page": null, "total-pages": 2 } },
+    });
+  }) as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter>
+      <StateHistory workspaceId="ws-1" />
+    </MemoryRouter>,
+  );
+  fireEvent.click(await view.findByRole("button", { name: "Older versions" }));
+  await view.findByRole("alert");
+  expect(view.getByText("sv-a")).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Try again" }));
+  await view.findByText("sv-b");
+  expect(view.queryByRole("alert")).toBeNull();
+  expect(requests).toHaveLength(3);
+  expect(requests[1]).toBe(requests[2]);
+  fireEvent.click(view.getByRole("button", { name: "Newer versions" }));
+  await view.findByText("sv-a");
+  expect(requests[3]).toBe(requests[0]);
+});
+
+test("uncertain promotion prevents a second write until history has been reconciled", async () => {
+  let writes = 0;
+  globalThis.fetch = mock(async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (init?.method === "POST") {
+      writes += 1;
+      throw new Error("Connection closed");
+    }
+    return json({ data: [{ id: "sv-saved", attributes: { serial: 4, status: "finalized", intermediate: false } }] });
+  }) as unknown as typeof fetch;
+
+  const view = render(
+    <MemoryRouter>
+      <StateHistory workspaceId="ws-1" canRollback />
+    </MemoryRouter>,
+  );
+  const promote = await view.findByRole("button", { name: "Rollback as new current" });
+  fireEvent.click(promote);
+  const dialog = within(await view.findByRole("dialog"));
+  fireEvent.click(dialog.getByRole("checkbox"));
+  fireEvent.click(dialog.getByRole("button", { name: "Rollback as new current" }));
+  await view.findByText("State promotion needs reconciliation");
+  expect(promote.hasAttribute("disabled")).toBe(true);
+  expect(view.getByRole("button", { name: "Upload state" }).hasAttribute("disabled")).toBe(true);
+  fireEvent.click(view.getByRole("button", { name: "Refresh state history" }));
+  await waitFor((): void => {
+    expect(promote.hasAttribute("disabled")).toBe(false);
+  });
+  expect(writes).toBe(1);
+});
+
+test("jumping to a distant page does not traverse intermediate versions or replace the upload baseline", async () => {
+  const requests: number[] = [];
+  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
+    const page = Number(new URL(requestUrl(input), "http://localhost").searchParams.get("page[number]") ?? "1");
+    requests.push(page);
+    return json({
+      data: [
+        {
+          id: `sv-page-${page}`,
+          attributes: { status: "finalized", intermediate: false, serial: 501 - page, lineage: "home" },
+        },
+      ],
+      meta: { pagination: { "next-page": page === 500 ? null : page + 1, "total-pages": 500 } },
+    });
+  }) as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter>
+      <StateHistory workspaceId="ws-1" />
+    </MemoryRouter>,
+  );
+  await view.findByText("sv-page-1");
+  for (const page of [0, 501, 2.5, 500, 4, 237]) {
+    const field = view.getByRole("spinbutton", { name: "Jump to history page" });
+    fireEvent.focus(field);
+    fireEvent.input(field, { target: { value: String(page) } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    if (Number.isInteger(page) && page >= 1 && page <= 500) {
+      await view.findByText(`sv-page-${page}`);
+      expect(view.queryByText("Current")).toBeNull();
+    }
+  }
+  expect(requests).toEqual([1, 500, 4, 237]);
+  const raw = JSON.stringify({ version: 4, serial: 501, lineage: "home", resources: [] });
+  const file = new File([raw], "terraform.tfstate", { type: "application/json" });
+  fireEvent.change(view.getByLabelText("Upload Terraform/OpenTofu state"), { target: { files: [file] } });
+  const dialog = await view.findByRole("dialog");
+  expect(dialog.textContent).toContain("Last saved serial 500");
+  expect(dialog.textContent).not.toContain("next serial in this history");
 });

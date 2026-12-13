@@ -265,10 +265,8 @@ export function TfpolicyVersionsAdmin(): React.JSX.Element {
       <CardHeader variant="section">
         <CardTitle>tfpolicy version catalog</CardTitle>
         <CardDescription>
-          Register binary metadata for provider compatibility and pinned native execution. Hosted runs and capable
-          agents require a separately configured strict runtime and matching operator-supplied plugin. Unconfigured
-          hosts, legacy agents and Stack deployments remain blocked. Catalog registration or enabling a version alone
-          does not configure an executor.
+          Hosted runs and capable agents require a strict runtime and matching plugin. Unconfigured hosts, legacy agents
+          and Stack deployments remain blocked.
         </CardDescription>
         <a href="/app/docs/tfpolicy-runtime" className="text-sm underline underline-offset-4">
           Native runtime setup and limits
@@ -319,7 +317,7 @@ export function TfpolicyVersionsAdmin(): React.JSX.Element {
                     <p className="text-sm">
                       {version.attributes.archs.map((arch): string => `${arch.os}/${arch.arch}`).join(", ")}
                     </p>
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-2">
                       <Button
                         variant="outline"
                         onClick={(): void => {
@@ -347,27 +345,29 @@ export function TfpolicyVersionsAdmin(): React.JSX.Element {
                   </div>
                 ),
               )}
-              <div className="flex items-center gap-3">
-                <Button
-                  variant="outline"
-                  disabled={page === 1}
-                  onClick={(): void => {
-                    setPage(page - 1);
-                  }}
-                >
-                  Previous versions
-                </Button>
-                <span>Page {page}</span>
-                <Button
-                  variant="outline"
-                  disabled={!hasNext}
-                  onClick={(): void => {
-                    setPage(page + 1);
-                  }}
-                >
-                  Next versions
-                </Button>
-              </div>
+              {(page > 1 || hasNext) && (
+                <div className="flex flex-wrap items-center gap-3">
+                  <Button
+                    variant="outline"
+                    disabled={page === 1}
+                    onClick={(): void => {
+                      setPage(page - 1);
+                    }}
+                  >
+                    Previous versions
+                  </Button>
+                  <span>Page {page}</span>
+                  <Button
+                    variant="outline"
+                    disabled={!hasNext}
+                    onClick={(): void => {
+                      setPage(page + 1);
+                    }}
+                  >
+                    Next versions
+                  </Button>
+                </div>
+              )}
             </>
           )
         )}

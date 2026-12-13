@@ -2,19 +2,14 @@
 title: Notifications
 category: Administration
 order: 30
-description: Event notifications through SMTP email and Apprise channels.
+description: Send run and assessment updates through email or webhooks.
 ---
 
 # Notifications
 
-Terrence sends event notifications through adapters. Notifications cover run lifecycle events and assessment outcomes.
-
-## Adapters
-
-| Adapter | Channel |
-|---|---|
-| SMTP | Email through an SMTP server |
-| Apprise | Webhooks, Slack, Telegram, and other channels supported by Apprise |
+Set up a notification on a workspace or project to send run and assessment
+updates. Choose SMTP email, a generic webhook, Slack, Microsoft Teams, or
+Discord. The API also supports team notifications.
 
 ## SMTP setup
 
@@ -45,15 +40,26 @@ sends no `AUTH` command, while the transport still requires STARTTLS unless
 
 A test message confirms the configuration.
 
-## Notification configurations
+## Email recipients
 
-A notification configuration attaches to an organization or a workspace. Each configuration:
+Use `email_user_ids` in the TFE provider to select organization users, or
+set `data.relationships.users.data` in the API. Terrence checks active
+organization membership again at delivery and skips suspended accounts.
+Direct addresses in `email_addresses` (API attribute `email-addresses`)
+remain independent of membership. An address shared by both lists receives
+one copy.
 
-- Picks a destination (email address or Apprise channel).
-- Selects the event types to report.
-- Enables or disables the configuration.
+| Scope | Default when both lists are empty |
+|---|---|
+| Workspace | A recipient is required. |
+| Team | Active members of the team. |
+| Project | Organization owners and active members of teams assigned to the project. |
 
-The organization settings page manages configurations.
+To narrow a team or project notification, supply the selected recipients.
+Clearing both lists restores the default audience. A partial update that
+omits recipient fields leaves the audience unchanged. The API accepts
+`email-all-members` or `email_all_members` to control the default explicitly.
+Selected user IDs always take precedence over a group broadcast.
 
 ## Events
 
@@ -95,7 +101,9 @@ obligations and remain recoverable from the database.
 - `GET /api/v2/admin/smtp-settings`
 - `PATCH /api/v2/admin/smtp-settings`
 - `POST /api/v2/admin/smtp-settings/test`
-- `GET /api/v2/organizations/:org_name/notification-configurations`
-- `POST /api/v2/organizations/:org_name/notification-configurations`
+- `GET` and `POST /api/v2/workspaces/:workspace_id/notification-configurations`
+- `GET` and `POST /api/v2/projects/:project_id/notification-configurations`
+- `GET` and `POST /api/v2/teams/:team_id/notification-configurations`
+- `GET /api/v2/notification-configurations/:id`
 - `PATCH /api/v2/notification-configurations/:id`
 - `DELETE /api/v2/notification-configurations/:id`

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowUpRight, Copy, Link2, Play, RotateCcw } from "lucide-react";
+import { ArrowUpRight, ChartNoAxesCombined, Check, Copy, GitBranch, Link2, Play, RotateCcw } from "lucide-react";
 import { cn, copyTextToClipboard } from "@/lib/utils";
 import { safeHttpUrl } from "@/lib/safe-url";
 import { isString } from "@/lib/type-guards";
@@ -75,35 +75,27 @@ function RunStatusBadges({
   speculativeRun: boolean;
 }>): React.JSX.Element {
   return (
-    <div className="mb-2 flex flex-wrap items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2">
       {/* One badge, one status vocabulary (lib/run-status). The page used
           to hand-roll this mapping here and in six other places. */}
-      <StatusBadge status={status} className="rounded" />
+      <StatusBadge status={status} />
       <span aria-live="polite" className="sr-only">
         Run status: {formatRunStatus(status)}
       </span>
-      {attributes["plan-only"] === true && (
-        <Badge variant="outline" className="rounded">
-          Plan only
-        </Badge>
-      )}
+      {attributes["plan-only"] === true && <Badge variant="outline">Plan only</Badge>}
       {speculativeRun && (
-        <Badge variant="outline" className="rounded" title="This speculative plan never applies">
+        <Badge variant="outline" title="This speculative plan never applies">
           Speculative
         </Badge>
       )}
-      {attributes["is-destroy"] === true && (
-        <Badge variant="destructive" className="rounded">
-          Destroy
-        </Badge>
-      )}
+      {attributes["is-destroy"] === true && <Badge variant="destructive">Destroy</Badge>}
       {attributes["refresh-only"] === true && (
-        <Badge variant="outline" className="rounded text-primary border-primary/30 bg-primary/10">
+        <Badge variant="info" className="rounded">
           Refresh only
         </Badge>
       )}
       {attributes["allow-empty-apply"] === true && (
-        <Badge variant="outline" className="rounded text-primary border-primary/30 bg-primary/10">
+        <Badge variant="info" className="rounded">
           Allow empty apply
         </Badge>
       )}
@@ -117,7 +109,8 @@ function VcsReference({ attributes }: Readonly<{ attributes: RunAttributes }>): 
   const commitUrl = isString(attributes["commit-url"]) ? safeHttpUrl(attributes["commit-url"]) : null;
   return (
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-      <span>{isString(attributes.branch) ? attributes.branch : "Default branch"}</span>
+      <GitBranch className="size-3.5" aria-hidden="true" />
+      <span className="wrap-anywhere">{isString(attributes.branch) ? attributes.branch : "Default branch"}</span>
       {commitSha !== undefined &&
         commitSha !== null &&
         commitSha !== "" &&
@@ -147,8 +140,6 @@ function RunHeaderActions({
   rerunPending,
   pendingAction,
   rerunError,
-  copiedPermalink,
-  onCopyPermalink,
   onOpenRerunDialog,
 }: Readonly<{
   runId: string;
@@ -158,21 +149,18 @@ function RunHeaderActions({
   rerunPending: boolean;
   pendingAction: string;
   rerunError: string;
-  copiedPermalink: boolean;
-  onCopyPermalink: () => void;
   onOpenRerunDialog: () => void;
 }>): React.JSX.Element {
   return (
-    <div className="flex shrink-0 flex-wrap items-center gap-2 lg:max-w-sm lg:justify-end">
-      <Button variant="outline" size="sm" className="gap-1.5" aria-label="Copy run permalink" onClick={onCopyPermalink}>
-        <Link2 className="size-3.5" aria-hidden="true" />
-        {copiedPermalink ? "Copied" : "Copy link"}
-      </Button>
+    <div className="flex flex-wrap items-center gap-2 @min-[54rem]/run:justify-end max-sm:[&>a]:h-9 max-sm:[&>button]:h-9 max-[360px]:[&_svg]:hidden">
       <Link
         to={`${workspacePath}/runs/${encodeURIComponent(runId)}/insights`}
+        aria-label="Insights & compare"
         className={cn(buttonVariants({ variant: "outline", size: "sm" }))}
       >
-        Insights & compare
+        <ChartNoAxesCombined aria-hidden="true" />
+        <span className="max-sm:sr-only">Insights &amp; </span>
+        <span className="max-sm:capitalize">compare</span>
       </Link>
       {/* Starting a fresh run used to come from the workspace header that
           wrapped this page. Re-run is permission-gated, so keep an
@@ -198,17 +186,13 @@ function RunHeaderActions({
         </Button>
       )}
       {rerunBlockedReason !== null && (
-        <span className="w-full text-xs text-muted-foreground lg:text-right">{rerunBlockedReason}</span>
+        <span className="w-full text-xs text-muted-foreground @min-[54rem]/run:text-right">{rerunBlockedReason}</span>
       )}
       {rerunError !== "" && (
         <p role="alert" className="w-full text-xs text-destructive">
           {rerunError}
         </p>
       )}
-      {/* Cancel, force cancel, apply, discard and override all live in the
-          decision panel below. They used to be split between here and a
-          panel at the foot of the page, with a third block explaining why
-          the ones here were missing. */}
     </div>
   );
 }
@@ -230,8 +214,7 @@ function RerunDialog({
         <DialogHeader>
           <DialogTitle>Choose rerun inputs</DialogTitle>
           <DialogDescription>
-            A rerun creates a new run. Choose the immutable inputs captured for this run, or the workspace settings
-            currently configured.
+            Start a new run with the inputs saved for this run or the current workspace settings.
           </DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-2 sm:flex-row sm:justify-end">
@@ -261,9 +244,6 @@ function RerunDialog({
 }
 
 export type RunHeaderProps = Readonly<{
-  orgName: string;
-  orgPath: string;
-  workspaceName: string;
   workspacePath: string;
   runId: string;
   runPermalink: string;
@@ -282,39 +262,54 @@ export type RunHeaderProps = Readonly<{
 
 export function RunHeader(props: RunHeaderProps): React.JSX.Element {
   const { attributes, status, runId, runPermalink } = props;
+  const message = attributes.message?.trim() ?? "";
   const { copiedPermalink, copyRunPermalink, copyRunId } = useCopyRunLink(runPermalink, runId);
   return (
     <>
-      <header className="mb-5 flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-        <div className="min-w-0">
-          <RunStatusBadges attributes={attributes} status={status} speculativeRun={props.speculativeRun} />
-          {/* A run page is now its own page rather than a panel nested under the
-              workspace header, so its title is the document's h1. */}
-          <h1 className="break-words text-2xl font-semibold tracking-tight sm:text-3xl text-foreground">
-            {attributes.message ?? "Manual run"}
+      <header className="mb-5 grid gap-x-4 gap-y-3 @min-[54rem]/run:grid-cols-[minmax(0,1fr)_auto]">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+          <h1 className="wrap-anywhere text-2xl font-semibold tracking-tight sm:text-3xl">
+            {message === "" ? "Manual run" : message}
           </h1>
-          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-            <p>
-              {formatRunSource(attributes.source, attributes["trigger-reason"])} · Created{" "}
-              {formatDate(attributes["created-at"])}
-            </p>
-            <div className="flex items-center gap-1">
-              <span>Run ID:</span>
-              <code className="select-all font-mono">{runId}</code>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label="Copy run ID"
-                onClick={(): void => {
-                  void copyRunId();
-                }}
-              >
-                <Copy aria-hidden="true" />
-              </Button>
-            </div>
-            <VcsReference attributes={attributes} />
-          </div>
+          <RunStatusBadges attributes={attributes} status={status} speculativeRun={props.speculativeRun} />
+        </div>
+        <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground @min-[54rem]/run:col-span-full @min-[54rem]/run:row-start-2">
+          {attributes.source !== undefined && attributes.source !== "" && (
+            <span>{formatRunSource(attributes.source, attributes["trigger-reason"])}</span>
+          )}
+          {attributes["created-at"] !== undefined && attributes["created-at"] !== "" && (
+            <time dateTime={attributes["created-at"]}>Created {formatDate(attributes["created-at"])}</time>
+          )}
+          <VcsReference attributes={attributes} />
+          <span className="flex min-w-0 items-center gap-1 max-sm:max-w-[calc(100%-7rem)]">
+            <span className="shrink-0">Run ID:</span>
+            <code className="truncate select-all font-mono" title={runId}>
+              {runId}
+            </code>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="max-sm:size-8"
+              aria-label="Copy run ID"
+              onClick={(): void => {
+                void copyRunId();
+              }}
+            >
+              <Copy aria-hidden="true" />
+            </Button>
+          </span>
+          <Button
+            variant="ghost"
+            size="xs"
+            className="text-primary max-sm:h-8"
+            aria-label="Copy run permalink"
+            onClick={(): void => {
+              void copyRunPermalink();
+            }}
+          >
+            {copiedPermalink ? <Check aria-hidden="true" /> : <Link2 aria-hidden="true" />}
+            {copiedPermalink ? "Copied" : "Copy link"}
+          </Button>
         </div>
         <RunHeaderActions
           runId={runId}
@@ -324,10 +319,6 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
           rerunPending={props.rerunPending}
           pendingAction={props.pendingAction}
           rerunError={props.rerunError}
-          copiedPermalink={copiedPermalink}
-          onCopyPermalink={(): void => {
-            void copyRunPermalink();
-          }}
           onOpenRerunDialog={(): void => {
             props.setRerunDialogOpen(true);
           }}
@@ -336,10 +327,8 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
       <RerunDialog
         open={props.rerunDialogOpen}
         onOpenChange={props.setRerunDialogOpen}
-        rerunPending={props.rerunPending}
-        onRerun={(mode): void => {
-          props.onRerun(mode);
-        }}
+        rerunPending={props.rerunPending || !props.canRerun || props.pendingAction !== ""}
+        onRerun={props.onRerun}
       />
     </>
   );

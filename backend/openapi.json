@@ -3,7 +3,7 @@
   "info": {
     "title": "Terrence API",
     "description": "Machine-readable contract generated from the registered route table. Per-route request/response schemas are added incrementally.",
-    "version": "1.6.0"
+    "version": "1.7.0"
   },
   "servers": [
     {
@@ -243,9 +243,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -299,9 +296,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -357,9 +351,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -413,9 +404,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -471,9 +459,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -527,9 +512,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -621,9 +603,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -635,9 +614,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -686,9 +662,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -831,9 +804,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -845,9 +815,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -882,9 +849,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -896,9 +860,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -933,9 +894,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -947,9 +905,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -1004,9 +959,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -2989,9 +2941,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -3082,8 +3031,23 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
           },
           "413": {
             "description": "Payload Too Large"
@@ -3091,8 +3055,11 @@
           "415": {
             "description": "Unsupported Media Type"
           },
-          "401": {
-            "description": "Login handoff expired or is invalid"
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         },
         "description": "Exchange a short-lived, single-use browser login handoff for an access token and HttpOnly refresh cookie. Invalid handoffs do not alter existing cookies.",
@@ -11913,9 +11880,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -11979,9 +11943,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -12047,9 +12008,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -12114,9 +12072,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -12180,9 +12135,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -16404,9 +16356,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -16462,9 +16411,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -16543,9 +16489,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -16618,9 +16561,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -16685,9 +16625,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -16765,9 +16702,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -16854,9 +16788,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -16934,9 +16865,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -17023,9 +16951,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -17094,9 +17019,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -17175,9 +17097,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -17239,9 +17158,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -17293,9 +17209,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -17346,9 +17259,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -17418,9 +17328,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -17515,9 +17422,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -17594,9 +17498,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -17682,9 +17583,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -17783,6 +17681,57 @@
           }
         ],
         "summary": "POST /api/v2/organizations/{org_name}/registry-modules",
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/vnd.api+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
+          "415": {
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          }
+        }
+      }
+    },
+    "/api/v2/registry-modules": {
+      "post": {
+        "operationId": "post-api-v2-registry-modules",
+        "tags": [
+          "registry-modules"
+        ],
+        "summary": "POST /api/v2/registry-modules",
         "responses": {
           "201": {
             "description": "Created",
@@ -19472,17 +19421,35 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
           },
           "422": {
             "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -33067,9 +33034,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -35796,6 +35760,9 @@
           },
           "500": {
             "description": "Internal Server Error"
+          },
+          "503": {
+            "description": "Service Unavailable"
           }
         }
       }
@@ -36502,9 +36469,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -36552,9 +36516,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -36604,9 +36565,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -36651,9 +36609,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -36697,9 +36652,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -36759,9 +36711,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -36788,6 +36737,16 @@
         ],
         "summary": "GET /api/agent/jobs",
         "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/vnd.api+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
           "204": {
             "description": "No Content"
           },
@@ -36805,9 +36764,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -36897,9 +36853,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "The fencing token is missing or the job lease is no longer current"
           },
@@ -36967,9 +36920,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -37030,9 +36980,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -37095,9 +37042,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -37153,9 +37097,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -37215,9 +37156,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -37273,9 +37211,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -37335,9 +37270,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -37395,9 +37327,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -37457,9 +37386,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -37517,9 +37443,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -37579,9 +37502,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -37640,9 +37560,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -37700,9 +37617,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -37770,9 +37684,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -37831,9 +37742,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -37891,9 +37799,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -41341,19 +41246,6 @@
         "operationId": "get-mcp",
         "summary": "GET /mcp",
         "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/vnd.api+json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -41366,8 +41258,23 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
+          "405": {
+            "description": "Use POST",
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string",
+                  "const": "POST"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
           },
           "409": {
             "description": "Conflict"
@@ -41384,16 +41291,17 @@
           "500": {
             "description": "Internal Server Error"
           }
-        }
+        },
+        "description": "Terrence accepts MCP over POST. Standalone SSE is unavailable."
       },
       "post": {
         "operationId": "post-mcp",
         "summary": "POST /mcp",
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "JSON-RPC result or error",
             "content": {
-              "application/vnd.api+json": {
+              "application/json": {
                 "schema": {
                   "type": "object"
                 }
@@ -41401,19 +41309,54 @@
             }
           },
           "400": {
-            "description": "Bad Request"
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Not Found"
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
           },
           "406": {
-            "description": "Not Acceptable"
+            "description": "Not Acceptable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
           },
           "409": {
             "description": "Conflict"
@@ -41422,13 +41365,119 @@
             "description": "Payload Too Large"
           },
           "415": {
-            "description": "Unsupported Media Type"
+            "description": "Unsupported Media Type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
           },
           "422": {
             "description": "Unprocessable Entity"
           },
           "500": {
             "description": "Internal Server Error"
+          }
+        },
+        "description": "Send a JSON-RPC 2.0 request. Accept must allow application/json and text/event-stream. Match each MCP header to its request field.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "MCP-Protocol-Version",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "2026-07-28"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Mcp-Method",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "server/discover",
+                "tools/list",
+                "tools/call"
+              ]
+            }
+          },
+          {
+            "in": "header",
+            "name": "Mcp-Name",
+            "description": "Required for tools/call. Matches params.name.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "jsonrpc",
+                  "id",
+                  "method",
+                  "params"
+                ],
+                "properties": {
+                  "jsonrpc": {
+                    "type": "string",
+                    "const": "2.0"
+                  },
+                  "id": {
+                    "type": [
+                      "string",
+                      "number"
+                    ]
+                  },
+                  "method": {
+                    "type": "string",
+                    "enum": [
+                      "server/discover",
+                      "tools/list",
+                      "tools/call"
+                    ]
+                  },
+                  "params": {
+                    "type": "object",
+                    "required": [
+                      "_meta"
+                    ],
+                    "properties": {
+                      "_meta": {
+                        "type": "object",
+                        "required": [
+                          "io.modelcontextprotocol/protocolVersion",
+                          "io.modelcontextprotocol/clientCapabilities"
+                        ],
+                        "properties": {
+                          "io.modelcontextprotocol/protocolVersion": {
+                            "type": "string",
+                            "const": "2026-07-28"
+                          },
+                          "io.modelcontextprotocol/clientCapabilities": {
+                            "type": "object"
+                          }
+                        }
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "arguments": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -41799,6 +41848,9 @@
           },
           "500": {
             "description": "Internal Server Error"
+          },
+          "502": {
+            "description": "Bad Gateway"
           }
         }
       }
@@ -42490,16 +42542,6 @@
         "tags": [
           "admin"
         ],
-        "parameters": [
-          {
-            "name": "state",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "summary": "GET /api/v2/admin/github-app/manifest/redirect",
         "responses": {
           "200": {
@@ -42512,16 +42554,50 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
           "400": {
             "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
           },
           "403": {
             "description": "Forbidden"
           },
+          "404": {
+            "description": "Not Found"
+          },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/api/v2/admin/github-app/manifest/resume": {
@@ -42542,17 +42618,38 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
           "409": {
             "description": "Conflict"
           },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -42883,9 +42980,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -42934,9 +43028,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -42983,17 +43074,32 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
           "401": {
             "description": "Unauthorized"
           },
           "403": {
             "description": "Forbidden"
           },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
           },
           "422": {
             "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         },
         "security": [
@@ -43044,9 +43150,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -43094,9 +43197,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -45997,9 +46097,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -46011,9 +46108,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -46048,9 +46142,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -46062,9 +46153,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -46099,9 +46187,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -46113,9 +46198,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -46150,9 +46232,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -46164,9 +46243,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -46211,9 +46287,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -46257,9 +46330,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -46271,9 +46341,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -46320,9 +46387,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -46377,9 +46441,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -46433,9 +46494,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -46469,9 +46527,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -46483,9 +46538,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -46530,9 +46582,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -46576,9 +46625,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -46590,9 +46636,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -46639,9 +46682,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -46696,9 +46736,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -46751,9 +46788,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -48441,9 +48475,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -48455,9 +48486,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -48495,9 +48523,6 @@
           "302": {
             "description": "Found"
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -48509,9 +48534,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -48556,9 +48578,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -48598,9 +48617,6 @@
           "302": {
             "description": "Found"
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -48612,9 +48628,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -48661,9 +48674,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -48700,9 +48710,6 @@
           "302": {
             "description": "Found"
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -48714,9 +48721,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -48751,9 +48755,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -48765,9 +48766,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -48812,9 +48810,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -48848,9 +48843,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -48862,9 +48854,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -48899,9 +48888,6 @@
               }
             }
           },
-          "304": {
-            "description": "Not Modified"
-          },
           "400": {
             "description": "Bad Request"
           },
@@ -48913,9 +48899,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -50501,9 +50484,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -50549,9 +50529,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -50614,9 +50591,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -50665,9 +50639,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -53185,14 +53156,38 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -53215,14 +53210,38 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -53245,17 +53264,35 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
           },
           "422": {
             "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         },
         "requestBody": {
@@ -53315,8 +53352,14 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
           "400": {
             "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
           },
           "403": {
             "description": "Forbidden"
@@ -53324,8 +53367,23 @@
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       },
@@ -53346,17 +53404,35 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
           "409": {
             "description": "Conflict"
           },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -53389,17 +53465,41 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
           "410": {
             "description": "Gone"
           },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       },
@@ -53430,14 +53530,35 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -53471,14 +53592,38 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -53501,6 +53646,9 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
           "400": {
             "description": "Bad Request"
           },
@@ -53512,9 +53660,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -53576,9 +53721,6 @@
           },
           "404": {
             "description": "Not Found"
-          },
-          "406": {
-            "description": "Not Acceptable"
           },
           "409": {
             "description": "Conflict"
@@ -53668,9 +53810,6 @@
           "404": {
             "description": "Not Found"
           },
-          "406": {
-            "description": "Not Acceptable"
-          },
           "409": {
             "description": "Conflict"
           },
@@ -53710,14 +53849,38 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       },
@@ -53738,14 +53901,35 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -53778,14 +53962,35 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       },
@@ -53809,14 +54014,35 @@
           "204": {
             "description": "No Content"
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -53839,14 +54065,38 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       },
@@ -53867,14 +54117,35 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -53907,14 +54178,38 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       },
@@ -53945,14 +54240,35 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       },
@@ -53976,14 +54292,35 @@
           "204": {
             "description": "No Content"
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -54006,14 +54343,38 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       },
@@ -54034,14 +54395,35 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -54074,14 +54456,38 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       },
@@ -54112,14 +54518,35 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       },
@@ -54143,14 +54570,35 @@
           "204": {
             "description": "No Content"
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -54173,21 +54621,38 @@
         ],
         "summary": "POST /api/v2/policy-sets/{policy_set_id}/relationships/stacks",
         "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/vnd.api+json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
           },
           "403": {
             "description": "Forbidden"
           },
+          "404": {
+            "description": "Not Found"
+          },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       },
@@ -54208,21 +54673,38 @@
         ],
         "summary": "DELETE /api/v2/policy-sets/{policy_set_id}/relationships/stacks",
         "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/vnd.api+json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
           },
           "403": {
             "description": "Forbidden"
           },
+          "404": {
+            "description": "Not Found"
+          },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -54245,21 +54727,38 @@
         ],
         "summary": "POST /api/v2/policy-sets/{policy_set_id}/relationships/stack-exclusions",
         "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/vnd.api+json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
           },
           "403": {
             "description": "Forbidden"
           },
+          "404": {
+            "description": "Not Found"
+          },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       },
@@ -54280,21 +54779,38 @@
         ],
         "summary": "DELETE /api/v2/policy-sets/{policy_set_id}/relationships/stack-exclusions",
         "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/vnd.api+json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
           },
           "403": {
             "description": "Forbidden"
           },
+          "404": {
+            "description": "Not Found"
+          },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -54327,17 +54843,38 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
           },
           "422": {
             "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -54370,17 +54907,38 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
           },
           "422": {
             "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -54413,17 +54971,38 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
           },
           "422": {
             "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -54456,17 +55035,35 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
           },
           "422": {
             "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -54489,11 +55086,38 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
+          "404": {
+            "description": "Not Found"
+          },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         }
       }
@@ -54557,14 +55181,35 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
           },
           "500": {
             "description": "Persistence or audit failure; no change committed"
@@ -54633,14 +55278,26 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
           "403": {
             "description": "Forbidden"
           },
           "404": {
             "description": "Not Found"
           },
+          "406": {
+            "description": "Not Acceptable"
+          },
           "409": {
             "description": "Stale revision; reload and review before retrying"
+          },
+          "413": {
+            "description": "Payload Too Large"
           },
           "415": {
             "description": "Unsupported Media Type"
@@ -54774,17 +55431,35 @@
               }
             }
           },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
           "401": {
             "description": "Unauthorized"
           },
           "403": {
             "description": "Forbidden"
           },
+          "404": {
+            "description": "Not Found"
+          },
           "409": {
             "description": "The job lease is no longer current"
           },
+          "413": {
+            "description": "Payload Too Large"
+          },
           "415": {
             "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         },
         "description": "Private native-policy transport for the owning authenticated agent with operation.native-policy.v2 and a current job lease. Signed artifact URLs alone do not authorize access. Requires the agent session token, tfc-agent-id header and fencing_token query parameter (or tfc-agent-fencing-token header).",
@@ -54847,20 +55522,32 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request"
+          },
           "401": {
             "description": "Unauthorized"
           },
           "403": {
             "description": "Forbidden"
           },
+          "404": {
+            "description": "Not Found"
+          },
           "409": {
             "description": "The job lease is no longer current"
+          },
+          "413": {
+            "description": "Payload Too Large"
           },
           "415": {
             "description": "Unsupported Media Type"
           },
           "422": {
             "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
           }
         },
         "description": "Private native-policy transport for the owning authenticated agent with operation.native-policy.v2 and a current job lease. Signed artifact URLs alone do not authorize access. Requires the agent session token, tfc-agent-id header and fencing_token query parameter (or tfc-agent-fencing-token header).",
@@ -54881,6 +55568,188 @@
           }
         }
       }
+    },
+    "/api/v2/projects/{project_id}/varsets": {
+      "get": {
+        "operationId": "get-api-v2-projects-project-id-varsets",
+        "tags": [
+          "projects"
+        ],
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "summary": "GET /api/v2/projects/{project_id}/varsets",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/vnd.api+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
+          "415": {
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          }
+        }
+      }
+    },
+    "/api/v2/admin/overview": {
+      "get": {
+        "operationId": "get-api-v2-admin-overview",
+        "tags": [
+          "admin"
+        ],
+        "summary": "GET /api/v2/admin/overview",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/vnd.api+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
+          "415": {
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          }
+        }
+      }
+    },
+    "/api/v2/run-events/{run_event_id}": {
+      "get": {
+        "operationId": "get-api-v2-run-events-run-event-id",
+        "tags": [
+          "run-events"
+        ],
+        "parameters": [
+          {
+            "name": "run_event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "summary": "GET /api/v2/run-events/{run_event_id}",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/vnd.api+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "406": {
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Payload Too Large"
+          },
+          "415": {
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -54890,13 +55759,13 @@
         "scheme": "bearer",
         "bearerFormat": "JWT"
       },
-      "azureDevOpsWebhookBasic": {
-        "type": "http",
-        "scheme": "basic"
-      },
       "agentSessionToken": {
         "type": "http",
         "scheme": "bearer"
+      },
+      "azureDevOpsWebhookBasic": {
+        "type": "http",
+        "scheme": "basic"
       }
     }
   },

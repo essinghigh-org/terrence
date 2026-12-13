@@ -1,4 +1,5 @@
 import type { JSX, ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { cn } from "@/lib/utils";
 
 type MarkdownBlock =
@@ -37,7 +38,48 @@ function markdownBlockIdentity(block: MarkdownBlock): string {
   return JSON.stringify(block);
 }
 
-export function inlineMarkdown(text: string): ReactNode {
+// Parse against a fixed base so relative doc links work during server renders.
+// Let the browser's scheme parser handle embedded whitespace and mixed case.
+const DOC_BASE = "https://terrence.invalid";
+
+function markdownUrl(href: string): URL | undefined {
+  try {
+    const url = new URL(href, DOC_BASE);
+    return ["http:", "https:", "mailto:"].includes(url.protocol) ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+type LinkRoute = (href: string) => string | undefined;
+
+function renderLink(href: string, text: string, key: string | undefined, linkRoute?: LinkRoute): ReactNode {
+  const url = markdownUrl(href);
+  if (url === undefined) return text;
+  const route = linkRoute?.(href);
+  const className = "text-primary underline underline-offset-2";
+  if (route !== undefined) {
+    return (
+      <Link key={key} to={route} className={className}>
+        {text}
+      </Link>
+    );
+  }
+  const external = url.protocol !== "mailto:" && url.origin !== DOC_BASE;
+  return (
+    <a
+      key={key}
+      href={href}
+      className={className}
+      target={external ? "_blank" : undefined}
+      rel={external ? "noreferrer" : undefined}
+    >
+      {text}
+    </a>
+  );
+}
+
+export function inlineMarkdown(text: string, linkRoute?: LinkRoute): ReactNode {
   const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|~~[^~]+~~|\[[^\]]+\]\([^\)]+\))/g);
   const partKeys = semanticKeys(parts, (part): string => `inline:${part}`);
   return parts.map((part: string, partIndex: number): ReactNode => {
@@ -54,27 +96,7 @@ export function inlineMarkdown(text: string): ReactNode {
     if (part.startsWith("~~") && part.endsWith("~~")) return <del key={key}>{part.slice(2, -2)}</del>;
     const link = /^\[([^\]]+)\]\(([^\)]+)\)$/.exec(part);
     if (link !== null) {
-      const href = link[2] ?? "";
-      // Safe links: no scheme (relative paths, fragments), or http(s)/mailto.
-      // Anything with another scheme (javascript:, data:, file:) renders as
-      // plain text so markdown can never inject navigation.
-      // Trim leading whitespace/control chars so " javascript:" cannot bypass the scheme check (issue #364).
-      const trimmed = href.trimStart();
-      const scheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.exec(trimmed);
-      const safe = scheme === null || /^(https?:|mailto:)/i.test(trimmed);
-      return safe ? (
-        <a
-          key={key}
-          href={href}
-          className="text-primary underline underline-offset-2"
-          target={trimmed.startsWith("http") ? "_blank" : undefined}
-          rel={trimmed.startsWith("http") ? "noreferrer" : undefined}
-        >
-          {link[1]}
-        </a>
-      ) : (
-        link[1]
-      );
+      return renderLink((link[2] ?? "").trim(), link[1] ?? "", key, linkRoute);
     }
     return part;
   });
@@ -254,19 +276,23 @@ export function parseMarkdown(markdown: string): MarkdownBlock[] {
   return blocks;
 }
 
-function renderListItems(items: readonly { text: string; children: string[] }[], ordered: boolean): JSX.Element[] {
+function renderListItems(
+  items: readonly { text: string; children: string[] }[],
+  ordered: boolean,
+  inline: (text: string) => ReactNode,
+): JSX.Element[] {
   const itemKeys = semanticKeys(items, (item): string => JSON.stringify(item));
   return items.map((item, itemIndex): JSX.Element => {
     const childKeys = semanticKeys(item.children, (child): string => `child:${child}`);
     return (
       <li key={itemKeys[itemIndex]}>
-        {inlineMarkdown(item.text)}
+        {inline(item.text)}
         {item.children.length > 0 &&
           (ordered ? (
             <ol className="mt-1 list-decimal space-y-1 pl-5">
               {item.children.map(
                 (child, childIndex): JSX.Element => (
-                  <li key={childKeys[childIndex]}>{inlineMarkdown(child)}</li>
+                  <li key={childKeys[childIndex]}>{inline(child)}</li>
                 ),
               )}
             </ol>
@@ -274,7 +300,7 @@ function renderListItems(items: readonly { text: string; children: string[] }[],
             <ul className="mt-1 list-disc space-y-1 pl-5">
               {item.children.map(
                 (child, childIndex): JSX.Element => (
-                  <li key={childKeys[childIndex]}>{inlineMarkdown(child)}</li>
+                  <li key={childKeys[childIndex]}>{inline(child)}</li>
                 ),
               )}
             </ul>
@@ -284,17 +310,44 @@ function renderListItems(items: readonly { text: string; children: string[] }[],
   });
 }
 
+export function markdownBlocks(markdown: string): readonly MarkdownBlock[] {
+  try {
+    return parseMarkdown(markdown);
+  } catch (error: unknown) {
+    if (!(error instanceof MarkdownParseError)) throw error;
+    return [{ kind: "paragraph", text: "This document is too large to display." }];
+  }
+}
+
+// Give keyboard users a way to pan long lines without making every snippet
+// and table a tab stop. React disconnects the observer when the block leaves.
+function focusOverflow(node: HTMLElement | null): (() => void) | undefined {
+  if (node === null || typeof ResizeObserver === "undefined") return;
+  const observer = new ResizeObserver((): void => {
+    if (node.scrollWidth > node.clientWidth) node.tabIndex = 0;
+    else node.removeAttribute("tabindex");
+  });
+  observer.observe(node);
+  return (): void => {
+    observer.disconnect();
+  };
+}
+
 export function MarkdownContent({
   markdown,
   className,
-}: Readonly<{ markdown: string; className?: string }>): JSX.Element {
-  let blocks: MarkdownBlock[];
-  try {
-    blocks = parseMarkdown(markdown);
-  } catch (error: unknown) {
-    if (!(error instanceof MarkdownParseError)) throw error;
-    blocks = [{ kind: "paragraph", text: "This document is too large to display." }];
-  }
+  linkRoute,
+  headingId,
+  codeAction,
+}: Readonly<{
+  markdown: string | readonly MarkdownBlock[];
+  className?: string;
+  linkRoute?: LinkRoute;
+  headingId?: (heading: string) => string;
+  codeAction?: (text: string) => ReactNode;
+}>): JSX.Element {
+  const inline = (text: string): ReactNode => inlineMarkdown(text, linkRoute);
+  const blocks = typeof markdown === "string" ? markdownBlocks(markdown) : markdown;
   const blockKeys = semanticKeys(blocks, markdownBlockIdentity);
   return (
     <div className={cn("space-y-4", className)}>
@@ -305,50 +358,26 @@ export function MarkdownContent({
             "font-semibold tracking-tight",
             block.level === 1 ? "text-xl" : block.level === 2 ? "text-lg" : block.level === 3 ? "text-base" : "text-sm",
           );
-          if (block.level === 1)
-            return (
-              <h1 key={key} className={headingClassName}>
-                {inlineMarkdown(block.text)}
-              </h1>
-            );
-          if (block.level === 2)
-            return (
-              <h2 key={key} className={headingClassName}>
-                {inlineMarkdown(block.text)}
-              </h2>
-            );
-          if (block.level === 3)
-            return (
-              <h3 key={key} className={headingClassName}>
-                {inlineMarkdown(block.text)}
-              </h3>
-            );
-          if (block.level === 4)
-            return (
-              <h4 key={key} className={headingClassName}>
-                {inlineMarkdown(block.text)}
-              </h4>
-            );
-          if (block.level === 5)
-            return (
-              <h5 key={key} className={headingClassName}>
-                {inlineMarkdown(block.text)}
-              </h5>
-            );
+          const Heading = `h${block.level}` as const;
           return (
-            <h6 key={key} className={headingClassName}>
-              {inlineMarkdown(block.text)}
-            </h6>
+            <Heading
+              key={key}
+              className={headingClassName}
+              id={headingId?.(block.text)}
+              tabIndex={headingId !== undefined ? -1 : undefined}
+            >
+              {inline(block.text)}
+            </Heading>
           );
         }
         if (block.kind === "list") {
           return block.ordered ? (
             <ol key={key} className="list-decimal space-y-1 pl-5">
-              {renderListItems(block.items, true)}
+              {renderListItems(block.items, true, inline)}
             </ol>
           ) : (
             <ul key={key} className="list-disc space-y-1 pl-5">
-              {renderListItems(block.items, false)}
+              {renderListItems(block.items, false, inline)}
             </ul>
           );
         }
@@ -356,14 +385,18 @@ export function MarkdownContent({
           const headerKeys = semanticKeys(block.headers, (header): string => `header:${header}`);
           const rowKeys = semanticKeys(block.rows, (row): string => JSON.stringify(row));
           return (
-            <div key={key} className="overflow-x-auto rounded-md border">
+            <div
+              key={key}
+              ref={focusOverflow}
+              className="overflow-x-auto rounded-md border focus-visible:outline-2 focus-visible:outline-ring"
+            >
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b bg-muted/50">
                     {block.headers.map(
                       (header, headerIndex): JSX.Element => (
                         <th key={headerKeys[headerIndex]} className="px-3 py-2 text-left font-semibold">
-                          {inlineMarkdown(header)}
+                          {inline(header)}
                         </th>
                       ),
                     )}
@@ -377,7 +410,7 @@ export function MarkdownContent({
                         {row.map(
                           (cell, cellIndex): JSX.Element => (
                             <td key={cellKeys[cellIndex]} className="px-3 py-2 align-top text-muted-foreground">
-                              {inlineMarkdown(cell)}
+                              {inline(cell)}
                             </td>
                           ),
                         )}
@@ -391,20 +424,23 @@ export function MarkdownContent({
         }
         if (block.kind === "code")
           return (
-            <pre
-              key={key}
-              className="overflow-x-auto rounded-md bg-code-background p-4 font-mono text-xs leading-5 text-code-foreground"
-            >
-              <code>{block.text}</code>
-            </pre>
+            <div key={key} className="flex items-start rounded-md bg-code-background text-code-foreground">
+              <pre
+                ref={focusOverflow}
+                className="min-w-0 flex-1 overflow-x-auto rounded-md p-4 font-mono text-xs leading-5 focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-current"
+              >
+                <code>{block.text}</code>
+              </pre>
+              {codeAction?.(block.text)}
+            </div>
           );
         if (block.kind === "quote")
           return (
             <blockquote key={key} className="border-l-2 border-primary/40 pl-4 italic text-muted-foreground">
-              {inlineMarkdown(block.text)}
+              {inline(block.text)}
             </blockquote>
           );
-        return <p key={key}>{inlineMarkdown(block.text)}</p>;
+        return <p key={key}>{inline(block.text)}</p>;
       })}
     </div>
   );

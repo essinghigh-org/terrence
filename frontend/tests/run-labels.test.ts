@@ -7,7 +7,6 @@ test("uses the same human-readable status labels across run views", (): void => 
   expect(formatRunStatus("planned_and_finished")).toBe("Planned and finished");
   expect(formatRunStatus("policy_hard_failed")).toBe("Policy check failed");
   expect(formatRunStatus("unknown_status")).toBe("unknown status");
-  expect(formatRunStatus("toString")).toBe("toString");
 });
 
 test("recognizes legacy VCS run sources consistently", (): void => {

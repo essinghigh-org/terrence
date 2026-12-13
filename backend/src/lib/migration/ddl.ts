@@ -1002,8 +1002,11 @@ export function collectDrizzleModes(
     const rawTableName = (value as Record<PropertyKey, unknown>)[nameSymbol];
     const tableDbName = typeof rawTableName === "string" ? rawTableName : exportName;
     const modes = new Map<string, DrizzleColumnMode>();
-    for (const column of Object.values(columns as Record<string, { name?: string; mode?: unknown }>)) {
-      const mode = column.mode;
+    for (const column of Object.values(
+      columns as Record<string, { name?: string; mode?: unknown; dataType?: unknown }>,
+    )) {
+      // SQLiteTextJson exposes dataType but has no runtime mode property.
+      const mode = column.mode ?? column.dataType;
       if ((mode === "boolean" || mode === "json") && typeof column.name === "string") {
         modes.set(column.name, mode);
       }

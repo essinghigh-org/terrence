@@ -20,6 +20,14 @@ A policy set is a collection of policies. Policy sets attach to:
 
 A policy is a text file with a `main.sentinel` or a policy-as-code file that evaluates the plan. Policy evaluation uses the plan JSON structure.
 
+### Sharing policies
+
+An individually managed Sentinel or OPA policy can belong to multiple sets of the same kind in its organization. Editing the policy changes it in every set. Each applicable set evaluates the policy with its own parameters and override rules.
+
+Removing a policy from one set or deleting that set preserves the policy and its other assignments. Deleting the policy itself removes it from every set. Existing single-set assignments remain valid.
+
+Repository and version uploads own their policy content. These sets and `tfpolicy` sets do not accept individually managed policies. Disconnecting a repository preserves its synchronized policies as read-only. If an older repository policy has no source path or version, synchronize the set before disconnecting it.
+
 ## Enforcement levels
 
 Each policy has an enforcement level:
@@ -39,7 +47,7 @@ policies, and cannot be overridden as if evaluation succeeded. OPA requires
 its policy set to allow overrides explicitly; `overridable` defaults to false.
 
 Site administrators can disable OPA or Sentinel enforcement independently
-through [audited policy enforcement controls](administration#policy-enforcement).
+through [audited policy enforcement controls](administration.md#policy-enforcement).
 Both engines enforce by default. A disabled engine is an intentional site-wide
 bypass and is identified in the run log, not recorded as a policy passing.
 The controls do not enable the unfinished `tfpolicy` runtime.
@@ -83,6 +91,9 @@ Policy management requires the `manage-policies` organization permission. Read a
 
 ## API surface
 
+- `GET /api/v2/organizations/:org_name/policies?filter[available-for-policy-set]=:id` lists eligible policies without their source text.
+- `POST /api/v2/policy-sets/:id/relationships/policies` adds the supplied policy IDs. Repeating the request keeps one assignment per policy.
+- `DELETE /api/v2/policy-sets/:id/relationships/policies` removes only the supplied assignments.
 - `GET /api/v2/organizations/:org_name/policy-sets`
 - `POST /api/v2/organizations/:org_name/policy-sets`
 - `PATCH /api/v2/policy-sets/:id`

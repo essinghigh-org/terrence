@@ -1,15 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
+import * as fc from "fast-check";
 import { db } from "../../src/db";
 import { isPostgres } from "../../src/db/driver";
 import { organizations, runs, stateVersions, workspaces } from "../../src/db/schema";
 import {
+  RunExecutionLeaseUnavailableError,
   StaleRunExecutionLeaseError,
   assertRunExecutionFenceTx,
   claimRunExecutionLease,
+  clearExpiredRunExecutionLease,
   releaseRunExecutionLease,
   renewRunExecutionLease,
+  withRunExecutionLease,
 } from "../../src/lib/execution-lease";
+import { beginLocalNodeDrain, cancelLocalNodeDrain } from "../../src/lib/node-drain";
 import { insertStateVersionWithSerialRetry } from "../../src/lib/state-serial";
 
 const suffix = crypto.randomUUID();
@@ -37,7 +42,122 @@ afterEach(async (): Promise<void> => {
   await db.delete(organizations).where(eq(organizations.id, orgId));
 });
 
+describe("execution during a rolling upgrade", () => {
+  const originalHa = process.env["TERRENCE_HA_ENABLED"];
+  const originalNode = process.env["TERRENCE_NODE_ID"];
+  const hooks = { onLeaseLost: (): void => undefined };
+  const run = (id: string) => db.query.runs.findFirst({ where: eq(runs.id, id) });
+  const workspace = () => db.query.workspaces.findFirst({ where: eq(workspaces.id, workspaceId) });
+
+  beforeEach(() => {
+    process.env["TERRENCE_HA_ENABLED"] = "true";
+    process.env["TERRENCE_NODE_ID"] = identityA.nodeId;
+  });
+  afterEach(async () => {
+    await cancelLocalNodeDrain();
+    if (originalHa === undefined) delete process.env["TERRENCE_HA_ENABLED"];
+    else process.env["TERRENCE_HA_ENABLED"] = originalHa;
+    if (originalNode === undefined) delete process.env["TERRENCE_NODE_ID"];
+    else process.env["TERRENCE_NODE_ID"] = originalNode;
+  });
+
+  test("drain admits the current plan's apply but refuses new generations until uncordoned", async () => {
+    const applying = await withRunExecutionLease(runA, "plan", hooks, async () => {
+      await beginLocalNodeDrain();
+      return withRunExecutionLease(runA, "apply", hooks, async () => ({
+        run: await run(runA),
+        workspace: await workspace(),
+      }));
+    });
+    expect(applying).toMatchObject({
+      run: { executionOwnerNodeId: identityA.nodeId, executionPhase: "apply", executionFencingToken: 1 },
+      workspace: { executionRunId: runA, executionFencingToken: 1 },
+    });
+    for (const [id, generation] of [
+      [runA, 1],
+      [runB, 0],
+    ] as const) {
+      const result = await withRunExecutionLease(id, "plan", hooks, async () => "started").catch(
+        (error: unknown) => error,
+      );
+      expect(result).toBeInstanceOf(RunExecutionLeaseUnavailableError);
+      expect(await run(id)).toMatchObject({ executionOwnerNodeId: null, executionFencingToken: generation });
+    }
+    await cancelLocalNodeDrain();
+    expect(await withRunExecutionLease(runB, "plan", hooks, () => run(runB))).toMatchObject({
+      executionOwnerNodeId: identityA.nodeId,
+      executionFencingToken: 1,
+    });
+  });
+
+  test("a drain while the database confirms ownership releases both rows before work starts", async () => {
+    let started = false;
+    const claim = withRunExecutionLease(runA, "plan", hooks, async () => {
+      started = true;
+    });
+    // No timer. The first call has yielded to the database, and drain sets its local gate synchronously.
+    const [result] = await Promise.all([claim.catch((error: unknown) => error), beginLocalNodeDrain()]);
+    expect(started).toBe(false);
+    expect(result).toBeInstanceOf(RunExecutionLeaseUnavailableError);
+    expect(await run(runA)).toMatchObject({ executionOwnerNodeId: null, executionPhase: null });
+    expect(await workspace()).toMatchObject({ executionRunId: null, executionOwnerNodeId: null });
+    expect(await claimRunExecutionLease(runA, "plan", identityB)).toMatchObject({ ownerNodeId: identityB.nodeId });
+  });
+
+  test("a single-node installation still executes without acquiring an HA lease", async () => {
+    delete process.env["TERRENCE_HA_ENABLED"];
+    await beginLocalNodeDrain();
+    expect(await withRunExecutionLease(runA, "plan", hooks, () => run(runA))).toMatchObject({
+      executionOwnerNodeId: null,
+      executionFencingToken: 0,
+    });
+  });
+});
+
 describe("run execution leases", () => {
+  // Regression: cd0037c
+  test("expiry transfers exclusive ownership even when an identity or run is reused", async () => {
+    // Start each generated trace (including shrinks) past all previous deadlines.
+    let now = 0;
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 60_000 }),
+        fc.boolean(),
+        fc.boolean(),
+        async (ttl, sameRun, sameOwner) => {
+          now += 180_000;
+          const old = await claimRunExecutionLease(runA, "plan", identityA, now, ttl);
+          if (old === null) throw new Error("expected initial ownership");
+          const id = sameRun ? runA : runB;
+          const owner = sameOwner ? identityA : identityB;
+          const boundary = now + ttl;
+          expect(await claimRunExecutionLease(id, "apply", owner, boundary - 1, ttl)).toBeNull();
+          expect(await renewRunExecutionLease(old, boundary, ttl)).toBeNull();
+          const current = await claimRunExecutionLease(id, "apply", owner, boundary, ttl);
+          if (current === null) throw new Error("expired owner blocked takeover");
+          if (sameRun) expect(current.fencingToken).toBeGreaterThan(old.fencingToken);
+
+          // A late recovery sweep may clear the old run, never its successor.
+          expect(await clearExpiredRunExecutionLease(runA, boundary)).toBe(!sameRun);
+          expect(await renewRunExecutionLease(old, boundary, ttl)).toBeNull();
+          expect(await releaseRunExecutionLease(old)).toBe(false);
+          expect(await renewRunExecutionLease(current, boundary, ttl)).toEqual(current);
+          expect(await releaseRunExecutionLease(current)).toBe(true);
+        },
+      ),
+      {
+        seed: 902,
+        numRuns: 12,
+        examples: [
+          [1, true, true],
+          [1, false, true],
+          [1, true, false],
+          [1, false, false],
+        ],
+      },
+    );
+  });
+
   test("serializes a workspace, renews ownership, and monotonically fences takeover", async () => {
     const first = await claimRunExecutionLease(runA, "plan", identityA, 1_000, 100);
     expect(first).toMatchObject({

@@ -1,42 +1,17 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isolatedProcess } from "../isolated-process";
 
-async function runAgentProtocolScript(script: string): Promise<Record<string, unknown>> {
-  const testDir = await mkdtemp(join(tmpdir(), "terrence-agent-recovery-race-"));
-  try {
-    const child = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: {
-        ...Bun.env,
-        DATABASE_URL: "file:" + join(testDir, "terrence.db"),
-        STORAGE_DIR: join(testDir, "storage"),
-        NODE_ENV: "test",
-        AGENT_HEARTBEAT_TIMEOUT_MS: "1000",
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
-    if (exitCode !== 0) throw new Error(stderr || stdout);
-    return JSON.parse(stdout.trim().split("\n").at(-1)!) as Record<string, unknown>;
-  } finally {
-    await rm(testDir, { recursive: true, force: true });
-  }
-}
+const runAgentProcess = isolatedProcess();
 
 test("stale-agent recovery never exposes a claimable job before its run is queued (#929)", async () => {
-  const result = await runAgentProtocolScript(`
+  const result = await runAgentProcess(`
+    process.env.AGENT_HEARTBEAT_TIMEOUT_MS = "1000";
     const { eq } = await import("drizzle-orm");
     const { db } = await import("./src/db/index.ts");
     const { agentJobs, agentPools, agents, organizations, runs, workspaces } =
       await import("./src/db/schema.ts");
     const {
+      appendAgentJobLog,
       claimAgentJob,
       recoverStaleAgentJobs,
     } = await import("./src/lib/agent-jobs.ts");
@@ -45,8 +20,9 @@ test("stale-agent recovery never exposes a claimable job before its run is queue
     await db.insert(organizations).values({ id: "org", name: "org" });
     await db.insert(agentPools).values({ id: "pool", orgId: "org", name: "pool", organizationScoped: true });
 
-    async function exercise(phase) {
-      const suffix = phase;
+    async function exercise(phase, interrupted = false) {
+      const suffix = interrupted ? "interrupted-" + phase : phase;
+      const fencingToken = interrupted ? 9 : 3;
       const staleAgentId = "stale-" + suffix;
       const replacementAgentId = "replacement-" + suffix;
       const workspaceId = "workspace-" + suffix;
@@ -76,7 +52,7 @@ test("stale-agent recovery never exposes a claimable job before its run is queue
         workspaceId,
         agentPoolId: "pool",
         agentId: staleAgentId,
-        status: phase === "plan" ? "planning" : "applying",
+        status: interrupted ? phase + "_queued" : phase === "plan" ? "planning" : "applying",
         createdAt: now,
       });
       await db.insert(agentJobs).values({
@@ -86,7 +62,7 @@ test("stale-agent recovery never exposes a claimable job before its run is queue
         agentId: staleAgentId,
         phase,
         status: "claimed",
-        fencingToken: 3,
+        fencingToken,
         claimedAt: now - 5000,
         createdAt: now,
       });
@@ -104,6 +80,7 @@ test("stale-agent recovery never exposes a claimable job before its run is queue
       const finalWorkspace = await db.query.workspaces.findFirst({ where: eq(workspaces.id, workspaceId) });
       return {
         duringState,
+        acceptedLateLog: await appendAgentJobLog(staleAgentId, jobId, fencingToken, "late stale log"),
         recovered,
         afterClaimed: after?.job.id ?? null,
         finalJobStatus: finalJob?.status,
@@ -113,88 +90,29 @@ test("stale-agent recovery never exposes a claimable job before its run is queue
       };
     }
 
-    const plan = await exercise("plan");
-    const apply = await exercise("apply");
-
-    // Simulate an interrupted legacy recovery: the run already reached queued
-    // but the stale job is still claimed. The next sweep must repair it.
-    await db.insert(agents).values([
-      { id: "stale-interrupted", agentPoolId: "pool", name: "stale-interrupted", status: "exited", lastPingAt: now - 5000 },
-      { id: "replacement-interrupted", agentPoolId: "pool", name: "replacement-interrupted", status: "idle", lastPingAt: now },
-    ]);
-    await db.insert(workspaces).values({
-      id: "workspace-interrupted",
-      orgId: "org",
-      name: "workspace-interrupted",
-      executionMode: "agent",
-      agentPoolId: "pool",
-    });
-    await db.insert(runs).values({
-      id: "run-interrupted",
-      workspaceId: "workspace-interrupted",
-      agentPoolId: "pool",
-      agentId: "stale-interrupted",
-      status: "plan_queued",
-      createdAt: now,
-    });
-    await db.insert(agentJobs).values({
-      id: "job-interrupted",
-      runId: "run-interrupted",
-      agentPoolId: "pool",
-      agentId: "stale-interrupted",
-      phase: "plan",
-      status: "claimed",
-      fencingToken: 9,
-      claimedAt: now - 5000,
-      createdAt: now,
-    });
-    const repaired = await recoverStaleAgentJobs(now);
-    const replacementInterrupted = await db.query.agents.findFirst({
-      where: eq(agents.id, "replacement-interrupted"),
-    });
-    const repairedClaim = await claimAgentJob(replacementInterrupted, ["plan"]);
-    const repairedJob = await db.query.agentJobs.findFirst({ where: eq(agentJobs.id, "job-interrupted") });
-
-    console.log(JSON.stringify({
-      plan,
-      apply,
-      interrupted: {
-        recovered: repaired,
-        claimed: repairedClaim?.job.id ?? null,
-        status: repairedJob?.status,
-        fencingToken: repairedJob?.fencingToken,
-      },
-    }));
+    // An interrupted legacy recovery left the run queued but the job claimed.
+    const outcomes = {};
+    for (const phase of ["plan", "apply"]) {
+      outcomes[phase] = await exercise(phase);
+      outcomes["interrupted-" + phase] = await exercise(phase, true);
+    }
+    console.log(JSON.stringify(outcomes));
   `);
 
-  const plan = result["plan"] as Record<string, unknown>;
-  const apply = result["apply"] as Record<string, unknown>;
-  const interrupted = result["interrupted"] as Record<string, unknown>;
-
-  expect(plan["duringState"]).toEqual({ jobStatus: "claimed", runStatus: "plan_queued" });
-  expect(plan).toMatchObject({
-    recovered: ["job-plan"],
-    afterClaimed: "job-plan",
-    finalJobStatus: "claimed",
-    finalRunStatus: "planning",
-    finalLocked: false,
-    finalFencingToken: 5,
-  });
-
-  expect(apply["duringState"]).toEqual({ jobStatus: "claimed", runStatus: "apply_queued" });
-  expect(apply).toMatchObject({
-    recovered: ["job-apply"],
-    afterClaimed: "job-apply",
-    finalJobStatus: "claimed",
-    finalRunStatus: "applying",
-    finalLocked: true,
-    finalFencingToken: 5,
-  });
-
-  expect(interrupted).toEqual({
-    recovered: ["job-interrupted"],
-    claimed: "job-interrupted",
-    status: "claimed",
-    fencingToken: 11,
-  });
+  for (const phase of ["plan", "apply"]) {
+    for (const interrupted of [false, true]) {
+      const suffix = interrupted ? `interrupted-${phase}` : phase;
+      const job = `job-${suffix}`;
+      expect(result[suffix]).toEqual({
+        duringState: { jobStatus: "claimed", runStatus: `${phase}_queued` },
+        recovered: [job],
+        afterClaimed: job,
+        finalJobStatus: "claimed",
+        finalRunStatus: phase === "plan" ? "planning" : "applying",
+        finalLocked: phase === "apply",
+        finalFencingToken: interrupted ? 11 : 5,
+        acceptedLateLog: false,
+      });
+    }
+  }
 }, 30_000);

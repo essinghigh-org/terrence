@@ -18,11 +18,21 @@ describe("buildContentSecurityPolicy", (): void => {
 });
 
 describe("shouldSendHsts", (): void => {
-  it("honors an HTTPS PUBLIC_URL behind a plaintext reverse-proxy hop", (): void => {
+  // Regression: 600cc9e
+  it("requires HTTPS on the public origin or request regardless of unbound proxy headers", (): void => {
     const previous = process.env["PUBLIC_URL"];
-    process.env["PUBLIC_URL"] = "https://terraform.example.test";
     try {
-      expect(shouldSendHsts(new Request("http://127.0.0.1:3000/api/v2/ping"))).toBeTrue();
+      for (const origin of ["", "malformed", "http://example.test", " https://example.test "]) {
+        process.env["PUBLIC_URL"] = origin;
+        for (const scheme of ["http", "https"]) {
+          for (const forwarded of ["http", "https"]) {
+            const request = new Request(`${scheme}://127.0.0.1:3000/api/v2/ping`, {
+              headers: { "X-Forwarded-Proto": forwarded },
+            });
+            expect(shouldSendHsts(request)).toBe(scheme === "https" || origin.trim().startsWith("https://"));
+          }
+        }
+      }
     } finally {
       if (previous === undefined) delete process.env["PUBLIC_URL"];
       else process.env["PUBLIC_URL"] = previous;
@@ -44,6 +54,14 @@ describe("staticCacheControl", (): void => {
   it("marks hashed /assets files immutable for a year", (): void => {
     expect(staticCacheControl("/assets/index-DgdIUkJ9.css")).toBe("public, max-age=31536000, immutable");
     expect(staticCacheControl("/assets/index-Cpds-VMV.js")).toBe("public, max-age=31536000, immutable");
+  });
+
+  it("recognizes Bun root bundles and never infers public caching on API paths", () => {
+    for (const name of ["chunk-192aa4w2.js", "chunk-1fvg1mb4.css", "dm-sans-ab12cd34.woff2", "favicon-8n0f9662.svg"]) {
+      expect(staticCacheControl(`/${name}`)).toBe("public, max-age=31536000, immutable");
+      expect(staticCacheControl(`/api/v2/${name}`)).toBeUndefined();
+    }
+    expect(staticCacheControl("/assets/site.css")).toBeUndefined();
   });
 
   it("serves favicon and icons with a short-lived public cache", (): void => {
@@ -73,6 +91,7 @@ describe("staticMimeFor", (): void => {
     ["/index.html", "text/html; charset=utf-8", "text/html"],
     ["/assets/index-abc.js", "text/javascript; charset=utf-8", "text/javascript"],
     ["/assets/index.css", "text/css; charset=utf-8", "text/css"],
+    ["/dm-sans-ab12cd34.woff2", "font/woff2", "font/woff2"],
     ["/manifest.webmanifest", "application/manifest+json; charset=utf-8", "application/manifest+json"],
     ["/favicon.svg", "image/svg+xml", "image/svg+xml"],
     ["/icons/icon-192.png", "image/png", "image/png"],

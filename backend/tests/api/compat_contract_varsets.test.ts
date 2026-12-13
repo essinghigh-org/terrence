@@ -1,7 +1,7 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { eq } from "drizzle-orm";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import fc from "fast-check";
 import { db } from "../../src/db";
-import { variableSets, workspaces } from "../../src/db/schema";
+import { workspaces } from "../../src/db/schema";
 import {
   cleanupSeed,
   expectCollection,
@@ -20,112 +20,97 @@ describe("remote-workflow variable sets contract", () => {
   const seed = seedOrg("varset");
   const headers = jsonHeaders(seed.token);
   const workspaceId = `workspace-${seed.suffix}`;
-  let varsetId = "";
 
-  beforeAll(async () => {
+  const collection = `/api/v2/organizations/${seed.orgName}/varsets`;
+  const name = `contract-varset-${seed.suffix}`;
+  const save = async (path: string, method: "POST" | "PATCH", fields: object) =>
+    expectSuccessResponse(
+      await request(path, {
+        method,
+        headers,
+        body: JSON.stringify({ data: { type: "varsets", ...fields } }),
+      }),
+      method === "POST" ? 201 : 200,
+      "varsets",
+    );
+  const create = () =>
+    save(collection, "POST", {
+      attributes: { name, description: "contract test varset", global: false, priority: false },
+    });
+
+  beforeEach(async () => {
     await persistSeed(seed);
     await db.insert(workspaces).values({ id: workspaceId, name: `varsets-${seed.suffix}`, orgId: seed.orgId });
   });
 
-  afterAll(async () => {
-    await db.delete(variableSets).where(eq(variableSets.id, varsetId));
-    await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
+  afterEach(async () => {
     await cleanupSeed(seed);
   });
 
-  it("creates a variable set with the documented shape", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/organizations/${seed.orgName}/varsets`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          data: {
-            type: "varsets",
-            attributes: {
-              name: `contract-varset-${seed.suffix}`,
-              description: "contract test varset",
-              global: false,
-              priority: false,
-            },
-          },
-        }),
-      }),
-      201,
-      "varsets",
-    );
-    varsetId = resource.id;
-    expect(varsetId.startsWith("varset-")).toBe(true);
-    expect(resource.attributes["name"]).toBe(`contract-varset-${seed.suffix}`);
-    expect(resource.attributes["description"]).toBe("contract test varset");
-    expect(resource.attributes["global"]).toBe(false);
-    expect(resource.attributes["priority"]).toBe(false);
-    expect(resource.relationships?.["parent"]).toMatchObject({
-      data: { id: seed.orgName, type: "organizations" },
-    });
-    expect(resource.relationships?.["workspaces"]).toMatchObject({ data: [] });
-    expectSelfLink(resource, "/api/v2/varsets/");
-  });
-
-  it("shows a variable set", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/varsets/${varsetId}`, { headers }),
-      200,
-      "varsets",
-    );
-    expect(resource.attributes["name"]).toBe(`contract-varset-${seed.suffix}`);
-    expect(resource.relationships?.["parent"]).toMatchObject({
-      data: { id: seed.orgName, type: "organizations" },
-    });
-  });
-
-  it("lists variable sets with pagination metadata", async () => {
-    const response = await request(`/api/v2/organizations/${seed.orgName}/varsets?page[number]=1&page[size]=10`, {
-      headers,
-    });
+  it("creates and lists a variable set, retains its workspace on update and removes the set", async () => {
+    const created = await create();
+    expect(created.id).toMatch(/^varset-/);
+    const path = `/api/v2/varsets/${created.id}`;
+    const show = async () => expectSuccessResponse(await request(path, { headers }), 200, "varsets");
+    const parent = { data: { id: seed.orgName, type: "organizations" } };
+    for (const resource of [created, await show()]) {
+      expect(resource).toMatchObject({
+        id: created.id,
+        attributes: { name, description: "contract test varset", global: false, priority: false, "workspace-count": 0 },
+        relationships: { parent, workspaces: { data: [] } },
+      });
+      expectSelfLink(resource, path);
+    }
+    const response = await request(`${collection}?page[number]=1&page[size]=10`, { headers });
     expect(response.status).toBe(200);
     const body = await response.json();
-    const items = expectCollection(body, "varsets");
-    expect(items.map((v) => v.id)).toContain(varsetId);
+    expect(expectCollection(body, "varsets")).toMatchObject([{ id: created.id, attributes: { name } }]);
     expectPaginationMeta(body);
-  });
-
-  it("assigns a workspace to the variable set", async () => {
-    const response = await request(`/api/v2/varsets/${varsetId}/relationships/workspaces`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        data: [{ type: "workspaces", id: workspaceId }],
-      }),
-    });
-    expect(response.status).toBe(204);
-
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/varsets/${varsetId}`, { headers }),
-      200,
-      "varsets",
-    );
-    const workspacesData = (resource.relationships?.["workspaces"] as { data: unknown[] }).data;
-    expect(workspacesData).toEqual([{ type: "workspaces", id: workspaceId }]);
-  });
-
-  it("updates a variable set", async () => {
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/varsets/${varsetId}`, {
-        method: "PATCH",
+    expect(body.meta.pagination).toMatchObject({ "page-size": 10, "total-count": 1 });
+    const assignments = { data: [{ type: "workspaces", id: workspaceId }] };
+    await expectNoContent(
+      await request(`${path}/relationships/workspaces`, {
+        method: "POST",
         headers,
-        body: JSON.stringify({
-          data: { type: "varsets", attributes: { description: "updated", priority: true } },
-        }),
+        body: JSON.stringify(assignments),
       }),
-      200,
-      "varsets",
     );
-    expect(resource.attributes["description"]).toBe("updated");
-    expect(resource.attributes["priority"]).toBe(true);
+    expect((await show()).relationships?.["workspaces"]).toEqual(assignments);
+    const updated = await save(path, "PATCH", { attributes: { description: "updated", priority: true } });
+    for (const resource of [updated, await show()]) {
+      expect(resource).toMatchObject({
+        id: created.id,
+        attributes: { name, description: "updated", priority: true, "workspace-count": 1 },
+        relationships: { parent, workspaces: assignments },
+      });
+    }
+    await expectNoContent(await request(path, { method: "DELETE", headers }));
+    await expectErrorResponse(await request(path, { headers }), 404);
   });
 
-  it("destroys a variable set", async () => {
-    await expectNoContent(await request(`/api/v2/varsets/${varsetId}`, { method: "DELETE", headers }));
-    await expectErrorResponse(await request(`/api/v2/varsets/${varsetId}`, { headers }), 404);
+  it("persists repeated workspace replacements, including duplicates and clears", async () => {
+    const secondId = `ws-second-${seed.suffix}`;
+    await db.insert(workspaces).values({ id: secondId, name: "second", orgId: seed.orgId });
+    const { id } = await create();
+    const path = `/api/v2/varsets/${id}`;
+    await fc.assert(
+      fc.asyncProperty(fc.array(fc.constantFrom(workspaceId, secondId), { maxLength: 6 }), async (ids) => {
+        const data = ids.map((id) => ({ id, type: "workspaces" }));
+        const expected = [...new Set(ids)].sort();
+        for (let i = 0; i < 2; i++) {
+          const updated = await save(`${path}?include=workspaces`, "PATCH", {
+            relationships: { workspaces: { data } },
+          });
+          expect(updated.id).toBe(id);
+          expect(updated.attributes["workspace-count"]).toBe(expected.length);
+          const links = updated.relationships?.["workspaces"] as { data: { id: string }[] };
+          expect(links.data.map((link) => link.id).sort()).toEqual(expected);
+        }
+        const read = await request(`${path}/relationships/workspaces`, { headers });
+        expect(read.status).toBe(200);
+        expect((await read.json()).data).toEqual(expected.map((id) => ({ type: "workspaces", id })));
+      }),
+      { numRuns: 16, seed: 8400, examples: [[[workspaceId, secondId]], [[secondId, secondId]], [[]]] },
+    );
   });
 });

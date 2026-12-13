@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
-import { apiTokens, organizations, teams } from "../../src/db/schema";
+import { apiTokens, organizations, teams, testVariables } from "../../src/db/schema";
+import { decryptSecret, isEncryptedSecret } from "../../src/lib/secrets";
 import { makeRegistryModuleArchive } from "../registry-module-helpers";
 
 describe("private registry organization permissions", () => {
@@ -85,6 +86,102 @@ describe("private registry organization permissions", () => {
   afterAll(async () => {
     await db.delete(organizations).where(eq(organizations.id, orgId));
     await rm(fixtureDirectory, { recursive: true, force: true });
+  });
+
+  it("keeps sensitive module test variables write-only across refresh, edits and deletion", async () => {
+    const root = `/api/v2/organizations/${orgName}`;
+    const address = `registry-modules/private/${orgName}/example/aws`;
+    const modulePath = `${root}/${address}`;
+    const variables = `${root}/tests/${address}/vars`;
+    const payload = (attributes: Record<string, unknown>) => ({ data: { type: "vars", attributes } });
+    const created = await request(`${root}/registry-modules`, tokens.modules, "POST", {
+      data: { type: "registry-modules", attributes: { name: "example", provider: "aws" } },
+    });
+    expect(created.status).toBe(201);
+    const module = await created.json();
+    expect(module.data.relationships["no-code-modules"]).toBeUndefined();
+    for (const method of ["GET", "DELETE"]) {
+      expect((await request(modulePath.replace("/private/", "/public/"), tokens.modules, method)).status).toBe(404);
+      expect((await request(modulePath, tokens.providers, method)).status).toBe(404);
+    }
+    expect((await (await request(modulePath, tokens.modules)).json()).data).toEqual(module.data);
+    const secret = `hidden-${suffix}`;
+    expect(
+      (await request(variables, tokens.modules, "POST", payload({ key: "TOKEN", sensitive: "true", value: secret })))
+        .status,
+    ).toBe(422);
+    const variable = await request(
+      variables,
+      tokens.modules,
+      "POST",
+      payload({ key: "TOKEN", category: "env", sensitive: true, value: secret }),
+    );
+    expect(variable.status).toBe(201);
+    const { data: sensitive } = await variable.json();
+    expect(sensitive.attributes).toMatchObject({ value: null, sensitive: true });
+    const stored = () => db.query.testVariables.findFirst({ where: eq(testVariables.id, sensitive.id) });
+    const expectProtected = async (expected: string): Promise<string> => {
+      const value = (await stored())?.value ?? "";
+      expect(isEncryptedSecret(value)).toBe(true);
+      expect(value !== expected && (await decryptSecret(value)) === expected).toBe(true);
+      return value;
+    };
+    const initialValue = await expectProtected(secret);
+    const path = `${variables}/${sensitive.id}`;
+    for (const method of ["GET", "PATCH", "DELETE"]) {
+      const body = method === "PATCH" ? payload({ sensitive: false }) : undefined;
+      expect((await request(path, tokens.providers, method, body)).status).toBe(404);
+      expect((await request(path.replace("/private/", "/public/"), tokens.modules, method, body)).status).toBe(404);
+    }
+    const patch = await request(path, tokens.modules, "PATCH", payload({ sensitive: true, description: "changed" }));
+    expect(patch.status).toBe(200);
+    for (const response of [patch, await request(path, tokens.modules)]) {
+      expect((await response.json()).data.attributes).toMatchObject({
+        value: null,
+        sensitive: true,
+        category: "env",
+        description: "changed",
+      });
+    }
+    for (const value of [undefined, null]) {
+      expect((await request(path, tokens.modules, "PATCH", payload({ value, sensitive: false }))).status).toBe(422);
+    }
+    expect((await stored())?.value === initialValue).toBe(true);
+    // An application can store an encrypted string as its own credential.
+    // Both this and an explicit clear are new values, not metadata edits.
+    for (const value of [initialValue, ""]) {
+      const rotated = await request(path, tokens.modules, "PATCH", payload({ value }));
+      expect((await rotated.json()).data.attributes.value).toBeNull();
+      await expectProtected(value);
+    }
+    // A pre-encryption row stays write-only and is protected on its next edit.
+    await db.update(testVariables).set({ value: secret }).where(eq(testVariables.id, sensitive.id));
+    expect((await (await request(path, tokens.modules)).json()).data.attributes.value).toBeNull();
+    expect((await request(path, tokens.modules, "PATCH", payload({ description: "legacy" }))).status).toBe(200);
+    await expectProtected(secret);
+    const plain = await request(variables, tokens.modules, "POST", payload({ key: "PLAIN", value: "visible" }));
+    expect(plain.status).toBe(201);
+    const visible = await plain.json();
+    expect((await request(variables, tokens.modules, "POST", payload({ key: "PLAIN" }))).status).toBe(422);
+    expect((await request(path, tokens.modules, "PATCH", payload({ key: "PLAIN" }))).status).toBe(422);
+    const keys = [];
+    for (const number of [1, 2]) {
+      const page = await (await request(`${variables}?page[size]=1&page[number]=${number}`, tokens.modules)).json();
+      expect(page.meta.pagination).toMatchObject({ "current-page": number, "total-count": 2 });
+      expect(page.data).toHaveLength(1);
+      keys.push(page.data[0].attributes.value);
+    }
+    expect(keys).toContain("visible");
+    expect(keys).toContain(null);
+    const replaced = await request(path, tokens.modules, "PATCH", payload({ sensitive: false, value: "replacement" }));
+    expect((await replaced.json()).data.attributes).toMatchObject({ sensitive: false, value: "replacement" });
+    const promoted = await request(path, tokens.modules, "PATCH", payload({ sensitive: true }));
+    expect((await promoted.json()).data.attributes).toMatchObject({ sensitive: true, value: null });
+    await expectProtected("replacement");
+    expect((await request(path, tokens.modules, "DELETE")).status).toBe(204);
+    expect((await request(path, tokens.modules)).status).toBe(404);
+    expect((await request(modulePath, tokens.modules, "DELETE")).status).toBe(204);
+    expect(await db.query.testVariables.findFirst({ where: eq(testVariables.id, visible.data.id) })).toBeUndefined();
   });
 
   it("separates module and provider management across every mutation tier", async () => {

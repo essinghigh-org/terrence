@@ -2,7 +2,7 @@
 title: Workspaces
 category: Workspaces and runs
 order: 10
-description: Create and configure workspaces: sources, execution modes, locking, and destruction.
+description: Choose a configuration source and execution mode, manage locks and schedule destruction.
 ---
 
 # Workspaces
@@ -17,12 +17,13 @@ Workspaces belong to a project. A workspace without a project lives at the organ
 
 ## Configuration source
 
-A workspace gets its configuration from one of two places:
+Choose a source when you create the workspace.
 
-- Uploaded archive. The CLI uploads the configuration during `terraform plan` or `terraform apply`. The API can upload archives directly.
-- Git repository. Connect the workspace to a repository in a VCS integration. Pushes to the repository create runs.
+- **CLI or CI pipeline.** The CLI uploads the configuration during `terraform plan` or `terraform apply`. The API can upload archives directly.
+- **Directory on the server.** Mount the configuration at the path shown by the workspace form. This source is separate from [local execution](execution.md#local-execution).
+- **Git repository.** Connect the workspace to a repository in a VCS integration. Pushes to the repository create runs.
 
-A VCS-connected workspace refuses applies from the CLI. The server executes the repository checkout instead. See [VCS integrations](vcs).
+A VCS-connected workspace refuses applies from the CLI. The server executes the repository checkout instead. See [VCS integrations](vcs.md).
 
 ## Working directory
 
@@ -36,19 +37,19 @@ Workspaces run in one of three modes:
 - Agent. An agent from a registered pool executes the run. Use this when runs must reach networks the server cannot.
 - Local. The CLI executes the apply. The CLI must run with a user token that has apply permission for the workspace.
 
-The mode is stored per workspace. See [Execution](execution) for the agent model and sandbox.
+The mode is stored per workspace. See [Execution](execution.md) for the agent model and sandbox.
 
 ## Variables
 
 Each workspace carries variables. Terraform variables feed the configuration. Environment variables are exported to the run process. Sensitive values are masked in API responses after creation.
 
-See [Variables](variables) for the details.
+See [Variables](variables.md) for the details.
 
 ## Runs and results
 
 Runs appear on the workspace page. Each run produces a plan, and optionally an apply, policy results, cost estimates, and assessment results.
 
-The workspace shows the current state version and the run history. Run logs stream in real time. The State History and Configuration Versions sections expose the timestamps and status of state and configuration changes, while run details expose the event timeline. **Workspace → Insights** adds retained state comparison, resource history, drift review, effective-access/input-impact views, and review-only import/upgrade/dependency tools; see [Workspace and run insights](insights). Authorized organization and site administrators can review audit events through the audit log.
+The workspace shows the current state version and the run history. Run logs stream in real time. The State History and Configuration Versions sections expose the timestamps and status of state and configuration changes, while run details expose the event timeline. **Workspace → Insights** adds retained state comparison, resource history, drift review, effective-access/input-impact views, and review-only import/upgrade/dependency tools; see [Workspace and run insights](insights.md). Authorized organization and site administrators can review audit events through the audit log.
 
 ## Locking
 
@@ -69,11 +70,21 @@ Workspaces can destroy themselves automatically:
 - Scheduled: set an explicit destruction time.
 - Inactivity: destroy after a period without activity.
 
-Auto-destroy creates a destroy run with auto-apply enabled. The scan runs every 30 seconds by default. See [Auto-destroy](auto-destroy).
+Auto-destroy creates a destroy run with auto-apply enabled. The scan runs every 30 seconds by default. See [Auto-destroy](auto-destroy.md).
 
 ## Terraform version
 
-Each workspace runs a specific Terraform or OpenTofu binary. The version is selectable at creation and can be changed later. Terrence downloads the binary on demand and verifies its checksum. See [Execution](execution).
+Choose an engine and a version when creating the workspace. You can also set **Engine version** in the workspace settings. The same values work with the API’s `terraform-version` field for either engine.
+
+| Version | Release selection |
+| --- | --- |
+| `latest` | The latest release known to the selected engine. |
+| `1.6.10` | Only that version. Use an exact pin for a prerelease. |
+| `~> 1.6.0` | The newest stable patch in the 1.6 series. |
+| `~> 1.6` | The newest stable 1.x release starting at 1.6. |
+| `>= 1.6, < 2.0, != 1.7.0` | The newest stable release satisfying every condition. |
+
+Terrence uses the engine’s cached release list for ranges. See [binary management](execution.md#binary-management) for download behavior and the [Terraform workspace API](https://developer.hashicorp.com/terraform/cloud-docs/api-docs/workspaces) for the provider-facing setting.
 
 ## Tags
 
@@ -84,6 +95,16 @@ Workspaces accept tags. Tags filter workspaces in listings and can scope fine-gr
 The workspace list loads 50 rows at a time. Name/tag search, project and run-status filters, locking, and name sorting run on the server before pagination. The matching count follows the query; summary tiles count all workspaces the current credential can access in the organization. Pinned workspaces appear first within the current page.
 
 **Export matching workspaces** explicitly traverses the current query and downloads workspace metadata as JSON. It reports progress and supports cancellation. Each page checks authorization again; a failed or cancelled export never downloads a partial file. Exports stop at 100 pages or 10,000 records; narrow the query for larger organizations. Rate-limit and temporary-unavailable responses are retried up to three times per page, honoring `Retry-After` waits of up to 30 seconds.
+
+### Smaller API responses
+
+On `GET /api/v2/organizations/{organization}/workspaces`, use `fields[workspaces]` to request only the attributes and relationships your client displays. To include the latest run for each workspace, add `include=current_run` and select its fields with `fields[runs]`.
+
+```http
+GET /api/v2/organizations/homelab/workspaces?include=current_run&fields[workspaces]=name,current-run&fields[runs]=status
+```
+
+Omitting a field list preserves the full response. An empty list keeps resource identifiers and links. Pagination, access checks, and summary counts are independent of the fields selected.
 
 ### Reproducing the list benchmark
 

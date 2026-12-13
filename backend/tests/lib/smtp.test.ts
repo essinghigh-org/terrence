@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import * as fc from "fast-check";
 import { defaultSmtpEncryption, sendEmail, type SmtpSettings } from "../../src/lib/smtp";
 
 /**
@@ -108,31 +109,38 @@ describe("sendEmail", () => {
     fake.stop();
   });
 
-  for (const startTlsCode of [500, 502, 504]) {
-    test(`fails closed when STARTTLS returns ${startTlsCode} by default`, async () => {
-      const unsupported = createFakeSmtpServer({ startTlsCode });
-      try {
-        let failure: unknown;
-        try {
-          await sendEmail(
-            { ...settings, port: unsupported.port },
-            {
-              to: ["one@example.com"],
-              subject: "Secure default",
-              text: "body",
-            },
-          );
-        } catch (reason) {
-          failure = reason;
-        }
-        expect(failure).toBeInstanceOf(Error);
-        expect(failure instanceof Error ? failure.message : "").toContain("STARTTLS is required");
-        expect(unsupported.commands().some((line): boolean => line.startsWith("AUTH "))).toBeFalse();
-      } finally {
-        unsupported.stop();
-      }
-    });
-  }
+  // Regression: ca6722a
+  test("no STARTTLS refusal permits credentials or delivery on the default connection", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 400, max: 599 }),
+        fc.constantFrom("plain", "login"),
+        async (startTlsCode, auth) => {
+          const unsupported = createFakeSmtpServer({ startTlsCode });
+          try {
+            const failure: unknown = await sendEmail(
+              { ...settings, port: unsupported.port, auth },
+              { to: ["one@example.com"], subject: "Secure default", text: "body" },
+            ).catch((error: unknown) => error);
+            expect(failure).toBeInstanceOf(Error);
+            expect(failure instanceof Error ? failure.message : "").toContain("STARTTLS is required");
+            expect(unsupported.commands()).toEqual(["EHLO terrence.local", "STARTTLS"]);
+          } finally {
+            unsupported.stop();
+          }
+        },
+      ),
+      {
+        seed: 0x203,
+        numRuns: 16,
+        examples: [
+          [500, "plain"],
+          [502, "plain"],
+          [504, "plain"],
+        ],
+      },
+    );
+  });
 
   test("maps legacy port 465 to implicit TLS and other ports to required STARTTLS", () => {
     expect(defaultSmtpEncryption(465)).toBe("tls");
@@ -162,15 +170,29 @@ describe("sendEmail", () => {
     expect(lines).toContain("Details: https://terraform.example.test/run/1");
   });
 
-  test("dot-stuffs lines that start with a period", async () => {
-    fake.reset();
-    await sendEmail(testSettings, {
-      to: ["one@example.com"],
-      subject: "Dot test",
-      text: ".hidden-line\nnormal",
-    });
-    expect(fake.received()).toContain("..hidden-line");
-    expect(fake.received()).toContain("normal");
+  // Regression: 571f3c9 bd473b0
+  test("MIME headers precede the body and dot-prefixed lines cannot end DATA early", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.boolean(), fc.integer({ min: 1, max: 10 }), fc.string(), async (multipart, n, text) => {
+        fake.reset();
+        const leading = ".".repeat(n);
+        await sendEmail(testSettings, {
+          to: ["one@example.com"],
+          subject: "Status",
+          text: leading + "\n" + text + "\nend-marker",
+          ...(multipart ? { html: "<p>ok</p>" } : {}),
+        });
+        const lines = fake.received();
+        const split = lines.indexOf("");
+        expect(split).toBeGreaterThan(0);
+        const headers = lines.slice(0, split);
+        const type = multipart ? "multipart/alternative" : "text/plain";
+        expect(headers.some((field) => field.startsWith("Content-Type: " + type + ";"))).toBeTrue();
+        expect(lines.slice(split + 1)).toContain("." + leading);
+        expect(lines.slice(split + 1)).toContain("end-marker");
+      }),
+      { seed: 0x95, numRuns: 24 },
+    );
   });
 
   test("delivers multipart/alternative messages when HTML is provided", async () => {

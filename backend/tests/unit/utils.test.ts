@@ -1,192 +1,80 @@
-import { describe, expect, it } from "bun:test";
-import {
-  signedApiURL,
-  validSignedApiURL,
-  workspaceRelationshipIds,
-  validateExternalUrl,
-  type DeepReadonly,
-} from "../../src/lib/utils";
+import { describe, expect, expectTypeOf, it, spyOn } from "bun:test";
+import { workspaceRelationshipIds } from "../../src/lib/resource-relationships";
+import type { DeepReadonly } from "../../src/lib/types";
+import { signedApiURL, validSignedApiURL } from "../../src/lib/utils";
 
-// An empty (but not-expired) signed URL is always valid against the same
-// SIGNED_URL_SECRET the module uses, so we use signedApiURL itself as a
-// signature oracle to construct valid URLs we can then verify.
+describe("signed API URLs", () => {
+  const origin = { url: "https://terrence.test" };
+  const path = "/api/v2/state-versions/sv-1/upload";
 
-type RequestWithUrl = { readonly url: string; readonly method: string };
-
-describe("validSignedApiURL", () => {
-  function makeRequest(url: string, method = "GET"): RequestWithUrl {
-    return { url, method };
-  }
-
-  it("accepts a fresh signature", () => {
-    const path = "/api/v2/test";
-    const fakeReq = makeRequest("http://localhost");
-    const signed = signedApiURL(fakeReq, path, "GET", 3600);
-    const requestWithSigned = makeRequest(signed, "GET");
-    expect(validSignedApiURL(requestWithSigned, path, "GET")).toBe(true);
+  it("expires an otherwise valid upload link after its signed lifetime", () => {
+    const issued = 1_700_000_000_000;
+    const clock = spyOn(Date, "now").mockReturnValue(issued);
+    try {
+      const request = { url: signedApiURL(origin, path, "PUT", 60) };
+      clock.mockReturnValue(issued + 59_000);
+      expect(validSignedApiURL(request, path, "PUT")).toBe(true);
+      clock.mockReturnValue(issued + 61_000);
+      expect(validSignedApiURL(request, path, "PUT")).toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
-  it("rejects a missing expires param", () => {
-    const url = new URL("http://localhost/api/v2/test");
-    url.searchParams.set("signature", "abc123");
-    expect(validSignedApiURL(makeRequest(url.toString()), "/api/v2/test")).toBe(false);
-  });
+  it("binds the signature to the method, resource and expiration", () => {
+    const request = { url: signedApiURL(origin, path, "PUT", 60) };
+    expect(validSignedApiURL(request, path, "PUT")).toBe(true);
+    expect(validSignedApiURL(request, path, "GET")).toBe(false);
+    expect(validSignedApiURL(request, "/api/v2/state-versions/sv-2/upload", "PUT")).toBe(false);
 
-  it("rejects a missing signature param", () => {
-    const url = new URL("http://localhost/api/v2/test");
-    url.searchParams.set("expires", String(Math.floor(Date.now() / 1000) + 600));
-    expect(validSignedApiURL(makeRequest(url.toString()), "/api/v2/test")).toBe(false);
-  });
-
-  it("rejects an already-expired signature", () => {
-    const path = "/api/v2/test";
-    const url = new URL("http://localhost" + path);
-    // Set expires to a past timestamp
-    url.searchParams.set("expires", String(Math.floor(Date.now() / 1000) - 60));
-    url.searchParams.set("signature", "abc123def456");
-    expect(validSignedApiURL(makeRequest(url.toString()), path, "GET")).toBe(false);
-  });
-
-  it("rejects a non-numeric expires param", () => {
-    const url = new URL("http://localhost/api/v2/test");
-    url.searchParams.set("expires", "abc");
-    url.searchParams.set("signature", "abc123");
-    expect(validSignedApiURL(makeRequest(url.toString()), "/api/v2/test")).toBe(false);
-  });
-
-  it("rejects a signature with wrong method", () => {
-    const path = "/api/v2/test";
-    const fakeReq = makeRequest("http://localhost");
-    const signed = signedApiURL(fakeReq, path, "PUT", 3600);
-    const requestWithSigned = makeRequest(signed, "PUT");
-    expect(validSignedApiURL(requestWithSigned, path, "GET")).toBe(false);
-  });
-
-  it("rejects a signature with wrong path", () => {
-    const path = "/api/v2/test";
-    const fakeReq = makeRequest("http://localhost");
-    const signed = signedApiURL(fakeReq, path, "GET", 3600);
-    const requestWithSigned = makeRequest(signed, "GET");
-    expect(validSignedApiURL(requestWithSigned, "/api/v2/wrong", "GET")).toBe(false);
-  });
-
-  it("rejects a tampered signature", () => {
-    const path = "/api/v2/test";
-    const fakeReq = makeRequest("http://localhost");
-    const signed = signedApiURL(fakeReq, path, "GET", 3600);
-    // tamper with the signature
-    const url = new URL(signed);
-    const originalSig = url.searchParams.get("signature") ?? "";
-    url.searchParams.set(
-      "signature",
-      originalSig.replace(/[0-9a-f]/g, (c: string) => (c === "a" ? "b" : "a")),
-    );
-    expect(validSignedApiURL(makeRequest(url.toString()), path, "GET")).toBe(false);
-  });
-
-  it("rejects a wrong-length signature", () => {
-    const path = "/api/v2/test";
-    const url = new URL("http://localhost" + path);
-    url.searchParams.set("expires", String(Math.floor(Date.now() / 1000) + 600));
-    url.searchParams.set("signature", "short");
-    expect(validSignedApiURL(makeRequest(url.toString()), path, "GET")).toBe(false);
+    const params = new URL(request.url).searchParams;
+    const signature = params.get("signature")!;
+    const extended = String(Number(params.get("expires")) + 3600);
+    const changed = (signature.startsWith("0") ? "1" : "0") + signature.slice(1);
+    for (const [key, replacement] of [
+      ["expires", null],
+      ["expires", "invalid"],
+      ["expires", extended],
+      ["signature", null],
+      ["signature", signature.slice(1)],
+      ["signature", changed],
+    ] as const) {
+      const url = new URL(request.url);
+      if (replacement === null) url.searchParams.delete(key);
+      else url.searchParams.set(key, replacement);
+      expect(validSignedApiURL({ url: url.href }, path, "PUT"), `changed ${key}`).toBe(false);
+    }
   });
 });
 
 describe("workspaceRelationshipIds", () => {
-  it("extracts workspace IDs from a valid payload", () => {
-    const result = workspaceRelationshipIds({
-      data: [
-        { id: "ws-1", type: "workspaces" },
-        { id: "ws-2", type: "workspaces" },
-      ],
-    });
-    expect(result).toEqual(["ws-1", "ws-2"]);
-  });
+  const workspace = { id: "ws-1", type: "workspaces" };
 
-  it("deduplicates repeated IDs", () => {
-    const result = workspaceRelationshipIds({
-      data: [
-        { id: "ws-1", type: "workspaces" },
-        { id: "ws-1", type: "workspaces" },
-      ],
-    });
-    expect(result).toEqual(["ws-1"]);
-  });
-
-  it("returns empty array for empty data", () => {
+  it("deduplicates IDs in request order and accepts an explicit empty list", () => {
+    expect(workspaceRelationshipIds({ data: [workspace, { id: "ws-2", type: "workspaces" }, workspace] })).toEqual([
+      "ws-1",
+      "ws-2",
+    ]);
     expect(workspaceRelationshipIds({ data: [] })).toEqual([]);
   });
 
-  it("returns undefined for missing data key", () => {
-    expect(workspaceRelationshipIds({})).toBeUndefined();
-  });
-
-  it("returns undefined when payload is null", () => {
-    expect(workspaceRelationshipIds(null)).toBeUndefined();
-  });
-
-  it("returns undefined when data is not an array", () => {
-    expect(workspaceRelationshipIds({ data: "not-an-array" })).toBeUndefined();
-  });
-
-  it("returns undefined when items have wrong type", () => {
-    expect(
-      workspaceRelationshipIds({
-        data: [{ id: "proj-1", type: "projects" }],
-      }),
-    ).toBeUndefined();
+  it("rejects missing lists and malformed entries without partially applying the request", () => {
+    for (const payload of [
+      null,
+      {},
+      { data: workspace },
+      { data: [workspace, { id: "proj-1", type: "projects" }] },
+      { data: [workspace, { id: "", type: "workspaces" }] },
+    ]) {
+      expect(workspaceRelationshipIds(payload), JSON.stringify(payload)).toBeUndefined();
+    }
   });
 });
 
-describe("validateExternalUrl", () => {
-  it("accepts a public HTTPS URL", () => {
-    expect(validateExternalUrl("https://example.com/hook")).toBeNull();
-  });
-
-  it("accepts a public HTTP URL", () => {
-    expect(validateExternalUrl("http://example.com/hook")).toBeNull();
-  });
-
-  it("rejects loopback", () => {
-    expect(validateExternalUrl("http://127.0.0.1:3000/hook")).toBe("URL points to a private or loopback address");
-  });
-
-  it("rejects localhost", () => {
-    expect(validateExternalUrl("http://localhost:3000/hook")).toBe("URL points to a private or loopback address");
-  });
-
-  it("rejects private 10.x", () => {
-    expect(validateExternalUrl("http://10.0.1.5/hook")).toBe("URL points to a private or loopback address");
-  });
-
-  it("rejects private 192.168.x", () => {
-    expect(validateExternalUrl("http://192.168.1.1/hook")).toBe("URL points to a private or loopback address");
-  });
-
-  it("rejects invalid URL strings", () => {
-    expect(validateExternalUrl("not-a-url")).toBe("Invalid URL");
-  });
-
-  it("rejects non-http protocols", () => {
-    expect(validateExternalUrl("ftp://example.com")).toBe("Only http and https URLs are allowed");
-  });
-
-  it("allows private IPs when allowPrivate is true", () => {
-    expect(validateExternalUrl("http://127.0.0.1:3000/hook", true)).toBeNull();
-  });
-});
-
-describe("DeepReadonly", () => {
-  it("preserves callable function types instead of mapping them as objects", () => {
-    type Handler = DeepReadonly<(value: string) => number>;
-    const handler: Handler = (value: string): number => value.length;
-    expect(handler("abcd")).toBe(4);
-  });
-
-  it("keeps scalar and array branches readonly", () => {
-    type List = DeepReadonly<{ readonly items: string[] }>;
-    const list: List = { items: ["a"] };
-    expect(list.items[0]).toBe("a");
-  });
-});
+// These contracts are checked by TypeScript. Reading the value at runtime
+// would succeed even if the array were mutable or the callback type were lost.
+type Handler = (value: string) => number;
+expectTypeOf<DeepReadonly<{ items: string[]; handler: Handler }>>().toEqualTypeOf<{
+  readonly items: readonly string[];
+  readonly handler: Handler;
+}>();

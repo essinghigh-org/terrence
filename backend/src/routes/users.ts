@@ -18,7 +18,7 @@ import {
 import { parseTokenScopes, type TokenScopes } from "../lib/token-scopes";
 import { rotateOrgRunLogTokens } from "../lib/run-token";
 import { currentTokenScopes } from "../lib/request-scope";
-import { eq, and, asc, desc, count, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { eq, and, asc, desc, count, exists, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { userResource, orgMembershipResource, tokenResource } from "../lib/response";
 import { isUniqueConstraintError, tokenExpiry } from "../lib/validation";
 import { generateAuthenticationToken, hashAuthenticationToken } from "../lib/token-service";
@@ -487,12 +487,7 @@ function matchMembershipUser(
   const hay = `${u.username} ${u.email ?? ""}`.toLowerCase();
   const emailHay = (u.email ?? "").toLowerCase();
   if (q !== "" && !hay.includes(q)) return false;
-  if (
-    emailNeedles.length > 0 &&
-    !emailNeedles.some((needle): boolean => emailHay === needle || emailHay.includes(needle))
-  )
-    return false;
-  return true;
+  return emailNeedles.length === 0 || emailNeedles.includes(emailHay);
 }
 
 async function filterOrgMemberships(
@@ -501,7 +496,7 @@ async function filterOrgMemberships(
   filterStatus: string,
   filterEmail: string,
 ): Promise<Readonly<typeof organizationMemberships.$inferSelect>[]> {
-  // Apply filters. q and filter[email] both match user username/email; they compose with AND.
+  // q searches usernames and emails. Provider imports use filter[email] for an exact address.
   let filteredMems: Readonly<typeof organizationMemberships.$inferSelect>[] =
     await db.query.organizationMemberships.findMany({
       where: eq(organizationMemberships.orgId, orgId),
@@ -831,8 +826,8 @@ function parseUserTokenInputOrThrow(body: unknown): {
 }
 
 async function resolveUserTokenExpiryOrThrow(requestedExpiry: number | null): Promise<number | null> {
-  // Organization TTL policy governs user tokens (todo 72-74): the effective
-  // expiry is capped by the policy; max-ttl-ms = 0 forbids minting.
+  // Personal credentials can span organizations. Validate the requested
+  // expiry without inferring an issuing organization from the user's memberships.
   const policyResolution = await resolveTokenExpiryUnderPolicy(null, "user", requestedExpiry);
   if (policyResolution.kind === "invalid") {
     throw new HttpStatusError(422, {
@@ -1208,6 +1203,48 @@ async function executeMembershipCreate(
   }
 }
 
+// A user remains visible to themselves without any active memberships. All
+// other non-admin lookups require an active membership on both sides.
+function directoryScope(
+  viewer: NonNullable<ParamCtx["user"]>,
+  { targetId, searching = false }: Readonly<{ targetId?: string; searching?: boolean }>,
+) {
+  if (viewer.isSiteAdmin === true || viewer.id === targetId) return undefined;
+  const activeOrgs = db
+    .select({ id: organizationMemberships.orgId })
+    .from(organizationMemberships)
+    .where(and(eq(organizationMemberships.userId, viewer.id), eq(organizationMemberships.status, "active")));
+  // Use the known ID on detail reads so PostgreSQL can probe its membership
+  // index instead of building the entire shared roster for one user.
+  const shared = db
+    .select({ id: organizationMemberships.userId })
+    .from(organizationMemberships)
+    .where(
+      and(
+        eq(organizationMemberships.status, "active"),
+        inArray(organizationMemberships.orgId, activeOrgs),
+        targetId !== undefined || searching ? eq(organizationMemberships.userId, targetId ?? users.id) : undefined,
+      ),
+    );
+  if (targetId !== undefined) return exists(shared);
+  // Probe memberships for matching names. For a full directory, start from
+  // the visible IDs so unrelated organizations never need a user scan.
+  if (searching) return or(eq(users.id, viewer.id), exists(shared));
+  const self = db.select({ id: users.id }).from(users).where(eq(users.id, viewer.id));
+  return inArray(users.id, shared.unionAll(self));
+}
+
+const directoryFields = {
+  id: users.id,
+  username: users.username,
+  email: users.email,
+  emailVerifiedAt: users.emailVerifiedAt,
+  isSiteAdmin: users.isSiteAdmin,
+  mustChangePassword: users.mustChangePassword,
+  theme: users.theme,
+  ssoProvider: users.ssoProvider,
+};
+
 export const userRoutes = new Elysia({ name: "users" })
   .use(authPlugin)
   .get("/api/v2/users", async ({ query, user, set }: ParamCtx): Promise<unknown> => {
@@ -1217,41 +1254,13 @@ export const userRoutes = new Elysia({ name: "users" })
     }
     const filterParam = query["filter[username]"] ?? query["q"];
     const usernameFilter = typeof filterParam === "string" ? filterParam.trim() : "";
-    let allUsers: Readonly<typeof users.$inferSelect>[];
-    if (user.isSiteAdmin === true) {
-      if (usernameFilter !== "") {
-        allUsers = await db.query.users.findMany({
-          where: caseInsensitiveLike(users.username, `%${usernameFilter}%`),
-        });
-      } else {
-        allUsers = await db.query.users.findMany();
-      }
-    } else {
-      const userMemberships = await db.query.organizationMemberships.findMany({
-        where: and(eq(organizationMemberships.userId, user.id), eq(organizationMemberships.status, "active")),
-      });
-      const userOrgIds = userMemberships.map((m: Readonly<{ readonly orgId: string }>): string => m.orgId);
-      if (userOrgIds.length === 0) {
-        return { data: [userResource(user)] };
-      }
-      const sharedMemberships = await db.query.organizationMemberships.findMany({
-        where: and(inArray(organizationMemberships.orgId, userOrgIds), eq(organizationMemberships.status, "active")),
-      });
-      const sharedUserIds = [
-        ...new Set(sharedMemberships.map((m: Readonly<{ readonly userId: string }>): string => m.userId)),
-      ];
-      if (usernameFilter !== "") {
-        allUsers = await db.query.users.findMany({
-          where: and(inArray(users.id, sharedUserIds), caseInsensitiveLike(users.username, `%${usernameFilter}%`)),
-        });
-      } else {
-        allUsers = await db.query.users.findMany({
-          where: inArray(users.id, sharedUserIds),
-        });
-      }
-    }
-    const visible = allUsers.filter((u): boolean => (u as unknown as { deletedAt?: unknown }).deletedAt == null);
-    return { data: visible.map((u: Readonly<typeof users.$inferSelect>): Record<string, unknown> => userResource(u)) };
+    const literal = usernameFilter.replace(/[!%_]/g, "!$&");
+    const match = literal === "" ? undefined : sql`${caseInsensitiveLike(users.username, `%${literal}%`)} escape '!'`;
+    const visible = await db
+      .select(directoryFields)
+      .from(users)
+      .where(and(isNull(users.deletedAt), match, directoryScope(user, { searching: match !== undefined })));
+    return { data: visible.map((entry): Record<string, unknown> => userResource(entry)) };
   })
   .get(
     "/api/v2/organizations/:org_name/authentication-tokens",
@@ -1282,28 +1291,15 @@ export const userRoutes = new Elysia({ name: "users" })
   )
   .get("/api/v2/users/:user_id", async ({ params, user, set }: ParamCtx): Promise<unknown> => {
     const userId = params["user_id"] ?? "";
-    const targetUser = await db.query.users.findFirst({ where: eq(users.id, userId) });
-    if (targetUser === undefined || targetUser.deletedAt !== null || user === null || user === undefined) {
-      (set as { status: number }).status = 404;
-      return { errors: [{ status: "404", title: "Not Found" }] };
+    if (user !== null && user !== undefined) {
+      const [target] = await db
+        .select(directoryFields)
+        .from(users)
+        .where(and(eq(users.id, userId), isNull(users.deletedAt), directoryScope(user, { targetId: userId })));
+      if (target !== undefined) return { data: userResource(target) };
     }
-    if (user.isSiteAdmin !== true) {
-      const userMemberships = await db.query.organizationMemberships.findMany({
-        where: and(eq(organizationMemberships.userId, user.id), eq(organizationMemberships.status, "active")),
-      });
-      const userOrgIds = userMemberships.map((m: Readonly<{ readonly orgId: string }>): string => m.orgId);
-      const targetMemberships = await db.query.organizationMemberships.findMany({
-        where: and(eq(organizationMemberships.userId, targetUser.id), eq(organizationMemberships.status, "active")),
-      });
-      const targetOrgIds = targetMemberships.map((m: Readonly<{ readonly orgId: string }>): string => m.orgId);
-      const hasSharedOrg =
-        userOrgIds.some((oid: string): boolean => targetOrgIds.includes(oid)) || user.id === targetUser.id;
-      if (!hasSharedOrg) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
-    }
-    return { data: userResource(targetUser) };
+    (set as { status: number }).status = 404;
+    return { errors: [{ status: "404", title: "Not Found" }] };
   })
   .patch("/api/v2/users/:user_id", async ({ params, body, user, set }: ParamCtx): Promise<unknown> => {
     const userId = params["user_id"] ?? "";

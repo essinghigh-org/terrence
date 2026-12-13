@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { db } from "../../src/db";
@@ -47,6 +47,21 @@ const link = async (phase: "plan" | "apply", headers = owner): Promise<string> =
 beforeAll(async () => {
   await persistSeed(seed);
   await db.insert(workspaces).values({ id: workspaceId, orgId: seed.orgId, name: "log-capability" });
+  await db.insert(teams).values({ id: teamId, orgId: seed.orgId, name: "reader" });
+  await db.insert(apiTokens).values({ id: `tk-${seed.suffix}`, teamId, token: hashAuthenticationToken(teamToken) });
+});
+
+afterAll(async () => {
+  await db.delete(apiTokens).where(eq(apiTokens.teamId, teamId));
+  await db.delete(teamWorkspaces).where(eq(teamWorkspaces.teamId, teamId));
+  await db.delete(teams).where(eq(teams.id, teamId));
+  await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
+  await cleanupSeed(seed);
+});
+
+// Each revocation changes the run's signing material. Start with a known
+// pair of runs so every substitution check exercises the same token.
+beforeEach(async () => {
   await db
     .insert(runs)
     .values(
@@ -61,20 +76,12 @@ beforeAll(async () => {
       createdAt: Date.now(),
     })),
   );
-  await db.insert(teams).values({ id: teamId, orgId: seed.orgId, name: "reader" });
-  await db.insert(teamWorkspaces).values({ id: `tw-${seed.suffix}`, teamId, workspaceId, access: "read" });
-  await db.insert(apiTokens).values({ id: `tk-${seed.suffix}`, teamId, token: hashAuthenticationToken(teamToken) });
 });
 
-afterAll(async () => {
+afterEach(async () => {
   await deleteRunLogArchive(runId);
-  await db.delete(apiTokens).where(eq(apiTokens.teamId, teamId));
-  await db.delete(teamWorkspaces).where(eq(teamWorkspaces.teamId, teamId));
-  await db.delete(teams).where(eq(teams.id, teamId));
   await db.delete(logs).where(eq(logs.runId, runId));
   await db.delete(runs).where(eq(runs.workspaceId, workspaceId));
-  await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
-  await cleanupSeed(seed);
 });
 
 test("phase/run-bound links survive go-tfe query replacement and long polling, then expire", async () => {
@@ -122,6 +129,7 @@ test("phase/run-bound links survive go-tfe query replacement and long polling, t
 });
 
 test("only an administrator can revoke; removed readers cannot renew; rotation invalidates both phases", async () => {
+  await db.insert(teamWorkspaces).values({ id: `tw-${seed.suffix}`, teamId, workspaceId, access: "read" });
   const plan = await link("plan", reader);
   const apply = await link("apply", reader);
   const revoke = `/api/v2/runs/${runId}/actions/revoke-log-links`;
@@ -137,106 +145,39 @@ test("only an administrator can revoke; removed readers cannot renew; rotation i
   expect((await request(apply)).status).toBe(404);
   expect((await request(await link("plan"))).status).toBe(200);
   expect((await request(await link("apply"))).status).toBe(200);
-  expect(await db.query.auditLogs.findFirst({ where: eq(auditLogs.resourceId, runId) })).toBeDefined();
+  const entries = await db.query.auditLogs.findMany({ where: eq(auditLogs.resourceId, runId) });
+  expect(entries).toContainEqual(expect.objectContaining({ action: "revoke-log-links", userId: seed.userId }));
 });
 
-test("removing an organization membership immediately invalidates issued links (issue #699)", async () => {
-  const targetRunId = `rot-${seed.suffix}`;
-  await db
-    .insert(runs)
-    .values({ id: targetRunId, workspaceId, status: "applying", logToken: crypto.randomUUID(), createdAt: Date.now() });
-  await db
-    .insert(logs)
-    .values({ id: crypto.randomUUID(), runId: targetRunId, phase: "plan", outputText: canary, createdAt: Date.now() });
-  try {
-    const leaverId = `leaver-${seed.suffix}`;
-    const leaverMemId = `leaver-mem-${seed.suffix}`;
-    await db.insert(users).values({ id: leaverId, username: `leaver-${seed.suffix}`, passwordHash: "unused" });
-    await db
-      .insert(organizationMemberships)
-      .values({ id: leaverMemId, userId: leaverId, orgId: seed.orgId, role: "member" });
-
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/plans/plan-${targetRunId}`, { headers: owner }),
-      200,
-      "plans",
-    );
-    const before = resource.attributes["log-read-url"] as string;
-    expect((await request(before)).status).toBe(200);
-
-    const removed = await request(`/api/v2/organization-memberships/${leaverMemId}`, {
-      method: "DELETE",
-      headers: owner,
-    });
-    expect(removed.status).toBe(204);
-    // The removed member's captured link dies with the rotation, while the
-    // remaining owner fetches a fresh working link (active polling survives).
-    expect((await request(before)).status).toBe(404);
-    const fresh = await expectSuccessResponse(
-      await request(`/api/v2/plans/plan-${targetRunId}`, { headers: owner }),
-      200,
-      "plans",
-    );
-    expect((await request(fresh.attributes["log-read-url"] as string)).status).toBe(200);
-  } finally {
-    await db.delete(logs).where(eq(logs.runId, targetRunId));
-    await db.delete(runs).where(eq(runs.id, targetRunId));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.userId, `leaver-${seed.suffix}`));
-    await db.delete(users).where(eq(users.id, `leaver-${seed.suffix}`));
-  }
-});
-
-test("demoting a membership from active also invalidates issued links (issue #699)", async () => {
-  const targetRunId = `dem-${seed.suffix}`;
-  await db
-    .insert(runs)
-    .values({ id: targetRunId, workspaceId, status: "applying", logToken: crypto.randomUUID(), createdAt: Date.now() });
-  await db
-    .insert(logs)
-    .values({ id: crypto.randomUUID(), runId: targetRunId, phase: "plan", outputText: canary, createdAt: Date.now() });
-  try {
-    const demoteeId = `demotee-${seed.suffix}`;
-    const demoteeMemId = `demotee-mem-${seed.suffix}`;
-    await db.insert(users).values({ id: demoteeId, username: `demotee-${seed.suffix}`, passwordHash: "unused" });
-    await db
-      .insert(organizationMemberships)
-      .values({ id: demoteeMemId, userId: demoteeId, orgId: seed.orgId, role: "member" });
-
-    const resource = await expectSuccessResponse(
-      await request(`/api/v2/plans/plan-${targetRunId}`, { headers: owner }),
-      200,
-      "plans",
-    );
-    const before = resource.attributes["log-read-url"] as string;
-    expect((await request(before)).status).toBe(200);
-
-    const demoted = await request(`/api/v2/organization-memberships/${demoteeMemId}`, {
-      method: "PATCH",
-      headers: owner,
-      body: JSON.stringify({ data: { type: "organization-memberships", attributes: { status: "invited" } } }),
-    });
-    expect(demoted.status).toBe(200);
-    expect((await request(before)).status).toBe(404);
-    expect(
-      (
-        await request(
-          (
-            await expectSuccessResponse(
-              await request(`/api/v2/plans/plan-${targetRunId}`, { headers: owner }),
-              200,
-              "plans",
-            )
-          ).attributes["log-read-url"] as string,
-        )
-      ).status,
-    ).toBe(200);
-  } finally {
-    await db.delete(logs).where(eq(logs.runId, targetRunId));
-    await db.delete(runs).where(eq(runs.id, targetRunId));
-    await db.delete(organizationMemberships).where(eq(organizationMemberships.userId, `demotee-${seed.suffix}`));
-    await db.delete(users).where(eq(users.id, `demotee-${seed.suffix}`));
-  }
-});
+// Regression: 23b7306
+for (const method of ["DELETE", "PATCH"] as const) {
+  test(`membership ${method} losing active access rotates both plan and apply links (#699)`, async () => {
+    const userId = `leaver-${method}-${seed.suffix}`;
+    const membershipId = `mem-${userId}`;
+    await db.insert(users).values({ id: userId, username: userId, passwordHash: "unused" });
+    try {
+      await db.insert(organizationMemberships).values({ id: membershipId, userId, orgId: seed.orgId, role: "member" });
+      const phases = ["plan", "apply"] as const;
+      const before = await Promise.all(phases.map((phase) => link(phase)));
+      for (const url of before) expect(await (await request(url)).text()).toBe(canary);
+      const changed = await request(`/api/v2/organization-memberships/${membershipId}`, {
+        method,
+        headers: owner,
+        ...(method === "PATCH"
+          ? {
+              body: JSON.stringify({ data: { type: "organization-memberships", attributes: { status: "invited" } } }),
+            }
+          : {}),
+      });
+      expect(changed.status).toBe(method === "DELETE" ? 204 : 200);
+      for (const url of before) expect((await request(url)).status).toBe(404);
+      for (const phase of phases) expect(await (await request(await link(phase))).text()).toBe(canary);
+    } finally {
+      await db.delete(organizationMemberships).where(eq(organizationMemberships.id, membershipId));
+      await db.delete(users).where(eq(users.id, userId));
+    }
+  });
+}
 
 test("retained archives remain readable until revocation; soft-deleted runs cannot issue or use capabilities", async () => {
   const issued = await link("plan");

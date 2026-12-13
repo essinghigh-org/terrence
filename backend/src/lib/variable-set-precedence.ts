@@ -52,5 +52,11 @@ export function compareVariableSets(
  * agree regardless of host locale.
  */
 export function compareCodePoints(left: string, right: string): number {
-  return Buffer.compare(Buffer.from(left), Buffer.from(right));
+  if (left === right) return 0;
+  // IDs and ordinary names have identical UTF-16 and UTF-8 ordering. Only
+  // surrogate code units require the full byte comparison during a sort.
+  if (/[\uD800-\uDFFF]/.test(left) || /[\uD800-\uDFFF]/.test(right)) {
+    return Buffer.compare(Buffer.from(left), Buffer.from(right));
+  }
+  return left < right ? -1 : 1;
 }

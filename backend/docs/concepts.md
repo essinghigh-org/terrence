@@ -2,14 +2,14 @@
 title: Core concepts
 category: Getting started
 order: 30
-description: The object model: organizations, projects, workspaces, runs, state, and tokens.
+description: How organizations, projects, workspaces, runs, state and tokens fit together.
 ---
 
 # Core concepts
 
 This page explains the objects Terrence manages and how they relate. The model follows familiar Terraform concepts while Terrence remains an independent self-hosted implementation; provider and CLI compatibility are documented separately.
 
-Use the [Product language](product-language) guide when writing UI copy,
+Use the [Product language](product-language.md) guide when writing UI copy,
 notifications, or operational documentation. It keeps accepted, queued,
 completed, and verified outcomes distinct.
 
@@ -41,7 +41,7 @@ A workspace runs in one of three execution modes:
 - Agent. A registered agent executes runs.
 - Local. The CLI executes the apply and uploads the result.
 
-See [Workspaces](workspaces) for details.
+See [Workspaces](workspaces.md) for details.
 
 ## Runs
 
@@ -56,7 +56,7 @@ A run is one execution of the workspace configuration. The run lifecycle is:
 7. The run reaches `planned`, `planned_and_saved`, or `planned_and_finished`.
 8. For applies: the run moves to `confirmed` (or `apply_queued` directly), then `applying`, then `applied`.
 
-A scheduled apply waits in `confirmed` until its time arrives. Every state change is recorded with a timestamp. A run that fails moves to `errored`. Operators can cancel, discard, or force-cancel runs. See [Runs](runs) for the full state table.
+A scheduled apply waits in `confirmed` until its time arrives. Every state change is recorded with a timestamp. A run that fails moves to `errored`. Operators can cancel, discard, or force-cancel runs. See [Runs](runs.md) for the full state table.
 
 ## State
 
@@ -80,7 +80,7 @@ Workspace variables supply values to runs. They come in two categories:
 - Terraform variables: input variables for the configuration.
 - Environment variables: exported to the run process.
 
-Variable sets apply the same variables to many workspaces at once. See [Variables](variables) and [Variable sets](variable-sets).
+Variable sets apply the same variables to many workspaces at once. See [Variables](variables.md) and [Variable sets](variable-sets.md).
 
 ## Plans and plan output
 
@@ -90,15 +90,15 @@ Plan resource counts are stored on the run: additions, changes, destructions, an
 
 ## Policy checks
 
-Policy sets attach to organizations, projects, or workspaces. After a plan, the worker evaluates the policy sets against the plan. A policy failure can block the apply. See [Policies](policies).
+Policy sets attach to organizations, projects, or workspaces. After a plan, the worker evaluates the policy sets against the plan. A policy failure can block the apply. See [Policies](policies.md).
 
 ## Run tasks
 
-Run tasks call external services at two points: before the plan and after the plan. The external service responds with a status that Terrence records. See [Run tasks](run-tasks).
+Run tasks call external services at two points: before the plan and after the plan. The external service responds with a status that Terrence records. See [Run tasks](run-tasks.md).
 
 ## Health assessments
 
-A workspace can run periodic health assessments. An assessment plans the workspace state without applying and records check results. See [Health assessments](health-assessments).
+A workspace can run periodic health assessments. An assessment plans the workspace state without applying and records check results. See [Health assessments](health-assessments.md).
 
 ## Tokens
 
@@ -109,8 +109,8 @@ Terrence uses tokens for authentication:
 - Run tokens are short-lived credentials minted per run.
 - Fine-grained tokens restrict access to specific resources.
 
-See [Tokens](tokens) and the [Security](security) guide.
+See [Tokens](tokens.md) and the [Security](security.md) guide.
 
 ## Events
 
-The API exposes a server-sent events stream at `/api/v2/events`. The stream delivers run status changes, plan readiness, and comment events in real time. The web interface uses the stream instead of polling. See the [API reference](api).
+The API exposes a server-sent events stream at `/api/v2/events`. The stream delivers run status changes, plan readiness, and comment events in real time. The web interface uses the stream instead of polling. See the [API reference](api.md).

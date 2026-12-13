@@ -10,6 +10,7 @@ import {
   agents,
   agentPoolTokens,
   agentPools,
+  apiTokens,
   durableJobs,
   organizations,
   stackAgentJobs,
@@ -17,6 +18,7 @@ import {
   stackStateLocks,
   stacks,
 } from "../../src/db/schema";
+import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { claimStackAgentJob, completeStackAgentJob, heartbeatStackAgentJob } from "../../src/lib/stack-agent-jobs";
 import {
   deferredChangesFromCapturedOutput,
@@ -291,53 +293,37 @@ describe("Stack deployment worker", () => {
     expect(await db.query.stackStateLocks.findFirst({ where: eq(stackStateLocks.runId, runId) })).toBeUndefined();
   });
 
-  test("routes an agent Stack step through the durable agent queue", async () => {
+  async function queueAgentRun(deployment: string, phase: "plan" | "apply" = "plan") {
     const poolId = `stack-pool-${crypto.randomUUID()}`;
     const agentId = `stack-agent-${crypto.randomUUID()}`;
     const configurationId = `stack-config-${crypto.randomUUID()}`;
     const groupId = `stack-group-${crypto.randomUUID()}`;
     const runId = `stack-run-${crypto.randomUUID()}`;
     const stepId = `stack-step-${crypto.randomUUID()}`;
-    await db
-      .insert(agentPools)
-      .values({ id: poolId, orgId, name: poolId, organizationScoped: true, createdAt: Date.now() });
-    await db
+    await db.insert(agentPools).values({ id: poolId, orgId, name: poolId, organizationScoped: true });
+    const [agent] = await db
       .insert(agents)
-      .values({ id: agentId, agentPoolId: poolId, name: agentId, iacBinaries: ["terraform"], createdAt: Date.now() });
+      .values({ id: agentId, agentPoolId: poolId, name: agentId, iacBinaries: ["terraform"] })
+      .returning();
+    if (agent === undefined) throw new Error("Stack test agent was not created");
     await db.update(stacks).set({ executionMode: "agent", agentPoolId: poolId }).where(eq(stacks.id, stackId));
     await db.insert(stackRecords).values([
       {
         id: configurationId,
         stackId,
-        parentId: null,
         recordType: "stack-configurations",
-        name: null,
         status: "completed",
         payload: { archivePath, components: [{ name: "a", directory: "a", source: null, dependsOn: [] }] },
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
       },
-      {
-        id: groupId,
-        stackId,
-        parentId: configurationId,
-        recordType: "stack-deployment-groups",
-        name: "agent",
-        status: "pending",
-        payload: {},
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
+      { id: groupId, stackId, parentId: configurationId, recordType: "stack-deployment-groups", name: deployment },
       {
         id: runId,
         stackId,
         parentId: groupId,
         recordType: "stack-deployment-runs",
-        name: "agent",
-        status: "planning",
+        name: deployment,
+        status: phase === "apply" ? "applying" : "planning",
         payload: { configurationId, componentIndex: 0, cycle: 0 },
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
       },
       {
         id: stepId,
@@ -346,19 +332,22 @@ describe("Stack deployment worker", () => {
         recordType: "stack-deployment-steps",
         name: "a",
         status: "queued",
-        payload: { phase: "plan", "operation-type": "plan", componentIndex: 0 },
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
+        payload: { phase, "operation-type": phase, componentIndex: 0, "requires-state-lock": phase === "apply" },
       },
     ]);
     await runStackDeploymentJob(job(runId), context);
+    return { poolId, agentId, agent, configurationId, groupId, runId, stepId };
+  }
+
+  test("routes an agent Stack step through the durable agent queue", async () => {
+    const { agent, agentId, stepId, runId } = await queueAgentRun("agent");
     const firstPoll = await db.query.stackRecords.findFirst({ where: eq(stackRecords.id, stepId) });
     const startedAt = firstPoll?.payload["plan-started-at"];
     expect(typeof startedAt).toBe("number");
     await runStackDeploymentJob(job(runId), context);
     const secondPoll = await db.query.stackRecords.findFirst({ where: eq(stackRecords.id, stepId) });
     expect(secondPoll?.payload["plan-started-at"]).toBe(startedAt);
-    const claimed = await claimStackAgentJob((await db.query.agents.findFirst({ where: eq(agents.id, agentId) }))!);
+    const claimed = await claimStackAgentJob(agent);
     expect(claimed?.job.phase).toBe("plan");
     expect(claimed?.job.fencingToken).toBeGreaterThan(0);
     expect(
@@ -381,94 +370,88 @@ describe("Stack deployment worker", () => {
     expect((await db.query.stackAgentJobs.findFirst({ where: eq(stackAgentJobs.id, claimed!.job.id) }))?.status).toBe(
       "completed",
     );
-    await db
-      .update(stackRecords)
-      .set({
-        status: "running",
-        payload: { ...secondPoll!.payload, "plan-started-at": Date.now() - 86_400_001 },
-        updatedAt: Date.now(),
-      })
-      .where(eq(stackRecords.id, stepId));
-    await runStackDeploymentJob(job(runId), context);
-    const expired = await db.query.stackRecords.findFirst({ where: eq(stackRecords.id, stepId) });
-    expect(expired?.status).toBe("failed");
-    expect(expired?.payload["error"]).toContain("timed out");
     await db.update(stacks).set({ executionMode: "remote", agentPoolId: null }).where(eq(stacks.id, stackId));
   });
 
-  test("renews long-running Stack claims and recovers dead claims", async () => {
-    const poolId = `stack-pool-${crypto.randomUUID()}`;
-    const agentId = `stack-agent-${crypto.randomUUID()}`;
+  // Regression: 14f8e4d 4f074de e78e78b
+  test("deleting any queue dependency cascades the job but preserves independent stack records", async () => {
+    for (const parent of ["pool", "run", "step"]) {
+      const { poolId, stepId, runId, groupId } = await queueAgentRun(`delete-${parent}`);
+      const queued = () => db.query.stackAgentJobs.findFirst({ where: eq(stackAgentJobs.stepId, stepId) });
+      expect((await queued())?.status).toBe("queued");
+      if (parent === "pool") await db.delete(agentPools).where(eq(agentPools.id, poolId));
+      else await db.delete(stackRecords).where(eq(stackRecords.id, parent === "step" ? stepId : runId));
+      expect(await queued()).toBeUndefined();
+      const stack = await db.query.stacks.findFirst({ where: eq(stacks.id, stackId) });
+      expect(stack?.agentPoolId).toBe(parent === "pool" ? null : poolId);
+      const run = await db.query.stackRecords.findFirst({ where: eq(stackRecords.id, runId) });
+      const step = await db.query.stackRecords.findFirst({ where: eq(stackRecords.id, stepId) });
+      expect(run?.parentId).toBe(parent === "run" ? undefined : groupId);
+      expect(step?.parentId).toBe(parent === "step" ? undefined : parent === "run" ? null : runId);
+    }
+    await db.update(stacks).set({ executionMode: "remote", agentPoolId: null }).where(eq(stacks.id, stackId));
+  });
+
+  // Regression: 876649a 5cb376e 80aa17b
+  test("a timed-out plan or apply releases its lock and a group rerun receives a fresh deadline and lease", async () => {
+    const token = `stack-owner-${crypto.randomUUID()}`;
+    await db.insert(apiTokens).values({ id: crypto.randomUUID(), orgId, token: hashAuthenticationToken(token) });
+    for (const phase of ["plan", "apply"] as const) {
+      const deployment = `expire-${phase}`;
+      const { agent, groupId, runId, stepId } = await queueAgentRun(deployment, phase);
+      const claimed = await claimStackAgentJob(agent);
+      if (claimed === undefined) throw new Error("Stack test job was not claimed");
+      const step = () => db.query.stackRecords.findFirst({ where: eq(stackRecords.id, stepId) });
+      const startedAt = `${phase}-started-at`;
+      await db
+        .update(stackRecords)
+        .set({
+          payload: { ...claimed.step.payload, [startedAt]: Date.now() - 86_400_001 },
+        })
+        .where(eq(stackRecords.id, stepId));
+      await runStackDeploymentJob(job(runId), context);
+      expect((await step())?.status).toBe("failed");
+      expect((await step())?.payload["error"]).toContain("timed out");
+      expect(await db.query.stackStateLocks.findFirst({ where: eq(stackStateLocks.runId, runId) })).toBeUndefined();
+
+      const rerun = () =>
+        app.handle(
+          new Request(`http://terrence.test/api/v2/stack-deployment-groups/${groupId}/rerun`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+        );
+      const retryAt = Date.now();
+      expect((await rerun()).status).toBe(204);
+      expect((await step())?.status).toBe("queued");
+      await runStackDeploymentJob(job(runId), context);
+      const retried = await step();
+      expect(retried?.status).toBe("running");
+      expect(retried?.payload[startedAt]).toBeGreaterThanOrEqual(retryAt);
+      expect(await heartbeatStackAgentJob(agent.id, claimed.job.id, claimed.job.fencingToken)).toBeFalse();
+      const next = await claimStackAgentJob(agent);
+      expect(next?.job.fencingToken).toBeGreaterThan(claimed.job.fencingToken);
+      expect(next?.job.phase).toBe(phase);
+      expect((await rerun()).status).toBe(204);
+      expect(await step()).toEqual(retried);
+    }
+    await db.update(stacks).set({ executionMode: "remote", agentPoolId: null }).where(eq(stacks.id, stackId));
+  });
+
+  // Regression: bb36b32 7664c57
+  test("only the polling pool recovers dead claims and live claims remain exclusive", async () => {
+    const { poolId, agentId, agent, configurationId, groupId, runId, stepId } = await queueAgentRun("heartbeat");
     const replacementAgentId = `stack-agent-${crypto.randomUUID()}`;
-    const configurationId = `stack-config-${crypto.randomUUID()}`;
-    const groupId = `stack-group-${crypto.randomUUID()}`;
-    const runId = `stack-run-${crypto.randomUUID()}`;
-    const stepId = `stack-step-${crypto.randomUUID()}`;
-    const recordIds = [configurationId, groupId, runId, stepId];
-    await db
-      .insert(agentPools)
-      .values({ id: poolId, orgId, name: poolId, organizationScoped: true, createdAt: Date.now() });
-    await db.insert(agents).values([
-      { id: agentId, agentPoolId: poolId, name: agentId, iacBinaries: ["terraform"], createdAt: Date.now() },
-      {
-        id: replacementAgentId,
-        agentPoolId: poolId,
-        name: replacementAgentId,
-        iacBinaries: ["terraform"],
-        createdAt: Date.now(),
-      },
-    ]);
-    await db.update(stacks).set({ executionMode: "agent", agentPoolId: poolId }).where(eq(stacks.id, stackId));
-    await db.insert(stackRecords).values([
-      {
-        id: configurationId,
-        stackId,
-        parentId: null,
-        recordType: "stack-configurations",
-        name: null,
-        status: "completed",
-        payload: { archivePath, components: [{ name: "a", directory: "a", source: null, dependsOn: [] }] },
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-      {
-        id: groupId,
-        stackId,
-        parentId: configurationId,
-        recordType: "stack-deployment-groups",
-        name: "heartbeat",
-        status: "pending",
-        payload: {},
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-      {
-        id: runId,
-        stackId,
-        parentId: groupId,
-        recordType: "stack-deployment-runs",
-        name: "heartbeat",
-        status: "planning",
-        payload: { configurationId, componentIndex: 0, cycle: 0 },
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-      {
-        id: stepId,
-        stackId,
-        parentId: runId,
-        recordType: "stack-deployment-steps",
-        name: "a",
-        status: "queued",
-        payload: { phase: "plan", "operation-type": "plan", componentIndex: 0 },
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-    ]);
-    await runStackDeploymentJob(job(runId), context);
-    const agent = await db.query.agents.findFirst({ where: eq(agents.id, agentId) });
-    const replacement = await db.query.agents.findFirst({ where: eq(agents.id, replacementAgentId) });
-    if (agent === undefined || replacement === undefined) throw new Error("Stack test agents were not created");
+    const foreignPoolId = `stack-pool-${crypto.randomUUID()}`;
+    await db.insert(agentPools).values({ id: foreignPoolId, orgId, name: foreignPoolId });
+    const [replacement, foreign] = await db
+      .insert(agents)
+      .values([
+        { id: replacementAgentId, agentPoolId: poolId, name: replacementAgentId, iacBinaries: ["terraform"] },
+        { id: crypto.randomUUID(), agentPoolId: foreignPoolId, name: "foreign", iacBinaries: ["terraform"] },
+      ])
+      .returning();
+    if (replacement === undefined || foreign === undefined) throw new Error("Missing stack test agents");
     const claimed = await claimStackAgentJob(agent);
     if (claimed === undefined) throw new Error("Stack test job was not claimed");
     const heartbeatToken = `agent-stack-heartbeat-${crypto.randomUUID()}`;
@@ -502,123 +485,97 @@ describe("Stack deployment worker", () => {
     expect(renewed?.claimedAt).toBeGreaterThanOrEqual(directHeartbeatAt);
     expect(await claimStackAgentJob(replacement)).toBeUndefined();
 
-    await db
-      .update(stackAgentJobs)
-      .set({ claimedAt: Date.now() - 16 * 60_000 })
-      .where(eq(stackAgentJobs.id, claimed.job.id));
+    for (const ageMinutes of [1, 16]) {
+      const claimedAt = Date.now() - ageMinutes * 60_000;
+      await db.update(stackAgentJobs).set({ claimedAt }).where(eq(stackAgentJobs.id, claimed.job.id));
+      expect(await heartbeatStackAgentJob(agentId, claimed.job.id, claimed.job.fencingToken - 1)).toBeFalse();
+      expect(await claimStackAgentJob(foreign)).toBeUndefined();
+      const untouched = await db.query.stackAgentJobs.findFirst({ where: eq(stackAgentJobs.id, claimed.job.id) });
+      expect(untouched).toMatchObject({
+        status: "claimed",
+        agentId,
+        claimedAt,
+        fencingToken: claimed.job.fencingToken,
+      });
+    }
     const recovered = await claimStackAgentJob(replacement);
     expect(recovered?.job.id).toBe(claimed.job.id);
     expect(recovered?.job.agentId).toBe(replacementAgentId);
     expect(recovered?.job.fencingToken).toBeGreaterThan(claimed.job.fencingToken);
 
     await db.delete(stackAgentJobs).where(eq(stackAgentJobs.id, claimed.job.id));
-    await db.delete(stackRecords).where(inArray(stackRecords.id, recordIds));
+    await db.delete(stackRecords).where(inArray(stackRecords.id, [configurationId, groupId, runId, stepId]));
     await db.delete(agents).where(inArray(agents.id, [agentId, replacementAgentId]));
-    await db.delete(agentPools).where(eq(agentPools.id, poolId));
+    await db.delete(agentPools).where(inArray(agentPools.id, [poolId, foreignPoolId]));
     await db.update(stacks).set({ executionMode: "remote", agentPoolId: null }).where(eq(stacks.id, stackId));
   });
 
-  test("keeps an immutable description for each state generation", async () => {
+  // Regression: 03339ce
+  test("every generation remains readable after replacement and destruction", async () => {
     const deployment = `history-${crypto.randomUUID()}`;
-    const firstRunId = `stack-run-${crypto.randomUUID()}`;
-    const secondRunId = `stack-run-${crypto.randomUUID()}`;
-    let workingPath = "";
-    let snapshotDirectory = "";
-    const state = (serial: number): string =>
-      JSON.stringify({
+    const cases = [1, 2, 10, 1_000].map((serial) => ({
+      id: `stack-run-${crypto.randomUUID()}`,
+      state: JSON.stringify({
         version: 4,
         terraform_version: "1.9.0",
         serial,
-        lineage: "stack-history-lineage",
+        lineage: "stack-history",
         outputs: {},
         resources: [],
+      }),
+    }));
+    await db.insert(stackRecords).values(
+      cases.map(({ id }) => ({
+        id,
+        stackId,
+        recordType: "stack-deployment-runs",
+        name: deployment,
+        status: "succeeded",
+      })),
+    );
+    const history = () =>
+      db.query.stackRecords.findMany({
+        where: and(
+          eq(stackRecords.stackId, stackId),
+          eq(stackRecords.recordType, "stack-states"),
+          eq(stackRecords.name, deployment),
+        ),
       });
-    const snapshotPathOf = (record: { payload: Record<string, unknown> }): string => {
-      const value = record.payload["descriptionPath"];
-      if (typeof value !== "string") throw new Error("Stack state record has no description path");
-      return value;
-    };
-    await db.insert(stackRecords).values([
-      {
-        id: firstRunId,
-        stackId,
-        parentId: null,
-        recordType: "stack-deployment-runs",
-        name: deployment,
-        status: "succeeded",
-        payload: {},
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-      {
-        id: secondRunId,
-        stackId,
-        parentId: null,
-        recordType: "stack-deployment-runs",
-        name: deployment,
-        status: "succeeded",
-        payload: {},
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-    ]);
+    const snapshots = new Map<string, string>();
+    let workingPath = "";
     try {
-      workingPath = await saveStackState(stackId, deployment, firstRunId, state(1));
-      const firstRecord = await db.query.stackRecords.findFirst({
-        where: and(eq(stackRecords.parentId, firstRunId), eq(stackRecords.recordType, "stack-states")),
-      });
-      if (firstRecord === undefined) throw new Error("First Stack state record was not created");
-      const firstSnapshotPath = snapshotPathOf(firstRecord);
-      snapshotDirectory = dirname(firstSnapshotPath);
-      expect(firstSnapshotPath).not.toBe(workingPath);
-      expect(JSON.parse(await Bun.file(firstSnapshotPath).text()).serial).toBe(1);
-
-      const secondWorkingPath = await saveStackState(stackId, deployment, secondRunId, state(2));
-      const records = await db.query.stackRecords.findMany({
-        where: and(
-          eq(stackRecords.stackId, stackId),
-          eq(stackRecords.recordType, "stack-states"),
-          eq(stackRecords.name, deployment),
-        ),
-      });
-      const secondRecord = records.find((record) => record.parentId === secondRunId);
-      if (secondRecord === undefined) throw new Error("Second Stack state record was not created");
-      const secondSnapshotPath = snapshotPathOf(secondRecord);
-      expect(secondWorkingPath).toBe(workingPath);
-      expect(secondSnapshotPath).not.toBe(firstSnapshotPath);
-      expect(JSON.parse(await Bun.file(firstSnapshotPath).text()).serial).toBe(1);
-      expect(JSON.parse(await Bun.file(secondSnapshotPath).text()).serial).toBe(2);
-      expect(JSON.parse(await Bun.file(secondWorkingPath).text()).serial).toBe(2);
-      expect(records.find((record) => record.parentId === firstRunId)?.status).toBe("superseded");
-      expect(records.find((record) => record.parentId === firstRunId)?.payload["is-current"]).toBe(false);
-      expect(secondRecord.status).toBe("current");
-      expect(secondRecord.payload["is-current"]).toBe(true);
-
-      await removeStackState(stackId, deployment, secondRunId);
-      const afterRemoval = await db.query.stackRecords.findMany({
-        where: and(
-          eq(stackRecords.stackId, stackId),
-          eq(stackRecords.recordType, "stack-states"),
-          eq(stackRecords.name, deployment),
-        ),
-      });
-      expect(afterRemoval.find((record) => record.parentId === firstRunId)?.status).toBe("superseded");
-      expect(afterRemoval.find((record) => record.parentId === secondRunId)?.status).toBe("destroyed");
-      expect(JSON.parse(await Bun.file(firstSnapshotPath).text()).serial).toBe(1);
-      expect(JSON.parse(await Bun.file(secondSnapshotPath).text()).serial).toBe(2);
-      expect(await Bun.file(secondWorkingPath).exists()).toBe(false);
+      for (const { id, state } of cases) {
+        const path = await saveStackState(stackId, deployment, id, state);
+        if (workingPath !== "") expect(path).toBe(workingPath);
+        workingPath = path;
+        expect(await Bun.file(path).text()).toBe(state);
+        const rows = await history();
+        expect(rows).toHaveLength(snapshots.size + 1);
+        for (const row of rows) {
+          const current = row.parentId === id;
+          expect(row.status).toBe(current ? "current" : "superseded");
+          expect(row.payload["is-current"]).toBe(current);
+          const snapshot = row.payload["descriptionPath"];
+          if (typeof snapshot !== "string") throw new Error("Missing snapshot path");
+          if (current) {
+            expect(snapshot).not.toBe(workingPath);
+            expect(snapshots.has(snapshot)).toBeFalse();
+            snapshots.set(snapshot, state);
+          }
+          expect(snapshots.get(snapshot)).toBe(await Bun.file(snapshot).text());
+        }
+        expect(snapshots.size).toBe(rows.length);
+      }
+      const latest = cases.at(-1)!.id;
+      await removeStackState(stackId, deployment, latest);
+      const destroyed = await history();
+      expect(destroyed).toHaveLength(cases.length);
+      for (const row of destroyed) expect(row.status).toBe(row.parentId === latest ? "destroyed" : "superseded");
+      for (const [path, state] of snapshots) expect(await Bun.file(path).text()).toBe(state);
+      expect(await Bun.file(workingPath).exists()).toBeFalse();
     } finally {
-      await db
-        .delete(stackRecords)
-        .where(
-          and(
-            eq(stackRecords.stackId, stackId),
-            eq(stackRecords.recordType, "stack-states"),
-            eq(stackRecords.name, deployment),
-          ),
-        );
-      await db.delete(stackRecords).where(inArray(stackRecords.id, [firstRunId, secondRunId]));
-      if (snapshotDirectory !== "") await rm(snapshotDirectory, { recursive: true, force: true });
+      await db.delete(stackRecords).where(and(eq(stackRecords.stackId, stackId), eq(stackRecords.name, deployment)));
+      for (const path of snapshots.keys()) await rm(path, { force: true });
       if (workingPath !== "") await rm(workingPath, { force: true });
     }
   });

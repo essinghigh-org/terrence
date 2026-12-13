@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import * as fc from "fast-check";
 import { join } from "node:path";
 
 import {
   captureInterruptedApplyState,
   captureRecoveryStatePayload,
+  inspectRecoveryCopy,
   recoveryCaptureLockPathFor,
   recoveryMarkerPathFor,
   recoveryStatePathFor,
@@ -81,20 +83,47 @@ describe("captureInterruptedApplyState (#579)", () => {
     expect((await stat(recoveryStatePathFor(storageDir, "run-1"))).mode & 0o777).toBe(0o600);
   });
 
-  it("serializes concurrent captures for the same run", async () => {
+  // Regression: e97aa99 41a6e86 9495743
+  it("concurrent captures publish one intact encrypted state and matching evidence, even after a marker loss", async () => {
     await isolateStorage();
-    const first = JSON.stringify({ version: 4, serial: 8, lineage: "first", resources: [] });
-    const second = JSON.stringify({ version: 4, serial: 9, lineage: "second", resources: [] });
+    const runId = "run-concurrent";
+    const marker = recoveryMarkerPathFor(storageDir, runId);
+    await fc.assert(
+      fc.asyncProperty(fc.nat(), fc.string({ unit: "binary" }), async (serial, value) => {
+        const contenders = ["first", "second"].map((lineage) =>
+          JSON.stringify({
+            version: 4,
+            serial,
+            lineage,
+            resources: [],
+            outputs: { sample: { type: "string", value } },
+          }),
+        );
+        await Promise.all(contenders.map((payload) => captureRecoveryStatePayload(storageDir, runId, payload)));
+        const stored = await readFile(recoveryStatePathFor(storageDir, runId), "utf8");
+        expect(stored).toStartWith("enc:v1:");
+        const winner = decodeStatePayload(stored);
+        expect(contenders).toContain(winner);
+        expect(await inspectRecoveryCopy(storageDir, runId, true)).toMatchObject({
+          status: "candidate",
+          serial,
+          payload: winner,
+        });
+        expect(await Bun.file(recoveryCaptureLockPathFor(storageDir, runId)).exists()).toBe(false);
 
-    await Promise.all([
-      captureRecoveryStatePayload(storageDir, "run-concurrent", first),
-      captureRecoveryStatePayload(storageDir, "run-concurrent", second),
-    ]);
-
-    const stored = decodeStatePayload(await readFile(recoveryStatePathFor(storageDir, "run-concurrent"), "utf8"));
-    expect([first, second]).toContain(stored);
-    expect(await readFile(recoveryMarkerPathFor(storageDir, "run-concurrent"), "utf8")).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-    expect(await Bun.file(recoveryCaptureLockPathFor(storageDir, "run-concurrent")).exists()).toBe(false);
+        await rm(marker);
+        const incomplete = await inspectRecoveryCopy(storageDir, runId, true);
+        expect(incomplete.status).toBe("incomplete");
+        expect(incomplete.payload).toBeUndefined();
+        expect((await sweepIncompleteRecoveryCopies(storageDir)).adoptedComplete).toBe(1);
+        expect(await inspectRecoveryCopy(storageDir, runId, true)).toMatchObject({
+          status: "candidate",
+          payload: winner,
+        });
+        expect((await sweepIncompleteRecoveryCopies(storageDir)).adoptedComplete).toBe(0);
+      }),
+      { seed: 579, numRuns: 6 },
+    );
   });
 
   it("captures partial non-JSON bytes without parsing them (cancel path contract)", async () => {

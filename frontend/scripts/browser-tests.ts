@@ -28,7 +28,6 @@ function signalOwnedGroup(pid: number | undefined, signal: NodeJS.Signals): void
 async function stopOwnedGroup(pid: number | undefined, exited: () => Promise<number>, grace = 1500): Promise<void> {
   if (pid === undefined) return;
   signalOwnedGroup(pid, "SIGTERM");
-  // Give nested cold-start supervisors time to clean their own browser/profile.
   const deadline = performance.now() + grace;
   while (performance.now() < deadline) {
     try {
@@ -99,7 +98,6 @@ async function waitForChrome(exited: () => number | null, directory: string, sta
 }
 
 async function main(): Promise<number> {
-  // Parent cleanup also owns nested cold-start profiles if cancellation interrupts their supervisors.
   const directory = await mkdtemp(join(process.env["TERRENCE_TEST_BROWSER_ROOT"] ?? tmpdir(), "terrence-browser-"));
   let chrome: OwnedProcess | undefined;
   let tests: OwnedProcess | undefined;
@@ -179,13 +177,10 @@ async function main(): Promise<number> {
           )
         : args;
     if (args[0] === "--axe" && testArgs.length === 0) throw new Error("No accessibility browser tests were found");
-    const command =
-      args[0] === "--cold-start"
-        ? [process.execPath, join(browserDirectory, "helpers/cold-start.ts")]
-        : [process.execPath, "test", ...(testArgs.length === 0 ? ["."] : testArgs)];
+    const command = [process.execPath, "test", ...(testArgs.length === 0 ? ["."] : testArgs)];
     tests = Bun.spawn(command, {
       cwd: browserDirectory,
-      env: { ...process.env, TERRENCE_TEST_CHROME_URL: endpoint, TERRENCE_TEST_BROWSER_ROOT: directory },
+      env: { ...process.env, TERRENCE_TEST_CHROME_URL: endpoint },
       stdin: "inherit",
       stdout: "inherit",
       stderr: "inherit",

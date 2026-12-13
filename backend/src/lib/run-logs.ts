@@ -2,8 +2,8 @@ import { gzip, gunzip } from "node:zlib";
 import { promisify } from "node:util";
 import { access, mkdir, open, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { and, asc, desc, count, eq, sql } from "drizzle-orm";
-import { db } from "../db";
+import { and, asc, desc, count, eq, inArray, sql } from "drizzle-orm";
+import { db, rawQueryAll } from "../db";
 import { isPostgres } from "../db/driver";
 import { logs } from "../db/schema";
 import { isDiskFullError, markStorageDegraded } from "./storage-health";
@@ -55,8 +55,31 @@ const MAX_CHUNK_JSON_BYTES = 8 * 1024 * 1024;
 type ArchiveRow = Readonly<{ id: string; phase: string; length: number }>;
 type ArchiveChunk = Readonly<{ offset: number; length: number; rows: readonly ArchiveRow[] }>;
 type ArchiveIndex = Readonly<{ version: 2; totalCount: number; truncated: boolean; chunks: ArchiveChunk[] }>;
-type ArchiveSelection = (rows: readonly ArchiveRow[]) => readonly string[];
-type ArchiveRead = RunLogArchiveEnvelope & Readonly<{ sizes: readonly ArchiveRow[] }>;
+type LogStream = Readonly<{ rows: readonly ArchiveRow[]; ends: readonly number[] }>;
+type LogIndex = Readonly<{
+  rows: readonly ArchiveRow[];
+  phases: Readonly<Pick<ReadonlyMap<string, LogStream>, "get">>;
+}>;
+type ArchiveSelection = (index: LogIndex) => readonly ArchiveRow[];
+
+function indexLogRows(rows: readonly ArchiveRow[]): LogIndex {
+  const phases = new Map<string, { rows: ArchiveRow[]; ends: number[] }>();
+  for (const row of rows) {
+    let stream = phases.get(row.phase);
+    if (stream === undefined) {
+      stream = { rows: [], ends: [] };
+      phases.set(row.phase, stream);
+    }
+    stream.rows.push(row);
+    // The newline between adjacent rows belongs to the following row.
+    stream.ends.push((stream.ends.at(-1) ?? -1) + 1 + row.length);
+  }
+  return { rows, phases };
+}
+
+function phaseRows(index: LogIndex, phase?: string): readonly ArchiveRow[] {
+  return phase === undefined ? index.rows : (index.phases.get(phase)?.rows ?? []);
+}
 
 // ponytail: one archive operation at a time bounds compression/read buffers;
 // increase concurrency only after measuring memory with the archive load check.
@@ -86,7 +109,12 @@ async function snapshotLogSizes(
       .orderBy(desc(logs.createdAt), desc(logs.id))
       .limit(MAX_RUN_LOGS_PER_RUN)
   ).reverse();
-  if (totalCount < sizes.length) throw new Error("Run logs changed during archival; live logs retained");
+  // Another sweep can publish and remove all live rows between reads.
+  // Never replace that archive with an empty or partially read window.
+  if (sizes.length === 0) return { totalCount: 0, sizes: [] };
+  if (sizes.length !== Math.min(totalCount, MAX_RUN_LOGS_PER_RUN)) {
+    throw new Error("Run logs changed during archival; live logs retained");
+  }
   if (
     sizes.some((row): boolean => row.length > MAX_ROW_BYTES) ||
     sizes.reduce((total, row): number => total + row.length, 0) > MAX_ARCHIVE_BYTES
@@ -174,6 +202,7 @@ export async function archiveRunLogs(runId: string): Promise<boolean> {
         .orderBy(desc(logs.createdAt), desc(logs.id))
         .limit(MAX_RUN_LOGS_PER_RUN)
     ).reverse();
+    if (!allRows.length) return false;
     verifyArchivedRows(allRows, sizes);
     let temporary: string | null = null;
     try {
@@ -303,23 +332,61 @@ function decodeChunkRows(
   return result;
 }
 
-async function readV2Archive(
+// Keep only the most recently opened TRL2 directory (max 4 MiB of index,
+// 10,000 rows). Payloads are still read and verified for every request.
+type ArchiveDirectory = Readonly<{
+  identity: string;
+  index: LogIndex;
+  totalCount: number;
+  truncated: boolean;
+  chunks: Readonly<Pick<ReadonlyMap<ArchiveRow, ArchiveChunk>, "get">>;
+}>;
+let lastArchive: ArchiveDirectory | undefined;
+
+async function readArchiveDirectory(
   file: Readonly<Pick<Awaited<ReturnType<typeof open>>, "read" | "writeFile">>,
+  identity: string,
   size: number,
-  runId: string,
-  select: ArchiveSelection | undefined,
-  indexLength: number,
-): Promise<ArchiveRead> {
+): Promise<ArchiveDirectory | undefined> {
+  if (lastArchive?.identity === identity) return lastArchive;
+  const footer = size >= 8 ? await readFileRange(file, size - 8, 8) : Buffer.alloc(0);
+  if (!footer.subarray(4).equals(ARCHIVE_MAGIC)) return undefined;
+  const indexLength = footer.readUInt32LE();
   if (indexLength > MAX_INDEX_BYTES || indexLength > size - 8) throw new Error("Invalid run log archive format");
   const index = parseArchiveIndex(
     JSON.parse((await readFileRange(file, size - 8 - indexLength, indexLength)).toString()),
     size - 8 - indexLength,
   );
-  const sizes = index.chunks.flatMap((chunk): readonly ArchiveRow[] => chunk.rows);
-  const selected = new Set(select?.(sizes) ?? sizes.map((row): string => row.id));
-  const result: StoredRunLog[] = [];
+  const chunks = new Map<ArchiveRow, ArchiveChunk>();
   for (const chunk of index.chunks) {
-    if (!chunk.rows.some((row): boolean => selected.has(row.id))) continue;
+    for (const row of chunk.rows) chunks.set(row, chunk);
+  }
+  lastArchive = {
+    identity,
+    index: indexLogRows([...chunks.keys()]),
+    totalCount: index.totalCount,
+    truncated: index.truncated,
+    chunks,
+  };
+  return lastArchive;
+}
+
+async function readV2Archive(
+  file: Readonly<Pick<Awaited<ReturnType<typeof open>>, "read" | "writeFile">>,
+  runId: string,
+  select: ArchiveSelection,
+  directory: ArchiveDirectory,
+): Promise<RunLogArchiveEnvelope> {
+  const selected = new Set<string>();
+  const chunks = new Set<ArchiveChunk>();
+  for (const row of select(directory.index)) {
+    const chunk = directory.chunks.get(row);
+    if (chunk === undefined) throw new Error("Invalid run log archive format");
+    selected.add(row.id);
+    chunks.add(chunk);
+  }
+  const result: StoredRunLog[] = [];
+  for (const chunk of chunks) {
     const decoded: unknown = JSON.parse(
       (
         await decompress(await readFileRange(file, chunk.offset, chunk.length), {
@@ -329,14 +396,15 @@ async function readV2Archive(
     );
     result.push(...decodeChunkRows(decoded, chunk, runId, selected));
   }
-  return { version: 1, totalCount: index.totalCount, truncated: index.truncated, logs: result, sizes };
+  return { version: 1, totalCount: directory.totalCount, truncated: directory.truncated, logs: result };
 }
 
 async function readLegacyArchive(
   file: Readonly<Pick<Awaited<ReturnType<typeof open>>, "read" | "writeFile">>,
+  runId: string,
   size: number,
-  select: ArchiveSelection | undefined,
-): Promise<ArchiveRead> {
+  select: ArchiveSelection,
+): Promise<RunLogArchiveEnvelope> {
   // Existing v1 and bare-array archives remain readable. Their format
   // requires whole-document parsing, capped here rather than unbounded.
   const parsed: unknown = JSON.parse(
@@ -348,37 +416,50 @@ async function readLegacyArchive(
         version: 1,
         truncated: parsed.length >= MAX_RUN_LOGS_PER_RUN,
         totalCount: Math.min(parsed.length, MAX_RUN_LOGS_PER_RUN),
-        logs: (parsed as StoredRunLog[]).slice(0, MAX_RUN_LOGS_PER_RUN),
+        logs: parsed as StoredRunLog[],
       }
     : parsed;
+  // A backup restored under the wrong filename must never serve another
+  // run's output. Duplicate IDs could also return rows from another phase.
   const rows = envelope.logs.slice(0, MAX_RUN_LOGS_PER_RUN);
-  const sizes = rows.map(
-    (row): ArchiveRow => ({ id: row.id, phase: row.phase, length: Buffer.byteLength(row.outputText) }),
-  );
-  const selected = select === undefined ? null : new Set(select(sizes));
-  return { ...envelope, logs: selected === null ? rows : rows.filter((row): boolean => selected.has(row.id)), sizes };
+  const ids = new Set<string>();
+  const sizes = rows.map((row): ArchiveRow => {
+    if (
+      row?.runId !== runId ||
+      typeof row.id !== "string" ||
+      ids.has(row.id) ||
+      typeof row.phase !== "string" ||
+      typeof row.outputText !== "string"
+    )
+      throw new Error("Invalid run log archive format");
+    ids.add(row.id);
+    return { id: row.id, phase: row.phase, length: Buffer.byteLength(row.outputText) };
+  });
+  const selected = new Set(select(indexLogRows(sizes)).map((row): string => row.id));
+  return { ...envelope, logs: rows.filter((row): boolean => selected.has(row.id)) };
 }
 
-async function readArchivedRunLogs(runId: string, select?: ArchiveSelection): Promise<ArchiveRead> {
-  return withArchiveSlot(async (): Promise<ArchiveRead> => {
+async function readArchivedRunLogs(runId: string, select: ArchiveSelection): Promise<RunLogArchiveEnvelope> {
+  return withArchiveSlot(async (): Promise<RunLogArchiveEnvelope> => {
     try {
       const file = await open(runLogArchivePath(runId), "r");
       try {
-        const { size } = await file.stat();
+        // Stat the open handle: an atomic replacement can race a path-based
+        // check. Include change time to detect in-place edits of the same size.
+        const stat = await file.stat({ bigint: true });
+        const size = Number(stat.size);
         if (size > MAX_ARCHIVE_BYTES + MAX_INDEX_BYTES) throw new Error("Run log archive exceeds size limit");
-        const footer = size >= 8 ? await readFileRange(file, size - 8, 8) : Buffer.alloc(0);
-        // Await before returning: the finally below must not close the
-        // handle while the branch reader is still using it.
-        if (footer.subarray(4).equals(ARCHIVE_MAGIC)) {
-          return await readV2Archive(file, size, runId, select, footer.readUInt32LE());
-        }
-        return await readLegacyArchive(file, size, select);
+        const identity = [runId, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+        const directory = await readArchiveDirectory(file, identity, size);
+        // Await both branches before closing the handle.
+        if (directory !== undefined) return await readV2Archive(file, runId, select, directory);
+        return await readLegacyArchive(file, runId, size, select);
       } finally {
         await file.close();
       }
     } catch (error: unknown) {
       if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") {
-        return { version: 1, truncated: false, totalCount: 0, logs: [], sizes: [] };
+        return { version: 1, truncated: false, totalCount: 0, logs: [] };
       }
       throw error;
     }
@@ -393,9 +474,7 @@ export async function readRunLogs(runId: string, phase?: string): Promise<Stored
   });
   if (liveLogs.length > 0) return liveLogs.reverse();
 
-  const archived = await readArchivedRunLogs(runId, (sizes): readonly string[] =>
-    sizes.filter((row): boolean => phase === undefined || row.phase === phase).map((row): string => row.id),
-  );
+  const archived = await readArchivedRunLogs(runId, (index): readonly ArchiveRow[] => phaseRows(index, phase));
   return phase === undefined ? archived.logs : archived.logs.filter((log): boolean => log.phase === phase);
 }
 
@@ -404,16 +483,74 @@ function pageOffset(page: RunLogPage, totalCount: number): number | null {
   return page.number <= totalPages ? (page.number - 1) * page.size : null;
 }
 
+// On SQLite all application queries use one transaction-gated connection.
+// total_changes() tracks its own writes; data_version tracks commits from
+// other connections. Both must match, including in the payload query, or
+// we use the general SQL reader. Do not reuse these stamps across a PG pool.
+const sqliteRevision = sql<string>`(select total_changes() || ':' || data_version from pragma_data_version)`;
+type LiveIndex = Readonly<{ revision: string; index: LogIndex }>;
+// Keep at most two runs (32,768 metadata rows). Never retain output text.
+const liveIndexes = new Map<string, LiveIndex>();
+
+async function sqliteLogIndex(runId: string): Promise<LiveIndex | undefined> {
+  const cached = liveIndexes.get(runId);
+  if (cached !== undefined) {
+    const [current] = await rawQueryAll<{ revision: string }>(sql`select ${sqliteRevision} as revision`);
+    if (cached.revision === current?.revision) return cached;
+    liveIndexes.clear();
+  }
+  // Count on the covering run/phase index before loading any metadata.
+  // Oversized runs stay on the bounded SQL path without a second sort.
+  const [snapshot] = await rawQueryAll<{ revision: string; total: number }>(sql`
+    select ${sqliteRevision} as revision, count(*) as total from ${logs} where ${logs.runId} = ${runId}
+  `);
+  if (snapshot === undefined || snapshot.total > MAX_LOG_SLICE_ROWS) return undefined;
+  if (snapshot.total === 0) return { revision: snapshot.revision, index: indexLogRows([]) };
+  const sizes = await rawQueryAll<ArchiveRow>(sql`
+    select id, phase, ${outputByteLength} as length from ${logs}
+    where ${logs.runId} = ${runId} and ${sqliteRevision} = ${snapshot.revision}
+    order by ${logs.createdAt}, ${logs.id}
+    limit ${MAX_LOG_SLICE_ROWS}
+  `);
+  if (sizes.length !== snapshot.total) return undefined;
+  const entry = { revision: snapshot.revision, index: indexLogRows(sizes) };
+  const oldest = liveIndexes.keys().next().value;
+  if (liveIndexes.size >= 2 && oldest !== undefined) liveIndexes.delete(oldest);
+  liveIndexes.set(runId, entry);
+  return entry;
+}
+
+type LogPage = Readonly<{ logs: StoredRunLog[]; totalCount: number; truncated: boolean }>;
+
+async function indexedLogPage(runId: string, page: RunLogPage, phase?: string): Promise<LogPage | undefined> {
+  const entry = await sqliteLogIndex(runId);
+  if (entry === undefined) return undefined;
+  const rows = phaseRows(entry.index, phase);
+  if (rows.length === 0) return readArchivedLogPage(runId, page, phase);
+  const offset = pageOffset(page, rows.length);
+  if (offset === null) return { logs: [], totalCount: rows.length, truncated: false };
+  const ids = rows.slice(offset, offset + page.size).map((row): string => row.id);
+  // IDs are primary keys. Sorting only the page keeps large log bodies out
+  // of SQLite's temporary sort for earlier pages.
+  const pageRows = await db
+    .select()
+    .from(logs)
+    .where(and(inArray(logs.id, ids), sql`${sqliteRevision} = ${entry.revision}`))
+    .orderBy(asc(logs.createdAt), asc(logs.id));
+  if (pageRows.length !== ids.length || pageRows.some((row): boolean => row.runId !== runId)) return undefined;
+  return { logs: pageRows, totalCount: rows.length, truncated: false };
+}
+
 /**
  * Read one bounded page of live logs, falling back to the immutable archive
  * only when the live table has no rows for the run. Indexed archives decode
  * only the chunks containing the requested rows.
  */
-export async function readRunLogsPage(
-  runId: string,
-  page: RunLogPage,
-  phase?: string,
-): Promise<Readonly<{ logs: StoredRunLog[]; totalCount: number; truncated: boolean }>> {
+export async function readRunLogsPage(runId: string, page: RunLogPage, phase?: string): Promise<LogPage> {
+  if (!isPostgres) {
+    const pageResult = await indexedLogPage(runId, page, phase);
+    if (pageResult !== undefined) return pageResult;
+  }
   const where = phase === undefined ? eq(logs.runId, runId) : and(eq(logs.runId, runId), eq(logs.phase, phase));
   const [countRow] = await db.select({ total: count() }).from(logs).where(where);
   const liveTotal = countRow?.total ?? 0;
@@ -428,15 +565,22 @@ export async function readRunLogsPage(
     });
     return { logs: liveLogs, totalCount: liveTotal, truncated: false };
   }
+  return readArchivedLogPage(runId, page, phase);
+}
 
-  const archived = await readArchivedRunLogs(runId, (sizes): readonly string[] => {
-    const filtered = phase === undefined ? sizes : sizes.filter((row): boolean => row.phase === phase);
+async function readArchivedLogPage(runId: string, page: RunLogPage, phase?: string): Promise<LogPage> {
+  let matchingRows = 0;
+  const archived = await readArchivedRunLogs(runId, (index): readonly ArchiveRow[] => {
+    const filtered = phaseRows(index, phase);
+    matchingRows = filtered.length;
     const offset = pageOffset(page, filtered.length);
-    return offset === null ? [] : filtered.slice(offset, offset + page.size).map((row): string => row.id);
+    return offset === null ? [] : filtered.slice(offset, offset + page.size);
   });
   return {
     logs: archived.logs,
-    totalCount: archived.totalCount,
+    // A truncated index has no phase data for evicted rows. Preserve the
+    // original run-wide count and truncation marker in that case.
+    totalCount: phase === undefined || archived.truncated ? archived.totalCount : matchingRows,
     truncated: archived.truncated,
   };
 }
@@ -462,65 +606,78 @@ export type RunLogSlice = Readonly<{
   bytes: Uint8Array;
   /** Total bytes of the whole stream (all rows joined). */
   totalBytes: number;
-  /** True row count behind the stream. */
+  /** Phase row count, or the original run-wide count for a retention-truncated archive. */
   totalCount: number;
   /** True when the stream does not cover every row ever written. */
   truncated: boolean;
 }>;
 
-type LogSizeRow = Readonly<{ id: string; length: number }>;
-type LogWindow = Readonly<{
-  rowStart: number;
-  ids: readonly string[];
-}>;
+// Both databases expose the stored byte length directly. In SQLite this
+// avoids copying the overflow pages of each large output into a blob.
+const outputByteLength = sql<number>`octet_length(${logs.outputText})`;
 
-// Portable byte length: octet_length on PostgreSQL, blob length on SQLite
-// (plain length() counts characters and would misplace multibyte windows).
-const outputByteLength = isPostgres
-  ? sql<number>`octet_length(${logs.outputText})`
-  : sql<number>`length(cast(${logs.outputText} as blob))`;
-
-/** Total bytes of the joined "<row>\n<row>…" stream for ordered sizes. */
-function logStreamTotalBytes(sizes: readonly LogSizeRow[]): number {
-  return sizes.reduce((sum, size, i): number => sum + (i > 0 ? 1 : 0) + size.length, 0);
+/** Find the first segment ending after offset, counting separator bytes. */
+function firstSegment(ends: readonly number[], offset: number): number {
+  let lo = 0;
+  let hi = ends.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((ends[mid] ?? 0) <= offset) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
-/** Locate the rows covering [offsetBytes, endBytes) in the joined stream. */
-function locateLogWindow(sizes: readonly LogSizeRow[], offsetBytes: number, endBytes: number): LogWindow | null {
-  const totalBytes = logStreamTotalBytes(sizes);
-  // Row i occupies [start, start+len), preceded by one separator byte when
-  // i > 0. Find the first row intersecting the window.
-  let rowIndex = sizes.length;
-  let rowStart = totalBytes;
-  let cursor = 0;
-  for (let i = 0; i < sizes.length; i++) {
-    const start = cursor + (i > 0 ? 1 : 0);
-    const end = start + (sizes[i]?.length ?? 0);
-    if (end > offsetBytes) {
-      rowIndex = i;
-      rowStart = start;
-      break;
-    }
-    cursor = end;
-  }
-  if (rowIndex >= sizes.length || endBytes <= offsetBytes) return null;
-  // Collect the ids covering the window; bounded by it. Only separators
-  // between fetched rows count: the byte before the first row is either
-  // outside the window or emitted as the prefix, never fetched.
-  const ids: string[] = [];
-  let covered = rowStart;
-  for (let i = rowIndex; i < sizes.length && covered < endBytes; i++) {
-    const size = sizes[i];
-    if (size === undefined) break;
-    ids.push(size.id);
-    covered += (i > rowIndex ? 1 : 0) + size.length;
-  }
-  return { rowStart, ids };
+type LogWindow = Readonly<{ rowStart: number; rows: readonly ArchiveRow[] }>;
+function locateLogWindow(stream: LogStream, offset: number, limit: number): LogWindow {
+  const first = firstSegment(stream.ends, offset);
+  if (limit === 0 || first === stream.rows.length) return { rowStart: offset, rows: [] };
+  const last = firstSegment(stream.ends, offset + limit - 1);
+  return { rowStart: (stream.ends[first - 1] ?? -1) + 1, rows: stream.rows.slice(first, last + 1) };
+}
+
+async function indexedLogSlice(
+  runId: string,
+  phase: string,
+  offset: number,
+  limit: number,
+  requested: number,
+): Promise<RunLogSlice | undefined> {
+  const entry = await sqliteLogIndex(runId);
+  if (entry === undefined) return undefined;
+  const stream = entry.index.phases.get(phase);
+  if (stream === undefined) return readArchivedLogSlice(runId, phase, offset, requested);
+  const totalBytes = stream.ends.at(-1) ?? 0;
+  const totalCount = stream.rows.length;
+  if (limit === 0 || offset >= totalBytes) return { bytes: EMPTY_BYTES, totalBytes, totalCount, truncated: false };
+  const window = locateLogWindow(stream, offset, limit);
+  // Every segment includes a leading LF. The first segment starts at -1
+  // so its artificial leading LF always falls outside the requested range.
+  let cursor = window.rowStart - 1;
+  const ranges = window.rows.map((row): readonly [string, number, number] => {
+    const start = cursor;
+    cursor += 1 + row.length;
+    const from = Math.max(offset, start);
+    return [row.id, from - start + 1, Math.min(cursor, offset + limit) - from];
+  });
+  // Drive primary-key lookups from the range list, without one SQL bind per
+  // row. Slice in SQLite so a one-byte read never returns a whole large row.
+  const rows = await rawQueryAll<{ bytes: Uint8Array }>(sql`
+    select substr(cast(char(10) || ${logs.outputText} as blob),
+                  json_extract(r.value,'$[1]'),json_extract(r.value,'$[2]')) as bytes
+    from json_each(${JSON.stringify(ranges)}) r cross join ${logs}
+    where ${logs.id}=json_extract(r.value,'$[0]') and ${logs.runId}=${runId}
+      and ${logs.phase}=${phase} and ${sqliteRevision}=${entry.revision}
+    order by r.key
+  `);
+  if (rows.length !== ranges.length) return undefined;
+  const bytes = Buffer.concat(rows.map((row): Uint8Array => row.bytes));
+  return { bytes, totalBytes, totalCount, truncated: bytes.length < Math.min(requested, totalBytes - offset) };
 }
 
 /**
- * Read one bounded byte window of a phase's raw log stream. SQL computes
- * offsets and slices payload bytes before returning them; the API materializes
+ * Read one bounded byte window of a phase's raw log stream. SQL slices
+ * payload bytes before returning them; the API materializes
  * at most 1 MiB and 16,384 row segments per response. Requests exceeding a
  * response budget report truncation, with the total size for offset polling.
  * Archived streams also report their retention envelope's marker.
@@ -534,6 +691,10 @@ export async function readRunLogSlice(
   const limit = Number.isFinite(limitBytes)
     ? Math.min(Math.max(0, limitBytes), MAX_LOG_SLICE_BYTES)
     : MAX_LOG_SLICE_BYTES;
+  if (!isPostgres) {
+    const slice = await indexedLogSlice(runId, phase, offsetBytes, limit, limitBytes);
+    if (slice !== undefined) return slice;
+  }
   const where = and(eq(logs.runId, runId), eq(logs.phase, phase));
   const [totals] = await db
     .select({ count: count(), bytes: sql<number>`coalesce(sum(${outputByteLength}), 0)`.mapWith(Number) })
@@ -543,40 +704,38 @@ export async function readRunLogSlice(
   if (totalCount === 0) return readArchivedLogSlice(runId, phase, offsetBytes, limitBytes);
   const totalBytes = (totals?.bytes ?? 0) + totalCount - 1;
   if (limit === 0 || offsetBytes >= totalBytes) return { bytes: EMPTY_BYTES, totalBytes, totalCount, truncated: false };
-  const windowEnd = Math.min(offsetBytes + limit, totalBytes);
+  // Count a leading LF on every segment. Shifting the requested window by
+  // one byte excludes the first LF and keeps empty rows and UTF-8 splits exact.
+  const windowStart = offsetBytes + 1;
+  const windowEnd = Math.min(offsetBytes + limit, totalBytes) + 1;
   const order = sql`${logs.createdAt}, ${logs.id}`;
+  // Keep the payload in the ordered scan. Joining the spans back to logs can
+  // rescan the table once per row when a small-run query plan gets reused.
   const spans = db
     .select({
       id: logs.id,
-      length: outputByteLength.as("byte_length"),
-      first: sql<number>`row_number() over (order by ${order})`.as("row_number"),
-      cursor:
-        sql<number>`coalesce(sum(${outputByteLength} + 1) over (order by ${order} rows between unbounded preceding and 1 preceding), 0)`.as(
-          "byte_cursor",
-        ),
+      createdAt: logs.createdAt,
+      outputText: logs.outputText,
+      length: sql<number>`${outputByteLength} + 1`.as("byte_length"),
+      end: sql<number>`sum(${outputByteLength} + 1) over (order by ${order} rows unbounded preceding)`.as("byte_end"),
     })
     .from(logs)
     .where(where)
     .as("log_spans");
-  // Each segment includes its preceding separator. SQL slices bytes before
-  // returning payloads, so even one large row stays within the response budget.
-  const start = sql<number>`case when ${spans.first} = 1 then 0 else ${spans.cursor} - 1 end`;
-  const end = sql<number>`${spans.cursor} + ${spans.length}`;
-  const prefix = sql`case when ${spans.first} = 1 then '' else char(10) end`;
-  const segment = isPostgres
-    ? sql`convert_to(case when ${spans.first} = 1 then '' else chr(10) end || ${logs.outputText}, 'UTF8')`
-    : sql`cast(${prefix} || ${logs.outputText} as blob)`;
-  const from = sql<number>`case when ${offsetBytes} > ${start} then ${offsetBytes} - ${start} else 0 end`;
-  const take = sql<number>`case when ${windowEnd} < ${end} then ${windowEnd} else ${end} end - (${start} + ${from})`;
+  const start = sql<number>`${spans.end} - ${spans.length}`;
+  const from = sql<number>`case when ${start} > ${windowStart} then ${start} else ${windowStart} end`;
+  // SQL truncates the slice at the segment's end. Large rows are never
+  // transferred to the application in full for a small request.
   const payload = isPostgres
-    ? sql<Uint8Array>`substring(${segment} from cast(${from} + 1 as integer) for cast(${take} as integer))`
-    : sql<Uint8Array>`substr(${segment}, ${from} + 1, ${take})`;
+    ? sql<Uint8Array>`substring(convert_to(chr(10) || ${spans.outputText}, 'UTF8')
+        from cast(${from} - (${start}) + 1 as integer) for cast(${windowEnd} - ${from} as integer))`
+    : sql<Uint8Array>`substr(cast(char(10) || ${spans.outputText} as blob),
+        ${from} - (${start}) + 1, ${windowEnd} - ${from})`;
   const rows = await db
     .select({ bytes: payload })
     .from(spans)
-    .innerJoin(logs, eq(logs.id, spans.id))
-    .where(sql`${end} > ${offsetBytes} and ${start} < ${windowEnd}`)
-    .orderBy(sql`${spans.first}`)
+    .where(sql`${spans.end} > ${windowStart} and ${start} < ${windowEnd}`)
+    .orderBy(asc(spans.createdAt), asc(spans.id))
     .limit(MAX_LOG_SLICE_ROWS);
   const bytes = Buffer.concat(rows.map((row): Buffer => Buffer.from(row.bytes)));
   return { bytes, totalBytes, totalCount, truncated: bytes.length < Math.min(limitBytes, totalBytes - offsetBytes) };
@@ -596,12 +755,15 @@ async function readArchivedLogSlice(
     : MAX_LOG_SLICE_BYTES;
   let totalBytes = 0;
   let rowStart = 0;
-  const archived = await readArchivedRunLogs(runId, (sizes): readonly string[] => {
-    const filtered = sizes.filter((row): boolean => row.phase === phase);
-    totalBytes = logStreamTotalBytes(filtered);
-    const window = locateLogWindow(filtered, offsetBytes, offsetBytes + limit);
-    rowStart = window?.rowStart ?? offsetBytes;
-    return window?.ids ?? [];
+  let matchingRows = 0;
+  const archived = await readArchivedRunLogs(runId, (index): readonly ArchiveRow[] => {
+    const stream = index.phases.get(phase);
+    if (stream === undefined) return [];
+    matchingRows = stream.rows.length;
+    totalBytes = stream.ends.at(-1) ?? 0;
+    const window = locateLogWindow(stream, offsetBytes, limit);
+    rowStart = window.rowStart;
+    return window.rows;
   });
   const joined = Buffer.from(archived.logs.map((log): string => log.outputText).join("\n"));
   const prefix = offsetBytes < rowStart ? SEPARATOR_BYTE : EMPTY_BYTES;
@@ -611,7 +773,7 @@ async function readArchivedLogSlice(
   return {
     bytes: prefix.length === 0 ? body : Buffer.concat([prefix, body]),
     totalBytes,
-    totalCount: archived.totalCount,
+    totalCount: archived.truncated ? archived.totalCount : matchingRows,
     truncated: archived.truncated || prefix.length + body.length < Math.min(limitBytes, totalBytes - offsetBytes),
   };
 }

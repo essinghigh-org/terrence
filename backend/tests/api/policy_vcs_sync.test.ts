@@ -17,6 +17,7 @@ import {
   policySetVersions,
   users,
 } from "../../src/db/schema";
+import { synchronizeVcsPolicySet } from "../../src/lib/policy-sync";
 import { encryptSecret } from "../../src/lib/secrets";
 import { setExternalUrlTransportForTests } from "../../src/lib/url-safety";
 import { handleBitbucketWebhook, handleGithubWebhook, handleGitlabWebhook } from "../../src/lib/webhooks";
@@ -401,6 +402,86 @@ describe("VCS-backed policy set synchronization", () => {
         })
       ).status,
     ).toBe(422);
+  });
+
+  test("repository policies stay owned across disconnect and a stale delivery cannot replace them", async () => {
+    const id = policySetId("disconnect");
+    const manual = policySetId("free");
+    const repo = "example/disconnect";
+    const [set] = await db
+      .insert(policySets)
+      .values({
+        id,
+        orgId,
+        name: "Disconnect",
+        kind: "sentinel",
+        policiesPath: "/policy-sets/foo",
+        vcsRepo: { identifier: repo, oauthTokenId: providers[0].tokenId },
+      })
+      .returning();
+    if (!set) throw new Error("Missing policy set");
+    await db.insert(policySets).values({ id: manual, orgId, name: "Individually managed" });
+    const details = { repoFullName: repo, commitSha: "1".repeat(40), filesChanged: new Set<string>() };
+    await synchronizeVcsPolicySet(set, "github", details, async () => sentinelArchive);
+    const original = await db.query.policies.findFirst({ where: eq(policies.policySetId, id) });
+    if (!original) throw new Error("No policy was synchronized");
+    expect(original.orgId).toBe(orgId);
+    const references = { data: [{ id: original.id, type: "policies" }] };
+    const manualLink = `/api/v2/policy-sets/${manual}/relationships/policies`;
+    expect((await apiRequest(manualLink, "POST", references)).status).toBe(422);
+    const setPath = `/api/v2/policy-sets/${id}`;
+    let disconnectedStatus = 0;
+    await synchronizeVcsPolicySet(set, "github", { ...details, commitSha: "2".repeat(40) }, async () => {
+      disconnectedStatus = (
+        await apiRequest(setPath, "PATCH", { data: { attributes: { "vcs-repo": null, "policies-path": null } } })
+      ).status;
+      return sentinelArchive;
+    });
+    expect(disconnectedStatus).toBe(200);
+    expect((await (await apiRequest(setPath)).json()).data.attributes["allows-managed-policies"]).toBe(false);
+    const versions = await db.query.policySetVersions.findMany({ where: eq(policySetVersions.policySetId, id) });
+    expect(versions.map((row) => row.status).sort()).toEqual(["errored", "ready"]);
+    expect(versions.find((row) => row.status === "errored")?.error).toContain("source changed");
+    expect(await db.query.policies.findMany({ where: eq(policies.policySetId, id) })).toEqual([original]);
+    let fetched = false;
+    await synchronizeVcsPolicySet(set, "github", details, async () => {
+      fetched = true;
+      return sentinelArchive;
+    });
+    expect(fetched).toBe(false);
+    const policyPath = `/api/v2/policies/${original.id}`;
+    expect((await (await apiRequest(policyPath)).json()).data.attributes["source-managed"]).toBe(true);
+    expect((await apiRequest(manualLink, "POST", references)).status).toBe(422);
+    const edit = { data: { type: "policies", attributes: { name: "Changed" } } };
+    expect((await apiRequest(policyPath, "PATCH", edit)).status).toBe(422);
+    expect((await apiRequest(policyPath, "DELETE")).status).toBe(422);
+    expect((await apiRequest(`${policyPath}/upload`, "PUT", "changed")).status).toBe(422);
+    expect((await apiRequest(`${setPath}/relationships/policies`, "DELETE", references)).status).toBe(422);
+    expect((await apiRequest(`${setPath}/policies`, "POST", edit)).status).toBe(422);
+    expect(await db.query.policies.findMany({ where: eq(policies.policySetId, id) })).toEqual([original]);
+    expect((await apiRequest(setPath, "DELETE")).status).toBe(204);
+    expect((await apiRequest(policyPath)).status).toBe(404);
+  });
+
+  test("source configuration cannot take over a set with linked manual policies or a pending upload", async () => {
+    const id = policySetId("manual-links");
+    const path = `/api/v2/policy-sets/${id}`;
+    await db.insert(policySets).values({ id, orgId, name: "Manual" });
+    const response = await apiRequest(`${path}/policies`, "POST", {
+      data: { type: "policies", attributes: { name: "Independent" } },
+    });
+    const created = (await response.json()).data;
+    const change = {
+      data: { attributes: { "vcs-repo": { identifier: "platform/repo", "oauth-token-id": providers[0].tokenId } } },
+    };
+    expect((await apiRequest(path, "PATCH", change)).status).toBe(422);
+    expect(
+      (await apiRequest(`${path}/relationships/policies`, "DELETE", { data: [{ type: "policies", id: created.id }] }))
+        .status,
+    ).toBe(204);
+    expect((await apiRequest(`${path}/versions`, "POST")).status).toBe(201);
+    expect((await apiRequest(path, "PATCH", change)).status).toBe(422);
+    expect((await apiRequest(`/api/v2/policies/${created.id}`)).status).toBe(200);
   });
 
   test("synchronizes Sentinel policy rows through GitHub, GitLab, and Bitbucket webhooks", async () => {

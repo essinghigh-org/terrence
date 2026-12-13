@@ -25,9 +25,24 @@ function runWithTZ(tz: string, script: string): JsonObject {
 }
 
 describe("formatDate", () => {
-  it("matches the locale's own date rendering", () => {
-    const d = new Date(2026, 7, 7, 12, 0, 0);
-    expect(formatDate(d)).toBe(d.toLocaleDateString());
+  // Regression: c2c4156
+  it("keeps date cells and timestamps in the same locale across timezone and clock changes", () => {
+    for (const start of ["2024-02-28", "2026-03-08", "2026-11-01"]) {
+      for (let hour = 0; hour < 48; hour += 3) {
+        const d = new Date(Date.parse(start) + hour * 3_600_000);
+        const iso = d.toISOString();
+        expect(formatDateTimeExact(d.valueOf())).toBe(iso);
+        for (const timeZone of ["America/Los_Angeles", "Asia/Kathmandu", "UTC"]) {
+          const date = d.toLocaleDateString("en-US", { timeZone });
+          expect(formatDate(iso, "", timeZone)).toBe(date);
+          for (const cycle of ["12", "24"] as const) {
+            expect(formatDateTime(iso, "", timeZone, cycle)).toBe(
+              d.toLocaleString("en-US", { timeZone, hour12: cycle === "12" }),
+            );
+          }
+        }
+      }
+    }
   });
 
   it("renders the fallback for invalid input", () => {
@@ -39,17 +54,17 @@ describe("formatDate", () => {
 
   it("renders ISO timestamps and numbers exactly like new Date would", () => {
     const iso = "2026-08-07T12:00:00Z";
-    expect(formatDate(iso)).toBe(new Date(iso).toLocaleDateString());
+    expect(formatDate(iso)).toBe(new Date(iso).toLocaleDateString("en-US"));
     const ts = 1760000000000;
-    expect(formatDate(ts)).toBe(new Date(ts).toLocaleDateString());
+    expect(formatDate(ts)).toBe(new Date(ts).toLocaleDateString("en-US"));
   });
 
   it("renders a bare YYYY-MM-DD calendar string on the same day in a negative-offset zone", () => {
     const script = `
       const { formatDate } = await import(${JSON.stringify(UTILS_PATH)});
       const out = formatDate("2026-08-07");
-      const local = new Date(2026, 7, 7).toLocaleDateString();
-      const naive = new Date("2026-08-07").toLocaleDateString();
+      const local = new Date(2026, 7, 7).toLocaleDateString("en-US");
+      const naive = new Date("2026-08-07").toLocaleDateString("en-US");
       console.log(JSON.stringify({ sameDay: out === local, drifted: naive === local, out, naive }));
     `;
     // Bare calendar date must keep its calendar day in LA (naive new Date()
@@ -65,7 +80,7 @@ describe("formatDate", () => {
       const out = formatDate("0026-08-07");
       const d = new Date(0);
       d.setFullYear(26, 7, 7);
-      console.log(JSON.stringify({ matches: out === d.toLocaleDateString(), out }));
+      console.log(JSON.stringify({ matches: out === d.toLocaleDateString("en-US"), out }));
     `;
     expect(runWithTZ("UTC", script)["matches"]).toBe(true);
   });
@@ -74,7 +89,7 @@ describe("formatDate", () => {
 describe("formatDateTime", () => {
   it("renders time plus date like the locale's own string in the default 24h cycle", () => {
     const d = new Date(2026, 7, 7, 22, 14, 3);
-    expect(formatDateTime(d)).toBe(d.toLocaleString(undefined, { hour12: false }));
+    expect(formatDateTime(d)).toBe(d.toLocaleString("en-US", { hour12: false }));
   });
 
   it("falls back for invalid input", () => {
@@ -86,8 +101,8 @@ describe("formatDateTime", () => {
     const script = `
         const { formatDateTime } = await import(${JSON.stringify(UTILS_PATH)});
         const out = formatDateTime("2026-08-07");
-        const local = new Date(2026, 7, 7, 0, 0, 0).toLocaleString(undefined, { hour12: false });
-        const naive = new Date("2026-08-07").toLocaleString();
+        const local = new Date(2026, 7, 7, 0, 0, 0).toLocaleString("en-US", { hour12: false });
+        const naive = new Date("2026-08-07").toLocaleString("en-US", { hour12: false });
         console.log(JSON.stringify({ sameLocal: out === local, drifted: naive === local }));
       `;
     const parsed = runWithTZ("America/Los_Angeles", script);

@@ -1,86 +1,38 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { eq } from "drizzle-orm";
-import { app } from "../../src/app";
+import { expect, test } from "bun:test";
 import { db } from "../../src/db";
-import { apiTokens, organizationMemberships, organizations, users } from "../../src/db/schema";
+import { projects } from "../../src/db/schema";
+import { cleanupSeed, expectCollection, jsonHeaders, persistSeed, request, seedOrg } from "./compat_contract_helpers";
 
-describe("projects filter[names] (audit finding 11)", () => {
-  const suffix = crypto.randomUUID();
-  const userId = `user-${suffix}`;
-  const orgId = `org-${suffix}`;
-  const orgName = `filter-org-${suffix}`;
-  const token = `user-token-${suffix}`;
-
-  const request = (path: string, method = "GET", body?: unknown) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        method,
-        headers: {
-          Authorization: "Bearer " + token,
-          ...(body === undefined ? {} : { "Content-Type": "application/vnd.api+json" }),
-        },
-        body: body === undefined ? null : JSON.stringify(body),
-      }),
+test("project search applies exact names and case-insensitive queries before pagination", async () => {
+  const seed = seedOrg("project-filter");
+  const base = `/api/v2/organizations/${seed.orgName}/projects`;
+  try {
+    await persistSeed(seed);
+    await db.insert(projects).values(
+      ["alpha", "beta", "gamma", "betamax"].map((name) => ({
+        id: crypto.randomUUID(),
+        orgId: seed.orgId,
+        name,
+      })),
     );
-
-  const createProject = (name: string) =>
-    request(`/api/v2/organizations/${orgName}/projects`, "POST", {
-      data: { attributes: { name } },
-    });
-
-  const namesOf = async (res: Response): Promise<string[]> => {
-    const body = (await res.json()) as { data: { attributes: { name: string } }[] };
-    return body.data.map((item): string => item.attributes.name);
-  };
-
-  beforeAll(async () => {
-    await db.insert(users).values([{ id: userId, username: userId, passwordHash: "unused" }]);
-    await db.insert(organizations).values([{ id: orgId, name: orgName }]);
-    await db.insert(organizationMemberships).values([{ id: crypto.randomUUID(), userId, orgId, role: "owner" }]);
-    await db.insert(apiTokens).values([{ id: crypto.randomUUID(), token: hashAuthenticationToken(token), userId }]);
-    for (const name of ["alpha", "beta", "gamma"]) {
-      const res = await createProject(name);
-      expect(res.status).toBe(201);
+    for (const [query, names, total] of [
+      ["filter[names]=beta", ["beta"], 1],
+      ["filter[names]=alpha,gamma", ["alpha", "gamma"], 2],
+      ["filter[names]=alpha&filter[names]=gamma", ["alpha", "gamma"], 2],
+      ["filter[names]=missing", [], 0],
+      ["q=ET&page[size]=1&page[number]=2", ["betamax"], 2],
+      ["q=ET&filter[names]=gamma", ["gamma"], 1],
+    ] as const) {
+      const response = await request(`${base}?${query}`, { headers: jsonHeaders(seed.token) });
+      expect(response.status, query).toBe(200);
+      const body = await response.json();
+      expect(
+        expectCollection(body, "projects").map((item) => item.attributes["name"]),
+        query,
+      ).toEqual([...names]);
+      expect(body.meta.pagination["total-count"], query).toBe(total);
     }
-  });
-
-  afterAll(async () => {
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(users).where(eq(users.id, userId));
-  });
-
-  it("returns only the named project for a single filter value", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/projects?filter[names]=beta`);
-    expect(res.status).toBe(200);
-    expect(await namesOf(res)).toEqual(["beta"]);
-  });
-
-  it("accepts comma-separated filter values", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/projects?filter[names]=alpha,gamma`);
-    expect(res.status).toBe(200);
-    expect(await namesOf(res)).toEqual(["alpha", "gamma"]);
-  });
-
-  it("accepts repeated filter params", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/projects?filter[names]=alpha&filter[names]=gamma`);
-    expect(res.status).toBe(200);
-    expect(await namesOf(res)).toEqual(["alpha", "gamma"]);
-  });
-
-  it("returns an empty page with zero total for unknown names", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/projects?filter[names]=missing`);
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { data: unknown[]; meta: { pagination: { "total-count": number } } };
-    expect(body.data).toEqual([]);
-    expect(body.meta.pagination["total-count"]).toBe(0);
-  });
-
-  it("lists everything without the filter", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/projects`);
-    expect(res.status).toBe(200);
-    const names = await namesOf(res);
-    expect(names).toContain("alpha");
-    expect(names).toContain("Default Project");
-  });
+  } finally {
+    await cleanupSeed(seed);
+  }
 });

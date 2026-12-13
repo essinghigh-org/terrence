@@ -73,6 +73,7 @@ export type BackupManifest = Readonly<{
     files: readonly BackupFileDigest[];
   }>;
   encryptedRecords: Readonly<Record<string, number>>;
+  encryptedTestVariables?: number;
   keys: Readonly<{
     encryptionKey: BackupKeyIdentifier;
     encryptionSalt: BackupKeyIdentifier;
@@ -157,9 +158,13 @@ type PreparedSource = Readonly<{
   cleanup: () => Promise<void>;
 }>;
 
-const ENCRYPTED_COLUMN_CANDIDATES: readonly Readonly<{ table: string; column: string }>[] = [
+type EncryptedColumn = Readonly<{ table: string; column: string; sensitiveOnly?: boolean }>;
+const TEST_VARIABLE_COLUMN = "test_variables.value";
+
+const ENCRYPTED_COLUMN_CANDIDATES: readonly EncryptedColumn[] = [
   { table: "workspace_variables", column: "value_encrypted" },
   { table: "variable_set_variables", column: "value_encrypted" },
+  { table: "test_variables", column: "value", sensitiveOnly: true },
   { table: "policy_set_parameters", column: "value_encrypted" },
   { table: "state_versions", column: "state_payload" },
   { table: "state_versions", column: "json_state" },
@@ -210,7 +215,11 @@ function hashManifestBody(manifest: Omit<BackupManifest, "manifestSha256">): str
   return sha256Text(canonicalJson(manifest));
 }
 
-function normalizeManifest(manifest: Omit<BackupManifest, "manifestSha256">): BackupManifest {
+function normalizeManifest(input: Omit<BackupManifest, "manifestSha256">): BackupManifest {
+  // Older v1 verifiers reject unknown columns in encryptedRecords. A separate,
+  // checksummed count keeps snapshots usable after a rollback, including at zero.
+  const { [TEST_VARIABLE_COLUMN]: encryptedTestVariables = 0, ...encryptedRecords } = input.encryptedRecords;
+  const manifest = { ...input, encryptedRecords, encryptedTestVariables };
   return { ...manifest, manifestSha256: hashManifestBody(manifest) };
 }
 
@@ -302,6 +311,14 @@ function validKeyMetadata(keys: unknown, keyNames: readonly string[]): boolean {
   return keyNames.every((name): boolean => validKeyIdentifier((keys as Record<string, unknown>)[name]));
 }
 
+function validEncryptedCounts({ encryptedRecords, encryptedTestVariables }: Partial<BackupManifest>): boolean {
+  if (!encryptedRecords || typeof encryptedRecords !== "object" || Array.isArray(encryptedRecords)) return false;
+  if (Object.hasOwn(encryptedRecords, TEST_VARIABLE_COLUMN)) return false;
+  const counts = Object.values(encryptedRecords);
+  if (encryptedTestVariables !== undefined) counts.push(encryptedTestVariables);
+  return counts.every((count): boolean => Number.isSafeInteger(count) && count >= 0);
+}
+
 function parseManifest(raw: unknown): BackupManifest {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw))
     throw new BackupVerificationError("manifest-invalid", "Backup manifest must be a JSON object");
@@ -317,6 +334,8 @@ function parseManifest(raw: unknown): BackupManifest {
   const keyNames = Object.keys(KEY_FILES) as readonly (keyof typeof KEY_FILES)[];
   if (!validKeyMetadata(keys, keyNames))
     throw new BackupVerificationError("manifest-invalid", "Backup manifest has invalid key metadata");
+  if (!validEncryptedCounts(candidate))
+    throw new BackupVerificationError("manifest-invalid", "Backup manifest has invalid encrypted-record counts");
   return candidate as BackupManifest;
 }
 
@@ -404,10 +423,25 @@ async function queryTableCounts(): Promise<Readonly<Record<string, number>>> {
   }
 }
 
+function encryptedRows({ table, column, sensitiveOnly }: EncryptedColumn): string {
+  // Shared value columns can contain public strings that look like ciphertext.
+  const filter = sensitiveOnly ? '"sensitive" = TRUE AND ' : "";
+  return `FROM ${quoteIdentifier(table)} WHERE ${filter}${quoteIdentifier(column)} LIKE 'enc:v1:%'`;
+}
+
+function encryptedCountMismatches(manifest: BackupManifest, actual: Readonly<Record<string, number>>): string[] {
+  const mismatches = Object.keys(manifest.encryptedRecords).filter(
+    (key): boolean => actual[key] !== manifest.encryptedRecords[key],
+  );
+  if ((actual[TEST_VARIABLE_COLUMN] ?? 0) !== (manifest.encryptedTestVariables ?? 0))
+    mismatches.push(TEST_VARIABLE_COLUMN);
+  return mismatches;
+}
+
 async function queryEncryptedRecordCounts(): Promise<Readonly<Record<string, number>>> {
   const clauses = ENCRYPTED_COLUMN_CANDIDATES.map(
-    ({ table, column }): string =>
-      `SELECT ${quoteLiteral(`${table}.${column}`)} AS "key", COUNT(*) AS "count" FROM ${quoteIdentifier(table)} WHERE ${quoteIdentifier(column)} LIKE 'enc:v1:%'`,
+    (candidate): string =>
+      `SELECT ${quoteLiteral(`${candidate.table}.${candidate.column}`)} AS "key", COUNT(*) AS "count" ${encryptedRows(candidate)}`,
   ).join(" UNION ALL ");
   try {
     const rows = await rawQueryAll<{ key: string; count: number | bigint }>(sql.raw(clauses));
@@ -549,16 +583,17 @@ async function readPostgresSnapshot(
         const counts = await transaction.unsafe<{ tableName: string; rowCount: number | bigint }[]>(countQuery);
         const encryptedRecords: Record<string, number> = {};
         const encryptedSamples: string[] = [];
-        for (const { table, column } of ENCRYPTED_COLUMN_CANDIDATES) {
+        for (const candidate of ENCRYPTED_COLUMN_CANDIDATES) {
+          const { table, column } = candidate;
           if (!available.has(`${table}.${column}`)) continue;
           const encryptedCount = await transaction.unsafe<{ count: number | bigint }[]>(
-            `SELECT COUNT(*) AS "count" FROM ${quoteIdentifier(table)} WHERE ${quoteIdentifier(column)} LIKE 'enc:v1:%'`,
+            `SELECT COUNT(*) AS "count" ${encryptedRows(candidate)}`,
           );
           const count = Number(encryptedCount[0]?.count ?? 0);
           if (count === 0) continue;
           encryptedRecords[`${table}.${column}`] = count;
           const samples = await transaction.unsafe<{ value: string }[]>(
-            `SELECT ${quoteIdentifier(column)} AS "value" FROM ${quoteIdentifier(table)} WHERE ${quoteIdentifier(column)} LIKE 'enc:v1:%' LIMIT ${String(MAX_ENCRYPTED_SAMPLES_PER_COLUMN)}`,
+            `SELECT ${quoteIdentifier(column)} AS "value" ${encryptedRows(candidate)} LIMIT ${String(MAX_ENCRYPTED_SAMPLES_PER_COLUMN)}`,
           );
           encryptedSamples.push(...samples.map((sample): string => sample.value));
         }
@@ -651,12 +686,9 @@ async function verifyPostgresDatabase(
     const mismatch = Object.entries(manifest.database.tables).filter(
       ([name, count]): boolean => snapshot.tables[name] !== count,
     );
-    const encryptedMismatch = Object.entries(manifest.encryptedRecords).some(
-      ([key, count]): boolean => snapshot.encryptedRecords[key] !== count,
-    );
-    const missing = snapshot.artifactPaths.filter(
-      (path): boolean => resolveArtifactPath(path, storagePath, manifest) === null,
-    ).length;
+    const encryptedMismatch = encryptedCountMismatches(manifest, snapshot.encryptedRecords).length > 0;
+    const hasArtifact = backupArtifactLookup(storagePath, manifest);
+    const missing = snapshot.artifactPaths.filter((path): boolean => !hasArtifact(path)).length;
     const checks: BackupCheck[] = [
       check("pass", "database-integrity", "Restored PostgreSQL database inspected in a read-only snapshot"),
       check(
@@ -1189,10 +1221,6 @@ function check(status: BackupCheck["status"], name: string, detail?: string): Ba
   return { name, status, ...(detail === undefined ? {} : { detail }) };
 }
 
-function recordManifestFiles(manifest: BackupManifest): Map<string, BackupFileDigest> {
-  return new Map(manifest.storage.files.map((file): [string, BackupFileDigest] => [file.path, file]));
-}
-
 function storageFileCandidates(storagePath: string, relativePath: string): readonly string[] {
   return [join(storagePath, relativePath), join(storagePath, relativePath.replaceAll("/", sep))];
 }
@@ -1226,30 +1254,24 @@ async function verifyStorageFiles(manifest: BackupManifest, storagePath: string)
   return check("pass", "storage-digests", `${manifest.storage.fileCount} stored file(s) verified`);
 }
 
-function pathSuffixCandidates(path: string): string[] {
-  const normalized = path.replaceAll("\\", "/").replace(/^\/+/, "");
-  const parts = normalized.split("/").filter((part): boolean => part !== "" && part !== ".");
-  return parts.map((_, index): string => parts.slice(index).join("/"));
-}
+const ARCHIVE_DIRECTORIES = new Set(["cv", "configuration_versions", "modules", "policy-set-versions"]);
 
-function resolveArtifactPath(path: string, storagePath: string, manifest: BackupManifest): string | null {
-  if (path === "" || path.includes("\u0000")) return null;
-  if (!isAbsolute(path)) return join(storagePath, path);
-  const files = recordManifestFiles(manifest);
-  for (const suffix of pathSuffixCandidates(path)) {
-    if (!files.has(suffix)) continue;
-    const candidate = join(storagePath, suffix);
-    if (existsSync(candidate)) return candidate;
-  }
-  const base = basename(path);
-  const matching = [...files.keys()].filter((file): boolean => basename(file) === base);
-  if (matching.length === 1) {
-    const matchingPath = matching[0];
-    if (matchingPath === undefined) return null;
-    const candidate = join(storagePath, matchingPath);
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
+function backupArtifactLookup(storagePath: string, manifest: BackupManifest): (path: string) => boolean {
+  const files = new Set(manifest.storage.files.map((file): string => file.path));
+  const storageRoots = new Set(["storage", basename(storagePath), basename(configuredStorageDir)]);
+  return (path): boolean => {
+    const parts = path
+      .replaceAll("\\", "/")
+      .split("/")
+      .filter((part): boolean => part !== "" && part !== ".");
+    if (parts.includes("..") || path.includes("\u0000")) return false;
+    // Uploads may store an absolute or relative STORAGE_DIR prefix. Rebase at
+    // the archive directory so a same-named file elsewhere cannot stand in.
+    const directory = parts.findLastIndex((part): boolean => ARCHIVE_DIRECTORIES.has(part));
+    const start = directory >= 0 ? directory : parts.findLastIndex((part): boolean => storageRoots.has(part)) + 1;
+    const file = parts.slice(start).join("/");
+    return files.has(file) && existsSync(join(storagePath, file));
+  };
 }
 
 async function verifyArtifactReferences(
@@ -1263,6 +1285,7 @@ async function verifyArtifactReferences(
     { table: "registry_module_versions", column: "archive_path" },
     { table: "module_test_configuration_versions", column: "archive_path" },
   ] as const;
+  const hasArtifact = backupArtifactLookup(storagePath, manifest);
   let checked = 0;
   let missing = 0;
   for (const reference of references) {
@@ -1277,7 +1300,7 @@ async function verifyArtifactReferences(
       .all() as readonly { path?: unknown }[];
     for (const row of rows) {
       checked += 1;
-      if (typeof row.path !== "string" || resolveArtifactPath(row.path, storagePath, manifest) === null) missing += 1;
+      if (typeof row.path !== "string" || !hasArtifact(row.path)) missing += 1;
     }
   }
   return missing === 0
@@ -1320,17 +1343,16 @@ function sqliteTableCounts(
 function sqliteEncryptedRecordCounts(database: Readonly<Database>): Readonly<Record<string, number>> {
   const available = sqliteTableNames(database);
   const counts: Record<string, number> = {};
-  for (const { table, column } of ENCRYPTED_COLUMN_CANDIDATES) {
+  for (const candidate of ENCRYPTED_COLUMN_CANDIDATES) {
+    const { table, column } = candidate;
     if (!available.has(table)) continue;
     const hasColumn = (
       database.query(`PRAGMA table_info(${quoteIdentifier(table)})`).all() as readonly { name?: unknown }[]
     ).some((row): boolean => row.name === column);
     if (!hasColumn) continue;
-    const row = database
-      .query(
-        `SELECT COUNT(*) AS "count" FROM ${quoteIdentifier(table)} WHERE ${quoteIdentifier(column)} LIKE 'enc:v1:%'`,
-      )
-      .get() as { count?: number | bigint } | null;
+    const row = database.query(`SELECT COUNT(*) AS "count" ${encryptedRows(candidate)}`).get() as {
+      count?: number | bigint;
+    } | null;
     const count = Number(row?.count ?? 0);
     if (count > 0) counts[`${table}.${column}`] = count;
   }
@@ -1361,29 +1383,22 @@ async function checkKeyIdentifiers(storagePath: string, manifest: BackupManifest
     : check("fail", "key-identifiers", `${mismatches.length} key fingerprint(s) do not match`);
 }
 
-async function decryptSelectedRecords(
+function decryptSelectedRecords(
   database: Readonly<Database>,
   storagePath: string,
-  manifest: BackupManifest,
-): Promise<BackupCheck> {
-  const available = sqliteTableNames(database);
-  const expectedCounts = manifest.encryptedRecords;
-  const actualCounts = sqliteEncryptedRecordCounts(database);
-  for (const [key, expected] of Object.entries(expectedCounts)) {
-    if ((actualCounts[key] ?? 0) !== expected)
-      return check("fail", "encrypted-records", `${key} count does not match the manifest`);
-  }
+  actualCounts: Readonly<Record<string, number>>,
+  mismatch: string | undefined,
+): BackupCheck {
+  if (mismatch !== undefined)
+    return check("fail", "encrypted-records", `${mismatch} count does not match the manifest`);
   let selected = 0;
   try {
-    for (const { table, column } of ENCRYPTED_COLUMN_CANDIDATES) {
-      if (!available.has(table)) continue;
-      const hasColumn = (
-        database.query(`PRAGMA table_info(${quoteIdentifier(table)})`).all() as readonly { name?: unknown }[]
-      ).some((row): boolean => row.name === column);
-      if (!hasColumn) continue;
+    for (const candidate of ENCRYPTED_COLUMN_CANDIDATES) {
+      const { table, column } = candidate;
+      if (!actualCounts[`${table}.${column}`]) continue;
       const rows = database
         .query(
-          `SELECT ${quoteIdentifier(column)} AS "value" FROM ${quoteIdentifier(table)} WHERE ${quoteIdentifier(column)} LIKE 'enc:v1:%' LIMIT ${String(MAX_ENCRYPTED_SAMPLES_PER_COLUMN)}`,
+          `SELECT ${quoteIdentifier(column)} AS "value" ${encryptedRows(candidate)} LIMIT ${String(MAX_ENCRYPTED_SAMPLES_PER_COLUMN)}`,
         )
         .all() as readonly { value?: unknown }[];
       for (const row of rows) {
@@ -1451,16 +1466,14 @@ async function verifySqliteDatabase(
         : check("fail", "table-counts", `${countMismatch.length} table count(s) do not match`),
     );
     const actualEncrypted = sqliteEncryptedRecordCounts(database);
-    const encryptedMismatch = Object.entries(manifest.encryptedRecords).filter(
-      ([key, count]): boolean => actualEncrypted[key] !== count,
-    );
+    const encryptedMismatch = encryptedCountMismatches(manifest, actualEncrypted);
     checks.push(
       encryptedMismatch.length === 0
         ? check("pass", "encrypted-counts", "Encrypted-record counts match")
         : check("fail", "encrypted-counts", `${encryptedMismatch.length} encrypted-record count(s) do not match`),
     );
     checks.push(await verifyArtifactReferences(database, storagePath, manifest));
-    if (decrypt) checks.push(await decryptSelectedRecords(database, storagePath, manifest));
+    if (decrypt) checks.push(decryptSelectedRecords(database, storagePath, actualEncrypted, encryptedMismatch[0]));
   } catch (error) {
     if (error instanceof BackupVerificationError) checks.push(check("fail", error.code, error.message));
     else

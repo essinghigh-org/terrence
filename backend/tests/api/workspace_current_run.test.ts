@@ -1,80 +1,60 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { eq } from "drizzle-orm";
-import { app } from "../../src/app";
+import { expect, test } from "bun:test";
 import { db } from "../../src/db";
-import { apiTokens, organizationMemberships, organizations, runs, users, workspaces } from "../../src/db/schema";
+import { runs, workspaces } from "../../src/db/schema";
+import { cleanupSeed, jsonHeaders, persistSeed, request, seedOrg } from "./compat_contract_helpers";
 
-describe("single workspace current-run include (audit finding 9)", () => {
-  const suffix = crypto.randomUUID();
-  const userId = `user-${suffix}`;
-  const orgId = `org-${suffix}`;
-  const orgName = `current-run-org-${suffix}`;
-  const workspaceId = `workspace-${suffix}`;
-  const workspaceName = `CurrentRun-${suffix}`;
-  const oldRunId = `run-old-${suffix}`;
-  const newRunId = `run-new-${suffix}`;
-  const token = `token-${suffix}`;
-
-  const request = (path: string) =>
-    app.handle(
-      new Request(`http://terrence.test${path}`, {
-        headers: { Authorization: "Bearer " + token },
-      }),
-    );
-
-  beforeAll(async () => {
-    await db.insert(users).values({ id: userId, username: `current-run-${suffix}`, passwordHash: "unused" });
-    await db.insert(organizations).values({ id: orgId, name: orgName });
-    await db.insert(organizationMemberships).values({
-      id: `membership-${suffix}`,
-      userId,
-      orgId,
-      role: "owner",
-    });
-    await db.insert(apiTokens).values({
-      id: `token-${suffix}`,
-      token: hashAuthenticationToken(token),
-      userId,
-    });
-    await db.insert(workspaces).values({ id: workspaceId, name: workspaceName, orgId });
-    const now = Date.now();
-    await db.insert(runs).values([
-      { id: oldRunId, workspaceId, status: "applied", message: "old", isDestroy: false, createdAt: now - 1_000 },
-      { id: newRunId, workspaceId, status: "planned", message: "new", isDestroy: false, createdAt: now },
-    ]);
-  });
-
-  afterAll(async () => {
-    await db.delete(organizations).where(eq(organizations.id, orgId));
-    await db.delete(users).where(eq(users.id, userId));
-  });
-
-  const currentRunIdOf = async (res: Response): Promise<unknown> => {
-    const body = (await res.json()) as {
-      data: { relationships?: { "current-run"?: { data: { id: string } | null } } };
-    };
-    return body.data.relationships?.["current-run"]?.data;
+// Regression: e272f44
+test("current_run links the newest run on each workspace alias and includes it in the list only on request", async () => {
+  const seed = seedOrg("current-run");
+  const workspaceId = `ws-${seed.suffix}`;
+  const runId = `run-${seed.suffix}`;
+  const collection = `/api/v2/organizations/${seed.orgName}/workspaces`;
+  const read = async (path: string) => {
+    const response = await request(path, { headers: jsonHeaders(seed.token) });
+    expect(response.status).toBe(200);
+    return response.json();
   };
 
-  it("attaches the newest run on the by-id read with include=current_run", async () => {
-    const res = await request(`/api/v2/workspaces/${workspaceId}?include=current_run`);
-    expect(res.status).toBe(200);
-    expect(await currentRunIdOf(res)).toEqual({ id: newRunId, type: "runs" });
-  });
+  try {
+    await persistSeed(seed);
+    await db.insert(workspaces).values({ id: workspaceId, name: "network", orgId: seed.orgId });
+    const now = Date.now();
+    await db.insert(runs).values([
+      { id: `previous-${runId}`, workspaceId, status: "applied", createdAt: now - 1000 },
+      {
+        id: runId,
+        workspaceId,
+        status: "planning",
+        message: "Deploy network",
+        isDestroy: false,
+        autoApply: true,
+        createdAt: now,
+      },
+    ]);
 
-  it("attaches the newest run on the by-org/name read with include=current_run", async () => {
-    const res = await request(`/api/v2/organizations/${orgName}/workspaces/${workspaceName}?include=current_run`);
-    expect(res.status).toBe(200);
-    expect(await currentRunIdOf(res)).toEqual({ id: newRunId, type: "runs" });
-  });
+    const link = { data: { id: runId, type: "runs" } };
+    for (const path of [`/api/v2/workspaces/${workspaceId}`, `${collection}/network`]) {
+      expect((await read(path)).data.relationships["current-run"]).toBeUndefined();
+      expect((await read(`${path}?include=current_runs`)).data.relationships["current-run"]).toBeUndefined();
+      for (const include of ["current_run", "project, current_run", "current_run,project"]) {
+        const body = await read(`${path}?include=${encodeURIComponent(include)}`);
+        expect(body.data.relationships["current-run"]).toEqual(link);
+      }
+    }
 
-  it("omits the relationship without the include", async () => {
-    const res = await request(`/api/v2/workspaces/${workspaceId}`);
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      data: { relationships?: Record<string, unknown> };
-    };
-    expect(body.data.relationships?.["current-run"]).toBeUndefined();
-  });
+    const plain = await read(collection);
+    expect(plain.data[0].relationships["current-run"]).toBeUndefined();
+    expect(plain.included).toBeUndefined();
+    const page = await read(`${collection}?include=current_run`);
+    expect(page.data[0].relationships["current-run"]).toEqual(link);
+    expect(page.included).toMatchObject([
+      {
+        id: runId,
+        type: "runs",
+        attributes: { status: "planning", message: "Deploy network", "is-destroy": false, "auto-apply": true },
+      },
+    ]);
+  } finally {
+    await cleanupSeed(seed);
+  }
 });

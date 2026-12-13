@@ -1,172 +1,69 @@
-import { describe, expect, it, beforeAll } from "bun:test";
-import { app } from "../../src/app";
-import { db } from "../../src/db";
-import { workspaceVariables, workspaces, stateVersions } from "../../src/db/schema";
-import { eq } from "drizzle-orm";
+import { expect, it } from "bun:test";
 import { createHash } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { db } from "../../src/db";
+import { organizations, workspaces } from "../../src/db/schema";
+import { deleteOrganization } from "../../src/lib/lifecycle";
+import {
+  cleanupSeed,
+  expectSuccessResponse,
+  jsonHeaders,
+  persistSeed,
+  request,
+  seedOrg,
+} from "./compat_contract_helpers";
 
-describe("the reference format API v2 - State Versions & Locking", () => {
-  let workspaceId = "";
-  let userToken: string;
+it("publishes the first workspace state under lock and keeps it current after unlocking", async () => {
+  const seed = seedOrg("state-owner");
+  await persistSeed(seed);
+  const headers = jsonHeaders(seed.token);
+  const workspaceId = `ws-${seed.suffix}`;
+  const path = `/api/v2/workspaces/${workspaceId}`;
+  const current = () => request(`${path}/current-state-version`, { headers });
+  const lock = async (action: "lock" | "unlock") => {
+    const response = await request(`${path}/actions/${action}`, { method: "POST", headers });
+    const workspace = await expectSuccessResponse(response, 200, "workspaces");
+    expect(workspace.attributes["locked"]).toBe(action === "lock");
+  };
 
-  beforeAll(async () => {
-    // Clear and setup
-    const {
-      runs,
-      configurationVersions,
-      users,
-      apiTokens,
-      logs,
-      workspaceTags,
-      organizationMemberships,
-      organizations,
-    } = await import("../../src/db/schema");
-    await db.delete(logs);
-    await db.delete(runs);
-    await db.delete(configurationVersions);
-    await db.delete(stateVersions);
-    await db.delete(workspaceVariables);
-    await db.delete(workspaceTags);
-    await db.delete(workspaces);
-    await db.delete(organizationMemberships);
-    await db.delete(apiTokens);
-    await db.delete(users).where(eq(users.username, "state-owner"));
-
-    // Setup auth
-    await app.handle(
-      new Request("http://localhost/api/v2/users", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({
-          data: { type: "users", attributes: { username: "state-owner", password: "securepassword" } },
-        }),
-      }),
-    );
-
-    const loginRes = await app.handle(
-      new Request("http://localhost/api/v2/users/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.api+json" },
-        body: JSON.stringify({
-          data: { attributes: { username: "state-owner", password: "securepassword" } },
-        }),
-      }),
-    );
-    userToken = (await loginRes.json()).data.attributes.token;
-
-    const orgName = `homelab-state-${Date.now()}`;
-    const orgRes = await app.handle(
-      new Request("http://localhost/api/v2/organizations", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          Authorization: `Bearer ${userToken}`,
-        },
-        body: JSON.stringify({
-          data: { type: "organizations", attributes: { name: orgName } },
-        }),
-      }),
-    );
-    expect(orgRes.status).toBe(201);
-    const orgId = (await db.query.organizations.findFirst({ where: eq(organizations.name, orgName) }))?.id ?? "";
-
-    const ws = await db
-      .insert(workspaces)
-      .values({
-        id: "ws-state-test",
-        name: "state-workspace",
-        orgId: orgId,
-        locked: false,
-      })
-      .returning();
-    workspaceId = ws[0]!.id;
-  });
-
-  it("should lock a workspace", async () => {
-    const response = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/actions/lock`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-
-    expect(response.status).toBe(200);
-    const data = await response.json();
-    expect(data.data.attributes.locked).toBe(true);
-  });
-
-  it("should unlock a workspace", async () => {
-    const response = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/actions/unlock`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-
-    expect(response.status).toBe(200);
-    const data = await response.json();
-    expect(data.data.attributes.locked).toBe(false);
-  });
-
-  it("should fetch current state version (initially null/404 if not found depending on the reference format standard, but let's say 404 for no state)", async () => {
-    const response = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/current-state-version`, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-
-    expect(response.status).toBe(404);
-  });
-
-  it("should create a state version", async () => {
-    const lockResponse = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/actions/lock`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(lockResponse.status).toBe(200);
-    const rawState = JSON.stringify({
-      version: 4,
-      serial: 1,
-      lineage: "state-test",
-      terraform_version: "1.5.0",
-      resources: [],
+  let orgId: string | undefined;
+  try {
+    const name = `homelab-${seed.suffix}`;
+    const created = await request("/api/v2/organizations", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ data: { type: "organizations", attributes: { name } } }),
     });
-    const response = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/state-versions`, {
+    await expectSuccessResponse(created, 201, "organizations");
+    orgId = (await db.query.organizations.findFirst({ where: eq(organizations.name, name) }))?.id;
+    if (!orgId) throw new Error("Missing organization");
+    await db.insert(workspaces).values({ id: workspaceId, name: "state-workspace", orgId });
+    expect((await current()).status).toBe(404);
+    await lock("lock");
+    const write = (serial: number) => {
+      const raw = JSON.stringify({
+        version: 4,
+        serial,
+        lineage: seed.suffix,
+        terraform_version: "1.5.0",
+        resources: [],
+      });
+      const attributes = { serial, state: raw, md5: createHash("md5").update(raw).digest("base64") };
+      return request(`${path}/state-versions`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/vnd.api+json",
-          Authorization: `Bearer ${userToken}`,
-        },
-        body: JSON.stringify({
-          data: {
-            type: "state-versions",
-            attributes: {
-              serial: 1,
-              state: rawState,
-              md5: createHash("md5").update(rawState).digest("base64"),
-            },
-          },
-        }),
-      }),
-    );
-
-    expect(response.status).toBe(201);
-    const data = await response.json();
-    expect(data.data.type).toBe("state-versions");
-    expect(data.data.attributes.serial).toBe(1);
-
-    const currentRes = await app.handle(
-      new Request(`http://localhost/api/v2/workspaces/${workspaceId}/current-state-version`, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${userToken}` },
-      }),
-    );
-    expect(currentRes.status).toBe(200);
-    const currentData = await currentRes.json();
-    expect(currentData.data.attributes.serial).toBe(1);
-  });
+        headers,
+        body: JSON.stringify({ data: { type: "state-versions", attributes } }),
+      });
+    };
+    const version = await expectSuccessResponse(await write(1), 201, "state-versions");
+    expect(version.attributes["serial"]).toBe(1);
+    await lock("unlock");
+    expect((await write(2)).status).toBe(409);
+    const latest = await expectSuccessResponse(await current(), 200, "state-versions");
+    expect(latest.id).toBe(version.id);
+    expect(latest.attributes["serial"]).toBe(1);
+  } finally {
+    if (orgId) await deleteOrganization(orgId);
+    await cleanupSeed(seed);
+  }
 });

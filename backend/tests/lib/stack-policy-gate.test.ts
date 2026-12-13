@@ -1,4 +1,4 @@
-import { beforeAll, afterAll, expect, test } from "bun:test";
+import { beforeEach, afterEach, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { db } from "../../src/db";
 import {
@@ -24,13 +24,13 @@ const orgId = `org-${suffix}`,
   psId = `ps-${suffix}`,
   projectId = `prj-${suffix}`;
 const stack = { id: `st-${suffix}`, orgId, projectId };
-beforeAll(async () => {
+beforeEach(async () => {
   await db.insert(organizations).values({ id: orgId, name: orgId });
   await db.insert(projects).values({ id: projectId, orgId, name: "test" });
   await db.insert(stacks).values({ ...stack, name: "test" });
   await db.insert(policySets).values({ id: psId, orgId, name: "blocking", kind: "tfpolicy" });
 });
-afterAll(async () => {
+afterEach(async () => {
   await db.delete(organizations).where(eq(organizations.id, orgId));
 });
 test("only applicable policy scope blocks; exclusions are honored", async () => {
@@ -144,6 +144,8 @@ test("agent cannot claim a queued apply after policy scope is introduced", async
     agentPoolId: poolId,
     phase: "apply",
   });
+  // Introduce the blocking scope after the job is queued, before its claim.
+  await db.update(policySets).set({ global: true }).where(eq(policySets.id, psId));
   const agent = await db.query.agents.findFirst({ where: eq(agents.id, agentId) });
   expect(agent).toBeDefined();
   expect(await claimStackAgentJob(agent!)).toBeUndefined();

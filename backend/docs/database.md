@@ -31,7 +31,7 @@ SQLite runs in WAL mode with foreign keys enforced. The single process shares on
 
 Set `DATABASE_URL` to a PostgreSQL connection string. Terrence applies its schema migrations at startup. Concurrent PostgreSQL replicas serialize migration work with a session advisory lock, so only one process migrates or verifies a fresh/upgraded schema at a time.
 
-PostgreSQL is recommended when the dataset outgrows SQLite or when you need the database tooling ecosystem, and it is required for [high-availability control-plane deployments](high-availability). SQLite remains single-process only.
+PostgreSQL is recommended when the dataset outgrows SQLite or when you need the database tooling ecosystem, and it is required for [high-availability control-plane deployments](high-availability.md). SQLite remains single-process only.
 
 ## Migrations
 
@@ -75,11 +75,11 @@ Precedence (highest wins):
 
 ## Export format
 
-The Postgres-to-SQLite export is a background job (see [Operations](operations) for the endpoint list). The export artifact is a SQLite database file built with the source schema and copied rows, verified against the source snapshot (row counts, invariants, content hashes) before the job completes. Content hashing is full-table up to the full-digest limit (5000 rows by default, raisable per export via the 'full-digest-limit' attribute) for tables with a primary key; tables without one always use sampled coverage. Beyond the limit (or without a key) a first-rows sample is hashed (size via 'sample-limit', 1000 by default); the verification report states per-table coverage 'full' or 'sample' with the rows hashed, so a pass on a sampled table is never mistaken for full coverage. There is no import endpoint: feed the file to the migration wizard, which restores from it. The export does not include storage artifacts; move those separately.
+The Postgres-to-SQLite export is a background job (see [Operations](operations.md) for the endpoint list). The export artifact is a SQLite database file built with the source schema and copied rows, verified against the source snapshot (row counts, invariants, content hashes) before the job completes. Content hashing is full-table up to the full-digest limit (5000 rows by default, raisable per export via the 'full-digest-limit' attribute) for tables with a primary key; tables without one always use sampled coverage. Beyond the limit (or without a key) a first-rows sample is hashed (size via 'sample-limit', 1000 by default); the verification report states per-table coverage 'full' or 'sample' with the rows hashed, so a pass on a sampled table is never mistaken for full coverage. There is no import endpoint: feed the file to the migration wizard, which restores from it. The export does not include storage artifacts; move those separately.
 
 ## Integrity
 
-The doctor script checks SQLite integrity with the built-in integrity check. See [Operations](operations).
+The doctor script checks SQLite integrity with the built-in integrity check. See [Operations](operations.md).
 
 ## GC and retention
 
@@ -101,15 +101,19 @@ DB write latency (313) is tracked via the pool metrics window. SQLite busy/lock 
 
 SQLite scale limit (315): single-writer, WAL, no replication; recommended for small teams and dev installs. Migrate to PostgreSQL when concurrent write contention or dataset size grows. The migration wizard handles the move.
 
-Migration point (316): consider PostgreSQL when busy/lock events climb, WAL checkpoint pressure rises, or backup/restore windows lengthen. The wizard is one-click.
+Consider PostgreSQL when database lock waits increase, WAL checkpoints slow down or backups and restores take too long.
 
-## Post-copy verification (317-322)
+## Verify the copy and switch databases
 
-The SQLite-to-PostgreSQL wizard verifies row counts, full ordered content digests for tables with primary keys, foreign keys and the target migration journal. Tables without primary keys report count/FK coverage explicitly. It also checks that non-null archive references in configuration versions, policy-set versions, registry-module versions and module-test configuration versions resolve to regular files. Missing files prevent switching; the report and manifest include per-table checked/unavailable counts without paths or content.
+Keep SQLite and the destination quiet from the start of the copy through the restart. Stop external writers and wait for active work to drain. Leave the destination dedicated to this migration. The wizard takes a snapshot and checks it again before switching. It cannot mirror later writes.
 
-Encrypted database values are copied and included in content digests. This verifies preservation of the stored envelope, not decryptability of every secret. Keep the matching encryption secrets and artifact storage with the database. The round-trip test verifies decryptability of a representative encrypted value using those retained secrets.
+1. Start with an empty PostgreSQL database. The wizard encrypts the saved connection with the storage key and displays only the destination. Keep a backup of the source, keys and artifact storage together.
+2. Review the report. Terrence compares row counts, ordered content digests, foreign keys and the target migration journal. A primary key or a non-null, non-partial unique index supplies a stable order. The report identifies any legacy table checked only by count and foreign keys. Encrypted values are compared as stored. The round-trip test separately checks decryption of a representative secret.
+3. Restore any missing archives before resuming. The wizard checks configuration, policy set, registry module and module test archives. The report and manifest show counts without disclosing file paths or contents.
+4. Remove any `DATABASE_URL` override before selecting **Switch to PostgreSQL**. Terrence pauses SQLite writes, reserves the writer slot and repeats the data, journal and archive checks. The comparison ignores only the API token's last-use timestamp and the controller's heartbeat timestamp. Credential changes still block the switch. If verification or the boot file update fails, the old process resumes writes.
+5. Restart Terrence immediately. The running process stays on read-only SQLite after the boot file changes. New write requests receive HTTP 503 with `Retry-After`. Status and the admin restart action remain available with an existing session. If the session expires, restart the service manually. Confirm **PostgreSQL is active** before restoring external writers or sending traffic to the instance.
 
-After an interruption, the next status read reports `interrupted`. Restore missing artifacts if reported, then resume with the same target connection URL. The wizard replays its idempotent schema/copy steps and repeats verification before allowing a switch. The source remains the active database until the switch. Do not start a second control plane on the target during recovery.
+After an interruption, resume with the saved connection. A retry can insert missing rows, but it leaves existing target rows intact. If a changed or deleted row prevents verification, cancel and copy to a new empty destination. Cancellation keeps both databases intact. Older jobs can still contain a plaintext connection in `migration-wizard.json` until resumed. Protect that file and all backups.
 
 ## Portable invariant inventory
 

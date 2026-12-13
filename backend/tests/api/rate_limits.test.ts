@@ -1,11 +1,14 @@
+import { authenticatedRateLimitKey } from "../../src/auth";
+import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { createHash } from "node:crypto";
+import * as fc from "fast-check";
 import { inArray } from "drizzle-orm";
 import { app, fixedWindowContext } from "../../src/app";
+import { sensitivePath } from "../../src/lib/endpoint-policy";
 import { COMPATIBILITY_VERSION } from "../../src/lib/constants";
 import { db, isPostgres } from "../../src/db";
 import { distributedFixedWindowContext } from "../../src/lib/distributed-rate-limit";
-import { apiTokens, users } from "../../src/db/schema";
+import { apiTokens, users, organizations, teams } from "../../src/db/schema";
 
 type SeededUser = Readonly<{
   id: string;
@@ -30,7 +33,7 @@ async function seedUser(tokenCount: number): Promise<SeededUser> {
     await db.insert(apiTokens).values(
       tokens.map((token: string, index: number) => ({
         id: `rate-token-${crypto.randomUUID()}`,
-        token: createHash("sha256").update(token).digest("hex"),
+        token: hashAuthenticationToken(token),
         userId: id,
         description: `Rate limit token ${String(index + 1)}`,
         createdAt: Date.now(),
@@ -69,6 +72,32 @@ afterAll(async () => {
 });
 
 describe("rate limiting", () => {
+  // Regression: 032746da
+  (isPostgres ? it : it.skip)(
+    "shares one fixed window across replicas and resets exactly at the boundary",
+    async () => {
+      const prefix = `replica-${crypto.randomUUID()}`;
+      const first = distributedFixedWindowContext(prefix);
+      const second = distributedFixedWindowContext(prefix);
+      try {
+        for (const duration of [1_000, 60_000]) {
+          const start = 1_800_000_000_000;
+          const key = `client-${duration}`;
+          const hits = await Promise.all(
+            [first, second, first, second].map((replica) =>
+              Promise.resolve(replica.increment(key, duration, start + duration - 1)),
+            ),
+          );
+          expect(hits.map(({ count }) => count).sort()).toEqual([1, 2, 3, 4]);
+          expect((await second.increment(key, duration, start + duration)).count).toBe(1);
+          expect((await first.increment(key, duration, start + duration)).count).toBe(2);
+        }
+      } finally {
+        await first.kill();
+      }
+    },
+  );
+
   (isPostgres ? it : it.skip)("prunes only its own distributed limiter namespace", async () => {
     const prefix = `rate-fixture-${crypto.randomUUID()}`;
     const longWindow = distributedFixedWindowContext(`${prefix}-long`);
@@ -123,6 +152,25 @@ describe("rate limiting", () => {
     // ping requires auth (401 when unauthenticated); the property under test
     // is that the asset burst never throttles it.
     expect((await app.handle(client("/api/v1/ping"))).status).not.toBe(429);
+  });
+
+  it("separates organization and team requests behind the same IP", async () => {
+    const id = crypto.randomUUID();
+    const orgToken = crypto.randomUUID();
+    const teamToken = crypto.randomUUID();
+    await db.insert(organizations).values({ id, name: id });
+    try {
+      await db.insert(teams).values({ id, orgId: id, name: "runners" });
+      await db.insert(apiTokens).values([
+        { id: crypto.randomUUID(), orgId: id, token: hashAuthenticationToken(orgToken) },
+        { id: crypto.randomUUID(), teamId: id, token: hashAuthenticationToken(teamToken) },
+      ]);
+      const requests = [teamToken, orgToken, "expired"].map((token) => authenticatedRequest("/api/v2/ping", token));
+      await Promise.all(requests.map((req) => app.handle(req)));
+      expect(requests.map(authenticatedRateLimitKey)).toEqual([`team:${id}`, `organization:${id}`, undefined]);
+    } finally {
+      await db.delete(organizations).where(inArray(organizations.id, [id]));
+    }
   });
 
   it("shares the 60 requests/second bucket across a user's tokens", async () => {
@@ -206,6 +254,24 @@ describe("rate limiting", () => {
         body: "{}",
       });
     expect((await pollToThrottle(5, 404, (): Promise<Response> => app.handle(bootstrapRequest()))).status).toBe(429);
+  });
+
+  // Regression: c698d53
+  it("keeps OAuth and MFA in their own sensitive buckets across query variants", () => {
+    fc.assert(
+      fc.property(fc.string(), fc.string(), (state, next) => {
+        const query = new URLSearchParams({ state, next });
+        for (const [method, path] of [
+          ["GET", "/oauth/authorization"],
+          ["GET", "/oauth/authorization/complete"],
+          ["POST", "/api/v2/account/mfa/verify"],
+          ["DELETE", "/api/v2/account/mfa"],
+        ] as const) {
+          expect(sensitivePath({ method, url: `http://localhost${path}?${query}` })).toBe(path);
+        }
+      }),
+      { seed: 0xc698d53, numRuns: 32 },
+    );
   });
 
   it("applies the sensitive bucket to OAuth GET and MFA verification/removal endpoints", async () => {

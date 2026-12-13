@@ -27,7 +27,7 @@ function Table({
         <table
           data-slot="table"
           data-density={density}
-          className={cn("w-full caption-bottom text-sm tabular-nums", className)}
+          className={cn("w-full caption-bottom bg-card text-sm tabular-nums", className)}
           {...props}
         />
       </div>
@@ -36,7 +36,7 @@ function Table({
 }
 
 function TableHeader({ className, ...props }: Readonly<React.ComponentProps<"thead">>): React.JSX.Element {
-  return <thead data-slot="table-header" className={cn("bg-muted/40 [&_tr]:border-b", className)} {...props} />;
+  return <thead data-slot="table-header" className={cn("bg-muted/65 [&_tr]:border-b", className)} {...props} />;
 }
 
 function TableBody({ className, ...props }: Readonly<React.ComponentProps<"tbody">>): React.JSX.Element {
@@ -58,7 +58,7 @@ function TableRow({ className, ...props }: Readonly<React.ComponentProps<"tr">>)
     <tr
       data-slot="table-row"
       className={cn(
-        "border-b transition-colors hover:bg-muted/50 has-aria-expanded:bg-muted/50 data-[state=selected]:bg-muted",
+        "border-b transition-colors hover:bg-accent/45 has-aria-expanded:bg-muted/50 data-[state=selected]:bg-muted",
         className,
       )}
       {...props}
@@ -73,8 +73,8 @@ function TableHead({ className, ...props }: Readonly<React.ComponentProps<"th">>
       data-slot="table-head"
       className={cn(
         density === "dense"
-          ? "h-8 px-3 text-left align-middle text-xs font-medium tracking-wide text-muted-foreground whitespace-nowrap [&:has([role=checkbox])]:pr-0"
-          : "h-11 px-4 text-left align-middle text-xs font-medium tracking-wide text-muted-foreground whitespace-nowrap [&:has([role=checkbox])]:pr-0",
+          ? "h-8 px-3 text-left align-middle text-xs font-semibold text-muted-foreground whitespace-nowrap [&:has([role=checkbox])]:pr-0"
+          : "h-10 px-4 text-left align-middle text-xs font-semibold text-muted-foreground whitespace-nowrap [&:has([role=checkbox])]:pr-0",
         className,
       )}
       {...props}

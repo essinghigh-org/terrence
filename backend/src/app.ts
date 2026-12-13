@@ -5,7 +5,7 @@ import { databaseConstraint } from "./lib/database-errors";
 import { executionSetting, integerSetting } from "./lib/runtime-config";
 import { Elysia } from "elysia";
 import { parseQuery } from "elysia/parse-query";
-import { staticPlugin } from "@elysiajs/static";
+import { frontendAssets, jsonAsset } from "./lib/frontend-assets";
 import { rateLimit, type Context as RateLimitContext } from "elysia-rate-limit";
 import { join } from "path";
 import { readFileSync } from "node:fs";
@@ -13,6 +13,7 @@ import { envFlag } from "./lib/env";
 import { authPlugin, authenticatedRateLimitKey } from "./auth";
 import { distributedFixedWindowContext } from "./lib/distributed-rate-limit";
 import { isPostgres } from "./db/driver";
+import { sqliteWritesPaused } from "./db";
 import { trustedClientIpForPeer, socketPeerAddress } from "./lib/client-ip";
 import { recordRequestPeer } from "./lib/utils";
 import { oauthPlugin } from "./oauth";
@@ -21,14 +22,7 @@ import { parseTokenScopes, type TokenScopes } from "./lib/token-scopes";
 import { strongDocumentEtag } from "./lib/utils";
 import { setRequestTokenScopes, setRequestSiteAdmin, currentTokenScopes } from "./lib/request-scope";
 import { beginAuditRequest, resetAuditRequest, setAuditPrincipal } from "./lib/audit-trail";
-import {
-  applySecurityHeaders,
-  HSTS_VALUE,
-  shouldSendHsts,
-  staticCacheControl,
-  staticMimeFor,
-} from "./lib/security-headers";
-import openapiJson from "../openapi.json" with { type: "json" };
+import { applySecurityHeaders, HSTS_VALUE, shouldSendHsts } from "./lib/security-headers";
 import { recordRequestLatency, requestFinished, requestStarted } from "./lib/process-metrics";
 import { API_BODY_LIMIT_BYTES, BodyTooLargeError, readBytesWithLimit, readTextWithLimit } from "./lib/body-limit";
 import {
@@ -50,11 +44,11 @@ import {
   workspaceRunHistoryPath,
 } from "./lib/endpoint-policy";
 
-const FRONTEND_INDEX = join(import.meta.dir, "../../frontend/dist/index.html");
 const FRONTEND_DIR = join(import.meta.dir, "../../frontend/dist");
 const FRONTEND_404 = join(FRONTEND_DIR, "404.html");
 const FRONTEND_PUBLIC_404 = join(import.meta.dir, "../../frontend/public/404.html");
-const serveFrontend = (): ReturnType<typeof Bun.file> => Bun.file(FRONTEND_INDEX);
+const serveFrontend = frontendAssets(FRONTEND_DIR);
+const serveOpenApi = jsonAsset(join(import.meta.dir, "../openapi.json"));
 
 // Branded server-level error page (built from frontend/public/404.html).
 // Loaded once at startup; unknown paths get a real 404 with this page instead
@@ -293,7 +287,7 @@ function isJsonApiRequestPath(pathname: string): boolean {
 }
 
 /** Raw policy uploads and the signed approval webhook return non-JSON:API success documents. */
-function isJsonApiResponsePath(pathname: string): boolean {
+export function isJsonApiResponsePath(pathname: string): boolean {
   if (!isJsonApiEndpointPath(pathname)) return false;
   if (pathname === "/api/v2/webhooks/run-approval") return false;
   // Plan artifacts are ordinary JSON documents consumed by terraform show,
@@ -541,6 +535,11 @@ export function handleAppError(
   const { code, error, set, request } = context;
   const mutableSet = set as MutableErrorSet;
   const pathname = new URL(request.url).pathname;
+  if (sqliteWritesPaused && error instanceof Error && "code" in error && error.code === "SQLITE_READONLY") {
+    const response = migrationUnavailable(mutableSet);
+    settleErrorRequestMetrics(request, code, mutableSet.status, null);
+    return response;
+  }
   const { constraint, bodyTooLarge } = applyAppErrorStatus(error, code, mutableSet);
   settleErrorRequestMetrics(request, code, mutableSet.status, bodyTooLarge);
   return formatAppErrorResponse(error, code, pathname, constraint, bodyTooLarge, mutableSet);
@@ -789,7 +788,6 @@ function recordAfterHandleMetrics(
 
 function applyTransportSecurityHeaders(
   headers: Record<string, string | number>,
-  pathname: string,
   request: AfterHandleContext["request"],
 ): void {
   try {
@@ -799,10 +797,6 @@ function applyTransportSecurityHeaders(
   } catch {
     /* HSTS is best-effort */
   }
-  if (headers["Content-Type"] === undefined) {
-    const mime = staticMimeFor(pathname);
-    if (mime !== undefined) headers["Content-Type"] = mime;
-  }
 }
 
 function applyCacheVaryHeaders(
@@ -810,10 +804,7 @@ function applyCacheVaryHeaders(
   pathname: string,
   request: AfterHandleContext["request"],
 ): void {
-  const cacheControl = staticCacheControl(pathname);
-  if (cacheControl !== undefined) {
-    headers["Cache-Control"] = cacheControl;
-  } else if ((pathname === "/api" || pathname.startsWith("/api/")) && headers["Cache-Control"] === undefined) {
+  if ((pathname === "/api" || pathname.startsWith("/api/")) && headers["Cache-Control"] === undefined) {
     // Control-plane API responses can carry secrets/state; never let a
     // browser or shared cache persist them (avatar images set their own
     // Cache-Control intentionally, so we don't override those).
@@ -961,6 +952,7 @@ type AuthBeforeHandleContext = {
   readonly teamId?: string | null;
   readonly run?: { readonly runId: string } | null;
   readonly systemToken?: { readonly id: string } | null;
+  readonly auditToken?: { readonly id: string; readonly orgId: string };
   readonly set: unknown;
 };
 
@@ -1050,13 +1042,40 @@ function rejectScopedSiteAdminAccess(
   return undefined;
 }
 
+function migrationUnavailable(set: SetObject): AppErrorDocument {
+  const response = set as MutableErrorSet;
+  response.status = 503;
+  response.headers["Retry-After"] = "5";
+  response.headers["Cache-Control"] = "no-store";
+  response.headers["Content-Type"] = JSON_API_MEDIA_TYPE;
+  return {
+    errors: [
+      {
+        status: "503",
+        title: "Database migration",
+        detail: "Writes are paused while switching to PostgreSQL. Retry after Terrence restarts.",
+      },
+    ],
+  };
+}
+
+function migrationWriteGuard({ request, set }: Pick<RequestContext, "request" | "set">): AppErrorDocument | undefined {
+  if (!sqliteWritesPaused || request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS")
+    return;
+  if (request.method === "POST" && new URL(request.url).pathname === "/api/v2/admin/db-migration/restart") return;
+  return migrationUnavailable(set);
+}
+
 export const app = new Elysia()
   .onRequest(({ request, server, set }: RequestContext): Record<string, unknown> | undefined => {
     if (requestHostAllowed(request, server)) return undefined;
     (set as { status: number }).status = 421;
     return { errors: [{ status: "421", title: "Misdirected Request" }] };
   })
+  .onRequest(migrationWriteGuard)
   .use(authPlugin)
+  // A long upload can start before the pause and finish parsing afterward.
+  .onBeforeHandle(migrationWriteGuard)
   .onBeforeHandle(
     ({
       request,
@@ -1066,11 +1085,12 @@ export const app = new Elysia()
       teamId,
       run,
       systemToken,
+      auditToken,
       set,
     }: AuthBeforeHandleContext): Record<string, unknown> | undefined => {
       const scopesError = publishTokenScopes(token, set);
       if (scopesError !== undefined) return scopesError;
-      publishAuditPrincipal(token, user, orgId, teamId, run, systemToken);
+      publishAuditPrincipal(auditToken ?? token, user, auditToken?.orgId ?? orgId, teamId, run, systemToken);
       const pathname = new URL(request.url).pathname;
       return rejectScopedSiteAdminAccess(pathname, set);
     },
@@ -1293,12 +1313,12 @@ export const app = new Elysia()
     const headers = set.headers as Record<string, string | number>;
 
     // Browser/document shell hardening (CSP, clickjacking, referrer, robots,
-    // permissions) + static caching. Applies to every response, so static
+    // permissions). Applies to every response, so static
     // assets and SPA HTML get the same treatment as API responses.
     applySecurityHeaders(headers);
     // HSTS (137): only when Terrence knows it is behind HTTPS, so plain HTTP
     // dev/test deployments are not forced into HTTPS by a cached header.
-    applyTransportSecurityHeaders(headers, pathname, request);
+    applyTransportSecurityHeaders(headers, request);
     applyCacheVaryHeaders(headers, pathname, request);
     // 458: emit deprecation headers for compat-legacy support-bundle path.
     applyDeprecationHeaders(headers, pathname);
@@ -1323,7 +1343,7 @@ export const app = new Elysia()
   // Keep these routes below authentication, password-change, scope, and rate
   // limit hooks. The version endpoint performs outbound work and must not be
   // an unauthenticated, unbounded escape hatch from the application policy.
-  .get("/openapi.json", (): unknown => openapiJson)
+  .get("/openapi.json", ({ request }): Response => serveOpenApi(request.headers))
   .get(
     "/api/v2/available-versions",
     async ({
@@ -1354,19 +1374,6 @@ export const app = new Elysia()
       }
     },
   )
-  .use(
-    staticPlugin({
-      assets: join(import.meta.dir, "../../frontend/dist"),
-      prefix: "/",
-    }),
-  )
-  // Avatar proxy handled from the SPA catch-all (see `.get("*")` below) so it
-  // is not shadowed by the wildcard route.
-  .get("/", serveFrontend)
-  .get("/login", serveFrontend)
-  .get("/register", serveFrontend)
-  .get("/app", serveFrontend)
-  .get("/app/*", serveFrontend)
   .get(
     "*",
     async ({
@@ -1393,13 +1400,8 @@ export const app = new Elysia()
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found", detail: COMPATIBILITY_PROMISE }] };
       }
-      if (pathname === "/login" || pathname === "/app" || pathname.startsWith("/app/")) {
-        return new Response(Bun.file(FRONTEND_INDEX));
-      }
-      const filePath = join(FRONTEND_DIR, pathname);
-      if (filePath.startsWith(FRONTEND_DIR) && (await Bun.file(filePath).exists())) {
-        return new Response(Bun.file(filePath));
-      }
+      const asset = serveFrontend(pathname, request.headers);
+      if (asset !== undefined) return asset;
       // Nothing matched: return a real 404 instead of a silent 200 empty body.
       // Missing assets get a bare text 404; navigations get the branded page.
       const mutableSet = set as { status: number; headers: Record<string, string | number> };
@@ -1480,7 +1482,9 @@ export const app = new Elysia()
 // The System API has its own listener in production; privileged diagnostics
 // are deliberately not mounted on the public application listener.
 export const systemApiApp = new Elysia({ name: "system-api-listener" })
+  .onRequest(migrationWriteGuard)
   .onParse(parseBoundedRequestBody)
+  .onBeforeHandle(migrationWriteGuard)
   .use(systemHealthRoutes)
   .use(systemAdminRoutes)
   // Security-header and error-handling parity with the application listener:

@@ -35,13 +35,34 @@ afterEach((): void => {
 });
 
 describe("runtime logging configuration", () => {
+  // Regression: 6b75ccc8
+  it("keeps process-local logging settings across app startup and the first disabled-worker refresh", async () => {
+    const logging = await import("../../src/lib/log");
+    const apply = spyOn(logging, "applyLoggingSettings");
+    try {
+      await import("../../src/app");
+      // Cover the deferred startup callback and the production 1 s refresh.
+      await Bun.sleep(1_100);
+      expect(apply).not.toHaveBeenCalled();
+    } finally {
+      apply.mockRestore();
+    }
+  });
+
   it("changes the active local level without reloading the process", () => {
     const logSpy = spyOn(console, "log").mockImplementation((): void => {
       /* suppress test output */
     });
     try {
       applyLoggingSettings({ "log-level": "error", "syslog-targets": [] });
-      log.info("hidden at error level");
+      let reads = 0;
+      log.info("hidden at error level", {
+        get expensive(): number {
+          reads += 1;
+          return 7;
+        },
+      });
+      expect(reads).toBe(0);
       expect(logSpy).not.toHaveBeenCalled();
 
       applyLoggingSettings({ "log-level": "debug", "syslog-targets": [] });
@@ -49,6 +70,51 @@ describe("runtime logging configuration", () => {
       expect(logSpy).toHaveBeenCalledTimes(1);
     } finally {
       logSpy.mockRestore();
+    }
+  });
+
+  // Regression: f5e9683 fb4cfbe
+  it("sends the same redacted event to both collectors and the console across hostname changes", async () => {
+    const first = await openCollector();
+    const second = await openCollector();
+    const capture = spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      for (const host of ["lab-alpha", "lab-beta"]) {
+        applyLoggingSettings({
+          enabled: true,
+          "log-level": "debug",
+          "syslog-level": "debug",
+          "syslog-format": "json",
+          "syslog-hostname": host,
+          "syslog-targets": [first, second].map(({ port }) => "udp://127.0.0.1:" + String(port)),
+        });
+        const delivered = [first, second].map(
+          ({ socket }) =>
+            new Promise<void>((resolve) => {
+              socket.once("message", () => {
+                resolve();
+              });
+            }),
+        );
+        log.info("token='secret-marker'; kept=yes", { accessToken: "secret-marker", count: 1 });
+        await Promise.all(delivered);
+        const wire = first.received.at(-1) ?? "";
+        expect(second.received.at(-1)).toBe(wire);
+        expect(wire).not.toContain("secret-marker");
+        const local = JSON.parse(capture.mock.calls.at(-1)?.[0] as string);
+        expect(local.message).toBe("token=[REDACTED]; kept=yes");
+        expect(JSON.parse(wire)).toMatchObject({
+          hostname: host,
+          timestamp: local.timestamp,
+          message: local.message,
+          accessToken: "[REDACTED]",
+          count: 1,
+        });
+      }
+    } finally {
+      capture.mockRestore();
+      first.socket.close();
+      second.socket.close();
     }
   });
 

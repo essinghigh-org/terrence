@@ -22,6 +22,11 @@ let refreshableSession = false;
 // login invalidates its eventual response even if fetch has already completed.
 let authGeneration = 0;
 
+/** Opaque session key for sharing reads without retaining bearer tokens. */
+export function getAuthGeneration(): number {
+  return authGeneration;
+}
+
 function clearAuthMemory(): void {
   authGeneration += 1;
   accessToken = null;
@@ -160,6 +165,9 @@ export function isRefreshableSession(): boolean {
 
 export function setAuthToken(token: string, expiresAt?: string | number | null, refreshable = false): void {
   authGeneration += 1;
+  // Only an explicit login replaces the account. A background refresh
+  // calls storeAuthToken directly and preserves the active user's views.
+  clearActiveUserIdentity();
   storeAuthToken(token, expiresAt, refreshable);
 }
 
@@ -330,12 +338,14 @@ function shouldRetryWorkspace404(
   // succeeded with HrTW… after a refresh. Retry a single 404 via the
   // refresh cookie when in a refreshable session so the correct principal
   // is picked up without surfacing "Run history may be out of date".
+  // README is optional. A workspace with no run or no README in its latest
+  // archive returns 404 by design. Only refresh that read on expiry or 401.
   return (
     status === 404 &&
     ["GET", "HEAD"].includes((method ?? "GET").toUpperCase()) &&
     hasUsableToken(token) &&
     isRefreshableSession() &&
-    /\/api\/v2\/workspaces\/[^/]+\/(runs|state-versions|vars|varsets|resources|dependency-graph|current-state-version-outputs|readme)$/.test(
+    /\/api\/v2\/workspaces\/[^/]+\/(runs|state-versions|vars|varsets|resources|dependency-graph|current-state-version-outputs)$/.test(
       url.split("?")[0] ?? url,
     ) &&
     !isAuthEndpoint(url)

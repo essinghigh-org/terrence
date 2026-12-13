@@ -44,7 +44,7 @@ export const TFP_API_VERSION = envText(process.env["TERRENCE_TFP_API_VERSION"]) 
  * (issue #643) so provider users hitting an unknown path learn the scope
  * instead of guessing. Mirrors the README and compatibility doc wording. */
 export const COMPATIBILITY_PROMISE =
-  "Terrence supports the hashicorp/tfe provider surface, Terraform/OpenTofu remote workflows, and the product API; general TFE or HCP parity is not a goal.";
+  "Terrence does not recognize this endpoint. Check the path and method. See /app/docs/compatibility for supported hashicorp/tfe and Terraform/OpenTofu workflows.";
 
 export const NOTIFICATION_DESTINATIONS = ["generic", "slack", "discord", "microsoft-teams", "email"] as const;
 export type NotificationDestination = (typeof NOTIFICATION_DESTINATIONS)[number];

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "version": 1,
+  "version": 2,
   "name": "hashicorp/tfe provider lifecycle contract",
   "_comment": "A provider schema entry is inventory only. A priority family is fully exercised only when its named fixture reports every required behavior with a passing status.",
   "behaviors": [
@@ -20,7 +20,9 @@
     "normalized-state-convergence",
     "destroy-retains-enablement",
     "recreate-already-enabled",
-    "destroy-restores-settings"
+    "destroy-restores-settings",
+    "same-id-after-import",
+    "api-readback"
   ],
   "fixtures": [
     {
@@ -35,7 +37,8 @@
       "label": "Workspace HYOK metadata",
       "priority": true,
       "resources": ["tfe_workspace_hyok_enabled"],
-      "required_behaviors": ["create", "read", "refresh-twice", "no-op-plan", "second-apply-noop", "destroy", "normalized-state-convergence", "import-minimal", "no-op-plan-after-import", "destroy-retains-enablement", "recreate-already-enabled"]
+      "required_behaviors": ["create", "read", "refresh-twice", "no-op-plan", "second-apply-noop", "destroy", "normalized-state-convergence", "import-minimal", "no-op-plan-after-import", "destroy-retains-enablement", "recreate-already-enabled", "same-id-after-import"],
+      "addresses": ["tfe_workspace_hyok_enabled.ws_hyok"]
     },
     {
       "id": "variables-and-sets-lifecycle",
@@ -49,7 +52,16 @@
       "label": "Variable-set optional transitions",
       "priority": true,
       "resources": ["tfe_variable_set"],
-      "required_behaviors": ["update", "clear-optional", "restore-optional", "no-op-plan"]
+      "required_behaviors": ["update", "clear-optional", "restore-optional", "no-op-plan", "api-readback"],
+      "addresses": ["tfe_variable_set.vs"]
+    },
+    {
+      "id": "organization-execution-defaults",
+      "label": "Organization execution defaults",
+      "priority": true,
+      "resources": ["tfe_organization_default_settings"],
+      "addresses": ["tfe_organization_default_settings.ods"],
+      "required_behaviors": ["update", "clear-optional", "api-readback", "no-op-plan", "normalized-state-convergence"]
     },
     {
       "id": "teams-and-projects-lifecycle",
@@ -63,7 +75,16 @@
       "label": "Minimal team import",
       "priority": true,
       "resources": ["tfe_team"],
-      "required_behaviors": ["import-minimal", "no-op-plan-after-import"]
+      "required_behaviors": ["import-minimal", "no-op-plan-after-import", "same-id-after-import"],
+      "addresses": ["tfe_team.team"]
+    },
+    {
+      "id": "resource-imports",
+      "label": "Import existing objects and assignments",
+      "priority": true,
+      "resources": ["tfe_project", "tfe_workspace", "tfe_workspace_settings", "tfe_policy_set", "tfe_variable_set", "tfe_workspace_variable_set", "tfe_project_variable_set", "tfe_variable", "tfe_registry_provider"],
+      "addresses": ["tfe_project.proj", "tfe_workspace.ws", "tfe_workspace.ws2", "tfe_workspace_settings.ws_settings", "tfe_policy_set.native_managed", "tfe_variable_set.vs", "tfe_workspace_variable_set.ws_vs", "tfe_project_variable_set.proj_vs", "tfe_variable.var", "tfe_variable.vs_var", "tfe_registry_provider.regprov"],
+      "required_behaviors": ["import-minimal", "no-op-plan-after-import", "same-id-after-import"]
     },
     {
       "id": "policies-lifecycle",

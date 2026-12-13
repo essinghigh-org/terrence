@@ -9,6 +9,12 @@ function directUploadBytes(body: unknown): Uint8Array | null {
   return new TextEncoder().encode(JSON.stringify(body));
 }
 
+// A stream may reject without a reason. Preserve that failure before cleanup
+// so undefined can only mean that every chunk and close succeeded.
+function streamFailure(reason: unknown): Error {
+  return reason instanceof Error ? reason : new Error("upload stream failed", { cause: reason });
+}
+
 async function writeUploadStream(
   // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- the stream reader is consumed (read/cancel) by design
   reader: ReadableStreamDefaultReader<Uint8Array>,
@@ -17,7 +23,7 @@ async function writeUploadStream(
 ): Promise<number> {
   const file = await open(path, "w", 0o600);
   let total = 0;
-  let failure: unknown;
+  let failure: Error | undefined;
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -32,21 +38,20 @@ async function writeUploadStream(
       }
     }
   } catch (error: unknown) {
-    failure = error;
+    failure = streamFailure(error);
   } finally {
     try {
       await file.close();
     } catch (error: unknown) {
-      failure ??= error;
+      failure ??= streamFailure(error);
     }
     try {
       await reader.cancel();
     } catch (error: unknown) {
-      failure ??= error;
+      failure ??= streamFailure(error);
     }
   }
-  if (failure !== undefined)
-    throw failure instanceof Error ? failure : new Error("upload stream failed", { cause: failure });
+  if (failure !== undefined) throw failure;
   if (total === 0) throw new Error("empty");
   return total;
 }

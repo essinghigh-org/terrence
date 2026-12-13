@@ -1,7 +1,7 @@
 import { oidcSigningAlgorithms, validateSettings } from "../../lib/settings-contract";
 // Shared admin helpers (split from routes/admin.ts).
 import { db, isPostgres } from "../../db";
-import type { users, organizations, workspaces, runs } from "../../db/schema";
+import type { users, organizations } from "../../db/schema";
 import { registryPartnerships, samlSettings, adminSettings } from "../../db/schema";
 import { eq } from "drizzle-orm";
 import { AvatarService } from "../../lib/avatars";
@@ -73,8 +73,6 @@ export async function operationsSettingsResource(): Promise<Record<string, unkno
 }
 export type UserItem = DeepReadonly<typeof users.$inferSelect>;
 export type OrgItem = DeepReadonly<typeof organizations.$inferSelect>;
-export type WsItem = DeepReadonly<typeof workspaces.$inferSelect>;
-export type RunItem = DeepReadonly<typeof runs.$inferSelect>;
 export type VerItem = Readonly<{
   readonly id: string;
   readonly version: string;
@@ -426,33 +424,6 @@ export function samlInput(
     },
   };
 }
-export function gravatarUrl(email: string | null | undefined): string | null {
-  const addr = (email ?? "").trim().toLowerCase();
-  // Use a simple hash via built-in SHA-256 if available, otherwise fall back to a deterministic placeholder
-  const hash =
-    addr === ""
-      ? "00000000000000000000000000000000"
-      : Array.from(
-          new Uint8Array(
-            // Synchronous fallback: encode manually
-            // We use a btoa-based digest approximation; for correctness we compute MD5-style hex of email
-            // Since we cannot do crypto.subtle synchronously here, use a djb2 hex stretch
-            ((): ArrayBuffer => {
-              let h = 5381;
-              for (let i = 0; i < addr.length; i++) h = ((h * 33) ^ addr.charCodeAt(i)) >>> 0;
-              const buf = new Uint8Array(16);
-              for (let i = 0; i < 16; i++) {
-                buf[i] = (h >> ((i % 4) * 8)) & 0xff;
-              }
-              return buf.buffer;
-            })(),
-          ),
-        )
-          .map((b: number): string => b.toString(16).padStart(2, "0"))
-          .join("");
-  const raw = `https://www.gravatar.com/avatar/${hash}?s=80&d=identicon`;
-  return AvatarService.resolveUrl("user-gravatar", raw);
-}
 export function adminUserResource(u: UserItem): Record<string, unknown> {
   return {
     id: u.id,
@@ -469,7 +440,7 @@ export function adminUserResource(u: UserItem): Record<string, unknown> {
       "is-suspended": (u as Record<string, unknown>)["isSuspended"] === true,
       "must-change-password": u.mustChangePassword === true,
       "can-reset-password": u.ssoProvider === null && !u.passwordHash.startsWith("$disabled$"),
-      "avatar-url": gravatarUrl(u.email),
+      "avatar-url": AvatarService.userUrl(u.email),
     },
   };
 }
@@ -493,6 +464,7 @@ export function adminOrganizationResource(org: OrgItem): Record<string, unknown>
       // actual setting (Terraform vs OpenTofu) instead of a hardcoded fallback.
       // Keyed "default-iac-binary" to match the public organization resource.
       "default-iac-binary": org.defaultIacBinary ?? "terraform",
+      "default-terraform-version": org.defaultTerraformVersion ?? "latest",
     },
   };
 }

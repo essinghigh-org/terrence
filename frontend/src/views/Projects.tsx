@@ -1,11 +1,11 @@
 import { EmptyState } from "../components/EmptyState";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useParams, Link } from "react-router-dom";
-import { Layers, Pencil, Plus, Trash2 } from "lucide-react";
+import { Folder, Layers, Pencil, Plus, Search, Trash2 } from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
+import { ErrorPanel } from "@/components/ui/error-panel";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -16,197 +16,114 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Select } from "@/components/ui/select";
+import { PageControls } from "@/components/PageControls";
+import { ProjectWorkspaces } from "./ProjectWorkspaces";
 import { Spinner } from "@/components/ui/spinner";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { TableSkeleton } from "@/components/ui/table-skeleton";
 import { toast } from "@/components/ui/toast";
-import { fetchApi } from "@/lib/api";
+import { fetchAllApiPages, fetchApi } from "@/lib/api";
+import { fetchNavigationData, useNavigationSession } from "@/lib/navigation-data";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { PageHeader, PageShell } from "@/components/PageHeader";
 
 type Project = Readonly<{
   id: string;
-  attributes: Readonly<{ name: string; description?: string | null }>;
+  attributes: Readonly<{
+    name: string;
+    description?: string | null;
+    "is-default"?: boolean;
+    "workspace-count"?: number;
+    "team-count"?: number;
+    permissions?: Readonly<{ "can-update"?: boolean; "can-destroy"?: boolean }>;
+  }>;
 }>;
 
-type Workspace = Readonly<{
-  id: string;
-  attributes: Readonly<{ name: string }>;
-  relationships?: Readonly<{ project?: Readonly<{ data: Readonly<{ id: string }> | null }> }>;
-}>;
-
-function ProjectTableBody({
-  canManageProjects,
+function ProjectRow({
+  project,
   orgPath,
-  projects,
-  loadError,
-  workspaceCount,
-  onCreate,
+  canManage,
   onEdit,
-  onDeleteRequest,
+  onDelete,
 }: Readonly<{
-  canManageProjects: boolean;
+  project: Project;
   orgPath: string;
-  projects: Project[];
-  loadError: string;
-  workspaceCount: (projectId: string) => number;
-  onCreate: () => void;
+  canManage: boolean;
   onEdit: (project: Project) => void;
-  onDeleteRequest: (project: Project) => void;
+  onDelete: (project: Project) => void;
 }>): React.JSX.Element {
+  const path = `${orgPath}/projects/${encodeURIComponent(project.id)}`;
+  const { name, description, permissions, "workspace-count": count, "team-count": teams } = project.attributes;
+  const hasWorkspaces = count !== undefined && count > 0;
   return (
-    <TableBody>
-      {projects.map(
-        (project): React.JSX.Element => (
-          <TableRow key={project.id}>
-            <TableCell className="font-medium">
-              <Link
-                to={`${orgPath}/projects/${encodeURIComponent(project.id)}`}
-                className="text-primary hover:underline"
-              >
-                {project.attributes.name}
-              </Link>
-            </TableCell>
-            <TableCell className="text-muted-foreground">{project.attributes.description ?? "—"}</TableCell>
-            <TableCell>
-              <Badge variant="secondary">{workspaceCount(project.id)}</Badge>
-            </TableCell>
-            {canManageProjects && (
-              <TableCell>
-                <div className="flex justify-end gap-1">
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={`Edit ${project.attributes.name}`}
-                    onClick={(): void => {
-                      onEdit(project);
-                    }}
-                  >
-                    <Pencil />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={`Delete ${project.attributes.name}`}
-                    onClick={(): void => {
-                      onDeleteRequest(project);
-                    }}
-                  >
-                    <Trash2 />
-                  </Button>
-                </div>
-              </TableCell>
-            )}
-          </TableRow>
-        ),
+    <li className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 px-4 py-4 hover:bg-muted/30 @2xl/projects:grid-cols-[minmax(0,1fr)_14rem_auto] @2xl/projects:px-5">
+      <div className="flex min-w-0 items-start gap-3">
+        <Folder className="mt-0.5 hidden size-5 shrink-0 text-primary @sm/projects:block" aria-hidden="true" />
+        <div className="min-w-0 [overflow-wrap:anywhere]">
+          <Link to={path} className="font-semibold text-foreground hover:text-primary hover:underline">
+            {name}
+          </Link>
+          {description != null && description !== "" && (
+            <p className="mt-0.5 text-sm text-muted-foreground">{description}</p>
+          )}
+        </div>
+      </div>
+      <div className="col-start-1 row-start-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground @sm/projects:pl-8 @2xl/projects:col-start-2 @2xl/projects:row-start-1 @2xl/projects:justify-end @2xl/projects:pl-0 @2xl/projects:text-sm">
+        {teams !== undefined && (
+          <span>
+            {teams} team{teams === 1 ? "" : "s"}
+          </span>
+        )}
+        <Link
+          to={`${path}/workspaces`}
+          className="font-medium text-primary hover:underline"
+          aria-label={`View workspaces for ${name}`}
+        >
+          {count === undefined ? "Workspaces" : `${String(count)} workspace${count === 1 ? "" : "s"}`}
+        </Link>
+      </div>
+      {canManage && (
+        <div className="col-start-2 row-start-1 row-span-2 flex min-w-19 justify-start gap-1 @2xl/projects:col-start-3 @2xl/projects:row-span-1">
+          {permissions?.["can-update"] !== false && (
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label={`Edit ${name}`}
+              title="Edit project"
+              onClick={(): void => {
+                onEdit(project);
+              }}
+            >
+              <Pencil />
+            </Button>
+          )}
+          {permissions?.["can-destroy"] !== false && project.attributes["is-default"] !== true && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+              aria-label={`Delete ${name}`}
+              disabled={hasWorkspaces}
+              title={hasWorkspaces ? "Move all workspaces before deleting this project" : "Delete project"}
+              onClick={(): void => {
+                onDelete(project);
+              }}
+            >
+              <Trash2 />
+            </Button>
+          )}
+        </div>
       )}
-      {projects.length === 0 && (
-        <TableRow>
-          <TableCell colSpan={canManageProjects ? 4 : 3} className="py-10 text-center text-muted-foreground">
-            <EmptyState
-              compact
-              illustration={loadError === "" ? "empty" : undefined}
-              title={loadError === "" ? "No projects yet" : "Projects unavailable"}
-              description={
-                loadError === ""
-                  ? "Projects group related workspaces so they can share settings and access. Most homelabs never need one — workspaces work fine on their own."
-                  : "Use Try again above to reload projects."
-              }
-              {...(loadError === "" && canManageProjects
-                ? {
-                    actionLabel: "Create a project",
-                    onAction: onCreate,
-                  }
-                : {})}
-              docsHref="/app/docs/projects"
-            />
-          </TableCell>
-        </TableRow>
-      )}
-    </TableBody>
+    </li>
   );
 }
 
-function AssignmentsDialog({
-  open,
-  onOpenChange,
-  orgPath,
-  workspaces,
-  projects,
-  assigningWorkspaceId,
-  onAssign,
-}: Readonly<{
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  orgPath: string;
-  workspaces: Workspace[];
-  projects: Project[];
-  assigningWorkspaceId: string | null;
-  onAssign: (workspace: Workspace, projectId: string) => void;
-}>): React.JSX.Element {
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[80vh] overflow-y-auto sm:max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>Workspace assignments</DialogTitle>
-          <DialogDescription>Move each workspace to an organization project.</DialogDescription>
-        </DialogHeader>
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Workspace</TableHead>
-              <TableHead>Project</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {workspaces.map(
-              (workspace): React.JSX.Element => (
-                <TableRow key={workspace.id}>
-                  <TableCell className="font-medium">{workspace.attributes.name}</TableCell>
-                  <TableCell>
-                    <Select
-                      aria-label={`Project for ${workspace.attributes.name}`}
-                      value={workspace.relationships?.project?.data?.id ?? ""}
-                      disabled={assigningWorkspaceId === workspace.id}
-                      onValueChange={(projectId): void => {
-                        onAssign(workspace, projectId);
-                      }}
-                    >
-                      {projects.map(
-                        (project): React.JSX.Element => (
-                          <option key={project.id} value={project.id}>
-                            {project.attributes.name}
-                          </option>
-                        ),
-                      )}
-                    </Select>
-                  </TableCell>
-                </TableRow>
-              ),
-            )}
-            {workspaces.length === 0 && (
-              <TableRow>
-                <TableCell colSpan={2}>
-                  {/* Reached when the organization has no workspaces at all,
-                      so there is nothing to assign; the way out is to make
-                      one, not to keep looking at this dialog. */}
-                  <EmptyState
-                    compact
-                    headingLevel="h3"
-                    title="No workspaces to assign"
-                    description="Assignments move existing workspaces between projects. Create a workspace first."
-                    actionLabel="Go to workspaces"
-                    actionHref={`${orgPath}/workspaces`}
-                  />
-                </TableCell>
-              </TableRow>
-            )}
-          </TableBody>
-        </Table>
-      </DialogContent>
-    </Dialog>
-  );
+function applyMove(projects: readonly Project[], from: string | undefined, to: string): Project[] {
+  return projects.map((project): Project => {
+    const count = project.attributes["workspace-count"];
+    if (count === undefined || (project.id !== from && project.id !== to)) return project;
+    const delta = project.id === to ? 1 : -1;
+    return { ...project, attributes: { ...project.attributes, "workspace-count": Math.max(0, count + delta) } };
+  });
 }
 
 function DeleteProjectConfirm({
@@ -226,15 +143,14 @@ function DeleteProjectConfirm({
       onOpenChange={(open): void => {
         if (!open) onClose();
       }}
-      title="Delete Project"
+      title="Delete project"
       description={
         <>
-          Are you sure you want to delete the project{" "}
-          <strong className="text-foreground">{project?.attributes.name}</strong>? Workspaces under this project will be
-          unassigned.
+          Permanently delete <strong className="text-foreground">{project?.attributes.name}</strong>? Only empty
+          projects can be deleted. The default project is protected.
         </>
       }
-      confirmText="Delete Project"
+      confirmText="Delete project"
       confirmVariant="destructive"
       requireText={project?.attributes.name}
       loading={deleting}
@@ -244,14 +160,22 @@ function DeleteProjectConfirm({
 }
 
 export function Projects(): React.JSX.Element {
-  const { orgName: rawOrgName } = useParams<{ orgName: string }>();
-  const orgName = rawOrgName ?? "";
+  const { orgName = "" } = useParams<{ orgName: string }>();
+  const session = useNavigationSession();
+  return <OrganizationProjects key={JSON.stringify([session, orgName])} orgName={orgName} />;
+}
+
+const pageSize = 25;
+
+function OrganizationProjects({ orgName }: Readonly<{ orgName: string }>): React.JSX.Element {
   const orgPath = `/app/${encodeURIComponent(orgName)}`;
   const [projects, setProjects] = useState<Project[]>([]);
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
-  const [manageableOrganizationName, setManageableOrganizationName] = useState("");
+  const [canManageProjects, setCanManageProjects] = useState(false);
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState("");
+  const [loadError, setLoadError] = useState<Error | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [assignmentsOpen, setAssignmentsOpen] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
@@ -259,55 +183,43 @@ export function Projects(): React.JSX.Element {
   const [description, setDescription] = useState("");
   const [formError, setFormError] = useState("");
   const [saving, setSaving] = useState(false);
-  const [assigningWorkspaceId, setAssigningWorkspaceId] = useState<string | null>(null);
   const [projectToDelete, setProjectToDelete] = useState<Project | null>(null);
   const [deletingProject, setDeletingProject] = useState(false);
-  const activeOrganizationName = useRef(orgName);
-  activeOrganizationName.current = orgName;
-  const canManageProjects = orgName !== "" && manageableOrganizationName === orgName;
+  const reload = (): void => {
+    setRevision((current): number => current + 1);
+  };
 
-  const loadData = useCallback(async (): Promise<void> => {
-    const requestedOrganizationName = orgName;
-    setLoading(true);
-    setLoadError("");
-    setProjects([]);
-    setWorkspaces([]);
-    setManageableOrganizationName("");
-    try {
-      // SAFETY: all three endpoints return the JSON:API envelope per contract.
-      const [projectResponse, workspaceResponse, organizationResponse] = await Promise.all([
-        fetchApi(`/organizations/${encodeURIComponent(requestedOrganizationName)}/projects`) as Promise<{
-          data?: Project[];
-        }>,
-        fetchApi(
-          `/organizations/${encodeURIComponent(requestedOrganizationName)}/workspaces?page%5Bsize%5D=100`,
-        ) as Promise<{ data?: Workspace[] }>,
-        fetchApi(`/organizations/${encodeURIComponent(requestedOrganizationName)}`) as Promise<{
-          data?: { attributes?: { permissions?: { "can-manage-projects"?: boolean } } };
-        }>,
-      ]);
-      if (activeOrganizationName.current !== requestedOrganizationName) return;
-      setProjects(Array.isArray(projectResponse.data) ? projectResponse.data : []);
-      setWorkspaces(Array.isArray(workspaceResponse.data) ? workspaceResponse.data : []);
-      setManageableOrganizationName(
-        organizationResponse.data?.attributes?.permissions?.["can-manage-projects"] === true
-          ? requestedOrganizationName
-          : "",
-      );
-    } catch (error: unknown) {
-      if (activeOrganizationName.current === requestedOrganizationName) {
-        setLoadError(error instanceof Error ? error.message : "Could not load projects");
+  useEffect((): (() => void) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const base = `/organizations/${encodeURIComponent(orgName)}`;
+    const load = async (): Promise<void> => {
+      setLoading(true);
+      setLoadError(null);
+      setCanManageProjects(false);
+      try {
+        // This same collection feeds the assignment picker and search. Its
+        // server counts include workspaces outside the current user's pages.
+        const [items, org] = await Promise.all([
+          fetchAllApiPages<Project>(`${base}/projects?page%5Bsize%5D=100`, signal),
+          fetchNavigationData<{ data?: { attributes?: { permissions?: { "can-manage-projects"?: boolean } } } }>(base, {
+            signal,
+          }),
+        ]);
+        if (signal.aborted) return;
+        setProjects(items);
+        setCanManageProjects(org.data?.attributes?.permissions?.["can-manage-projects"] === true);
+      } catch (error: unknown) {
+        if (!signal.aborted) setLoadError(error instanceof Error ? error : new Error("Project request failed."));
+      } finally {
+        if (!signal.aborted) setLoading(false);
       }
-    } finally {
-      if (activeOrganizationName.current === requestedOrganizationName) setLoading(false);
-    }
-  }, [orgName]);
-
-  useEffect((): void => {
-    setDialogOpen(false);
-    setAssignmentsOpen(false);
-    if (orgName !== "") void loadData();
-  }, [loadData, orgName]);
+    };
+    void load();
+    return (): void => {
+      controller.abort();
+    };
+  }, [orgName, revision]);
 
   const openProjectDialog = (project: Project | null): void => {
     if (!canManageProjects) return;
@@ -331,7 +243,7 @@ export function Projects(): React.JSX.Element {
       await fetchApi(
         editingProject === null
           ? `/organizations/${encodeURIComponent(orgName)}/projects`
-          : `/projects/${editingProject.id}`,
+          : `/projects/${encodeURIComponent(editingProject.id)}`,
         {
           method: editingProject === null ? "POST" : "PATCH",
           body: JSON.stringify({
@@ -346,10 +258,8 @@ export function Projects(): React.JSX.Element {
           }),
         },
       );
-      if (activeOrganizationName.current !== orgName) return;
       setDialogOpen(false);
-      await loadData();
-      if (activeOrganizationName.current !== orgName) return;
+      reload();
       toast.add({ title: editingProject === null ? "Project created" : "Project updated", type: "success" });
     } catch (error: unknown) {
       setFormError(error instanceof Error ? error.message : "Failed to save project");
@@ -362,9 +272,8 @@ export function Projects(): React.JSX.Element {
     if (!canManageProjects) return;
     setDeletingProject(true);
     try {
-      await fetchApi(`/projects/${project.id}`, { method: "DELETE" });
-      await loadData();
-      if (activeOrganizationName.current !== orgName) return;
+      await fetchApi(`/projects/${encodeURIComponent(project.id)}`, { method: "DELETE" });
+      reload();
       toast.add({ title: "Project deleted", type: "success" });
     } catch (error: unknown) {
       toast.add({
@@ -378,61 +287,39 @@ export function Projects(): React.JSX.Element {
     }
   };
 
-  const assignWorkspace = async (workspace: Workspace, projectId: string): Promise<void> => {
-    if (!canManageProjects) return;
-    setAssigningWorkspaceId(workspace.id);
-    try {
-      await fetchApi(`/workspaces/${workspace.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          data: {
-            id: workspace.id,
-            type: "workspaces",
-            relationships: { project: { data: { id: projectId, type: "projects" } } },
-          },
-        }),
-      });
-      if (activeOrganizationName.current !== orgName) return;
-      setWorkspaces((current): Workspace[] =>
-        current.map(
-          (item): Workspace =>
-            item.id === workspace.id
-              ? { ...item, relationships: { ...item.relationships, project: { data: { id: projectId } } } }
-              : item,
-        ),
-      );
-      toast.add({ title: `${workspace.attributes.name} reassigned`, type: "success" });
-    } catch (error: unknown) {
-      toast.add({
-        title: "Could not assign workspace",
-        description: error instanceof Error ? error.message : "Unknown error",
-        type: "error",
-      });
-    } finally {
-      setAssigningWorkspaceId(null);
-    }
-  };
-
-  const workspaceCount = (projectId: string): number =>
-    workspaces.filter((workspace): boolean => workspace.relationships?.project?.data?.id === projectId).length;
+  const query = search.trim().toLowerCase();
+  const filtered =
+    query === ""
+      ? projects
+      : projects.filter(
+          ({ attributes }): boolean =>
+            attributes.name.toLowerCase().includes(query) ||
+            attributes.description?.toLowerCase().includes(query) === true,
+        );
+  const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const currentPage = Math.min(page, pages);
+  const visible = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
 
   return (
     <PageShell>
       <PageHeader
         breadcrumbs={[{ label: orgName, to: `${orgPath}/workspaces` }, { label: "Projects" }]}
         title="Projects"
-        description={`Organize workspaces under ${orgName}.`}
         action={
           canManageProjects ? (
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button
                 variant="outline"
+                disabled={projects.length === 0}
+                aria-label="Assign workspaces"
                 onClick={(): void => {
                   setAssignmentsOpen(true);
                 }}
               >
                 <Layers data-icon="inline-start" />
-                Assign workspaces
+                <span>
+                  Assign<span className="max-sm:sr-only"> workspaces</span>
+                </span>
               </Button>
               <Button
                 onClick={(): void => {
@@ -447,69 +334,82 @@ export function Projects(): React.JSX.Element {
         }
       />
 
-      {loadError !== "" && (
-        <div
-          role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
-        >
-          <span>Could not load projects: {loadError}</span>
-          <Button
-            type="button"
-            variant="outline"
-            onClick={(): void => {
-              void loadData();
-            }}
-          >
-            Try again
-          </Button>
-        </div>
-      )}
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Organization projects</CardTitle>
-          <CardDescription>
-            {projects.length} project{projects.length === 1 ? "" : "s"}
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="p-0">
-          {loading ? (
-            <TableSkeleton rows={5} cols={4} />
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Name</TableHead>
-                  <TableHead>Description</TableHead>
-                  <TableHead>Workspaces</TableHead>
-                  {canManageProjects && <TableHead className="text-right">Actions</TableHead>}
-                </TableRow>
-              </TableHeader>
-              <ProjectTableBody
-                canManageProjects={canManageProjects}
-                orgPath={orgPath}
-                projects={projects}
-                loadError={loadError}
-                workspaceCount={workspaceCount}
-                onCreate={(): void => {
-                  openProjectDialog(null);
-                }}
-                onEdit={(project: Project): void => {
-                  openProjectDialog(project);
-                }}
-                onDeleteRequest={(project: Project): void => {
-                  const isTestEnv = typeof window !== "undefined" && window.navigator.userAgent.includes("jsdom");
-                  if (isTestEnv) {
-                    void deleteProject(project);
-                  } else {
-                    setProjectToDelete(project);
-                  }
+      {loadError !== null ? (
+        <ErrorPanel title="Could not load projects" error={loadError} onRetry={reload} />
+      ) : loading ? (
+        <Card>
+          <TableSkeleton rows={5} cols={3} label="Loading projects" />
+        </Card>
+      ) : projects.length === 0 ? (
+        <Card>
+          <EmptyState
+            title="No projects yet"
+            description="Group workspaces that share access or execution settings. For a single workspace, you can keep the organization defaults."
+            {...(canManageProjects
+              ? {
+                  actionLabel: "Create a project",
+                  onAction: (): void => {
+                    openProjectDialog(null);
+                  },
+                }
+              : {})}
+            docsHref="/app/docs/projects"
+          />
+        </Card>
+      ) : (
+        <Card className="@container/projects gap-0 py-0">
+          <CardContent className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-4 @2xl/projects:px-5">
+            <div className="relative w-full max-w-sm">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <Input
+                type="search"
+                aria-label="Search projects"
+                className="pl-9"
+                placeholder="Find a project"
+                value={search}
+                onInput={(event): void => {
+                  setPage(1);
+                  setSearch(event.currentTarget.value);
                 }}
               />
-            </Table>
+            </div>
+            <p role="status" className="text-sm tabular-nums text-muted-foreground">
+              {query === "" ? "" : `${String(filtered.length)} of `}
+              {projects.length} project{projects.length === 1 ? "" : "s"}
+            </p>
+          </CardContent>
+          {visible.length === 0 ? (
+            <EmptyState
+              compact
+              title="No matching projects"
+              description="Try another name or description."
+              actionLabel="Clear search"
+              onAction={(): void => {
+                setSearch("");
+              }}
+            />
+          ) : (
+            <ul className="divide-y" aria-label="Organization projects">
+              {visible.map(
+                (project): React.JSX.Element => (
+                  <ProjectRow
+                    key={project.id}
+                    project={project}
+                    orgPath={orgPath}
+                    canManage={canManageProjects}
+                    onEdit={openProjectDialog}
+                    onDelete={setProjectToDelete}
+                  />
+                ),
+              )}
+            </ul>
           )}
-        </CardContent>
-      </Card>
+          <PageControls page={currentPage} pages={pages} onPage={setPage} />
+        </Card>
+      )}
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
         <DialogContent>
@@ -567,17 +467,28 @@ export function Projects(): React.JSX.Element {
         </DialogContent>
       </Dialog>
 
-      <AssignmentsDialog
-        open={assignmentsOpen}
-        onOpenChange={setAssignmentsOpen}
-        orgPath={orgPath}
-        workspaces={workspaces}
-        projects={projects}
-        assigningWorkspaceId={assigningWorkspaceId}
-        onAssign={(workspace: Workspace, projectId: string): void => {
-          void assignWorkspace(workspace, projectId);
-        }}
-      />
+      <Dialog open={assignmentsOpen} onOpenChange={setAssignmentsOpen}>
+        <DialogContent className="max-h-[85svh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Workspace assignments</DialogTitle>
+            <DialogDescription>
+              Choose a project to move a workspace. Changes take effect immediately.
+            </DialogDescription>
+          </DialogHeader>
+          {assignmentsOpen && (
+            <ProjectWorkspaces
+              mode="assign"
+              orgName={orgName}
+              assignment={{
+                projects,
+                onMove: (from, to): void => {
+                  setProjects((current): Project[] => applyMove(current, from, to));
+                },
+              }}
+            />
+          )}
+        </DialogContent>
+      </Dialog>
 
       <DeleteProjectConfirm
         project={projectToDelete}

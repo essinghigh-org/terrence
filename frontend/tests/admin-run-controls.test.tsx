@@ -74,11 +74,20 @@ test("renders and invokes only the advertised admin run actions", async () => {
   expect(within(forceRow).queryByRole("button", { name: "Cancel" })).toBeNull();
   expect(within(forceRow).getByRole("button", { name: "Force Cancel" })).toBeTruthy();
 
+  fireEvent.click(within(cancelRow).getByRole("button", { name: "Cancel" }));
+  const dialog = within(view.getByRole("dialog", { name: "Cancel run?" }));
+  expect(dialog.getByText("run-cancel")).toBeTruthy();
+  expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBeFalse();
   await act(async (): Promise<void> => {
-    fireEvent.click(within(cancelRow).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel run" }));
   });
+  const forceAfterRefresh = (await view.findByText("Force only")).closest("tr");
+  if (forceAfterRefresh === null) throw new Error("Missing force-cancel row");
+  fireEvent.click(within(forceAfterRefresh).getByRole("button", { name: "Force Cancel" }));
+  const forceDialog = within(view.getByRole("dialog", { name: "Force cancel run?" }));
+  expect(forceDialog.getByText("run-force")).toBeTruthy();
   await act(async (): Promise<void> => {
-    fireEvent.click(within(forceRow).getByRole("button", { name: "Force Cancel" }));
+    fireEvent.click(forceDialog.getByRole("button", { name: "Force cancel" }));
   });
 
   await waitFor((): void => {
@@ -185,7 +194,7 @@ test("runs tab surfaces live concurrency, executing, and queued counts", async (
   const fetchMock = mock(async (input: string | URL | Request, _init?: RequestInit): Promise<Response> => {
     const url = urlOf(input);
     if (url === "/api/v2/admin/runs") return json({ data: [] });
-    if (url === "/api/v2/admin/system-info") {
+    if (url === "/api/v2/admin/system-info?view=worker") {
       return json({ data: { worker: { "run-concurrency-limit": 5, "local-runs-executing": 2, "runs-queued": 3 } } });
     }
     throw new Error("Unexpected request: " + url);
@@ -207,4 +216,96 @@ test("runs tab surfaces live concurrency, executing, and queued counts", async (
   });
   expect(view.getByText(/2 executing/)).toBeTruthy();
   expect(view.getByText(/3 queued/)).toBeTruthy();
+});
+
+test("searches across account pages, ignores superseded results and keeps the search field mounted", async (): Promise<void> => {
+  const requests: string[] = [];
+  let resolveSlow!: (response: Response) => void;
+  const slow = new Promise<Response>((resolve): void => {
+    resolveSlow = resolve;
+  });
+  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
+    const url = new URL(urlOf(input), "http://terrence.test");
+    const query = url.searchParams.get("q") ?? "";
+    const page = url.searchParams.get("page[number]") ?? "1";
+    requests.push(`${page}/${query}`);
+    if (query === "slow") return slow;
+    return json({
+      data: [{ id: "user", attributes: { username: query === "" ? `page-${page}` : "match" } }],
+      meta: { pagination: { "total-count": query === "" ? 21 : 1, "total-pages": query === "" ? 2 : 1 } },
+    });
+  });
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter initialEntries={["/admin/users"]}>
+      <Routes>
+        <Route element={<Outlet context={{ accountLoaded: true, siteAdmin: true }} />}>
+          <Route path="/admin/users" element={<AdminDashboard section="users" />} />
+        </Route>
+      </Routes>
+    </MemoryRouter>,
+  );
+  expect(await view.findByText("page-1")).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Next" }));
+  expect(await view.findByText("page-2")).toBeTruthy();
+  const search = view.getByRole("searchbox", { name: "Search users" });
+  search.focus();
+  fireEvent.input(search, { target: { value: "slow" } });
+  await waitFor((): void => {
+    expect(requests).toContain("1/slow");
+  });
+  fireEvent.input(search, { target: { value: "a+b@example.test" } });
+  expect(await view.findByText("match")).toBeTruthy();
+  await act(async (): Promise<void> => {
+    resolveSlow(json({ data: [{ id: "stale", attributes: { username: "stale" } }] }));
+  });
+  expect(view.queryByText("stale")).toBeNull();
+  expect(requests).toEqual(["1/", "2/", "1/slow", "1/a+b@example.test"]);
+  expect(document.activeElement).toBe(search);
+  expect(view.queryByRole("button", { name: "Next" })).toBeNull();
+});
+
+test("a failed overview never looks like disabled controls and can retry", async (): Promise<void> => {
+  let failed = true;
+  const fetchMock = mock(
+    async (): Promise<Response> =>
+      failed
+        ? new Response(JSON.stringify({ errors: [{ detail: "Read failed" }] }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          })
+        : json({
+            data: {
+              accounts: { total: 1, admins: 1, suspended: 0 },
+              events: [],
+              database: null,
+              sandbox: {
+                enabled: true,
+                available: true,
+                reason: null,
+                "extra-rw-allowed": false,
+                "net-policy": "deny",
+              },
+              signIn: { local: true, saml: false, ldap: false, oidc: false, signup: false },
+            },
+          }),
+  );
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const view = render(
+    <MemoryRouter initialEntries={["/admin"]}>
+      <Routes>
+        <Route element={<Outlet context={{ accountLoaded: true, siteAdmin: true }} />}>
+          <Route path="/admin" element={<AdminDashboard section="security" />} />
+        </Route>
+      </Routes>
+    </MemoryRouter>,
+  );
+  expect(await view.findByRole("alert")).toBeTruthy();
+  expect(view.queryByText("Disabled")).toBeNull();
+  expect(view.queryByText("No recent events returned")).toBeNull();
+  failed = false;
+  fireEvent.click(view.getByRole("button", { name: "Retry" }));
+  expect(await view.findByText("No recent events returned")).toBeTruthy();
+  expect(view.getByText(/Storage metrics are unavailable/)).toBeTruthy();
+  expect(view.getByText("Deny (TCP bind/connect only)")).toBeTruthy();
 });

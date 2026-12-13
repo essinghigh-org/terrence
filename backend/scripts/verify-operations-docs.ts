@@ -84,7 +84,7 @@ async function main(): Promise<void> {
   assertRunbookText(quickstart, ["terraform login", "terraform init", "terraform plan"], "quickstart.md");
   assertRunbookText(
     security,
-    ["TERRENCE_RUN_SANDBOX=false", "artifact-specific", "operations#storage-layout"],
+    ["TERRENCE_RUN_SANDBOX=false", "artifact-specific", "operations.md#storage-layout"],
     "security.md",
   );
   assertRunbookText(

@@ -1,3 +1,5 @@
+import { profilePhoto } from "./utils";
+
 /**
  * Wire shapes for the run page. These live beside the state machine rather
  * than inside the view so the reducer can be tested without rendering.
@@ -51,6 +53,7 @@ export type RunAttributes = Readonly<{
   source?: string;
   status: string;
   "status-timestamps"?: Readonly<Record<string, string>> | null;
+  "structured-run-output-enabled"?: boolean;
   "scheduled-at"?: string | null;
   "terraform-version"?: string | null;
   "trigger-reason"?: string;
@@ -176,7 +179,7 @@ export type AssessmentCheck = Readonly<{
 export type IncludedUser = Readonly<{
   id: string;
   type: string;
-  attributes: Readonly<{ username: string; "avatar-url"?: string }>;
+  attributes: Readonly<{ username: string; email?: string | null; "avatar-url"?: string }>;
 }>;
 
 /** Run sections that can be refetched independently. */
@@ -586,7 +589,7 @@ export function resolveCreator(
     if (creator !== undefined) {
       return {
         username: creator.attributes.username,
-        avatarUrl: creator.attributes["avatar-url"] ?? "",
+        avatarUrl: profilePhoto(creator.attributes),
       };
     }
   }

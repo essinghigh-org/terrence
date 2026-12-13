@@ -4,7 +4,7 @@ import { eq, inArray } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
 import { apiTokens, organizationMemberships, organizations, samlSettings, users } from "../../src/db/schema";
-import { IDP_ENTITY_ID } from "./saml_helpers";
+import { IDP_CERT, IDP_ENTITY_ID, IDP_OLD_CERT } from "./saml_helpers";
 
 describe("SAML settings", () => {
   const suffix = crypto.randomUUID();
@@ -14,8 +14,6 @@ describe("SAML settings", () => {
   const orgName = `saml-${suffix}`;
   const adminToken = `saml-admin-token-${suffix}`;
   const ownerToken = `saml-owner-token-${suffix}`;
-  const firstCertificate = "-----BEGIN CERTIFICATE-----\nFIRST\n-----END CERTIFICATE-----";
-  const secondCertificate = "-----BEGIN CERTIFICATE-----\nSECOND\n-----END CERTIFICATE-----";
 
   const request = (method: string, path: string, token: string, body?: unknown): Promise<Response> =>
     app.handle(
@@ -63,7 +61,7 @@ describe("SAML settings", () => {
     await db.delete(users).where(inArray(users.id, [adminId, ownerId]));
   });
 
-  test("persists validated settings and propagates the organization SAML flag", async () => {
+  test("enables SAML, rotates the IdP certificate and propagates enablement to the organization", async () => {
     expect((await request("GET", "/api/v2/admin/saml-settings", ownerToken)).status).toBe(404);
 
     const initialResponse = await request("GET", "/api/v2/admin/saml-settings", adminToken);
@@ -90,7 +88,7 @@ describe("SAML settings", () => {
         attributes: {
           enabled: true,
           debug: true,
-          "idp-cert": firstCertificate,
+          "idp-cert": IDP_OLD_CERT,
           "idp-entity-id": IDP_ENTITY_ID,
           "sso-endpoint-url": "https://idp.example.test/sso",
           "slo-endpoint-url": "https://idp.example.test/slo",
@@ -105,7 +103,7 @@ describe("SAML settings", () => {
       enabled: true,
       debug: true,
       "old-idp-cert": null,
-      "idp-cert": firstCertificate,
+      "idp-cert": IDP_OLD_CERT,
       "idp-entity-id": IDP_ENTITY_ID,
       "attr-username": "mail",
       "attr-groups": "groups",
@@ -115,24 +113,33 @@ describe("SAML settings", () => {
     const organization = await request("GET", `/api/v2/organizations/${orgName}`, ownerToken);
     expect(organization.status).toBe(200);
     expect((await organization.json()).data.attributes["saml-enabled"]).toBeTrue();
-  });
 
-  test("rotates and revokes the previous certificate", async () => {
     const rotated = await request("PATCH", "/api/v2/admin/saml-settings", adminToken, {
       data: {
         type: "saml-settings",
-        attributes: { "idp-cert": secondCertificate },
+        attributes: { "idp-cert": IDP_CERT },
       },
     });
     expect(rotated.status).toBe(200);
     expect((await rotated.json()).data.attributes).toMatchObject({
-      "old-idp-cert": firstCertificate,
-      "idp-cert": secondCertificate,
+      enabled: true,
+      "old-idp-cert": IDP_OLD_CERT,
+      "idp-cert": IDP_CERT,
     });
 
     const revoked = await request("POST", "/api/v2/admin/saml-settings/actions/revoke-old-certificate", adminToken);
     expect(revoked.status).toBe(200);
-    expect((await revoked.json()).data.attributes["old-idp-cert"]).toBeNull();
+    expect((await revoked.json()).data.attributes).toMatchObject({
+      enabled: true,
+      "old-idp-cert": null,
+      "idp-cert": IDP_CERT,
+    });
+    const disabled = await request("PATCH", "/api/v2/admin/saml-settings", adminToken, {
+      data: { type: "saml-settings", attributes: { enabled: false } },
+    });
+    expect(disabled.status).toBe(200);
+    const refreshed = await request("GET", `/api/v2/organizations/${orgName}`, ownerToken);
+    expect((await refreshed.json()).data.attributes["saml-enabled"]).toBeFalse();
   });
 
   test("stores the owners-team role alias and validates its type", async () => {

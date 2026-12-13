@@ -1,11 +1,6 @@
 import { databaseConstraint } from "./database-errors";
-import {
-  PERSISTED_JSON_SCHEMA_VERSION,
-  PersistedJsonValidationError,
-  readVersionedJson,
-  versionedJson,
-} from "./db-json";
-import { decryptSecretSync, encryptSecret, isEncryptedSecret } from "./secrets";
+import { PERSISTED_JSON_SCHEMA_VERSION, PersistedJsonValidationError } from "./db-json";
+import { decryptSecretSync, encryptSecret, isEncryptedSecret, openSecretSync } from "./secrets";
 import { join } from "node:path";
 
 /**
@@ -16,8 +11,6 @@ import { join } from "node:path";
  * adapter and deliberately ignores unknown fields during execution while
  * retaining them in `extensions` for round trips.
  */
-export const PERSISTED_RUN_INPUT_SCHEMA_VERSION = PERSISTED_JSON_SCHEMA_VERSION;
-export const PERSISTED_ARTIFACT_SCHEMA_VERSION = PERSISTED_JSON_SCHEMA_VERSION;
 export const PERSISTED_JOB_PAYLOAD_SCHEMA_VERSION = PERSISTED_JSON_SCHEMA_VERSION;
 
 export type PersistedRunVariable = Readonly<{
@@ -202,32 +195,6 @@ export function parsePersistedRunInputs(raw: unknown, schemaVersion = 0, rowId?:
   };
 }
 
-export function encodePersistedRunInputs(
-  value: PersistedRunInputs,
-  extensions?: Readonly<Record<string, unknown>>,
-): ReturnType<typeof versionedJson<PersistedRunInputs>> {
-  return versionedJson(value, extensions);
-}
-
-export function decodePersistedRunInputs(
-  raw: unknown,
-  rowId?: string,
-): Readonly<{ value: PersistedRunInputs; schemaVersion: number; extensions: Readonly<Record<string, unknown>> }> {
-  const decoded = readVersionedJson<PersistedRunInputs>(
-    raw,
-    "runs.inputs",
-    (value, context) => parsePersistedRunInputs(value, PERSISTED_RUN_INPUT_SCHEMA_VERSION, context.rowId),
-    { rowId },
-  );
-  if (decoded.value === null)
-    persistedFailure(
-      persistedContext("runs.inputs", rowId, decoded.schemaVersion),
-      "null",
-      "run inputs cannot be null",
-    );
-  return { value: decoded.value, schemaVersion: decoded.schemaVersion, extensions: decoded.extensions };
-}
-
 /** Validate status metadata once when it is read from a persisted row. */
 export function parsePersistedStatusMetadata(
   raw: unknown,
@@ -260,35 +227,6 @@ export function parsePersistedArtifact(
   const version = persistedVersion(schemaVersion, "assessmentResults.artifact", rowId);
   if (raw === null && nullable) return null;
   return persistedRecord(raw, persistedContext("assessmentResults.artifact", rowId, version));
-}
-
-export function encodePersistedArtifact(
-  value: PersistedArtifact,
-  extensions?: Readonly<Record<string, unknown>>,
-): ReturnType<typeof versionedJson<PersistedArtifact>> {
-  return versionedJson(value, extensions);
-}
-
-export function decodePersistedArtifact(
-  raw: unknown,
-  rowId?: string,
-): Readonly<{ value: PersistedArtifact | null; schemaVersion: number; extensions: Readonly<Record<string, unknown>> }> {
-  const decoded = readVersionedJson<PersistedArtifact>(
-    raw,
-    "assessmentResults.artifact",
-    (value, context) => {
-      const parsed = parsePersistedArtifact(value, PERSISTED_ARTIFACT_SCHEMA_VERSION, context.rowId);
-      if (parsed === null)
-        persistedFailure(
-          persistedContext("assessmentResults.artifact", context.rowId),
-          "null",
-          "artifact envelope cannot contain null data",
-        );
-      return parsed;
-    },
-    { rowId, nullable: true },
-  );
-  return { value: decoded.value, schemaVersion: decoded.schemaVersion, extensions: decoded.extensions };
 }
 
 type JobPayloadReaders = Readonly<{
@@ -431,33 +369,6 @@ export function parsePersistedJobPayload(
   return { ...known, ...(Object.keys(extensions).length === 0 ? {} : { extensions }) };
 }
 
-export function encodePersistedJobPayload(
-  value: PersistedJobPayload,
-  extensions?: Readonly<Record<string, unknown>>,
-): ReturnType<typeof versionedJson<PersistedJobPayload>> {
-  return versionedJson(value, extensions);
-}
-
-export function decodePersistedJobPayload(
-  kind: string,
-  raw: unknown,
-  rowId?: string,
-): Readonly<{ value: PersistedJobPayload; schemaVersion: number; extensions: Readonly<Record<string, unknown>> }> {
-  const decoded = readVersionedJson<PersistedJobPayload>(
-    raw,
-    `durableJobs.${kind}.payload`,
-    (value, context) => parsePersistedJobPayload(kind, value, PERSISTED_JOB_PAYLOAD_SCHEMA_VERSION, context.rowId),
-    { rowId },
-  );
-  if (decoded.value === null)
-    persistedFailure(
-      persistedContext(`durableJobs.${kind}.payload`, rowId, decoded.schemaVersion),
-      "null",
-      "job payload cannot be null",
-    );
-  return { value: decoded.value, schemaVersion: decoded.schemaVersion, extensions: decoded.extensions };
-}
-
 function stateStorageDir(): string {
   return process.env["STORAGE_DIR"] ?? join(import.meta.dir, "../../storage");
 }
@@ -467,8 +378,24 @@ export async function encryptStatePayload(payload: string | null): Promise<strin
   return payload === null ? null : encryptSecret(payload);
 }
 
+/** Both state fields must remain independently readable by older servers.
+ * When a producer uses raw state as its JSON representation, copy the same
+ * sealed bytes so both fields can use one encryption and one decryption. */
+export async function encryptStateFields(
+  raw: string | null,
+  json: string | null,
+  outputs: string | null,
+): Promise<{ statePayload: string | null; jsonState: string | null; jsonStateOutputs: string | null }> {
+  const statePayload = await encryptStatePayload(raw);
+  return {
+    statePayload,
+    jsonState: raw === json ? statePayload : await encryptStatePayload(json),
+    jsonStateOutputs: await encryptStatePayload(outputs),
+  };
+}
+
 export function decryptStatePayload(payload: string): string {
-  return isEncryptedSecret(payload) ? decryptSecretSync(payload, stateStorageDir()) : payload;
+  return decryptSecretSync(payload, stateStorageDir());
 }
 
 function hasOnlyAllowedFields(fields: readonly string[], allowed: readonly string[]): boolean {
@@ -586,31 +513,79 @@ export function tokenExpiry(value: unknown): number | null {
   return Date.parse(value);
 }
 
-export function decodeStatePayload(state: unknown): string {
-  if (typeof state !== "string") return JSON.stringify(state);
-  const encrypted = isEncryptedSecret(state);
-  const plaintext = encrypted ? decryptStatePayload(state) : state;
+type StateDocument = Readonly<{ text: string; parsed: Readonly<Record<string, unknown>> | null }>;
+type StateSource = Readonly<{ workspaceId: string; id: string }>;
+
+// A state detail read usually precedes a download of the very same document.
+// Keep only fixed-size fingerprints of authenticated, directly encoded JSON.
+// No state, resource values or compressed bytes are retained.
+const directStateDownloads = new Set<string>();
+const MAX_DIRECT_STATE_DOWNLOADS = 512;
+
+function openState(state: string, source?: StateSource) {
+  const { text, authentication } = openSecretSync(state, stateStorageDir());
+  const fingerprint =
+    source !== undefined && authentication !== null && text.length >= 4096
+      ? new Bun.CryptoHasher("sha256")
+          .update(JSON.stringify([source.workspaceId, source.id, authentication]))
+          .digest("hex")
+      : null;
+  return { text, encrypted: authentication !== null, fingerprint };
+}
+
+function jsonDocument(text: string): StateDocument {
+  const parsed: unknown = JSON.parse(text);
+  return { text, parsed: isObjectRecord(parsed) ? parsed : null };
+}
+
+/** Read the exact bytes and the parsed object together. Do not normalize the
+ * text by re-serializing it: checksums, whitespace and wide numbers matter. */
+export function readStateDocument(state: string | null, source?: StateSource): StateDocument {
+  if (state === null) return { text: "", parsed: {} };
+  return parseOpenedState(openState(state, source));
+}
+
+function parseOpenedState({
+  text: plaintext,
+  encrypted,
+  fingerprint,
+}: Readonly<ReturnType<typeof openState>>): StateDocument {
   try {
-    JSON.parse(plaintext);
-    return plaintext;
+    const document = jsonDocument(plaintext);
+    if (fingerprint !== null && document.parsed !== null && !isEncryptedStateEnvelope(document.parsed)) {
+      directStateDownloads.add(fingerprint);
+      if (directStateDownloads.size > MAX_DIRECT_STATE_DOWNLOADS) {
+        const oldest = directStateDownloads.values().next().value;
+        if (oldest !== undefined) directStateDownloads.delete(oldest);
+      }
+    }
+    return document;
   } catch (error) {
     try {
-      const decoded = Buffer.from(plaintext, "base64").toString("utf8");
-      JSON.parse(decoded);
-      return decoded;
+      return jsonDocument(Buffer.from(plaintext, "base64").toString("utf8"));
     } catch {
       if (encrypted) throw error;
-      return plaintext;
+      return { text: plaintext, parsed: null };
     }
   }
 }
 
+/** Always authenticate the current ciphertext before using prior validation.
+ * Legacy base64, plaintext and opaque documents keep their original decoder. */
+export function readStateDownload(state: string, source: StateSource, requireStructured: boolean): string | null {
+  const opened = openState(state, source);
+  if (opened.fingerprint !== null && directStateDownloads.has(opened.fingerprint)) return opened.text;
+  const document = parseOpenedState(opened);
+  return requireStructured && isEncryptedStateEnvelope(document.parsed) ? null : document.text;
+}
+
+export function decodeStatePayload(state: unknown): string {
+  return typeof state === "string" ? readStateDocument(state).text : JSON.stringify(state);
+}
+
 export function parseStatePayload(payload: string | null): Record<string, unknown> | null {
   try {
-    const state = JSON.parse(payload === null ? "{}" : decodeStatePayload(payload)) as unknown;
-    return state !== null && typeof state === "object" && !Array.isArray(state)
-      ? (state as Record<string, unknown>)
-      : null;
+    return readStateDocument(payload).parsed;
   } catch {
     return null;
   }
@@ -625,7 +600,10 @@ export const CLIENT_ENCRYPTED_STATE_ERROR =
 
 /** The OpenTofu envelope is JSON, but its contents cannot be inspected without client keys. */
 export function isClientEncryptedState(payload: string | null): boolean {
-  const state = parseStatePayload(payload);
+  return isEncryptedStateEnvelope(parseStatePayload(payload));
+}
+
+export function isEncryptedStateEnvelope(state: Readonly<Record<string, unknown>> | null): boolean {
   return state !== null && ("encryption_version" in state || "encrypted_data" in state);
 }
 
@@ -664,8 +642,7 @@ export function parseTerraformStatePayload(payload: string | null): Record<strin
   const state = parseStatePayload(payload);
   if (
     state === null ||
-    "encryption_version" in state ||
-    "encrypted_data" in state ||
+    isEncryptedStateEnvelope(state) ||
     state["version"] !== 4 ||
     !Number.isSafeInteger(state["serial"]) ||
     (state["serial"] as number) < 0 ||

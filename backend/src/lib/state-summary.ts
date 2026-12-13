@@ -1,5 +1,6 @@
+import { stateContentMd5 } from "./state-checksum";
 import { createHash } from "node:crypto";
-import { decodeStatePayload } from "./validation";
+import { isEncryptedStateEnvelope, readStateDocument } from "./validation";
 
 /** Metadata only: never persist resource attributes, addresses or output values here. */
 export type StateSummary = {
@@ -73,24 +74,17 @@ function validSummaryIdentity(value: Readonly<Record<string, unknown>>): boolean
   return value["stateVersion"] === null || value["stateVersion"] === 4;
 }
 
-export function buildStateSummary(payload: string): StateSummary {
-  const canonical = decodeStatePayload(payload);
+export function buildStateSummary(payload: string | ReturnType<typeof readStateDocument>): StateSummary {
+  const { text: canonical, parsed: state } = typeof payload === "string" ? readStateDocument(payload) : payload;
   const digest = createHash("sha256").update(canonical).digest("hex");
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(canonical);
-  } catch {
-    parsed = null;
-  }
-  const state = record(parsed) ? parsed : null;
-  const opaque = state !== null && ("encryption_version" in state || "encrypted_data" in state);
+  const opaque = isEncryptedStateEnvelope(state);
   const ready = state !== null && state["version"] === 4 && !opaque;
   const summary: StateSummary = {
     version: 1,
     digest,
     generation: `1:${digest}`,
     status: opaque ? "opaque" : ready ? "ready" : "invalid",
-    md5: createHash("md5").update(canonical).digest("hex"),
+    md5: stateContentMd5(canonical),
     size: Buffer.byteLength(canonical),
     lineage: null,
     terraformVersion: null,

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
@@ -130,13 +130,15 @@ afterAll(async () => {
 
 describe("admin system-info (kanban 12.10)", () => {
   it("returns full system state for a site admin", async () => {
+    const earliestUptime = Math.round(process.uptime());
     const response = await request("/api/v2/admin/system-info", "GET", adminToken);
     expect(response.status).toBe(200);
     const body = (await response.json()) as { data: Record<string, unknown> };
     const data = body.data;
     expect(typeof data["version"]).toBe("string");
     expect(typeof data["uptime-seconds"]).toBe("number");
-    expect(data["uptime-seconds"] as number).toBeGreaterThan(0);
+    expect(data["uptime-seconds"] as number).toBeGreaterThanOrEqual(earliestUptime);
+    expect(data["uptime-seconds"] as number).toBeLessThanOrEqual(Math.round(process.uptime()));
     expect(typeof data["started-at"]).toBe("string");
     expect((data["storage"] as { dir: string }).dir).toBeTruthy();
     expect(typeof (data["database"] as Record<string, unknown>)["sizeBytes"]).toBe("number");
@@ -160,9 +162,84 @@ describe("admin system-info (kanban 12.10)", () => {
     expect(typeof (data["agents"] as { total: number }).total).toBe("number");
   });
 
+  it("returns only live account counts and five recent event summaries without personal or credential data", async () => {
+    const path = "/api/v2/admin/overview";
+    const baseline = (await (await request(path)).json()).data.accounts;
+    const members = Array.from({ length: 104 }, (_, i) => ({
+      id: `overview-${suffix}-${i}`,
+      username: `overview-user-${suffix}-${i}`,
+      passwordHash: "never-return-this",
+      isSiteAdmin: i % 2 === 0,
+      isSuspended: i % 3 === 0,
+      deletedAt: i < 2 ? Date.now() : null,
+    }));
+    const events = Array.from({ length: 7 }, (_, i) => ({
+      id: `overview-event-${suffix}-${i}`,
+      action: `test.${i}`,
+      resourceType: "users",
+      resourceId: adminId,
+      details: { private: "never-return-this" },
+      createdAt: Date.now() + 60000,
+    }));
+    try {
+      await db.insert(users).values(members);
+      await db.insert(auditLogs).values(events);
+      const res = await request(path);
+      expect(res.status).toBe(200);
+      const { data } = await res.json();
+      expect(data.accounts).toEqual({
+        total: baseline.total + 102,
+        admins: baseline.admins + 51,
+        suspended: baseline.suspended + 34,
+      });
+      expect(data.events.map((event: { action: string }) => event.action)).toEqual([
+        "test.6",
+        "test.5",
+        "test.4",
+        "test.3",
+        "test.2",
+      ]);
+      expect(data.sandbox).toEqual((await (await request("/api/v2/meta")).json()).data.attributes["run-sandbox"]);
+      expect(data.signIn.saml).toBe(
+        (await (await request("/api/v2/admin/saml-settings")).json()).data.attributes.enabled,
+      );
+      expect(typeof data.database.sizeBytes).toBe("number");
+      expect(data.database.path).toBeUndefined();
+      const body = JSON.stringify(data);
+      expect(body).not.toContain(adminId);
+      expect(body).not.toContain("overview-user");
+      expect(body).not.toContain("never-return-this");
+      expect(body.length).toBeLessThan(3000);
+    } finally {
+      await db.delete(auditLogs).where(
+        inArray(
+          auditLogs.id,
+          events.map(({ id }) => id),
+        ),
+      );
+      await db.delete(users).where(
+        inArray(
+          users.id,
+          members.map(({ id }) => id),
+        ),
+      );
+    }
+  });
+
+  it("limits worker-only requests to the same live queue information", async () => {
+    const worker = await request("/api/v2/admin/system-info?view=worker");
+    const full = await request("/api/v2/admin/system-info");
+    expect(await worker.json()).toEqual({ data: { worker: (await full.json()).data.worker } });
+  });
+
   it("rejects non-admins with 404", async () => {
-    const response = await request("/api/v2/admin/system-info", "GET", userToken);
-    expect(response.status).toBe(404);
+    for (const path of [
+      "/api/v2/admin/system-info",
+      "/api/v2/admin/system-info?view=worker",
+      "/api/v2/admin/overview",
+    ]) {
+      expect((await request(path, "GET", userToken)).status).toBe(404);
+    }
   });
 });
 

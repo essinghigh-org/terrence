@@ -1,3 +1,5 @@
+import { tokenTeamById } from "./cached-lookups";
+import { DISCARDABLE_RUN_STATUSES } from "./run-status";
 import { deploymentSecret, booleanSetting, executionSetting, integerSetting } from "./runtime-config";
 import { fenceStateWorkspace, pruneStateReservations } from "./state-reservations";
 import { db } from "../db";
@@ -11,9 +13,10 @@ import {
   workspaceTags,
   configurationVersions,
   variableSets,
+  variableSetProjects,
+  variableSetWorkspaces,
   auditLogs,
   dataRetentionPolicies,
-  organizationDataRetentionPolicies,
   remoteStateConsumers,
   agentPools,
   workspaceRunTasks,
@@ -36,7 +39,23 @@ import {
   registryModules,
   registryModuleVersions,
 } from "../db/schema";
-import { and, desc, eq, exists, gte, ilike, inArray, isNull, like, lt, notInArray, or, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  exists,
+  gte,
+  ilike,
+  inArray,
+  type SQL,
+  type SQLWrapper,
+  isNull,
+  like,
+  lt,
+  notInArray,
+  or,
+  sql,
+} from "drizzle-orm";
 import { timingSafeEqual, createHash, createHmac, randomBytes } from "node:crypto";
 import { access, appendFile, rm } from "node:fs/promises";
 import { createReadStream, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -51,7 +70,7 @@ import { jsonExtract } from "./db-json";
 import { validateVersion } from "../binaryManager";
 import { decodeStatePayload, parseStatePayload } from "./validation";
 import { outboundAllowlistAllows, privateHostReason } from "./url-safety";
-import { archiveRunLogs, deleteRunLogArchive } from "./run-logs";
+import { deleteRunLogArchive } from "./run-logs";
 import { deletePlanJsonArtifact } from "./plan-json";
 import { currentSiteAdmin, currentTokenScopes, requestCacheGet, requestCacheSet } from "./request-scope";
 import { currentAuditContext } from "./audit-trail";
@@ -76,9 +95,10 @@ export function caseInsensitiveLike(
   return isPostgres ? ilike(column, pattern) : like(column, pattern);
 }
 
-import type { DeepReadonly } from "./types";
+import type { DeepReadonly, RequestWithUrl } from "./types";
 
-export type { DeepReadonly };
+export type { DeepReadonly, RequestWithUrl };
+export { cursorPagination, pageRequest, pagination } from "./pagination";
 
 const PUBLIC_URL = executionSetting("PUBLIC_URL");
 
@@ -202,7 +222,7 @@ async function checkTeamTokenOrgPermission(
   orgId: string,
   requiredRole: "owner" | "member",
 ): Promise<boolean> {
-  const team = await db.query.teams.findFirst({ where: eq(teams.id, tokenTeamId) });
+  const team = await tokenTeamById(tokenTeamId);
   return team?.orgId === orgId && requiredRole === "member";
 }
 
@@ -377,113 +397,24 @@ async function loadMembershipFactsUncached(
   return { isOwner: membership.role === "owner", isMember: true, membership };
 }
 
-/**
- * Load a user's teams + team workspaces within an org in 3 reads (shared by
- * the org-access and workspace-access loaders). Memoized per request for the
- * same reason as loadMembershipFacts.
- */
-/**
- * Load the user's team roster (membership -> team rows) WITHOUT workspace-level
- * access. Org/project-only request paths call this so they never pay for the
- * (potentially large) team_workspaces read that `loadWorkspaceAccessBase`
- * needs and `loadOrgAccessDetails` discards.
- */
-async function loadUserTeamRoster(
-  orgId: string,
-  userId: string,
-): Promise<{
-  readonly teamIds: readonly string[];
-  readonly userTeams: readonly (typeof teams.$inferSelect)[];
-}> {
-  const key = `teamRoster:${userId}:${orgId}`;
-  const cached = requestCacheGet<Promise<Awaited<ReturnType<typeof loadUserTeamRosterUncached>>>>(key);
-  if (cached !== undefined) return cached;
-  const value = loadUserTeamRosterUncached(orgId, userId);
-  requestCacheSet(key, value);
-  return value;
-}
-
-async function loadUserTeamRosterUncached(
-  orgId: string,
-  userId: string,
-): Promise<{
-  readonly teamIds: readonly string[];
-  readonly userTeams: readonly (typeof teams.$inferSelect)[];
-}> {
-  const memberships = await db.query.teamMemberships.findMany({
-    where: eq(teamMemberships.userId, userId),
-  });
-  const teamIds = memberships.map((membership): string => membership.teamId);
-  if (teamIds.length === 0) return { teamIds, userTeams: [] };
-  const userTeams = await db.query.teams.findMany({ where: and(eq(teams.orgId, orgId), inArray(teams.id, teamIds)) });
-  return { teamIds: userTeams.map((team): string => team.id), userTeams };
-}
-
+/** Project grants with a missing organization ID predate that column.
+ * Validate the owning project for both old and new rows in the same query. */
 async function teamProjectGrantsForTeams(
   orgId: string,
   teamIds: readonly string[],
 ): Promise<readonly (typeof teamProjects.$inferSelect)[]> {
   if (teamIds.length === 0) return [];
-  const candidates = await db.query.teamProjects.findMany({
-    where: and(
-      inArray(teamProjects.teamId, [...teamIds]),
-      or(eq(teamProjects.organizationId, orgId), isNull(teamProjects.organizationId)),
-    ),
-  });
-  if (candidates.length === 0) return [];
-  const projectIds = [...new Set(candidates.map((entry): string => entry.projectId))];
-  const validProjects = await db.query.projects.findMany({
-    where: and(eq(projects.orgId, orgId), inArray(projects.id, projectIds)),
-    columns: { id: true },
-  });
-  const validProjectIds = new Set(validProjects.map((project): string => project.id));
-  return candidates.filter((entry): boolean => validProjectIds.has(entry.projectId));
-}
-
-async function loadUserTeamAccess(
-  orgId: string,
-  userId: string,
-): Promise<{
-  readonly teamIds: readonly string[];
-  readonly teamWorkspaces: readonly (typeof teamWorkspaces.$inferSelect)[];
-  readonly teamProjects: readonly (typeof teamProjects.$inferSelect)[];
-  readonly projectWorkspaces: readonly (typeof workspaces.$inferSelect)[];
-  readonly userTeams: readonly (typeof teams.$inferSelect)[];
-}> {
-  const key = `teamAccess:${userId}:${orgId}`;
-  const cached = requestCacheGet<Promise<Awaited<ReturnType<typeof loadUserTeamAccessUncached>>>>(key);
-  if (cached !== undefined) return cached;
-  const value = loadUserTeamAccessUncached(orgId, userId);
-  requestCacheSet(key, value);
-  return value;
-}
-
-async function loadUserTeamAccessUncached(
-  orgId: string,
-  userId: string,
-): Promise<{
-  readonly teamIds: readonly string[];
-  readonly teamWorkspaces: readonly (typeof teamWorkspaces.$inferSelect)[];
-  readonly teamProjects: readonly (typeof teamProjects.$inferSelect)[];
-  readonly projectWorkspaces: readonly (typeof workspaces.$inferSelect)[];
-  readonly userTeams: readonly (typeof teams.$inferSelect)[];
-}> {
-  const { teamIds, userTeams } = await loadUserTeamRoster(orgId, userId);
-  if (teamIds.length === 0) {
-    return { teamIds, teamWorkspaces: [], teamProjects: [], projectWorkspaces: [], userTeams };
-  }
-  const [workspaceAccesses, projectAccesses] = await Promise.all([
-    db.query.teamWorkspaces.findMany({ where: inArray(teamWorkspaces.teamId, teamIds) }),
-    teamProjectGrantsForTeams(orgId, teamIds),
-  ]);
-  const projectIds = [...new Set(projectAccesses.map((entry): string => entry.projectId))];
-  const projectWorkspaces =
-    projectIds.length === 0
-      ? []
-      : await db.query.workspaces.findMany({
-          where: and(eq(workspaces.orgId, orgId), inArray(workspaces.projectId, projectIds)),
-        });
-  return { teamIds, teamWorkspaces: workspaceAccesses, teamProjects: projectAccesses, projectWorkspaces, userTeams };
+  const owned = db.select({ id: projects.id }).from(projects).where(eq(projects.orgId, orgId));
+  return db
+    .select()
+    .from(teamProjects)
+    .where(
+      and(
+        inArray(teamProjects.teamId, teamIds),
+        or(eq(teamProjects.organizationId, orgId), isNull(teamProjects.organizationId)),
+        inArray(teamProjects.projectId, owned),
+      ),
+    );
 }
 
 async function loadOrgAccessDetails(orgId: string, userId: string): Promise<OrgAccessDetails> {
@@ -501,25 +432,38 @@ async function loadOrgAccessDetailsUncached(orgId: string, userId: string): Prom
   let teamIds: OrgAccessDetails["teamIds"] = [];
   let userTeams: OrgAccessDetails["userTeams"] = [];
   if (!facts.isOwner && facts.isMember) {
-    const teamAccess = loadUserTeamRoster(orgId, userId);
-    // Direct-role grants and the team roster are independent of each other.
-    const roleResult = (async (): Promise<OrgAccessDetails["directRoles"]> => {
-      if (facts.membership === undefined) return [];
-      const assigned = await db.query.organizationMembershipRoles.findMany({
-        where: eq(organizationMembershipRoles.membershipId, facts.membership.id),
-      });
-      if (assigned.length === 0) return [];
-      return db.query.organizationRoles.findMany({
-        where: inArray(
-          organizationRoles.id,
-          assigned.map((item): string => item.roleId),
+    const teamAccess = db
+      .select()
+      .from(teams)
+      .where(
+        and(
+          eq(teams.orgId, orgId),
+          inArray(
+            teams.id,
+            db.select({ id: teamMemberships.teamId }).from(teamMemberships).where(eq(teamMemberships.userId, userId)),
+          ),
         ),
-      });
-    })();
-    const [roles, teamData] = await Promise.all([roleResult, teamAccess]);
-    directRoles = roles;
-    teamIds = teamData.teamIds;
-    userTeams = teamData.userTeams;
+      );
+    const roleAccess =
+      facts.membership === undefined
+        ? []
+        : db
+            .select()
+            .from(organizationRoles)
+            .where(
+              and(
+                eq(organizationRoles.orgId, orgId),
+                inArray(
+                  organizationRoles.id,
+                  db
+                    .select({ id: organizationMembershipRoles.roleId })
+                    .from(organizationMembershipRoles)
+                    .where(eq(organizationMembershipRoles.membershipId, facts.membership.id)),
+                ),
+              ),
+            );
+    [directRoles, userTeams] = await Promise.all([roleAccess, teamAccess]);
+    teamIds = userTeams.map((team) => team.id);
   }
   return { isOwner: facts.isOwner, isMember: facts.isMember, directRoles, teamIds, userTeams };
 }
@@ -553,7 +497,7 @@ export async function checkOrganizationPermission(
   }
   if (tokenOrgId !== null && tokenOrgId !== undefined) return tokenOrgId === orgId;
   if (tokenTeamId !== null && tokenTeamId !== undefined) {
-    const team = await db.query.teams.findFirst({ where: eq(teams.id, tokenTeamId) });
+    const team = await tokenTeamById(tokenTeamId);
     return team?.orgId === orgId && teamOrganizationAllows(team.organizationAccess, required);
   }
   if (userId === undefined) return false;
@@ -588,7 +532,7 @@ export async function checkOrganizationPermissionsMany(
     return requireds.map((required): boolean => base && !scopeDenies(required));
   }
   if (tokenTeamId !== null && tokenTeamId !== undefined) {
-    const team = await db.query.teams.findFirst({ where: eq(teams.id, tokenTeamId) });
+    const team = await tokenTeamById(tokenTeamId);
     if (team === undefined || team.orgId !== orgId) return requireds.map((): boolean => false);
     return requireds.map(
       (required): boolean => !scopeDenies(required) && teamOrganizationAllows(team.organizationAccess, required),
@@ -770,88 +714,93 @@ function teamWorkspaceAllows(
   return allowsCustomLevel(permissions, required);
 }
 
-/**
- * Resolve the set of workspace IDs a fine-grained token scope allows within an
- * org. Returns null when the scope covers ALL workspaces in the org (no
- * workspace/project/tag restriction). Returns [] when the scope cannot reach
- * any workspace in the org.
- */
-async function collectProjectScopedIds(scope: TokenScopes, orgId: string): Promise<readonly string[]> {
-  if (scope.projects === null || scope.projects.length === 0) return [];
-  const rows = await db.query.workspaces.findMany({
-    where: and(eq(workspaces.orgId, orgId), inArray(workspaces.projectId, scope.projects as string[])),
-    columns: { id: true },
-  });
-  return rows.map((row): string => row.id);
+/** IDs within a grant are alternatives. Every grant in a filter must
+ * match: team or role access is intersected with the token ceiling.
+ * An empty filter is unrestricted. A grant with no IDs denies everything.
+ * Callers still bind their queries to the organization. */
+type GrantIds = Readonly<Pick<ReadonlySet<string>, "size" | "has" | typeof Symbol.iterator>>;
+type WorkspaceGrant = Readonly<{
+  workspaces: GrantIds;
+  projects: GrantIds;
+}>;
+export type WorkspaceFilter = readonly WorkspaceGrant[];
+export type WorkspaceKey = Readonly<Pick<typeof workspaces.$inferSelect, "id" | "projectId">>;
+const denyWorkspaces: WorkspaceGrant = { workspaces: new Set(), projects: new Set() };
+
+export function workspaceAllows(filter: WorkspaceFilter, workspace: WorkspaceKey): boolean {
+  return filter.every(
+    (grant) =>
+      grant.workspaces.has(workspace.id) || (workspace.projectId !== null && grant.projects.has(workspace.projectId)),
+  );
 }
 
-async function collectWorkspaceScopedIds(scope: TokenScopes, orgId: string): Promise<readonly string[]> {
-  if (scope.workspaces === null || scope.workspaces.length === 0) return [];
-  const rows = await db.query.workspaces.findMany({
-    where: and(eq(workspaces.orgId, orgId), inArray(workspaces.id, scope.workspaces as string[])),
-    columns: { id: true },
-  });
-  return rows.map((row): string => row.id);
+// A scoped page can use the same restrictions for workspace, run and state
+// visibility. Bind large direct grants once per use even on older SQLite.
+function grantIds(ids: GrantIds): SQL | string[] {
+  const values = [...ids];
+  if (values.length <= 64) return values;
+  // Bind as text on PostgreSQL. Bun encodes an explicit json parameter a second time.
+  const encoded = JSON.stringify(values);
+  return isPostgres
+    ? sql`(select json_array_elements_text(${encoded}::text::json))`
+    : sql`(select value from json_each(${encoded}))`;
 }
 
-async function collectTagScopedIds(scope: TokenScopes, orgId: string): Promise<readonly string[]> {
-  if (scope.tags === null || scope.tags.rules.length === 0) return [];
-  const orgWorkspaceIds = (
-    await db.query.workspaces.findMany({
-      where: eq(workspaces.orgId, orgId),
-      columns: { id: true },
-    })
-  ).map((row): string => row.id);
-  if (orgWorkspaceIds.length === 0) return [];
-  const tagRows: { workspaceId: string; key: string; value: string | null }[] = [];
-  for (let offset = 0; offset < orgWorkspaceIds.length; offset += DELETE_ID_CHUNK_SIZE) {
-    const chunk = orgWorkspaceIds.slice(offset, offset + DELETE_ID_CHUNK_SIZE);
-    const rows = await db.query.workspaceTags.findMany({
-      where: inArray(workspaceTags.workspaceId, chunk),
-      columns: { workspaceId: true, key: true, value: true },
-    });
-    tagRows.push(...rows);
-  }
-  const tagsByWorkspace = buildTagsByWorkspace(tagRows);
-  const matching: string[] = [];
-  for (const workspaceId of orgWorkspaceIds) {
-    if (evaluateTagExpression(scope.tags, tagsByWorkspace.get(workspaceId) ?? new Set<string>())) {
-      matching.push(workspaceId);
-    }
-  }
-  return matching;
-}
-
-function buildTagsByWorkspace(
-  tagRows: readonly DeepReadonly<{ workspaceId: string; key: string; value: string | null }>[],
-): Map<string, Set<string>> {
-  const tagsByWorkspace = new Map<string, Set<string>>();
-  for (const row of tagRows) {
-    const tags = tagsByWorkspace.get(row.workspaceId) ?? new Set<string>();
-    tags.add(`${row.key}=${row.value ?? ""}`);
-    tagsByWorkspace.set(row.workspaceId, tags);
-  }
-  return tagsByWorkspace;
+/** Keep project grants as project predicates. A 50-row page should never
+ * expand one project into thousands of workspace IDs or SQL parameters. */
+export function workspaceFilterSql(filter: WorkspaceFilter): SQL | undefined {
+  return and(
+    ...filter.map(
+      (grant) =>
+        or(
+          grant.workspaces.size === 0 ? undefined : inArray(workspaces.id, grantIds(grant.workspaces)),
+          grant.projects.size === 0 ? undefined : inArray(workspaces.projectId, grantIds(grant.projects)),
+        ) ?? sql`false`,
+    ),
+  );
 }
 
 function hasNoWorkspaceRestriction(scope: TokenScopes): boolean {
-  const hasProject = scope.projects !== null;
-  const hasWorkspace = scope.workspaces !== null;
-  const hasTag = scope.tags !== null && scope.tags.rules.length > 0;
-  return !hasProject && !hasWorkspace && !hasTag;
+  return scope.projects === null && scope.workspaces === null && scope.tags === null;
+}
+
+async function tokenWorkspaceFilter(scope: TokenScopes, orgId: string, focusId?: string): Promise<WorkspaceFilter> {
+  if (!scopeCoversOrg(scope, orgId)) return [denyWorkspaces];
+  if (hasNoWorkspaceRestriction(scope)) return [];
+  const ids = new Set(scope.workspaces ?? []);
+  if (scope.tags !== null) {
+    // Every rule has a positive leaf and every group is nonempty. A
+    // workspace without any tags therefore cannot satisfy a tag rule.
+    const rows = await db
+      .select({ workspaceId: workspaceTags.workspaceId, key: workspaceTags.key, value: workspaceTags.value })
+      .from(workspaceTags)
+      .innerJoin(workspaces, eq(workspaces.id, workspaceTags.workspaceId))
+      .where(
+        and(eq(workspaces.orgId, orgId), focusId === undefined ? undefined : eq(workspaceTags.workspaceId, focusId)),
+      );
+    const tags = new Map<string, Set<string>>();
+    for (const row of rows) {
+      const values = tags.get(row.workspaceId) ?? new Set<string>();
+      values.add(`${row.key}=${row.value ?? ""}`);
+      tags.set(row.workspaceId, values);
+    }
+    for (const [id, values] of tags) if (evaluateTagExpression(scope.tags, values)) ids.add(id);
+  }
+  return [{ workspaces: ids, projects: new Set(scope.projects ?? []) }];
+}
+
+async function matchingWorkspaceIds(orgId: string, filter: WorkspaceFilter): Promise<readonly string[] | null> {
+  if (filter.length === 0) return null;
+  if (filter.some((grant) => grant.projects.size === 0 && grant.workspaces.size === 0)) return [];
+  const rows = await db
+    .select({ id: workspaces.id })
+    .from(workspaces)
+    .where(and(eq(workspaces.orgId, orgId), workspaceFilterSql(filter)));
+  return rows.map((row) => row.id);
 }
 
 export async function scopeWorkspaceIdsForOrg(scope: TokenScopes, orgId: string): Promise<readonly string[] | null> {
-  if (!scopeCoversOrg(scope, orgId)) return [];
-  if (hasNoWorkspaceRestriction(scope)) return null;
-  const matching = new Set<string>();
-  const scopedIds = await Promise.all([
-    collectProjectScopedIds(scope, orgId),
-    collectWorkspaceScopedIds(scope, orgId),
-    collectTagScopedIds(scope, orgId),
-  ]);
-  for (const ids of scopedIds) for (const id of ids) matching.add(id);
-  return [...matching];
+  return matchingWorkspaceIds(orgId, await tokenWorkspaceFilter(scope, orgId));
 }
 
 const WORKSPACE_PERMISSION_GRANT_MAP: Readonly<Record<WorkspacePermission, readonly WorkspacePermissionGrant[]>> = {
@@ -878,32 +827,16 @@ function workspacePermissionGrant(required: WorkspacePermission): readonly Works
   return WORKSPACE_PERMISSION_GRANT_MAP[required] ?? [];
 }
 
-/**
- * Everything a permission derivation needs to know about a principal's
- * workspace access. Loading this base once per batched evaluation turns the
- * 10-permission-level workspace handlers into one set of DB reads plus
- * in-memory derivations.
- */
-type WorkspaceAccessBase = DeepReadonly<{
-  orgId: string;
-  userId: string | undefined;
-  tokenOrgId: string | null;
-  tokenTeamId: string | null;
-  tokenTeam: typeof teams.$inferSelect | null;
-  tokenTeamWorkspaces: (typeof teamWorkspaces.$inferSelect)[];
-  tokenTeamProjects: (typeof teamProjects.$inferSelect)[];
-  tokenProjectWorkspaces: (typeof workspaces.$inferSelect)[];
-  directRoles: (typeof organizationRoles.$inferSelect)[];
-  isOwner: boolean;
-  isMember: boolean;
-  userTeamData: {
-    teamIds: string[];
-    teamWorkspaces: (typeof teamWorkspaces.$inferSelect)[];
-    teamProjects: (typeof teamProjects.$inferSelect)[];
-    projectWorkspaces: (typeof workspaces.$inferSelect)[];
-    userTeams: (typeof teams.$inferSelect)[];
-  } | null;
-}>;
+type WorkspaceAccessBase =
+  | "owner"
+  | "organization-token"
+  | "denied"
+  | DeepReadonly<{
+      directRoles: (typeof organizationRoles.$inferSelect)[];
+      userTeams: (typeof teams.$inferSelect)[];
+      direct: (typeof teamWorkspaces.$inferSelect)[];
+      projects: (typeof teamProjects.$inferSelect)[];
+    }>;
 
 async function loadWorkspaceAccessBase(
   orgId: string,
@@ -925,119 +858,56 @@ async function loadWorkspaceAccessBaseUncached(
   tokenOrgId: string | null,
   tokenTeamId: string | null,
 ): Promise<WorkspaceAccessBase> {
+  let directRoles: OrgAccessDetails["directRoles"] = [];
+  let userTeams: OrgAccessDetails["userTeams"];
   if (tokenTeamId !== null) {
-    const [team, accesses, projectAccesses] = await Promise.all([
-      db.query.teams.findFirst({ where: eq(teams.id, tokenTeamId) }),
-      db.query.teamWorkspaces.findMany({ where: eq(teamWorkspaces.teamId, tokenTeamId) }),
-      teamProjectGrantsForTeams(orgId, [tokenTeamId]),
-    ]);
-    const projectIds = [...new Set(projectAccesses.map((entry): string => entry.projectId))];
-    const projectWorkspaces =
-      projectIds.length === 0
-        ? []
-        : await db.query.workspaces.findMany({
-            where: and(eq(workspaces.orgId, orgId), inArray(workspaces.projectId, projectIds)),
-          });
-    return {
-      orgId,
-      userId,
-      tokenOrgId,
-      tokenTeamId,
-      tokenTeam: team ?? null,
-      tokenTeamWorkspaces: accesses,
-      tokenTeamProjects: projectAccesses,
-      tokenProjectWorkspaces: projectWorkspaces,
-      directRoles: [],
-      isOwner: false,
-      isMember: false,
-      userTeamData: null,
-    };
+    const team = await tokenTeamById(tokenTeamId);
+    if (team?.orgId !== orgId) return "denied";
+    userTeams = [team];
+  } else if (tokenOrgId !== null) {
+    return tokenOrgId === orgId ? "organization-token" : "denied";
+  } else {
+    if (userId === undefined) return "denied";
+    const details = await loadOrgAccessDetails(orgId, userId);
+    if (details.isOwner) return "owner";
+    if (!details.isMember) return "denied";
+    ({ userTeams, directRoles } = details);
   }
-  if (tokenOrgId !== null) {
-    return {
-      orgId,
-      userId,
-      tokenOrgId,
-      tokenTeamId: null,
-      tokenTeam: null,
-      tokenTeamWorkspaces: [],
-      tokenTeamProjects: [],
-      tokenProjectWorkspaces: [],
-      directRoles: [],
-      isOwner: false,
-      isMember: false,
-      userTeamData: null,
-    };
-  }
-  if (userId === undefined) {
-    return {
-      orgId,
-      userId,
-      tokenOrgId: null,
-      tokenTeamId: null,
-      tokenTeam: null,
-      tokenTeamWorkspaces: [],
-      tokenTeamProjects: [],
-      tokenProjectWorkspaces: [],
-      directRoles: [],
-      isOwner: false,
-      isMember: false,
-      userTeamData: null,
-    };
-  }
-  // Load the same direct roles and membership facts used by organization
-  // authorization. Fine-grained scopes narrow the derived workspace set later.
-  const details = await loadOrgAccessDetails(orgId, userId);
-  let userTeamData: WorkspaceAccessBase["userTeamData"] = null;
-  if (!details.isOwner && details.isMember) {
-    const {
-      teamIds,
-      teamWorkspaces: accesses,
-      teamProjects: projectAccesses,
-      projectWorkspaces,
-      userTeams,
-    } = await loadUserTeamAccess(orgId, userId);
-    userTeamData = {
-      teamIds: [...teamIds],
-      teamWorkspaces: [...accesses],
-      teamProjects: [...projectAccesses],
-      projectWorkspaces: [...projectWorkspaces],
-      userTeams: [...userTeams],
-    };
-  }
-  return {
-    orgId,
-    userId,
-    tokenOrgId: null,
-    tokenTeamId: null,
-    tokenTeam: null,
-    tokenTeamWorkspaces: [],
-    tokenTeamProjects: [],
-    tokenProjectWorkspaces: [],
-    directRoles: [...details.directRoles],
-    isOwner: details.isOwner,
-    isMember: details.isMember,
-    userTeamData,
-  };
+  const teamIds = userTeams.map((team) => team.id);
+  const [direct, projects] = await Promise.all([
+    teamIds.length === 0 ? [] : db.query.teamWorkspaces.findMany({ where: inArray(teamWorkspaces.teamId, teamIds) }),
+    teamProjectGrantsForTeams(orgId, teamIds),
+  ]);
+  return { directRoles, userTeams, direct, projects };
 }
 
-/**
- * Derive one permission level's workspace-ID set from a loaded access base.
- * Pure in-memory; mirrors the exact early-return semantics of the original
- * single-level implementation so behavior is unchanged.
- */
-const TEAM_PROJECT_PROJECT_PRESETS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
-  read: { settings: "read", teams: "none" },
-  write: { settings: "read", teams: "none" },
-  maintain: { settings: "read", teams: "none" },
-  admin: { settings: "delete", teams: "manage" },
-};
+// Fixed project roles and the team-projects API share these defaults. The
+// project permission matrix grants variable set management only to Admin.
+// https://developer.hashicorp.com/terraform/cloud-docs/users-teams-organizations/permissions/project
+export const defaultCustomProjectAccess = {
+  projectAccess: { settings: "read", teams: "none", "variable-sets": "none" },
+  workspaceAccess: {
+    create: false,
+    move: false,
+    locking: false,
+    delete: false,
+    runs: "read",
+    variables: "none",
+    "state-versions": "none",
+    "sentinel-mocks": "none",
+    "run-tasks": false,
+    "policy-overrides": false,
+  },
+} as const;
 
-function resolvedTeamProjectProjectAccess(
+const adminProjectAccess = { settings: "delete", teams: "manage", "variable-sets": "write" } as const;
+
+export function resolvedTeamProjectProjectAccess(
   grant: DeepReadonly<typeof teamProjects.$inferSelect>,
 ): Readonly<Record<string, string>> {
-  if (grant.access === "custom") return grant.projectAccess ?? {};
-  return TEAM_PROJECT_PROJECT_PRESETS[grant.access] ?? TEAM_PROJECT_PROJECT_PRESETS["read"] ?? {};
+  if (grant.access === "admin") return adminProjectAccess;
+  if (grant.access === "custom") return grant.projectAccess ?? defaultCustomProjectAccess.projectAccess;
+  return defaultCustomProjectAccess.projectAccess;
 }
 
 export type ProjectPermission = "read" | "update" | "delete" | "manage-teams";
@@ -1056,58 +926,43 @@ function teamProjectAllows(
   return teamAccess === "manage";
 }
 
-const TEAM_PROJECT_WORKSPACE_PRESETS: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
-  read: {
-    create: false,
-    move: false,
-    locking: false,
-    delete: false,
-    runs: "read",
-    variables: "read",
-    "state-versions": "read",
-    "run-tasks": false,
-    "policy-overrides": false,
-  },
-  write: {
-    create: false,
-    move: false,
-    locking: true,
-    delete: false,
-    runs: "apply",
-    variables: "write",
-    "state-versions": "write",
-    "run-tasks": false,
-    "policy-overrides": false,
-  },
-  maintain: {
-    create: true,
-    move: false,
-    locking: true,
-    delete: true,
-    runs: "apply",
-    variables: "write",
-    "state-versions": "write",
-    "run-tasks": true,
-    "policy-overrides": true,
-  },
-  admin: {
-    create: true,
-    move: true,
-    locking: true,
-    delete: true,
-    runs: "apply",
-    variables: "write",
-    "state-versions": "write",
-    "run-tasks": true,
-    "policy-overrides": true,
-  },
+const readWorkspaceAccess = {
+  ...defaultCustomProjectAccess.workspaceAccess,
+  variables: "read",
+  "state-versions": "read",
 };
+const writeWorkspaceAccess = {
+  ...readWorkspaceAccess,
+  locking: true,
+  runs: "apply",
+  variables: "write",
+  "state-versions": "write",
+  "sentinel-mocks": "read",
+};
+const maintainWorkspaceAccess = {
+  ...writeWorkspaceAccess,
+  create: true,
+  delete: true,
+  "run-tasks": true,
+  "policy-overrides": true,
+};
+const adminWorkspaceAccess = { ...maintainWorkspaceAccess, move: true };
 
-function resolvedTeamProjectWorkspaceAccess(
+export function resolvedTeamProjectWorkspaceAccess(
   grant: DeepReadonly<typeof teamProjects.$inferSelect>,
 ): Readonly<Record<string, unknown>> {
-  if (grant.access === "custom") return grant.workspaceAccess ?? {};
-  return TEAM_PROJECT_WORKSPACE_PRESETS[grant.access] ?? TEAM_PROJECT_WORKSPACE_PRESETS["read"] ?? {};
+  switch (grant.access) {
+    case "custom":
+      return grant.workspaceAccess ?? defaultCustomProjectAccess.workspaceAccess;
+    case "admin":
+      return adminWorkspaceAccess;
+    case "maintain":
+      return maintainWorkspaceAccess;
+    case "write":
+      return writeWorkspaceAccess;
+    default:
+      return readWorkspaceAccess;
+  }
 }
 
 function teamProjectRunAccessAllows(
@@ -1167,21 +1022,6 @@ function teamProjectWorkspaceAllows(
   );
 }
 
-function projectWorkspaceIdsForRequired(
-  grants: readonly DeepReadonly<typeof teamProjects.$inferSelect>[],
-  projectWorkspaces: readonly DeepReadonly<typeof workspaces.$inferSelect>[],
-  required: WorkspacePermission,
-): readonly string[] {
-  const allowedProjectIds = new Set(
-    grants
-      .filter((grant): boolean => teamProjectWorkspaceAllows(grant, required))
-      .map((grant): string => grant.projectId),
-  );
-  return projectWorkspaces
-    .filter((workspace): boolean => workspace.projectId !== null && allowedProjectIds.has(workspace.projectId))
-    .map((workspace): string => workspace.id);
-}
-
 function organizationAccessGrantsWorkspace(
   access: Readonly<Record<string, boolean>>,
   required: WorkspacePermission,
@@ -1201,8 +1041,8 @@ async function teamProjectGrantsForPrincipal(
   tokenTeamId: string | null | undefined,
 ): Promise<readonly (typeof teamProjects.$inferSelect)[]> {
   if (tokenTeamId !== null && tokenTeamId !== undefined) {
-    const team = await db.query.teams.findFirst({ where: and(eq(teams.id, tokenTeamId), eq(teams.orgId, orgId)) });
-    if (team === undefined) return [];
+    const team = await tokenTeamById(tokenTeamId);
+    if (team?.orgId !== orgId) return [];
     return teamProjectGrantsForTeams(orgId, [tokenTeamId]);
   }
   if (userId === undefined) return [];
@@ -1317,87 +1157,41 @@ export async function checkProjectWorkspaceOperation(
   );
 }
 
-function derivesFromTeamToken(
-  base: WorkspaceAccessBase,
+function principalWorkspaceGrant(base: WorkspaceAccessBase, required: WorkspacePermission): WorkspaceGrant | null {
+  if (base === "denied") return denyWorkspaces;
+  if (base === "owner") return null;
+  if (base === "organization-token")
+    return ["plan", "apply", "policy-override"].includes(required) ? denyWorkspaces : null;
+  if (
+    base.directRoles.some((role) => organizationAccessGrantsWorkspace(role.permissions ?? {}, required)) ||
+    base.userTeams.some((team) => organizationAccessGrantsWorkspace(team.organizationAccess, required))
+  )
+    return null;
+  return grantedTeamWorkspaces(base, required);
+}
+
+function grantedTeamWorkspaces(
+  base: Exclude<WorkspaceAccessBase, string>,
   required: WorkspacePermission,
-): readonly string[] | null | undefined {
-  if (base.tokenTeamId === null) return undefined;
-  const team = base.tokenTeam;
-  if (team === null || team.orgId !== base.orgId) return [];
-  if (organizationAccessGrantsWorkspace(team.organizationAccess, required)) return null;
-  const delegateTeamIds =
-    required === "policy-override" ? new Set(teamOverrideDelegationActive(team) ? [team.id] : []) : null;
-  const directIds = base.tokenTeamWorkspaces
-    .filter(
-      (entry): boolean =>
-        teamWorkspaceAllows(entry.access, entry.permissions, required) &&
-        (delegateTeamIds === null || delegateTeamIds.has(entry.teamId)),
+): WorkspaceGrant {
+  const delegates =
+    required === "policy-override"
+      ? new Set(base.userTeams.filter(teamOverrideDelegationActive).map((t) => t.id))
+      : null;
+  const direct = new Set<string>();
+  const projects = new Set<string>();
+  for (const entry of base.direct) {
+    if (
+      (delegates === null || delegates.has(entry.teamId)) &&
+      teamWorkspaceAllows(entry.access, entry.permissions, required)
     )
-    .map((entry): string => entry.workspaceId);
-  const projectIds = projectWorkspaceIdsForRequired(base.tokenTeamProjects, base.tokenProjectWorkspaces, required);
-  return [...new Set([...directIds, ...projectIds])];
-}
-
-function derivesFromOrgToken(
-  base: WorkspaceAccessBase,
-  required: WorkspacePermission,
-): readonly string[] | null | undefined {
-  if (base.tokenOrgId === null) return undefined;
-  if (base.tokenOrgId !== base.orgId || ["plan", "apply", "policy-override"].includes(required)) return [];
-  return null;
-}
-
-function grantsUserOrgWide(
-  directRoles: readonly DeepReadonly<typeof organizationRoles.$inferSelect>[],
-  userTeams: readonly DeepReadonly<typeof teams.$inferSelect>[],
-  required: WorkspacePermission,
-): boolean {
-  if (directRoles.some((role): boolean => organizationAccessGrantsWorkspace(role.permissions ?? {}, required))) {
-    return true;
+      direct.add(entry.workspaceId);
   }
-  return userTeams.some((team): boolean => organizationAccessGrantsWorkspace(team.organizationAccess, required));
-}
-
-function deriveForUserTeams(base: WorkspaceAccessBase, required: WorkspacePermission): readonly string[] | null {
-  const teamData = base.userTeamData;
-  if (grantsUserOrgWide(base.directRoles, teamData?.userTeams ?? [], required)) return null;
-  if (teamData === null || teamData.teamIds.length === 0) return [];
-  const delegateTeamIds = buildDelegateTeamIds(teamData.userTeams, required);
-  const directIds = teamData.teamWorkspaces
-    .filter(
-      (entry): boolean =>
-        teamWorkspaceAllows(entry.access, entry.permissions, required) &&
-        (delegateTeamIds === null || delegateTeamIds.has(entry.teamId)),
-    )
-    .map((entry): string => entry.workspaceId);
-  const projectIds = projectWorkspaceIdsForRequired(teamData.teamProjects, teamData.projectWorkspaces, required);
-  return [...new Set([...directIds, ...projectIds])];
-}
-
-function buildDelegateTeamIds(
-  userTeams: readonly DeepReadonly<typeof teams.$inferSelect>[],
-  required: WorkspacePermission,
-): ReadonlySet<string> | null {
-  if (required !== "policy-override") return null;
-  return new Set(
-    userTeams
-      .filter((t: DeepReadonly<typeof teams.$inferSelect>): boolean => teamOverrideDelegationActive(t))
-      .map((t: DeepReadonly<typeof teams.$inferSelect>): string => t.id),
-  );
-}
-
-function deriveWorkspaceIdsForRequired(
-  base: WorkspaceAccessBase,
-  required: WorkspacePermission,
-): readonly string[] | null {
-  const teamResult = derivesFromTeamToken(base, required);
-  if (teamResult !== undefined) return teamResult;
-  const orgResult = derivesFromOrgToken(base, required);
-  if (orgResult !== undefined) return orgResult;
-  if (base.userId === undefined) return [];
-  if (base.isOwner) return null;
-  if (!base.isMember) return [];
-  return deriveForUserTeams(base, required);
+  for (const entry of base.projects) {
+    if ((delegates === null || delegates.has(entry.teamId)) && teamProjectWorkspaceAllows(entry, required))
+      projects.add(entry.projectId);
+  }
+  return { workspaces: direct, projects };
 }
 
 /**
@@ -1419,15 +1213,115 @@ function teamOverrideDelegationActive(
   return Date.now() < expiresAt;
 }
 
-async function workspaceIdsForPermissionUnscoped(
+function workspaceScopeAllows(scope: TokenScopes | null, orgId: string, required: WorkspacePermission): boolean {
+  return (
+    scope === null ||
+    (scopeCoversOrg(scope, orgId) && workspacePermissionGrant(required).some((grant) => scopeGrants(scope, grant)))
+  );
+}
+
+/** Share one grant snapshot across every permission on the page. When a
+ * request targets one workspace only its own tags are needed. */
+export async function workspacePermissionResolver(
   orgId: string,
   userId: string | undefined,
   tokenOrgId: string | null,
   tokenTeamId: string | null,
-  required: WorkspacePermission,
-): Promise<readonly string[] | null> {
-  const base = await loadWorkspaceAccessBase(orgId, userId, tokenOrgId, tokenTeamId);
-  return deriveWorkspaceIdsForRequired(base, required);
+  focusId?: string,
+): Promise<(permission: WorkspacePermission) => WorkspaceFilter> {
+  const scopes = currentTokenScopes();
+  const [base, scope] = await Promise.all([
+    loadWorkspaceAccessBase(orgId, userId, tokenOrgId, tokenTeamId),
+    scopes === null ? [] : tokenWorkspaceFilter(scopes, orgId, focusId),
+  ]);
+  return permissionFilter(orgId, scopes, scope, base);
+}
+
+function permissionFilter(
+  orgId: string,
+  scopes: TokenScopes | null,
+  scope: WorkspaceFilter,
+  base: WorkspaceAccessBase,
+): (permission: WorkspacePermission) => WorkspaceFilter {
+  return (permission: WorkspacePermission): WorkspaceFilter => {
+    if (!workspaceScopeAllows(scopes, orgId, permission)) return [denyWorkspaces];
+    const grant = principalWorkspaceGrant(base, permission);
+    return grant === null ? scope : [grant, ...scope];
+  };
+}
+
+/** Preview a removal against the same grants as the live authorization
+ * path. The request's cached snapshot stays untouched. */
+export async function reviewWorkspaceAccess(
+  workspace: WorkspaceKey & Readonly<{ orgId: string }>,
+  userId: string | undefined,
+  tokenOrgId: string | null,
+  tokenTeamId: string | null,
+  remove: Readonly<{ membershipId: string | null; teamId: string | null }> | null = null,
+): Promise<{
+  grants: {
+    membership: typeof organizationMemberships.$inferSelect | undefined;
+    roles: Exclude<WorkspaceAccessBase, string>["directRoles"];
+    teams: Exclude<WorkspaceAccessBase, string>["userTeams"];
+    direct: Exclude<WorkspaceAccessBase, string>["direct"];
+    projects: Exclude<WorkspaceAccessBase, string>["projects"];
+  };
+  permissions: Record<string, boolean>;
+  afterPermissions: Record<string, boolean>;
+}> {
+  const { orgId } = workspace;
+  const scopes = currentTokenScopes();
+  const [base, scope, facts] = await Promise.all([
+    loadWorkspaceAccessBase(orgId, userId, tokenOrgId, tokenTeamId),
+    scopes === null ? [] : tokenWorkspaceFilter(scopes, orgId, workspace.id),
+    userId === undefined ? undefined : loadMembershipFacts(userId, orgId),
+  ]);
+  const membership = facts?.membership;
+  const remaining =
+    remove === null ? base : remainingWorkspaceAccess(base, remove.teamId, remove.membershipId === membership?.id);
+  const member = typeof base === "string" ? { directRoles: [], userTeams: [], direct: [], projects: [] } : base;
+  const grants = {
+    membership,
+    roles: member.directRoles,
+    teams: member.userTeams,
+    direct: member.direct.filter((row) => row.workspaceId === workspace.id),
+    projects: member.projects.filter((row) => row.projectId === workspace.projectId),
+  };
+  const permissions = (principal: WorkspaceAccessBase): Record<string, boolean> => {
+    const resolve = permissionFilter(orgId, scopes, scope, principal);
+    const levels: readonly WorkspacePermission[] = [
+      "read",
+      "run-read",
+      "plan",
+      "apply",
+      "cancel",
+      "discard",
+      "lock",
+      "admin",
+      "variables-read",
+      "variables-write",
+      "state-read",
+      "state-write",
+    ];
+    return Object.fromEntries(levels.map((level) => [level, workspaceAllows(resolve(level), workspace)]));
+  };
+  const current = permissions(base);
+  return { grants, permissions: current, afterPermissions: remaining === base ? current : permissions(remaining) };
+}
+
+function remainingWorkspaceAccess(
+  base: WorkspaceAccessBase,
+  teamId: string | null,
+  removeMembership: boolean,
+): WorkspaceAccessBase {
+  if (removeMembership) return "denied";
+  if (teamId === null || typeof base === "string") return base;
+  return {
+    directRoles: base.directRoles,
+    userTeams: base.userTeams.filter((team) => team.id !== teamId),
+    direct: base.direct.filter((grant) => grant.teamId !== teamId),
+    projects: base.projects.filter((grant) => grant.teamId !== teamId),
+  };
 }
 
 export async function workspaceIdsForPermission(
@@ -1437,132 +1331,125 @@ export async function workspaceIdsForPermission(
   tokenTeamId: string | null,
   required: WorkspacePermission,
 ): Promise<readonly string[] | null> {
-  const scopes = currentTokenScopes();
-  if (scopes !== null) {
-    // Fine-grained token: (1) the required action must be granted, (2) the
-    // workspace must be inside the scope's org/project/workspace/tag set,
-    // AND (3) the user's own membership/team access must pass.  Enforce
-    // (1)+(2) here, then intersect with the base result below.
-    const grants = workspacePermissionGrant(required);
-    if (grants.length === 0 || !grants.some((grant): boolean => scopeGrants(scopes, grant))) return [];
-    const scopeIds = await scopeWorkspaceIdsForOrg(scopes, orgId);
-    // Compute the user's base access WITHOUT scope influence — the base is
-    // "what this user can do on their own", which the scope then narrows.
-    const base = await workspaceIdsForPermissionUnscoped(orgId, userId, tokenOrgId, tokenTeamId, required);
-    if (base === null) return scopeIds; // user has org-wide access; scope narrows
-    if (scopeIds === null) return base; // scope covers all; user's own access applies
-    const scopeSet = new Set(scopeIds);
-    return base.filter((id): boolean => scopeSet.has(id));
-  }
-  return workspaceIdsForPermissionUnscoped(orgId, userId, tokenOrgId, tokenTeamId, required);
+  if (!workspaceScopeAllows(currentTokenScopes(), orgId, required)) return [];
+  const resolve = await workspacePermissionResolver(orgId, userId, tokenOrgId, tokenTeamId);
+  return matchingWorkspaceIds(orgId, resolve(required));
 }
 
-/** The ten permission levels the workspace resource builders need. */
-export type WorkspacePermissionSets = {
-  read: ReadonlySet<string> | null;
-  plan: ReadonlySet<string> | null;
-  apply: ReadonlySet<string> | null;
-  lock: ReadonlySet<string> | null;
-  admin: ReadonlySet<string> | null;
-  variablesWrite: ReadonlySet<string> | null;
-  variablesRead: ReadonlySet<string> | null;
-  stateRead: ReadonlySet<string> | null;
-  stateWrite: ReadonlySet<string> | null;
-  runTasks: ReadonlySet<string> | null;
-};
+export type WorkspacePermissionSets = Readonly<
+  Record<
+    | "read"
+    | "runRead"
+    | "plan"
+    | "apply"
+    | "lock"
+    | "admin"
+    | "variablesWrite"
+    | "variablesRead"
+    | "stateRead"
+    | "stateWrite"
+    | "runTasks",
+    WorkspaceFilter
+  >
+>;
 
-const PERMISSION_SET_LEVELS: readonly {
-  readonly key: keyof WorkspacePermissionSets;
-  readonly permission: WorkspacePermission;
-}[] = [
-  { key: "read", permission: "read" },
-  { key: "plan", permission: "plan" },
-  { key: "apply", permission: "apply" },
-  { key: "lock", permission: "lock" },
-  { key: "admin", permission: "admin" },
-  { key: "variablesWrite", permission: "variables-write" },
-  { key: "variablesRead", permission: "variables-read" },
-  { key: "stateRead", permission: "state-read" },
-  { key: "stateWrite", permission: "state-write" },
-  { key: "runTasks", permission: "run-tasks" },
-];
-
-/**
- * Compute every permission level for an org in ONE access-base load (plus one
- * scope resolution for fine-grained tokens). Use this in handlers that need
- * several levels (workspace lists); single-level callers should keep using
- * `workspaceIdsForPermission`. Returns ReadonlySets for O(1) membership tests.
- */
 export async function workspacePermissionSets(
   orgId: string,
   userId: string | undefined,
   tokenOrgId: string | null,
   tokenTeamId: string | null,
+  focusId?: string,
 ): Promise<WorkspacePermissionSets> {
-  const scopes = currentTokenScopes();
-  const base = await loadWorkspaceAccessBase(orgId, userId, tokenOrgId, tokenTeamId);
-  const scopeIds = scopes !== null ? await scopeWorkspaceIdsForOrg(scopes, orgId) : null;
-  const scopeSet = scopeIds === null ? null : new Set(scopeIds);
-  const sets = {} as Partial<WorkspacePermissionSets>;
-  for (const { key, permission } of PERMISSION_SET_LEVELS) {
-    if (scopes !== null) {
-      const grants = workspacePermissionGrant(permission);
-      if (grants.length === 0 || !grants.some((grant): boolean => scopeGrants(scopes, grant))) {
-        sets[key] = new Set<string>();
-        continue;
-      }
-    }
-    const derived = deriveWorkspaceIdsForRequired(base, permission);
-    if (derived === null) {
-      sets[key] = scopes !== null && scopeIds !== null ? new Set(scopeIds) : null;
-      continue;
-    }
-    sets[key] =
-      scopes !== null && scopeIds !== null && scopeSet !== null
-        ? new Set(derived.filter((id): boolean => scopeSet.has(id)))
-        : new Set(derived);
-  }
-  // Checked build: every declared level must be assigned (a silent undefined
-  // would make workspaceAllows return false for that level).
-  for (const { key } of PERMISSION_SET_LEVELS) {
-    if (sets[key] === undefined) {
-      throw new Error(`workspacePermissionSets failed to compute level "${key}"`);
-    }
-  }
-  return sets as WorkspacePermissionSets;
-}
-
-/** Convenience: null (unrestricted) or the set contains the workspace. */
-// eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- ReadonlySet is immutable; the rule mis-flags it in a null-union.
-export function workspaceAllows(set: ReadonlySet<string> | null, workspaceId: string): boolean {
-  return set === null || set.has(workspaceId);
+  const resolve = await workspacePermissionResolver(orgId, userId, tokenOrgId, tokenTeamId, focusId);
+  return {
+    read: resolve("read"),
+    runRead: resolve("run-read"),
+    plan: resolve("plan"),
+    apply: resolve("apply"),
+    lock: resolve("lock"),
+    admin: resolve("admin"),
+    variablesWrite: resolve("variables-write"),
+    variablesRead: resolve("variables-read"),
+    stateRead: resolve("state-read"),
+    stateWrite: resolve("state-write"),
+    runTasks: resolve("run-tasks"),
+  };
 }
 
 export async function checkWorkspacePermission(
-  workspace: DeepReadonly<typeof workspaces.$inferSelect>,
+  workspace: WorkspaceKey & Readonly<{ orgId: string }>,
   userId: string | undefined,
   tokenOrgId: string | null,
   tokenTeamId: string | null,
   required: WorkspacePermission,
 ): Promise<boolean> {
-  const ids = await workspaceIdsForPermission(workspace.orgId, userId, tokenOrgId, tokenTeamId, required);
-  return ids === null || ids.includes(workspace.id);
+  if (!workspaceScopeAllows(currentTokenScopes(), workspace.orgId, required)) return false;
+  const resolve = await workspacePermissionResolver(workspace.orgId, userId, tokenOrgId, tokenTeamId, workspace.id);
+  return workspaceAllows(resolve(required), workspace);
 }
 
-/** Run-principal scopes (the reference format run-token model). A run token can read registry
- * modules produced by ITS OWN organization, and nothing else. */
 export type RunPrincipal = Readonly<{
   runId: string;
   workspaceId: string;
   organizationId: string;
 }>;
 
-export function checkRunRegistryRead(run: RunPrincipal | null | undefined, producerOrgId: string): boolean {
-  return run !== null && run !== undefined && run.organizationId === producerOrgId;
-}
-
 export function checkRunStateAccess(run: RunPrincipal | null | undefined, workspaceId: string): boolean {
   return run !== null && run !== undefined && run.workspaceId === workspaceId;
+}
+
+/** Organization membership for discovery only. A team credential still
+ * needs its own grants on the selected object. */
+export function principalOrganizationIds(
+  userId: string | undefined,
+  orgId: string | null,
+  teamId: string | null,
+): SQLWrapper | null {
+  if (orgId !== null) return db.select({ id: organizations.id }).from(organizations).where(eq(organizations.id, orgId));
+  if (teamId !== null) return db.select({ id: teams.orgId }).from(teams).where(eq(teams.id, teamId));
+  if (userId === undefined) return null;
+  return db
+    .select({ id: organizationMemberships.orgId })
+    .from(organizationMemberships)
+    .where(and(eq(organizationMemberships.userId, userId), eq(organizationMemberships.status, "active")));
+}
+
+/** Apply to organizations before limiting registry results. Instance-wide
+ * sharing still requires a consumer with an active organization. */
+export function registryProducerAccess(
+  userId: string | undefined,
+  kind: "modules" | "providers",
+  tokenOrgId: string | null = null,
+  tokenTeamId: string | null = null,
+): SQL | undefined {
+  const scopes = currentTokenScopes();
+  if (scopes !== null && !scopeGrants(scopes, "registry:read")) return sql`false`;
+  const consumers = principalOrganizationIds(userId, tokenOrgId, tokenTeamId);
+  if (consumers === null) return sql`false`;
+  const scoped = scopes === null ? undefined : inArray(organizations.id, scopes.orgs);
+  const isAdmin = userId === undefined ? false : currentSiteAdmin(userId);
+  if (isAdmin === true) return scoped;
+  const partners = db
+    .select({ id: registryPartnerships.producerOrgId })
+    .from(registryPartnerships)
+    .where(and(inArray(registryPartnerships.consumerOrgId, consumers), eq(registryPartnerships[kind], true)));
+  const global = kind === "modules" ? organizations.globalModuleSharing : organizations.globalProviderSharing;
+  return and(
+    scoped,
+    or(
+      isAdmin === undefined && userId !== undefined
+        ? exists(
+            db
+              .select({ id: users.id })
+              .from(users)
+              .where(and(eq(users.id, userId), eq(users.isSiteAdmin, true))),
+          )
+        : undefined,
+      inArray(organizations.id, consumers),
+      inArray(organizations.id, partners),
+      and(eq(global, true), exists(consumers)),
+    ),
+  );
 }
 
 export async function checkRegistryReadPermission(
@@ -1571,38 +1458,105 @@ export async function checkRegistryReadPermission(
   kind: "modules" | "providers",
   tokenOrgId: string | null = null,
 ): Promise<boolean> {
+  const matches = await db
+    .select({ id: organizations.id })
+    .from(organizations)
+    .where(and(eq(organizations.id, producerOrgId), registryProducerAccess(userId, kind, tokenOrgId)));
+  return matches.length > 0;
+}
+
+type VariableSetPermission = "read-varsets" | "manage-varsets";
+
+// null grants organization-wide access. Otherwise only a listed project can
+// own the set. Attaching a set to a project never confers ownership.
+export async function variableSetProjectIds(
+  orgId: string,
+  userId: string | undefined,
+  tokenOrgId: string | null,
+  tokenTeamId: string | null,
+  required: VariableSetPermission = "read-varsets",
+): Promise<readonly string[] | null> {
   const scopes = currentTokenScopes();
-  if (scopes !== null) {
-    // Fine-grained token: registry reads need the registry:read grant AND an
-    // org inside the scope (partnership reads from orgs outside the scope
-    // are not reachable with a scoped token).
-    if (!scopeCoversOrg(scopes, producerOrgId)) return false;
-    if (!scopeGrants(scopes, "registry:read")) return false;
+  const action = required === "manage-varsets" ? "varsets:write" : "varsets:read";
+  if (scopes !== null && (!scopeCoversOrg(scopes, orgId) || !scopeGrants(scopes, action))) return [];
+  if (await checkOrganizationPermission(orgId, userId, tokenOrgId, tokenTeamId, required)) return null;
+  if (tokenOrgId !== null) return [];
+  const grants = await teamProjectGrantsForPrincipal(orgId, userId, tokenTeamId);
+  const owners = new Set<string>();
+  for (const grant of grants) {
+    const permission = resolvedTeamProjectProjectAccess(grant)["variable-sets"];
+    if (permission === "write" || (permission === "read" && required === "read-varsets")) owners.add(grant.projectId);
   }
-  if (await checkOrgPermission(userId, producerOrgId, "member", tokenOrgId)) return true;
-  const producer = await db.query.organizations.findFirst({ where: eq(organizations.id, producerOrgId) });
-  if (producer?.[kind === "modules" ? "globalModuleSharing" : "globalProviderSharing"] === true) return true;
+  return [...owners];
+}
 
-  const consumerOrgIds =
-    tokenOrgId === null
-      ? userId === undefined
-        ? []
-        : (
-            await db.query.organizationMemberships.findMany({
-              where: eq(organizationMemberships.userId, userId),
-            })
-          ).map((membership): string => membership.orgId)
-      : [tokenOrgId];
-  if (consumerOrgIds.length === 0) return false;
+export function variableSetOwnerAllowed(
+  owners: readonly string[] | null,
+  parentProjectId: string | null,
+  required: VariableSetPermission = "read-varsets",
+): boolean {
+  if (owners !== null && (parentProjectId === null || !owners.includes(parentProjectId))) return false;
+  const scopes = currentTokenScopes();
+  // Mutations affect the owner and all assignments. A selector can allow
+  // reads of applied sets, but writes must cover the entire owning scope.
+  return (
+    required === "read-varsets" ||
+    scopes === null ||
+    hasNoWorkspaceRestriction(scopes) ||
+    (parentProjectId !== null && scopes.projects?.includes(parentProjectId) === true)
+  );
+}
 
-  const partnership = await db.query.registryPartnerships.findFirst({
-    where: and(
-      eq(registryPartnerships.producerOrgId, producerOrgId),
-      inArray(registryPartnerships.consumerOrgId, consumerOrgIds),
-      eq(kind === "modules" ? registryPartnerships.modules : registryPartnerships.providers, true),
-    ),
-  });
-  return partnership !== undefined;
+// A project selector can see the sets that project owns. A workspace or
+// tag selector can only see sets actually assigned to a matching workspace.
+// Use this same boundary for lists, direct IDs and nested variable requests.
+export async function scopedVarsetIds(orgId: string): Promise<SQL | undefined> {
+  const scopes = currentTokenScopes();
+  if (scopes === null) return undefined;
+  const workspaceIds = await scopeWorkspaceIdsForOrg(scopes, orgId);
+  if (workspaceIds === null) return undefined;
+  const owned = [...(scopes.projects ?? [])];
+  if (workspaceIds.length === 0 && owned.length === 0) return sql`false`;
+
+  // Build independent membership sets so listing many sets does not scan all
+  // the token's workspaces for each row. Keep assignment IDs inside SQL.
+  const scopedProjects = new Set(owned);
+  if (workspaceIds.length > 0) {
+    const rows = await db
+      .selectDistinct({ projectId: workspaces.projectId })
+      .from(workspaces)
+      .where(and(eq(workspaces.orgId, orgId), inArray(workspaces.id, [...workspaceIds])));
+    for (const row of rows) if (row.projectId !== null) scopedProjects.add(row.projectId);
+  }
+  const direct = db
+    .select({ id: variableSetWorkspaces.variableSetId })
+    .from(variableSetWorkspaces)
+    .innerJoin(workspaces, eq(workspaces.id, variableSetWorkspaces.workspaceId))
+    .innerJoin(variableSets, eq(variableSets.id, variableSetWorkspaces.variableSetId))
+    .where(
+      and(
+        eq(workspaces.orgId, orgId),
+        inArray(workspaces.id, [...workspaceIds]),
+        or(isNull(variableSets.parentProjectId), eq(variableSets.parentProjectId, workspaces.projectId)),
+      ),
+    );
+  const applied = db
+    .select({ id: variableSetProjects.variableSetId })
+    .from(variableSetProjects)
+    .innerJoin(variableSets, eq(variableSets.id, variableSetProjects.variableSetId))
+    .where(
+      and(
+        inArray(variableSetProjects.projectId, [...scopedProjects]),
+        or(isNull(variableSets.parentProjectId), eq(variableSets.parentProjectId, variableSetProjects.projectId)),
+      ),
+    );
+  return or(
+    and(isNull(variableSets.parentProjectId), eq(variableSets.global, true)),
+    inArray(variableSets.parentProjectId, owned),
+    and(eq(variableSets.implicitProjectAssignment, true), inArray(variableSets.parentProjectId, [...scopedProjects])),
+    inArray(variableSets.id, applied),
+    inArray(variableSets.id, direct),
+  );
 }
 
 export async function findAuthorizedVariableSet(
@@ -1610,74 +1564,19 @@ export async function findAuthorizedVariableSet(
   userId: string | undefined,
   tokenOrgId: string | null,
   tokenTeamId: string | null = null,
-  required: "read-varsets" | "manage-varsets" = "read-varsets",
+  required: VariableSetPermission = "read-varsets",
 ): Promise<typeof variableSets.$inferSelect | undefined> {
   const variableSet = await db.query.variableSets.findFirst({ where: eq(variableSets.id, variableSetId) });
   if (variableSet === undefined) return undefined;
-  const hasPerm = await checkOrganizationPermission(variableSet.orgId, userId, tokenOrgId, tokenTeamId, required);
-  return hasPerm ? variableSet : undefined;
-}
-
-function isJsonApiData(item: unknown, expectedType: string): item is { readonly id: string; readonly type: string } {
-  if (item === null || typeof item !== "object") return false;
-  const i = item as Record<string, unknown>;
-  return i["type"] === expectedType && typeof i["id"] === "string" && i["id"] !== "";
-}
-
-export function workspaceRelationshipIds(body: unknown): string[] | undefined {
-  const payload = body as Record<string, unknown> | null;
-  const data = payload?.["data"];
-  if (!Array.isArray(data)) return undefined;
-  const items = data;
-  if (items.some((item: unknown): boolean => !isJsonApiData(item, "workspaces"))) return undefined;
-  // JSON:API: an explicit empty array is a no-op add/remove, not an error
-  // (the reference format accepts data: [] on relationship add/remove). Missing data or
-  // malformed items still reject.
-  return [...new Set(items.map((item: unknown): string => (item as { readonly id: string }).id))];
-}
-
-export function stackRelationshipIds(body: unknown): string[] | undefined {
-  const payload = body as Record<string, unknown> | null;
-  const data = payload?.["data"];
-  if (!Array.isArray(data)) return undefined;
-  const items = data;
-  if (items.some((item: unknown): boolean => !isJsonApiData(item, "stacks"))) return undefined;
-  // JSON:API: an explicit empty array is a no-op add/remove, not an error
-  // (the reference format accepts data: [] on relationship add/remove). Missing data or
-  // malformed items still reject.
-  return [...new Set(items.map((item: unknown): string => (item as { readonly id: string }).id))];
-}
-
-export function projectRelationshipIds(body: unknown): string[] | undefined {
-  const payload = body as Record<string, unknown> | null;
-  const data = payload?.["data"];
-  if (!Array.isArray(data)) return undefined;
-  const items = data;
-  if (items.some((item: unknown): boolean => !isJsonApiData(item, "projects"))) return undefined;
-  // JSON:API: an explicit empty array is a no-op add/remove, not an error
-  // (the reference format accepts data: [] on relationship add/remove). Missing data or
-  // malformed items still reject.
-  return [...new Set(items.map((item: unknown): string => (item as { readonly id: string }).id))];
-}
-
-type VarRelationshipResult = { many: boolean; resources: unknown[] };
-
-export function variableRelationshipResources(body: unknown): VarRelationshipResult | undefined {
-  const payload = body as Record<string, unknown> | null;
-  const data = payload?.["data"];
-  if (data === undefined || data === null) return undefined;
-  const many = Array.isArray(data);
-  const resources = many ? (data as unknown[]) : [data];
-  if (
-    resources.length > 0 &&
-    (resources.some((item: unknown): boolean => !isJsonApiData(item, "vars")) ||
-      new Set(resources.map((item: unknown): string => (item as { readonly id: string }).id)).size !== resources.length)
-  )
-    return undefined;
-  // An explicit empty array (data: []) is a valid no-op bulk request under
-  // JSON:API; the reference format accepts it. Only missing data or malformed/duplicate
-  // items reject.
-  return { many, resources };
+  const owners = await variableSetProjectIds(variableSet.orgId, userId, tokenOrgId, tokenTeamId, required);
+  if (!variableSetOwnerAllowed(owners, variableSet.parentProjectId, required)) return undefined;
+  const scoped = await scopedVarsetIds(variableSet.orgId);
+  if (scoped === undefined) return variableSet;
+  const [visible] = await db
+    .select()
+    .from(variableSets)
+    .where(and(eq(variableSets.id, variableSetId), scoped));
+  return visible;
 }
 
 export async function findWorkspaceByName(
@@ -1810,78 +1709,6 @@ export async function findLogCapability(
     createHmac("sha256", SIGNED_URL_SECRET).update(`${runId}\n${phase}\n${run.logToken}\n${match[1]}`).digest("hex"),
   );
   return timingSafeEqual(expected, Buffer.from(match[2])) ? run : undefined;
-}
-
-export type RequestWithUrl = Readonly<{ readonly url: string }>;
-
-export function pageRequest(request: RequestWithUrl): { number: number; size: number } {
-  const params = new URL(request.url).searchParams;
-  const number = Number.parseInt(params.get("page[number]") ?? "1", 10);
-  const size = Number.parseInt(params.get("page[size]") ?? "20", 10);
-  return {
-    number: Number.isSafeInteger(number) && number > 0 ? number : 1,
-    size: Number.isSafeInteger(size) && size > 0 ? Math.min(size, 100) : 20,
-  };
-}
-
-/** Cursor pagination (303-305): keyset helper for enormous tables. */
-/** @lintignore Intentional surface: large-table consumers opt into cursor pagination. */
-export function cursorPagination(
-  request: RequestWithUrl,
-  cursor: string | null,
-  pageSize: number,
-  hasMore: boolean,
-): { links: Record<string, string | null>; meta: Record<string, unknown> } {
-  const nextCursor = hasMore ? cursor : null;
-  const base = new URL(request.url);
-  const linkFor = (c: string | null): string | null => {
-    if (c === null) return null;
-    const u = new URL(base.toString());
-    u.searchParams.set("page[cursor]", c);
-    u.searchParams.set("page[size]", String(pageSize));
-    return u.toString();
-  };
-  return {
-    links: { self: request.url, first: linkFor(null), prev: null, next: linkFor(nextCursor), last: null },
-    meta: { pagination: { "page-size": pageSize, "next-cursor": nextCursor, cursor: cursor } },
-  };
-}
-
-export function pagination(
-  request: RequestWithUrl,
-  currentPage: number,
-  pageSize: number,
-  totalCount: number,
-): { links: Record<string, string | null>; meta: Record<string, unknown> } {
-  // Empty collections still expose page 1 through first/last links. Keep the
-  // metadata consistent with those links instead of reporting zero pages.
-  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
-  const pageLink = (page: number): string => {
-    const url = new URL(request.url);
-    url.searchParams.set("page[number]", String(page));
-    url.searchParams.set("page[size]", String(pageSize));
-    return url.toString();
-  };
-
-  return {
-    links: {
-      self: request.url,
-      first: pageLink(1),
-      prev: currentPage > 1 ? pageLink(currentPage - 1) : null,
-      next: currentPage < totalPages ? pageLink(currentPage + 1) : null,
-      last: pageLink(Math.max(1, totalPages)),
-    },
-    meta: {
-      pagination: {
-        "current-page": currentPage,
-        "page-size": pageSize,
-        "prev-page": currentPage > 1 ? currentPage - 1 : null,
-        "next-page": currentPage < totalPages ? currentPage + 1 : null,
-        "total-pages": totalPages,
-        "total-count": totalCount,
-      },
-    },
-  };
 }
 
 export function apiURL(request: RequestWithUrl, path: string): string {
@@ -2112,11 +1939,12 @@ export function parseTagBindings(data: unknown): { key: string; value: string }[
   if (!Array.isArray(data)) return undefined;
   const bindings = new Map<string, { key: string; value: string }>();
   for (const item of data) {
-    const i = item as Record<string, unknown> | null;
-    if (i === null) return undefined;
+    if (item === null || typeof item !== "object") return undefined;
+    const i = item as Record<string, unknown>;
     const attrs = i["attributes"] as Record<string, unknown> | undefined;
-    const key = attrs?.["key"] as string | undefined;
-    const value = typeof attrs?.["value"] === "string" ? attrs["value"] : "";
+    const key = attrs?.["key"];
+    // go-tfe omits empty binding values. A null database value denotes a named tag.
+    const value = attrs?.["value"] === undefined ? "" : attrs["value"];
     if (i["type"] !== "tag-bindings" || typeof key !== "string" || key.trim() === "" || typeof value !== "string") {
       return undefined;
     }
@@ -2343,10 +2171,10 @@ export function workspaceRunHistoryWhere(request: RequestWithUrl, workspaceId: s
 /** Build the same filtered run-history predicate for an authorized organization scope. */
 export function organizationRunHistoryWhere(
   request: RequestWithUrl,
-  workspaceIds: readonly string[],
+  visible: NonNullable<RunWhereCondition>,
 ): ReturnType<typeof and> {
   const params = new URL(request.url).searchParams;
-  let conditions: RunWhereConditions = [inArray(runs.workspaceId, [...workspaceIds])];
+  let conditions: RunWhereConditions = [visible];
   conditions = addWorkspaceNamesFilter(conditions, runHistoryCsv(params, "filter[workspace_names]"));
   conditions = addWorkspaceNameFilter(conditions, params.get("filter[workspace][name]"));
   conditions = addWorkspaceNameFilter(conditions, params.get("search[name]"));
@@ -2399,14 +2227,6 @@ export const WORKSPACE_BLOCKING_RUN_STATUSES = [
   "apply_queued",
   "applying",
 ];
-export const DISCARDABLE_RUN_STATUSES = [
-  "pending",
-  "planned",
-  "planned_and_saved",
-  "policy_soft_failed",
-  "unreachable",
-];
-
 type WorkspaceDeletionArtifact = Readonly<{
   kind: "run" | "configuration";
   value: string;
@@ -2730,383 +2550,4 @@ export async function promoteIntermediateStateVersion(workspaceId: string): Prom
     { immutable: true },
   );
   return snapshot.id;
-}
-
-async function removeConfigurationArchive(archivePath: string | null): Promise<boolean> {
-  if (archivePath === null) return false;
-  try {
-    await access(archivePath);
-  } catch {
-    return false;
-  }
-  await rm(archivePath, { force: true });
-  return true;
-}
-
-/**
- * Apply data retention garbage collection for a workspace.
- * Two-phase lifecycle:
- *   1. Eligible backing data → backing_data_soft_deleted
- *   2. Backing data whose grace period elapsed → permanently deleted
- */
-function getGraceCutoff(now: number, gracePeriodMs: number | undefined): number {
-  const defaultGracePeriodMs = integerSetting("GC_GRACE_PERIOD_DAYS") * 86_400_000;
-  return now - (gracePeriodMs ?? defaultGracePeriodMs);
-}
-
-function getRetentionCutoff(
-  policy: Readonly<{ deleteOlderThanNDays?: number | null }> | undefined,
-  now: number,
-): number | null {
-  if (policy === undefined) return null;
-  if (typeof policy.deleteOlderThanNDays !== "number" || policy.deleteOlderThanNDays <= 0) return null;
-  return now - policy.deleteOlderThanNDays * 86_400_000;
-}
-
-async function loadRetentionPolicy(workspaceId: string): Promise<{
-  policy: typeof dataRetentionPolicies.$inferSelect | typeof organizationDataRetentionPolicies.$inferSelect | undefined;
-  policySource: string | null;
-}> {
-  const [workspacePolicy, workspace] = await Promise.all([
-    db.query.dataRetentionPolicies.findFirst({ where: eq(dataRetentionPolicies.workspaceId, workspaceId) }),
-    db.query.workspaces.findFirst({ where: eq(workspaces.id, workspaceId), columns: { orgId: true } }),
-  ]);
-  const organizationPolicy =
-    workspacePolicy === undefined && workspace !== undefined
-      ? await db.query.organizationDataRetentionPolicies.findFirst({
-          where: eq(organizationDataRetentionPolicies.organizationId, workspace.orgId),
-        })
-      : undefined;
-  const policy = workspacePolicy ?? organizationPolicy;
-  const policySource =
-    workspacePolicy !== undefined ? "workspace" : organizationPolicy !== undefined ? "organization" : null;
-  return { policy, policySource };
-}
-
-type GcCollections = DeepReadonly<{
-  finalizedVersions: { id: string; createdAt: number; intermediate: boolean }[];
-  softDeletedVersions: { id: string; softDeletedAt: number | null }[];
-  retainedConfigurationVersions: { id: string; createdAt: number }[];
-  softDeletedConfigurationVersions: { id: string; archivePath: string | null; softDeletedAt: number | null }[];
-  workspaceRuns: {
-    id: string;
-    status: string;
-    createdAt: number;
-    configurationVersionId: string | null;
-    softDeletedAt: number | null;
-  }[];
-}>;
-
-async function fetchGcCollections(workspaceId: string): Promise<GcCollections> {
-  const [
-    finalizedVersions,
-    softDeletedVersions,
-    retainedConfigurationVersions,
-    softDeletedConfigurationVersions,
-    workspaceRuns,
-  ] = await Promise.all([
-    db.query.stateVersions.findMany({
-      where: and(eq(stateVersions.workspaceId, workspaceId), eq(stateVersions.status, "finalized")),
-      orderBy: [desc(stateVersions.serial)],
-      columns: { id: true, createdAt: true, intermediate: true },
-    }),
-    db.query.stateVersions.findMany({
-      where: and(eq(stateVersions.workspaceId, workspaceId), eq(stateVersions.status, "backing_data_soft_deleted")),
-      columns: { id: true, softDeletedAt: true },
-    }),
-    db.query.configurationVersions.findMany({
-      where: and(
-        eq(configurationVersions.workspaceId, workspaceId),
-        inArray(configurationVersions.status, ["uploaded", "archived"]),
-      ),
-      orderBy: [desc(configurationVersions.createdAt)],
-      columns: { id: true, createdAt: true },
-    }),
-    db.query.configurationVersions.findMany({
-      where: and(
-        eq(configurationVersions.workspaceId, workspaceId),
-        eq(configurationVersions.status, "backing_data_soft_deleted"),
-      ),
-      columns: { id: true, archivePath: true, softDeletedAt: true },
-    }),
-    db.query.runs.findMany({
-      where: eq(runs.workspaceId, workspaceId),
-      orderBy: [desc(runs.createdAt)],
-      columns: { id: true, status: true, createdAt: true, configurationVersionId: true, softDeletedAt: true },
-    }),
-  ]);
-  return {
-    finalizedVersions,
-    softDeletedVersions,
-    retainedConfigurationVersions,
-    softDeletedConfigurationVersions,
-    workspaceRuns,
-  };
-}
-
-async function purgeStaleStateVersions(
-  softDeletedVersions: GcCollections["softDeletedVersions"],
-  graceCutoff: number,
-): Promise<number> {
-  const stale = softDeletedVersions.filter(
-    ({ softDeletedAt }): boolean => typeof softDeletedAt === "number" && softDeletedAt <= graceCutoff,
-  );
-  if (stale.length > 0)
-    await db.delete(stateVersions).where(
-      inArray(
-        stateVersions.id,
-        stale.map((v): string => v.id),
-      ),
-    );
-  return stale.length;
-}
-
-async function stampPendingSoftDeletedStateVersions(
-  softDeletedVersions: GcCollections["softDeletedVersions"],
-  now: number,
-): Promise<void> {
-  const ids = softDeletedVersions
-    .filter(({ softDeletedAt }): boolean => softDeletedAt === null)
-    .map((v): string => v.id);
-  if (ids.length > 0) await db.update(stateVersions).set({ softDeletedAt: now }).where(inArray(stateVersions.id, ids));
-}
-
-async function purgeStaleConfigurationVersions(
-  softDeletedConfigurationVersions: GcCollections["softDeletedConfigurationVersions"],
-  graceCutoff: number,
-): Promise<{ count: number; archivesDeleted: number }> {
-  const stale = softDeletedConfigurationVersions.filter(
-    ({ softDeletedAt }): boolean => typeof softDeletedAt === "number" && softDeletedAt <= graceCutoff,
-  );
-  let archivesDeleted = 0;
-  const ids: string[] = [];
-  for (const cv of stale) {
-    if (await removeConfigurationArchive(cv.archivePath)) archivesDeleted += 1;
-    ids.push(cv.id);
-  }
-  if (ids.length > 0)
-    await db
-      .update(configurationVersions)
-      .set({ archivePath: null, status: "backing_data_permanently_deleted" })
-      .where(inArray(configurationVersions.id, ids));
-  return { count: stale.length, archivesDeleted };
-}
-
-async function stampPendingSoftDeletedConfigurationVersions(
-  softDeletedConfigurationVersions: GcCollections["softDeletedConfigurationVersions"],
-  now: number,
-): Promise<void> {
-  const ids = softDeletedConfigurationVersions
-    .filter(({ softDeletedAt }): boolean => softDeletedAt === null)
-    .map((v): string => v.id);
-  if (ids.length > 0)
-    await db.update(configurationVersions).set({ softDeletedAt: now }).where(inArray(configurationVersions.id, ids));
-}
-
-async function purgeStaleRuns(
-  workspaceRuns: GcCollections["workspaceRuns"],
-  graceCutoff: number,
-): Promise<{ count: number; archivesDeleted: number; retainedRuns: GcCollections["workspaceRuns"] }> {
-  const staleRuns = workspaceRuns.filter(
-    ({ status, softDeletedAt }): boolean =>
-      FINAL_RUN_STATUSES.includes(status) && typeof softDeletedAt === "number" && softDeletedAt <= graceCutoff,
-  );
-  let archivesDeleted = 0;
-  const ids: string[] = [];
-  for (const run of staleRuns) {
-    const [deleted] = await Promise.all([deleteRunLogArchive(run.id), deletePlanJsonArtifact(run.id)]);
-    if (deleted) archivesDeleted += 1;
-    ids.push(run.id);
-  }
-  if (ids.length > 0) await db.delete(runs).where(inArray(runs.id, ids));
-  const staleIds = new Set(ids);
-  const retainedRuns = workspaceRuns.filter(({ id }): boolean => !staleIds.has(id));
-  return { count: staleRuns.length, archivesDeleted, retainedRuns };
-}
-
-function collectStateVersionIdsToSoftDelete(
-  finalizedVersions: GcCollections["finalizedVersions"],
-  policy: Readonly<{ stateVersionsCount?: number | null }>,
-  currentStateVersionId: string | undefined,
-  retentionCutoff: number | null,
-): Set<string> {
-  return new Set([
-    ...addCountBasedStateVersions(finalizedVersions, policy, currentStateVersionId),
-    ...addCutoffBasedStateVersions(finalizedVersions, currentStateVersionId, retentionCutoff),
-  ]);
-}
-
-function addCountBasedStateVersions(
-  finalizedVersions: GcCollections["finalizedVersions"],
-  policy: Readonly<{ stateVersionsCount?: number | null }>,
-  currentStateVersionId: string | undefined,
-): readonly string[] {
-  if (typeof policy.stateVersionsCount !== "number" || policy.stateVersionsCount <= 0) return [];
-  return finalizedVersions
-    .slice(policy.stateVersionsCount)
-    .filter((sv): boolean => sv.id !== currentStateVersionId)
-    .map((sv): string => sv.id);
-}
-
-function addCutoffBasedStateVersions(
-  finalizedVersions: GcCollections["finalizedVersions"],
-  currentStateVersionId: string | undefined,
-  retentionCutoff: number | null,
-): readonly string[] {
-  if (retentionCutoff === null) return [];
-  return finalizedVersions
-    .filter((sv): boolean => sv.id !== currentStateVersionId && sv.createdAt <= retentionCutoff)
-    .map((sv): string => sv.id);
-}
-
-async function softDeleteStateVersions(ids: Readonly<ReadonlySet<string>>, now: number): Promise<void> {
-  if (ids.size === 0) return;
-  await db
-    .update(stateVersions)
-    .set({ status: "backing_data_soft_deleted", softDeletedAt: now })
-    .where(inArray(stateVersions.id, [...ids]));
-}
-
-function collectConfigurationVersionIds(
-  retainedConfigurationVersions: GcCollections["retainedConfigurationVersions"],
-  retainedRuns: GcCollections["workspaceRuns"],
-  retentionCutoff: number | null,
-): string[] {
-  if (retentionCutoff === null) return [];
-  const protectedIds = buildProtectedConfigurationIds(retainedConfigurationVersions, retainedRuns);
-  return retainedConfigurationVersions
-    .filter(({ id, createdAt }): boolean => !protectedIds.has(id) && createdAt <= retentionCutoff)
-    .map(({ id }): string => id);
-}
-
-function buildProtectedConfigurationIds(
-  retainedConfigurationVersions: GcCollections["retainedConfigurationVersions"],
-  retainedRuns: GcCollections["workspaceRuns"],
-): Set<string> {
-  const currentId = retainedConfigurationVersions[0]?.id;
-  const ids = new Set<string>(currentId === undefined ? [] : [currentId]);
-  for (const run of retainedRuns) {
-    if (run.configurationVersionId !== null && !FINAL_RUN_STATUSES.includes(run.status))
-      ids.add(run.configurationVersionId);
-  }
-  return ids;
-}
-
-async function softDeleteConfigurationVersions(ids: readonly string[], now: number): Promise<void> {
-  if (ids.length === 0) return;
-  await db
-    .update(configurationVersions)
-    .set({ status: "backing_data_soft_deleted", softDeletedAt: now })
-    .where(inArray(configurationVersions.id, ids));
-}
-
-function collectExpiredRunIds(
-  retainedRuns: GcCollections["workspaceRuns"],
-  retentionCutoff: number | null,
-): readonly string[] {
-  if (retentionCutoff === null) return [];
-  return retainedRuns
-    .filter(
-      ({ status, createdAt, softDeletedAt }): boolean =>
-        FINAL_RUN_STATUSES.includes(status) && softDeletedAt === null && createdAt <= retentionCutoff,
-    )
-    .map(({ id }): string => id);
-}
-
-async function archiveAndDeleteExpiredRuns(
-  expiredRunIds: readonly string[],
-  now: number,
-): Promise<{ logsDeletedCount: number; logsArchived: number }> {
-  if (expiredRunIds.length === 0) return { logsDeletedCount: 0, logsArchived: 0 };
-  const expiredLogs = await db.query.logs.findMany({
-    where: inArray(logs.runId, expiredRunIds),
-    columns: { id: true },
-  });
-  let logsArchived = 0;
-  for (const runId of expiredRunIds) {
-    if (await archiveRunLogs(runId)) logsArchived++;
-  }
-  await db.delete(logs).where(inArray(logs.runId, expiredRunIds));
-  await db.update(runs).set({ softDeletedAt: now, logToken: null }).where(inArray(runs.id, expiredRunIds));
-  return { logsDeletedCount: expiredLogs.length, logsArchived };
-}
-
-async function applyRetentionPolicy(
-  collections: GcCollections,
-  policy: Readonly<{ stateVersionsCount?: number | null; deleteOlderThanNDays?: number | null }>,
-  now: number,
-  retainedRuns: GcCollections["workspaceRuns"],
-): Promise<{
-  stateVersionIds: Set<string>;
-  configurationVersionIds: readonly string[];
-  expiredRunIds: readonly string[];
-  logsDeleted: number;
-  logsArchived: number;
-}> {
-  const retentionCutoff = getRetentionCutoff(policy, now);
-  const currentStateVersionId = collections.finalizedVersions.find(({ intermediate }): boolean => !intermediate)?.id;
-  const stateVersionIds = collectStateVersionIdsToSoftDelete(
-    collections.finalizedVersions,
-    policy,
-    currentStateVersionId,
-    retentionCutoff,
-  );
-  await softDeleteStateVersions(stateVersionIds, now);
-  const configurationVersionIds = collectConfigurationVersionIds(
-    collections.retainedConfigurationVersions,
-    retainedRuns,
-    retentionCutoff,
-  );
-  await softDeleteConfigurationVersions(configurationVersionIds, now);
-  const expiredRunIds = collectExpiredRunIds(retainedRuns, retentionCutoff);
-  const { logsDeletedCount, logsArchived } = await archiveAndDeleteExpiredRuns(expiredRunIds, now);
-  return { stateVersionIds, configurationVersionIds, expiredRunIds, logsDeleted: logsDeletedCount, logsArchived };
-}
-
-export async function applyDataRetentionGarbageCollection(
-  workspaceId: string,
-  options: Readonly<{ now?: number; gracePeriodMs?: number }> = {},
-): Promise<Record<string, unknown>> {
-  const now = options.now ?? Date.now();
-  const graceCutoff = getGraceCutoff(now, options.gracePeriodMs);
-  const { policy, policySource } = await loadRetentionPolicy(workspaceId);
-  const collections = await fetchGcCollections(workspaceId);
-  const staleStateCount = await purgeStaleStateVersions(collections.softDeletedVersions, graceCutoff);
-  await stampPendingSoftDeletedStateVersions(collections.softDeletedVersions, now);
-  const { count: staleConfigCount, archivesDeleted } = await purgeStaleConfigurationVersions(
-    collections.softDeletedConfigurationVersions,
-    graceCutoff,
-  );
-  await stampPendingSoftDeletedConfigurationVersions(collections.softDeletedConfigurationVersions, now);
-  const {
-    count: staleRunCount,
-    archivesDeleted: runArchivesDeleted,
-    retainedRuns,
-  } = await purgeStaleRuns(collections.workspaceRuns, graceCutoff);
-  const summary = {
-    softDeleted: 0,
-    permanentlyDeleted: staleStateCount,
-    configurationVersions: { softDeleted: 0, permanentlyDeleted: staleConfigCount, archivesDeleted },
-    runs: { softDeleted: 0, permanentlyDeleted: staleRunCount, archivesDeleted: runArchivesDeleted },
-    logsDeleted: 0,
-    reason: policy === undefined ? "no-policy" : "retention-applied",
-    policySource,
-  };
-  if (policy === undefined) {
-    const hasCleanup = staleStateCount + staleConfigCount + staleRunCount > 0;
-    return { ...summary, reason: hasCleanup ? "cleanup" : "no-policy" };
-  }
-  const { stateVersionIds, configurationVersionIds, expiredRunIds, logsDeleted, logsArchived } =
-    await applyRetentionPolicy(collections, policy, now, retainedRuns);
-  return {
-    ...summary,
-    softDeleted: stateVersionIds.size,
-    configurationVersions: { ...summary.configurationVersions, softDeleted: configurationVersionIds.length },
-    runs: { ...summary.runs, softDeleted: expiredRunIds.length },
-    logsDeleted,
-    logsArchived,
-    count: collections.finalizedVersions.length,
-    limit: policy.stateVersionsCount,
-    "delete-older-than-n-days": policy.deleteOlderThanNDays,
-  };
 }

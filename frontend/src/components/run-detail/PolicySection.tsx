@@ -22,7 +22,7 @@ function PolicyCheckRow({ check }: Readonly<{ check: PolicyCheck }>): React.JSX.
               ? "destructive"
               : "secondary"
           }
-          className="rounded capitalize"
+          className="capitalize"
         >
           {isAdvisoryPolicyIssue(check)
             ? `advisory ${check.attributes.status === "failed" ? "failed" : check.attributes.status.replace(/_/g, " ")}`
@@ -45,19 +45,19 @@ export function PolicySection({
   return (
     <section aria-labelledby="policy-heading" className="overflow-hidden rounded-lg border border-border bg-card">
       <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2">
           {hasFailedPolicy ? (
-            <AlertCircle className="size-5 text-destructive" aria-hidden="true" />
+            <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
           ) : policySummary === "checking" ? (
-            <Clock className="size-5 text-primary" aria-hidden="true" />
+            <Clock className="size-5 shrink-0 text-info-foreground" aria-hidden="true" />
           ) : (
-            <CheckCircle2 className="size-5 text-muted-foreground/70" aria-hidden="true" />
+            <CheckCircle2 className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
           )}
-          <h3 id="policy-heading" className="font-semibold text-foreground">
+          <h2 id="policy-heading" className="font-semibold text-foreground">
             Policy check
-          </h3>
+          </h2>
         </div>
-        <Badge variant={hasFailedPolicy ? "destructive" : "secondary"} className="rounded capitalize">
+        <Badge variant={hasFailedPolicy ? "destructive" : "secondary"} className="capitalize">
           {policySummary}
         </Badge>
       </div>

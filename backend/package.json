@@ -24,7 +24,6 @@
     "typescript": "npm:@typescript/typescript6@6.0.2"
   },
   "dependencies": {
-    "@elysiajs/static": "^1.4.12",
     "@xmldom/xmldom": "^0.9.10",
     "drizzle-orm": "^0.45.4",
     "elysia": "^1.4.32",

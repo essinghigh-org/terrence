@@ -7,24 +7,22 @@ description: Workspace variables, categories, sensitive values, and precedence.
 
 # Variables
 
-Workspace variables supply values to runs. Each workspace has its own variable set. Organization-level values live in variable sets instead. See [Variable sets](variable-sets).
+Workspace variables supply values to runs. Each workspace has its own variable set. Organization-level values live in variable sets instead. See [Variable sets](variable-sets.md).
 
 ## Categories
 
 | Category | Purpose |
 |---|---|
-| Terraform | Input variables for the configuration. Passed to Terraform with the `-var` mechanism. |
+| Terraform | Input variables for the configuration. Local workers use private variable files. Agents receive `TF_VAR_` environment variables. |
 | Environment | Variables exported to the run process. Available to providers and provisioners. |
 
-A variable in the Terraform category has a key, a value, and optionally a description and an HCL flag. The HCL flag parses the value as HCL instead of a plain string. Use it for lists, maps, and objects.
+A variable in the Terraform category has a key, a value, and optionally a description and an HCL flag. Leave HCL off for plain strings. For example, a local plan passes `s3://${BUCKET}/backups` through literally, including the dollar sign and braces. Enable HCL for an expression such as `["nas", "router"]` (a list) or `{ network = "lab" }` (a map).
 
 Environment variables require an uppercase key.
 
 ## Sensitive values
 
-Mark a variable sensitive at creation. The API returns `****` instead of the value after creation. The value is still delivered to runs.
-
-Sensitive values are stored in the database. They are returned only in the creation response, before masking.
+Mark a variable sensitive to encrypt its stored value. The API returns `null` for the value, including in the creation response. The worker decrypts the winning value for the run.
 
 Changing a sensitive value marks the workspace as needing a new run. Terrence offers to queue a plan after variable changes.
 
@@ -34,9 +32,10 @@ When several sources define the same category and key, exactly one value wins, i
 
 1. Non-priority variable sets (workspace, project, and organization scope).
 2. Workspace variables.
-3. Priority variable sets.
+3. Inputs supplied for this run.
+4. Priority variable sets.
 
-Later sources override earlier ones. Within one rank, ties are won by the alphabetically-first set name (then the smallest set id). The effective-values endpoint names the winning set on every inherited row, and the workspace variables tab shows the winner as a tooltip on duplicated keys.
+Later sources override earlier ones. [Variable sets](variable-sets.md) explains scope and tie-breaking. The effective-values endpoint names the winning set on every inherited row before run inputs are applied.
 
 ## Editing and deletion
 
@@ -58,6 +57,7 @@ The values are written into the run environment and passed to Terraform. Sensiti
 ## API surface
 
 - `GET /api/v2/workspaces/:id/vars`
+- `GET /api/v2/workspaces/:id/all-vars` includes inherited values.
 - `POST /api/v2/workspaces/:id/vars`
 - `PATCH /api/v2/workspaces/:id/vars/:var_id`
 - `DELETE /api/v2/workspaces/:id/vars/:var_id`

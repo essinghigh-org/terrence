@@ -77,9 +77,20 @@ describe("endpoint-policy (465-469)", () => {
   // (permission_principal_matrix.test.ts) must carry an explicit registry
   // declaration, so a refactor cannot silently drop a family back to the
   // undeclared global fallback. Concrete URLs mirror the matrix surfaces.
+  // Regression: 5e468c1e
   const declared = (method: string, url: string): string => {
-    const found = ENDPOINT_POLICIES.find((entry) => entry.match({ method, url }) !== undefined);
+    const match = (variant: string) =>
+      ENDPOINT_POLICIES.find((entry) => entry.match({ method, url: variant }) !== undefined);
+    const found = match(url);
     expect(found, `${method} ${url}`).toBeDefined();
+    const path = new URL(url).pathname;
+    // A proxy may pass either form. Query and fragment contents must never
+    // change which auth, audit and secret-response policy applies.
+    for (const base of [url, path]) {
+      for (const suffix of ["?next=/api/v2/admin/users", "#/api/v2/plans/p/json-output", "?x=1#/mcp"]) {
+        expect(match(base + suffix)).toBe(found);
+      }
+    }
     return found?.id ?? "missing";
   };
   it("declares the secret-bearing state and plan reads", () => {
@@ -99,6 +110,7 @@ describe("endpoint-policy (465-469)", () => {
     expect(declared("GET", "http://x/api/v2/runs/run-1/input-state-version")).toBe("state-safe-read");
     const entry = ENDPOINT_POLICIES.find((candidate) => candidate.id === "state-safe-read");
     expect(entry?.auth).toBe("authenticated");
+    expect(entry?.audit).toBe("run");
     expect(entry?.secretResponse).toBe(false);
   });
   it("declares workspace variables, run mutations, admin and MCP", () => {
@@ -113,11 +125,12 @@ describe("endpoint-policy (465-469)", () => {
     expect(declared("POST", "http://x/api/v2/admin/organizations/acme")).toBe("admin");
     expect(declared("POST", "http://x/mcp")).toBe("mcp-state");
     const admin = ENDPOINT_POLICIES.find((candidate) => candidate.id === "admin");
-    expect(admin?.auth).toBe("admin");
-    expect(admin?.audit).toBe("admin");
+    expect(admin).toMatchObject({ auth: "admin", audit: "admin", secretResponse: true });
+    const mutations = ENDPOINT_POLICIES.find((candidate) => candidate.id === "run-mutations");
+    expect(mutations).toMatchObject({ auth: "authenticated", audit: "run", secretResponse: false });
     const vars = ENDPOINT_POLICIES.find((candidate) => candidate.id === "workspace-vars");
-    expect(vars?.secretResponse).toBe(true);
+    expect(vars).toMatchObject({ auth: "authenticated", audit: "workspace", secretResponse: true });
     const mcp = ENDPOINT_POLICIES.find((candidate) => candidate.id === "mcp-state");
-    expect(mcp?.secretResponse).toBe(true);
+    expect(mcp).toMatchObject({ auth: "authenticated", audit: "workspace", secretResponse: true });
   });
 });

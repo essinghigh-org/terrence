@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import * as fc from "fast-check";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { eq, inArray } from "drizzle-orm";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -25,6 +26,7 @@ describe("Private Module & Provider Registries API contract", () => {
   const orgId = `org-${suffix}`;
   const orgName = `registry-org-${suffix}`;
   const token = `user-token-${suffix}`;
+  const orgToken = `org-token-${suffix}`;
   let fixtureDirectory = "";
   let moduleArchive = "";
 
@@ -47,11 +49,13 @@ describe("Private Module & Provider Registries API contract", () => {
     await db.insert(users).values([{ id: userId, username: userId, passwordHash: "unused" }]);
     await db.insert(organizations).values([{ id: orgId, name: orgName }]);
     await db.insert(organizationMemberships).values([{ id: crypto.randomUUID(), userId, orgId, role: "owner" }]);
-    await db.insert(apiTokens).values([{ id: crypto.randomUUID(), token: hashAuthenticationToken(token), userId }]);
+    await db.insert(apiTokens).values([
+      { id: crypto.randomUUID(), token: hashAuthenticationToken(token), userId },
+      { id: crypto.randomUUID(), token: hashAuthenticationToken(orgToken), orgId },
+    ]);
   });
 
   afterAll(async () => {
-    await db.delete(apiTokens).where(eq(apiTokens.token, token));
     await db.delete(organizationMemberships).where(eq(organizationMemberships.orgId, orgId));
     await db.delete(organizations).where(eq(organizations.id, orgId));
     await db.delete(users).where(eq(users.username, userId));
@@ -171,10 +175,129 @@ describe("Private Module & Provider Registries API contract", () => {
       `/api/v2/organizations/${orgName}/registry-modules?q=search&sort=name&page[size]=10`,
     );
     expect((await sortedResponse.json()).data.map(({ id }: { id: string }): string => id)).toEqual([manualId, vcsId]);
+    for (const filter of ["filter[registry_name]=public", "filter[organization_name]=other"]) {
+      const page = await (await request(`/api/v2/organizations/${orgName}/registry-modules?${filter}`)).json();
+      expect(page.data).toEqual([]);
+      expect(page.meta.pagination["total-count"]).toBe(0);
+    }
 
     const providersResponse = await request(`/api/v2/organizations/${orgName}/registry-providers`);
     expect((await providersResponse.json()).meta["total-count"]).toBe(0);
     await db.delete(registryModules).where(inArray(registryModules.id, [manualId, vcsId]));
+  });
+
+  it("returns complete, stable provider pages after filtering by registry, name and namespace", async () => {
+    const path = `/api/v2/organizations/${orgName}/registry-providers`;
+    const list = (url: string) => request(url, "GET", undefined, orgToken);
+    const otherOrgId = `other-${suffix}`;
+    const rows = Array.from({ length: 29 }, (_, index) => ({
+      id: `prov-${index}-${suffix}`,
+      orgId,
+      namespace: index % 3 === 0 ? `publisher-${suffix}` : orgName,
+      type: `${index % 2 === 0 ? "cloud" : "network"}-${String(index).padStart(2, "0")}`,
+      registryName: index % 3 === 0 ? "public" : "private",
+      createdAt: 1000,
+    }));
+    await db.insert(organizations).values({ id: otherOrgId, name: otherOrgId });
+    try {
+      await db
+        .insert(registryProviders)
+        .values([
+          ...rows,
+          { id: `foreign-${suffix}`, orgId: otherOrgId, namespace: otherOrgId, type: "cloud-foreign" },
+        ]);
+      // The registry UI still loads the complete collection in one bare request.
+      const all = await (await list(path)).json();
+      expect(all.data).toHaveLength(rows.length);
+      expect(all.meta["total-count"]).toBe(rows.length);
+      expect((await (await list(`${path}?filter[organization_name]=${otherOrgId}`)).json()).data).toEqual([]);
+      expect((await list(`/api/v2/organizations/${otherOrgId}/registry-providers`)).status).toBe(404);
+
+      await fc.assert(
+        fc.asyncProperty(
+          fc.constantFrom("private", "public", ""),
+          fc.constantFrom("CLOUD", "network", "publisher", "%", "_", ""),
+          fc.integer({ min: 8, max: 12 }),
+          async (registry, search, size) => {
+            const expected = rows
+              .filter((row) => registry === "" || row.registryName === registry)
+              .filter((row) => `${row.namespace}/${row.type}`.includes(search.toLowerCase()))
+              .sort((left, right) => left.type.localeCompare(right.type))
+              .map((row) => row.id);
+            const query = new URLSearchParams({
+              q: search,
+              "filter[registry_name]": registry,
+              "page[size]": String(size),
+            });
+            const seen: string[] = [];
+            const pages = Math.max(1, Math.ceil(expected.length / size));
+            for (let number = 1; number <= pages; number++) {
+              query.set("page[number]", String(number));
+              const result = await (await list(`${path}?${query.toString()}`)).json();
+              expect(result.meta.pagination).toMatchObject({
+                "current-page": number,
+                "next-page": number < pages ? number + 1 : null,
+                "total-pages": pages,
+                "total-count": expected.length,
+              });
+              expect(result.data.length).toBeLessThanOrEqual(size);
+              seen.push(...result.data.map(({ id }: { id: string }) => id));
+            }
+            expect(seen).toEqual(expected);
+          },
+        ),
+        {
+          numRuns: 14,
+          seed: 840,
+          examples: [
+            ["public", "publisher", 8],
+            ["private", "CLOUD", 8],
+            ["", "", 9],
+          ],
+        },
+      );
+    } finally {
+      await db.delete(registryProviders).where(
+        inArray(
+          registryProviders.id,
+          rows.map((row) => row.id),
+        ),
+      );
+      await db.delete(organizations).where(eq(organizations.id, otherOrgId));
+    }
+  });
+
+  it("uses the complete provider identity for import, refresh and deletion", async () => {
+    const path = `/api/v2/organizations/${orgName}/registry-providers`;
+    const create = (attributes: Record<string, unknown>) =>
+      request(path, "POST", { data: { type: "registry-providers", id: "registry-providers", attributes } });
+    for (const invalid of [
+      { name: "cloud", namespace: "other" },
+      { name: "cloud", "registry-name": "public" },
+      { name: "cloud", "registry-name": "other" },
+      { name: "cloud/invalid" },
+    ]) {
+      expect((await create(invalid)).status).toBe(422);
+    }
+    for (const registry of ["private", "public"]) {
+      const namespace = registry === "private" ? orgName : `publisher-${suffix}`;
+      const fields = { name: "cloud", namespace, "registry-name": registry };
+      const created = await create(fields);
+      expect(created.status).toBe(201);
+      const { data } = await created.json();
+      expect(data.attributes).toMatchObject({ ...fields, "updated-at": data.attributes["created-at"] });
+      expect(data.relationships.organization.data.id).toBe(orgName);
+      const address = `${path}/${registry}/${namespace}/cloud`;
+      const wrong = `${path}/${registry === "private" ? "public" : "private"}/${namespace}/cloud`;
+      expect((await create(fields)).status).toBe(422);
+      expect((await request(wrong)).status).toBe(404);
+      expect((await request(wrong, "DELETE")).status).toBe(404);
+      for (const read of [address, `/api/v2/registry-providers/${data.id}`, address]) {
+        expect((await (await request(read)).json()).data).toEqual(data);
+      }
+      expect((await request(address, "DELETE")).status).toBe(204);
+      expect((await request(address)).status).toBe(404);
+    }
   });
 
   it("serves only consumable module lifecycle states", async () => {
@@ -182,77 +305,38 @@ describe("Private Module & Provider Registries API contract", () => {
       data: { attributes: { name: "lifecycle", provider: "aws", namespace: orgName } },
     });
     const moduleId = (await created.json()).data.id as string;
+    const path = `/api/registry/v1/modules/${orgName}/lifecycle/aws`;
+    const rows = [
+      { version: "1.0.0", status: "pending" },
+      { version: "1.1.0", status: "errored" },
+      { version: "1.2.0", isDeprecated: true },
+      { version: "1.3.0", isRevoked: true },
+      { version: "1.4.0", isRevoked: null },
+      { version: "10.0.0" },
+      { version: "2.0.0" },
+      { version: "11.0.0", archivePath: join(fixtureDirectory, "removed.tar.gz") },
+    ];
     const now = Date.now();
-    await db.insert(registryModuleVersions).values([
-      {
-        id: `pending-${suffix}`,
+    await db.insert(registryModuleVersions).values(
+      rows.map((row, index) => ({
+        id: crypto.randomUUID(),
         moduleId,
-        version: "1.0.0",
-        status: "pending",
-        archivePath: moduleArchive,
-        createdAt: now,
-      },
-      {
-        id: `errored-${suffix}`,
-        moduleId,
-        version: "1.1.0",
-        status: "errored",
-        archivePath: moduleArchive,
-        createdAt: now + 1,
-      },
-      {
-        id: `deprecated-${suffix}`,
-        moduleId,
-        version: "1.2.0",
         status: "ok",
         archivePath: moduleArchive,
-        isDeprecated: true,
-        createdAt: now + 2,
-      },
-      {
-        id: `revoked-${suffix}`,
-        moduleId,
-        version: "1.3.0",
-        status: "ok",
-        archivePath: moduleArchive,
-        isRevoked: true,
-        createdAt: now + 3,
-      },
-      {
-        id: `healthy-${suffix}`,
-        moduleId,
-        version: "1.4.0",
-        status: "ok",
-        archivePath: moduleArchive,
-        createdAt: now + 4,
-      },
-      {
-        id: `newest-created-${suffix}`,
-        moduleId,
-        version: "2.0.0",
-        status: "ok",
-        archivePath: moduleArchive,
-        createdAt: now + 6,
-      },
-      {
-        id: `highest-${suffix}`,
-        moduleId,
-        version: "10.0.0",
-        status: "ok",
-        archivePath: moduleArchive,
-        createdAt: now + 5,
-      },
-    ]);
-
-    const response = await request(`/api/registry/v1/modules/${orgName}/lifecycle/aws/versions`);
-    const versions = (await response.json()).modules[0].versions.map(
-      (version: { version: string }): string => version.version,
+        createdAt: now + index,
+        ...row,
+      })),
     );
-    expect(versions).toEqual(["10.0.0", "2.0.0", "1.4.0", "1.2.0"]);
-    expect((await request(`/api/registry/v1/modules/${orgName}/lifecycle/aws/1.2.0/download`)).status).toBe(204);
-    expect((await request(`/api/registry/v1/modules/${orgName}/lifecycle/aws/1.0.0/download`)).status).toBe(404);
-    expect((await request(`/api/registry/v1/modules/${orgName}/lifecycle/aws/1.3.0/download`)).status).toBe(404);
-    expect((await request(`/api/registry/v1/modules/${orgName}/lifecycle/aws/1.1.0/download`)).status).toBe(404);
+    const versions = ["10.0.0", "2.0.0", "1.4.0", "1.2.0"].map((version) => ({ version }));
+    expect(await (await request(path + "/versions")).json()).toEqual({ modules: [{ versions }] });
+    const search = await request(`/api/registry/v1/modules?q=${orgName}`, "GET", undefined, orgToken);
+    expect((await search.json()).modules).toContainEqual(
+      expect.objectContaining({ name: "lifecycle", version: "10.0.0", versions }),
+    );
+    expect((await request(path + "/1.2.0/download")).status).toBe(204);
+    for (const version of ["1.0.0", "1.1.0", "1.3.0", "11.0.0"]) {
+      expect((await request(path + "/" + version + "/download")).status).toBe(404);
+    }
     await db.delete(registryModules).where(eq(registryModules.id, moduleId));
   });
 
@@ -304,7 +388,10 @@ describe("Private Module & Provider Registries API contract", () => {
     const provVerRes = await request(`/api/registry/v1/providers/${orgName}/customcloud/versions`);
     expect(provVerRes.status).toBe(200);
     const provVerBody = await provVerRes.json();
-    expect(provVerBody.versions[0].version).toBe("10.0.0");
+    expect(provVerBody.versions).toMatchObject([
+      { version: "10.0.0", platforms: [] },
+      { version: "2.1.0", platforms: [{ os: "linux", arch: "amd64" }] },
+    ]);
 
     // 4. Download binary metadata via standard protocol
     const dlPlatRes = await request(`/api/registry/v1/providers/${orgName}/customcloud/2.1.0/download/linux/amd64`);

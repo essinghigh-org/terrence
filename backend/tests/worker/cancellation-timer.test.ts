@@ -1,6 +1,8 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fc from "fast-check";
 import {
   cancelRunExecution,
+  hasActiveRunExecution,
   cancellationEscalationTimerCountForTests,
   cancellationEscalationTimerForTests,
   cancellationEscalationTimerReferencedForTests,
@@ -71,37 +73,49 @@ test("deduplicates delayed workdir cleanup retries", (): void => {
   expect(runWorkDirCleanupTimerCountForTests(cleanupRunId)).toBe(1);
 });
 
-test("force cancellation and shutdown retain termination of pending groups after leader exit", async (): Promise<void> => {
+// Regression: 20ea03a 80aa17b
+test("force cancellation and shutdown terminate every pending group after its leader exits", async () => {
   const signals: unknown[][] = [];
   const signalSpy = spyOn(process, "kill").mockImplementation((...args): true => {
     signals.push(args);
     return true;
   });
   try {
-    for (const shutdown of [false, true]) {
-      let finish!: (code: number) => void;
-      const exited = new Promise<number>((resolve) => {
-        finish = resolve;
-      });
-      let leaderSignals = 0;
-      trackRunProcessForTests(runId, {
-        pid: 123456,
-        kill: (): void => {
-          leaderSignals += 1;
-        },
-        exited,
-      });
-      cancelRunExecution(runId);
-      finish(0);
-      await exited;
-      await Promise.resolve();
-      signals.length = 0;
-      if (shutdown) terminateActiveRunExecutions();
-      else cancelRunExecution(runId, true);
-      expect(signals).toEqual([[-123456, "SIGKILL"]]);
-      expect(leaderSignals).toBe(1);
-      expect(cancellationEscalationTimerCountForTests(runId)).toBe(0);
-    }
+    await fc.assert(
+      fc
+        .asyncProperty(
+          fc.uniqueArray(fc.integer({ min: 8_000_000, max: 8_000_100 }), { minLength: 1, maxLength: 5 }),
+          fc.integer({ min: 1, max: 6 }),
+          fc.boolean(),
+          async (pids: readonly number[], retries, shutdown) => {
+            const { promise: exited, resolve: finish } = Promise.withResolvers<number>();
+            let leaderSignals = 0;
+            for (const pid of pids) {
+              trackRunProcessForTests(runId, {
+                pid,
+                kill: (): void => {
+                  leaderSignals += 1;
+                },
+                exited,
+              });
+            }
+            for (let i = 0; i < retries; i++) cancelRunExecution(runId);
+            finish(0);
+            await exited;
+            expect(hasActiveRunExecution(runId)).toBe(true);
+            expect(cancellationEscalationTimerCountForTests(runId)).toBe(pids.length);
+            signals.length = 0;
+            if (shutdown) terminateActiveRunExecutions();
+            else cancelRunExecution(runId, true);
+            expect(signals).toEqual(pids.map((pid) => [-pid, "SIGKILL"]));
+            expect(leaderSignals).toBe(retries * pids.length);
+            expect(hasActiveRunExecution(runId)).toBe(false);
+            expect(cancellationEscalationTimerCountForTests(runId)).toBe(0);
+          },
+        )
+        .afterEach(clearCancellationEscalationTimersForTests),
+      { seed: 1012, numRuns: 32 },
+    );
   } finally {
     signalSpy.mockRestore();
   }

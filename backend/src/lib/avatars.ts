@@ -203,6 +203,20 @@ function resolveUrl(providerId: string, url: string | null | undefined): string 
   }
 }
 
+// Preserve the opaque URL older clients already cached. With no address
+// there is no profile to look up, even when Gravatar is enabled.
+export const DEFAULT_AVATAR_KEY = avatarCacheKey(
+  "user-gravatar",
+  "https://www.gravatar.com/avatar/00000000000000000000000000000000?d=mp&s=80&f=y",
+);
+
+function userUrl(email: string | null | undefined): string | null {
+  const address = (email ?? "").trim().toLowerCase();
+  if (!address) return `/api/v2/avatars/${DEFAULT_AVATAR_KEY}`;
+  const hash = Bun.SHA256.hash(address, "hex");
+  return resolveUrl("user-gravatar", `https://www.gravatar.com/avatar/${hash}?d=mp&s=80`);
+}
+
 /**
  * Serializer-facing helper for VCS-provided avatars. `providerKey` is the
  * bound integration identity (`"vcs:<oauth-clients.id>"` for OAuth flows,
@@ -821,7 +835,7 @@ async function refreshAvatar(meta: AvatarMeta): Promise<AvatarFetchResult> {
   }
 }
 
-async function readCachedImageBytes(key: string): Promise<Buffer | null> {
+async function readCachedImageBytes(key: string): Promise<Buffer<ArrayBuffer> | null> {
   try {
     return await readFile(imgPath(key));
   } catch {
@@ -1028,6 +1042,7 @@ export const AvatarService = {
   cacheKey: avatarCacheKey,
   resolveUrl,
   resolveVcsUrl,
+  userUrl,
   record: ensureRecorded,
   refresh: refreshAvatar,
   hasCached: hasCachedImage,

@@ -20,7 +20,7 @@ Check in order:
 5. Is an older run stuck in a non-terminal state? A stuck run blocks its workspace. See the run status.
 6. Is the workspace in agent mode without a reachable pool? The run moves to `unreachable`.
 
-The worker poller metrics show whether the queue scan runs. See [Metrics](metrics).
+The worker poller metrics show whether the queue scan runs. See [Metrics](metrics.md).
 
 ## A run is stuck in an active state
 
@@ -57,7 +57,7 @@ A VCS-connected workspace refuses CLI applies. The server executes the repositor
 - The instance must be reachable over HTTPS from your machine.
 - The login flow requires the browser. Use a token from the account page if the browser flow fails.
 - Check `PUBLIC_URL`. Callbacks use it.
-- Walk through [Reverse proxy (HTTPS)](reverse-proxy): TLS termination, `PUBLIC_URL`, and trusted proxy CIDRs.
+- Walk through [Reverse proxy (HTTPS)](reverse-proxy.md): TLS termination, `PUBLIC_URL`, and trusted proxy CIDRs.
 
 ## Runs fail with a sandbox error
 
@@ -90,7 +90,7 @@ Use `GET /metrics` and the process history:
 - A sawtooth RSS pattern with a flat heap is normal garbage collection.
 - Monotonic growth with rising heap is a leak. Report it.
 
-See [Metrics](metrics).
+See [Metrics](metrics.md).
 
 ## The container does not stop cleanly
 
@@ -100,12 +100,12 @@ The shutdown sequence drains the worker, stops HTTP, and checkpoints the databas
 
 - Migrations are generated with Drizzle tooling. Do not hand-write them.
 - Check `MIGRATION_CHECKPOINT_RETRIES` and `MIGRATION_DRAIN_TIMEOUT_MS`.
-- The doctor script checks database integrity. See [Operations](operations).
+- The doctor script checks database integrity. See [Operations](operations.md).
 
 ## Where to look next
 
 - The instance logs: run, worker, and poller messages with structured metadata.
 - `GET /metrics`: worker health, failures, storage state.
-- The [Operations diagnostics](operations#diagnostics) page section: doctor script and machine-readable checks.
-- The [Operations health endpoints](operations#health-endpoints) section: liveness, readiness, and version context.
-- The [Operations backup procedure](operations#backups) section: complete backup contents and restore rehearsal.
+- The [Operations diagnostics](operations.md#diagnostics) page section: doctor script and machine-readable checks.
+- The [Operations health endpoints](operations.md#health-endpoints) section: liveness, readiness, and version context.
+- The [Operations backup procedure](operations.md#backups) section: complete backup contents and restore rehearsal.

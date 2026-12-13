@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { inArray } from "drizzle-orm";
 import { app, systemApiApp } from "../../src/app";
-import { db } from "../../src/db";
+import { db, isPostgres } from "../../src/db";
 import { controlPlaneNodes, systemApiTokens } from "../../src/db/schema";
 import { HA_PROTOCOL_VERSION } from "../../src/lib/ha-protocol";
 import { hashSystemApiToken } from "../../src/lib/system-api";
@@ -81,6 +81,8 @@ describe("Readiness & Nodes API (the reference format Parity)", () => {
     expect(Array.isArray(json.data)).toBe(true);
     expect(json.data[0]).toEqual({ id: "terrence-node-1", type: "nodes" });
   });
+
+  // Regression: 265b8e8
   test("remote HA-3 drain reports the target phase and preserves heartbeat ownership", async () => {
     const heartbeatAt = Date.now() - 2_000;
     const nodeId = await seedRemoteNode({ protocolVersion: HA_PROTOCOL_VERSION, heartbeatAt });
@@ -127,10 +129,16 @@ describe("Readiness & Nodes API (the reference format Parity)", () => {
     expect(active?.drainRequestedAt).toBeNull();
     expect(active?.lastHeartbeatAt).toBe(heartbeatAt);
 
-    const noRecordedDrain = await systemRequest(`/api/v1/nodes/${nodeId}/drain`, { method: "DELETE" });
-    expect(noRecordedDrain.status).toBe(404);
-    const missingBody = await noRecordedDrain.json();
-    expect(missingBody.errors?.[0]?.detail).toContain("unknown or has no recorded drain request");
+    // Retrying cancellation must leave a previously drained, legacy or unknown node untouched.
+    for (const id of [nodeId, await seedRemoteNode({ protocolVersion: null }), crypto.randomUUID()]) {
+      const read = () => db.query.controlPlaneNodes.findFirst({ where: inArray(controlPlaneNodes.id, [id]) });
+      const before = await read();
+      const response = await systemRequest(`/api/v1/nodes/${id}/drain`, { method: "DELETE" });
+      expect(response.status).toBe(404);
+      const body = await response.json();
+      expect(body.errors?.[0]?.detail).toContain("unknown or has no recorded drain request");
+      expect(await read()).toEqual(before);
+    }
   });
 
   test("remote drain rejects a live pre-HA3 node instead of recording ignored intent", async () => {
@@ -169,6 +177,22 @@ describe("Readiness & Nodes API (the reference format Parity)", () => {
     expect(local?.type).toBe("nodes");
     expect(local?.attributes["status"]).toBe("OK");
     expect(Array.isArray(local?.attributes["checks"])).toBe(true);
+  });
+
+  // Regression: 032746da
+  test("public and authenticated readiness agree on the packaged schema for this driver", async () => {
+    const journal = new URL(`../../drizzle/${isPostgres ? "pg/" : ""}meta/_journal.json`, import.meta.url);
+    const { entries } = (await Bun.file(journal).json()) as { entries: { tag: string }[] };
+    const tag = entries.at(-1)?.tag;
+    expect(tag).toBeString();
+    const ready = await app.handle(new Request("http://localhost/readyz"));
+    expect(ready.status).toBe(200);
+    expect(await ready.text()).toBe(`ready (schema ${tag})`);
+    for (const path of ["/api/v1/readiness", "/api/v1/health/readiness"]) {
+      const response = await systemRequest(path);
+      expect(response.status).toBe(200);
+      expect((await response.json()).checks).toContainEqual({ check: "database-schema", status: tag });
+    }
   });
 
   test("GET /api/v1/health/readiness returns subsystem health status", async () => {

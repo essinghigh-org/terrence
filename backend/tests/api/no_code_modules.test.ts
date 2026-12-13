@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
+import { makeRegistryModuleArchive } from "../registry-module-helpers";
 import {
   apiTokens,
   noCodeModules,
@@ -15,6 +16,7 @@ import {
   organizations,
   registryModules,
   registryModuleVersions,
+  registryPartnerships,
   teams,
   users,
 } from "../../src/db/schema";
@@ -39,7 +41,6 @@ describe("No-code module API contract", () => {
   const teamToken = `team-token-${suffix}`;
   const orgToken = `org-token-${suffix}`;
   const testDir = mkdtempSync(join(tmpdir(), "terrence-no-code-"));
-  const moduleDir = join(testDir, "module");
   const moduleArchivePath = join(testDir, "module.tar.gz");
 
   const hash = (token: string): string => createHash("sha256").update(token).digest("hex");
@@ -55,6 +56,12 @@ describe("No-code module API contract", () => {
       }),
     );
 
+  const collection = `/api/v2/organizations/${orgName}/no-code-modules`;
+  const option = (name: string, type: string, options: readonly (number | string)[] | null, id?: string) => ({
+    id,
+    type: "variable-options",
+    attributes: { "variable-name": name, "variable-type": type, options },
+  });
   const enablePayload = (
     module: string,
     version?: string,
@@ -81,28 +88,7 @@ describe("No-code module API contract", () => {
   });
 
   beforeAll(async () => {
-    await mkdir(moduleDir, { recursive: true });
-    await writeFile(
-      join(moduleDir, "variables.tf"),
-      `
-variable "region" {
-  type        = string
-  description = "AWS deployment region"
-}
-
-variable "replicas" {
-  type    = number
-  default = 2
-}
-
-variable "enable_monitoring" {
-  type    = bool
-  default = true
-}
-`,
-    );
-    const archive = Bun.spawn(["tar", "-czf", moduleArchivePath, "-C", moduleDir, "."]);
-    expect(await archive.exited).toBe(0);
+    await makeRegistryModuleArchive(moduleArchivePath);
     await db.insert(users).values([
       { id: userId, username: userId, passwordHash: "unused" },
       { id: otherUserId, username: otherUserId, passwordHash: "unused" },
@@ -164,49 +150,71 @@ variable "enable_monitoring" {
     await rm(testDir, { recursive: true, force: true });
   });
 
-  it("validates the JSON:API module and version relationships", async () => {
-    const wrongType = await request(`/api/v2/organizations/${orgName}/no-code-modules`, "POST", {
-      data: { type: "registry-modules" },
-    });
-    expect(wrongType.status).toBe(422);
-
-    const crossOrganization = await request(
-      `/api/v2/organizations/${orgName}/no-code-modules`,
-      "POST",
-      enablePayload(otherModuleId, "9.9.9"),
-    );
-    expect(crossOrganization.status).toBe(404);
-
-    const versionFromAnotherModule = await request(
-      `/api/v2/organizations/${orgName}/no-code-modules`,
-      "POST",
-      enablePayload(moduleId, "9.9.9"),
-    );
-    expect(versionFromAnotherModule.status).toBe(422);
-
-    const organizationPrincipal = await request(
-      `/api/v2/organizations/${orgName}/no-code-modules`,
-      "POST",
-      enablePayload(moduleId, "1.0.0"),
-      orgToken,
-    );
-    expect(organizationPrincipal.status).toBe(404);
+  it("rejects invalid module and version relationships without enabling a module", async () => {
+    for (const [data, status, auth] of [
+      [{ data: { type: "registry-modules" } }, 422, userToken],
+      [enablePayload(otherModuleId, "9.9.9"), 404, userToken],
+      [enablePayload(moduleId, "9.9.9"), 422, userToken],
+      [enablePayload(moduleId, "1.0.0"), 404, orgToken],
+    ] as const) {
+      expect((await request(collection, "POST", data, auth)).status).toBe(status);
+    }
+    expect((await (await request(collection)).json()).data).toEqual([]);
   });
 
-  it("enables, lists, and updates one no-code resource per registry module", async () => {
-    const created = await request(
-      `/api/v2/organizations/${orgName}/no-code-modules`,
-      "POST",
-      enablePayload(moduleId, "1.0.0", true, [
-        {
-          type: "variable-options",
-          attributes: {
-            "variable-name": "environment",
-            "variable-type": "string",
-            options: ["development", "production"],
-          },
+  it("round-trips the provider's string choices, edits by name and keeps a pin across partial changes", async () => {
+    // go-tfe sends typed choices as strings. On update it sends the registry
+    // module and all options by name, without the server's option IDs.
+    const reply = async (path: string, method = "GET", body?: unknown, status = 200) => {
+      const response = await request(path, method, body, otherUserToken);
+      expect(response.status).toBe(status);
+      return response.json();
+    };
+    const providerInput = (choices: string[] | null) => ({
+      data: {
+        type: "no-code-modules",
+        attributes: { "version-pin": "9.9.9" },
+        relationships: {
+          "registry-module": { data: { id: otherModuleId, type: "registry-modules" } },
+          "variable-options": { data: [option("replicas", "number", choices)] },
         },
-      ]),
+      },
+    });
+    const created = await reply(
+      `/api/v2/organizations/${otherOrgName}/no-code-modules`,
+      "POST",
+      providerInput(["1", "2"]),
+    );
+    expect(created.data.attributes.enabled).toBe(true);
+    const path = `/api/v2/no-code-modules/${created.data.id}`;
+    const read = async (choices: string[]) => {
+      const { data, included } = await reply(path + "?include=variable-options");
+      expect(data.attributes).toEqual({ "version-pin": "9.9.9", enabled: true });
+      expect(included).toContainEqual({
+        id: otherModuleId,
+        type: "registry-modules",
+        attributes: { namespace: otherOrgName },
+      });
+      expect(included).toContainEqual(
+        expect.objectContaining({ ...option("replicas", "number", choices), id: expect.any(String) }),
+      );
+    };
+    await read(["1", "2"]);
+    await reply(path, "PATCH", providerInput(["3", "4"]));
+    await read(["3", "4"]);
+    await reply(path, "PATCH", providerInput(null));
+    await read([]);
+    await reply(path, "PATCH", providerInput(["invalid"]), 422);
+    await reply(path, "PATCH", { data: { type: "no-code-modules", attributes: { enabled: true } } });
+    await read([]);
+    expect((await request(path, "DELETE", undefined, otherUserToken)).status).toBe(204);
+  });
+
+  it("enables a registry module once, selects the latest release, edits options and restricts deletion", async () => {
+    const created = await request(
+      collection,
+      "POST",
+      enablePayload(moduleId, "1.0.0", true, [option("environment", "string", ["development", "production"])]),
       teamToken,
     );
     expect(created.status).toBe(200);
@@ -221,57 +229,58 @@ variable "enable_monitoring" {
       },
     });
     const noCodeId = createdBody.data.id as string;
+    const modulePath = `/api/v2/organizations/${orgName}/registry-modules`;
+    const moduleAddress = `${modulePath}/private/${orgName}/network/aws`;
+    const moduleDocument = (await (await request(moduleAddress)).json()).data;
+    expect(moduleDocument).toMatchObject({
+      attributes: { "no-code": true },
+      relationships: { "no-code-modules": { data: [{ id: noCodeId, type: "no-code-modules" }] } },
+    });
+    expect((await (await request(`${modulePath}?include=no-code-modules`)).json()).data).toEqual([moduleDocument]);
+    const partnershipId = crypto.randomUUID();
+    await db.insert(registryPartnerships).values({
+      id: partnershipId,
+      producerOrgId: orgId,
+      consumerOrgId: otherOrgId,
+      modules: true,
+    });
+    try {
+      for (const path of [modulePath, moduleAddress, `/api/v2/registry-modules/${moduleId}`]) {
+        const shared = await request(path, "GET", undefined, otherUserToken);
+        expect(shared.status).toBe(200);
+        expect(await shared.text()).not.toContain(noCodeId);
+      }
+    } finally {
+      await db.delete(registryPartnerships).where(eq(registryPartnerships.id, partnershipId));
+    }
 
-    const listed = await request(`/api/v2/organizations/${orgName}/no-code-modules`, "GET", undefined, orgToken);
+    const listed = await request(collection, "GET", undefined, orgToken);
     expect(listed.status).toBe(200);
     expect((await listed.json()).data.map((resource: { id: string }): string => resource.id)).toEqual([noCodeId]);
 
-    const updated = await request(
-      `/api/v2/organizations/${orgName}/no-code-modules`,
-      "POST",
-      enablePayload(moduleId, undefined, false),
-    );
+    const updated = await request(collection, "POST", enablePayload(moduleId, undefined, false));
     expect(updated.status).toBe(200);
     const updatedBody = await updated.json();
     expect(updatedBody.data.id).toBe(noCodeId);
     expect(updatedBody.data.attributes).toEqual({ enabled: false, "version-pin": "3.0.0" });
-    const stored = await db.query.noCodeModules.findFirst({ where: eq(noCodeModules.id, noCodeId) });
-    expect(stored?.versionId).toBe(versionThreeId);
+    expect((await (await request(moduleAddress)).json()).data.attributes["no-code"]).toBe(false);
+    const storedModule = await db.query.noCodeModules.findFirst({ where: eq(noCodeModules.id, noCodeId) });
+    expect(storedModule?.versionId).toBe(versionThreeId);
 
     expect((await request(`/api/v2/organizations/${otherOrgName}/no-code-modules`)).status).toBe(404);
-  });
 
-  it("persists variable options and exposes the documented GET and PATCH contract", async () => {
-    const listed = await request(`/api/v2/organizations/${orgName}/no-code-modules`);
-    const noCodeId = (await listed.json()).data[0].id as string;
-    const patched = await request(`/api/v2/no-code-modules/${noCodeId}`, "PATCH", {
-      data: {
-        type: "no-code-modules",
-        attributes: { enabled: true },
-        relationships: {
-          "variable-options": {
-            data: [
-              {
-                type: "variable-options",
-                attributes: {
-                  "variable-name": "region",
-                  "variable-type": "string",
-                  options: ["eu-west-1", "us-east-1"],
-                },
-              },
-              {
-                type: "variable-options",
-                attributes: {
-                  "variable-name": "replicas",
-                  "variable-type": "number",
-                  options: [1, 2, 3],
-                },
-              },
-            ],
-          },
+    const path = `/api/v2/no-code-modules/${noCodeId}`;
+    const patchOptions = (options: ReturnType<typeof option>[], attributes?: { enabled: boolean }) =>
+      request(path, "PATCH", {
+        data: {
+          type: "no-code-modules",
+          attributes,
+          relationships: { "variable-options": { data: options } },
         },
-      },
-    });
+      });
+    const region = option("region", "string", ["eu-west-1", "us-east-1"]);
+    const replicas = option("replicas", "number", [1, 2, 3]);
+    const patched = await patchOptions([region, replicas], { enabled: true });
     expect(patched.status).toBe(200);
     const patchedBody = await patched.json();
     expect(patchedBody.data.attributes.enabled).toBe(true);
@@ -281,100 +290,46 @@ variable "enable_monitoring" {
       where: eq(noCodeVariableOptions.noCodeModuleId, noCodeId),
     });
     expect(stored).toHaveLength(3);
-    const regionOption = stored.find((option): boolean => option.variableName === "region");
-    expect(regionOption).toBeDefined();
+    const regionOption = stored.find((entry) => entry.variableName === "region");
+    if (!regionOption) throw new Error("Missing region option");
 
-    const read = await request(`/api/v2/no-code-modules/${noCodeId}?include=variable_options`);
+    const read = await request(`${path}?include=variable_options`);
     expect(read.status).toBe(200);
-    const readBody = await read.json();
-    expect(readBody.included).toHaveLength(3);
-    expect(readBody.included).toContainEqual(
-      expect.objectContaining({
-        id: regionOption?.id,
-        type: "variable-options",
-        attributes: {
-          "variable-name": "region",
-          "variable-type": "string",
-          options: ["eu-west-1", "us-east-1"],
-        },
-      }),
-    );
+    const { included } = await read.json();
+    expect(included).toContainEqual({ id: moduleId, type: "registry-modules", attributes: { namespace: orgName } });
+    expect(included.filter((item: { type: string }) => item.type === "variable-options")).toHaveLength(3);
+    expect(included).toContainEqual(expect.objectContaining({ ...region, id: regionOption.id }));
+    expect(included).toContainEqual(expect.objectContaining({ ...replicas, id: expect.any(String) }));
 
-    const replace = await request(`/api/v2/no-code-modules/${noCodeId}`, "PATCH", {
-      data: {
-        type: "no-code-modules",
-        relationships: {
-          "variable-options": {
-            data: [
-              {
-                id: regionOption?.id,
-                type: "variable-options",
-                attributes: {
-                  "variable-name": "region",
-                  "variable-type": "string",
-                  options: ["eu-west-1"],
-                },
-              },
-            ],
-          },
-        },
-      },
-    });
+    // A stale choice ID must roll back both the enable switch and any new choices.
+    const stale = await patchOptions(
+      [option("new", "string", ["new"]), option("missing", "string", ["x"], "deleted")],
+      { enabled: false },
+    );
+    expect(stale.status).toBe(422);
+    const unchanged = await (await request(path + "?include=variable_options")).json();
+    expect(unchanged.data.attributes.enabled).toBe(true);
+    expect(unchanged.included).toEqual(included);
+
+    const replace = await patchOptions([option("region", "string", ["eu-west-1"], regionOption.id)]);
     expect(replace.status).toBe(200);
-    expect(
-      (
-        await db.query.noCodeVariableOptions.findFirst({
-          where: eq(noCodeVariableOptions.id, regionOption?.id ?? ""),
-        })
-      )?.options,
-    ).toEqual(["eu-west-1"]);
-
-    const invalidType = await request(`/api/v2/no-code-modules/${noCodeId}`, "PATCH", {
-      data: {
-        type: "no-code-modules",
-        relationships: {
-          "variable-options": {
-            data: [
-              {
-                type: "variable-options",
-                attributes: {
-                  "variable-name": "bad_count",
-                  "variable-type": "number",
-                  options: ["many"],
-                },
-              },
-            ],
-          },
-        },
-      },
+    const invalid = await patchOptions([option("bad_count", "number", ["many"])]);
+    expect(invalid.status).toBe(422);
+    const options = await db.query.noCodeVariableOptions.findMany({
+      where: eq(noCodeVariableOptions.noCodeModuleId, noCodeId),
     });
-    expect(invalidType.status).toBe(422);
-    expect((await request(`/api/v2/no-code-modules/${noCodeId}?include=unknown`)).status).toBe(400);
-    expect(
-      (
-        await request(
-          `/api/v2/no-code-modules/${noCodeId}`,
-          "PATCH",
-          {
-            data: { type: "no-code-modules", attributes: { enabled: false } },
-          },
-          orgToken,
-        )
-      ).status,
-    ).toBe(404);
-  });
+    expect(options).toHaveLength(3);
+    expect(options.find((entry) => entry.id === regionOption.id)?.options).toEqual(["eu-west-1"]);
+    expect((await request(`${path}?include=unknown`)).status).toBe(400);
 
-  it("only lets user and team principals delete resources in their organization", async () => {
-    const listed = await request(`/api/v2/organizations/${orgName}/no-code-modules`);
-    const noCodeId = (await listed.json()).data[0].id as string;
-
-    expect((await request(`/api/v2/no-code-modules/${noCodeId}`, "DELETE", undefined, orgToken)).status).toBe(404);
-    expect((await request(`/api/v2/no-code-modules/${noCodeId}`, "DELETE", undefined, otherUserToken)).status).toBe(
-      404,
-    );
-    expect((await request(`/api/v2/no-code-modules/${noCodeId}`, "DELETE", undefined, teamToken)).status).toBe(204);
-
-    const afterDelete = await request(`/api/v2/organizations/${orgName}/no-code-modules`);
+    const disable = { data: { type: "no-code-modules", attributes: { enabled: false } } };
+    expect((await request(path, "PATCH", disable, orgToken)).status).toBe(404);
+    for (const auth of [orgToken, otherUserToken]) {
+      expect((await request(path, "DELETE", undefined, auth)).status).toBe(404);
+    }
+    expect((await request(path, "DELETE", undefined, teamToken)).status).toBe(204);
+    const afterDelete = await request(collection);
+    expect(afterDelete.status).toBe(200);
     expect((await afterDelete.json()).data).toEqual([]);
   });
 });

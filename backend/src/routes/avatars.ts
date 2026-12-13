@@ -1,7 +1,14 @@
+import { createHash } from "node:crypto";
 import { getSettings } from "../lib/settings";
 import { gravatarEnabled } from "../lib/site-presentation";
 import { notFound, type JsonApiErrorBody } from "../lib/utils";
-import { AVATAR_CLIENT_CACHE, PROVIDER_ICON_REVALIDATE_MS, AvatarService, type AvatarMeta } from "../lib/avatars";
+import {
+  DEFAULT_AVATAR_KEY,
+  AVATAR_CLIENT_CACHE,
+  PROVIDER_ICON_REVALIDATE_MS,
+  AvatarService,
+  type AvatarMeta,
+} from "../lib/avatars";
 
 const KEY_PATTERN = /^[0-9a-f]{64}$/;
 const SVG_AVATAR_CONTENT_SECURITY_POLICY =
@@ -21,24 +28,14 @@ type AvatarSet = {
 
 type AvatarOutcome = Response | JsonApiErrorBody;
 
-async function resolveAvatarMeta(
-  key: string,
-  s: AvatarSet,
-): Promise<{ meta: AvatarMeta } | { response: AvatarOutcome }> {
-  if (!KEY_PATTERN.test(key)) {
-    s.status = 404;
-    return { response: notFound() };
-  }
-  const meta = await AvatarService.readMeta(key);
-  if (meta === null) {
-    // Unknown key: never fetch anything. Only keys the server itself recorded
-    // (while serializing a real user/VCS avatar) are servable — this keeps the
-    // endpoint from becoming an arbitrary-fetch SSRF proxy.
-    s.status = 404;
-    return { response: notFound() };
-  }
-  return { meta };
-}
+const silhouette =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" width="80" height="80" fill="#4e606b"><path fill="#e3eaed" d="M0 0h80v80H0z"/><circle cx="40" cy="29" r="14"/><path d="M12 80v-5a28 26 0 0 1 56 0v5z"/></svg>';
+const fallback = {
+  providerId: "user-gravatar",
+  contentType: "image/svg+xml",
+  contentHash: createHash("sha256").update(silhouette).digest("hex"),
+  fetchedAt: null,
+};
 
 async function refreshAvatarMeta(
   key: string,
@@ -70,50 +67,34 @@ async function refreshAvatarMeta(
 
 async function serveAvatar(
   key: string,
-  current: AvatarMeta,
+  current: Pick<AvatarMeta, "providerId" | "contentType" | "contentHash" | "fetchedAt">,
   request: { headers: Headers },
   s: AvatarSet,
 ): Promise<AvatarOutcome> {
-  const bytes = await AvatarService.readBytes(key);
-  if (bytes === null) {
-    s.status = 404;
-    return notFound();
-  }
-  const etagValue = current.contentHash ?? key;
-  const etag = `"${etagValue}"`;
+  const etag = `"${current.contentHash ?? key}"`;
   const contentType = current.contentType ?? "image/png";
-  const isSvg = contentType.split(";", 1)[0]?.trim().toLowerCase() === "image/svg+xml";
-  const headers = new Headers();
-  if (isSvg) {
-    s.headers["Content-Disposition"] = SVG_AVATAR_CONTENT_DISPOSITION;
-    s.headers["Content-Security-Policy"] = SVG_AVATAR_CONTENT_SECURITY_POLICY;
-    headers.set("Content-Disposition", SVG_AVATAR_CONTENT_DISPOSITION);
-    headers.set("Content-Security-Policy", SVG_AVATAR_CONTENT_SECURITY_POLICY);
-  }
   const providerMaxAge = Math.max(
     0,
     Math.ceil(((current.fetchedAt ?? 0) + PROVIDER_ICON_REVALIDATE_MS - Date.now()) / 1000),
   );
   const clientCache =
     current.providerId === "provider-icon" ? `private, max-age=${providerMaxAge}` : AVATAR_CLIENT_CACHE;
-  const incoming = request.headers;
-  if (incoming.get("if-none-match") === etag) {
-    // A proper 304 carries the cache metadata so the browser can keep it.
+  const headers = new Headers({ "Cache-Control": clientCache, ETag: etag });
+  if (contentType.split(";", 1)[0]?.trim().toLowerCase() === "image/svg+xml") {
+    headers.set("Content-Disposition", SVG_AVATAR_CONTENT_DISPOSITION);
+    headers.set("Content-Security-Policy", SVG_AVATAR_CONTENT_SECURITY_POLICY);
+  }
+  if (request.headers.get("if-none-match") === etag) {
     s.status = 304;
-    s.headers["Cache-Control"] = clientCache;
-    s.headers["ETag"] = etag;
-    headers.set("ETag", etag);
-    headers.set("Cache-Control", clientCache);
     return new Response(null, { status: 304, headers });
   }
-  s.status = 200;
-  s.headers["Content-Type"] = contentType;
-  s.headers["Cache-Control"] = clientCache;
-  s.headers["ETag"] = etag;
+  const bytes = key === DEFAULT_AVATAR_KEY ? silhouette : await AvatarService.readBytes(key);
+  if (bytes === null) {
+    s.status = 404;
+    return notFound();
+  }
   headers.set("Content-Type", contentType);
-  headers.set("Cache-Control", clientCache);
-  headers.set("ETag", etag);
-  return new Response(new Uint8Array(bytes), { headers });
+  return new Response(bytes, { headers });
 }
 
 export const avatarHandler = async ({
@@ -122,15 +103,20 @@ export const avatarHandler = async ({
   set,
 }: AvatarHandlerCtx): Promise<Response | JsonApiErrorBody> => {
   const key = params["key"] ?? "";
-  const s = set;
-  const resolved = await resolveAvatarMeta(key, s);
-  if ("response" in resolved) return resolved.response;
-  if (resolved.meta.providerId === "user-gravatar" && !gravatarEnabled(await getSettings("customization"))) {
-    s.status = 404;
-    s.headers["Cache-Control"] = "no-store";
+  // The built-in image has no remote source. Everything else must have
+  // been recorded by the server before any upstream I/O is possible.
+  const meta = key === DEFAULT_AVATAR_KEY ? fallback : KEY_PATTERN.test(key) ? await AvatarService.readMeta(key) : null;
+  if (meta === null) {
+    set.status = 404;
     return notFound();
   }
-  const refreshed = await refreshAvatarMeta(key, resolved.meta, s);
+  if (meta.providerId === "user-gravatar" && !gravatarEnabled(await getSettings("customization"))) {
+    set.status = 404;
+    set.headers["Cache-Control"] = "no-store";
+    return notFound();
+  }
+  if (!("state" in meta)) return serveAvatar(key, meta, request, set);
+  const refreshed = await refreshAvatarMeta(key, meta, set);
   if ("response" in refreshed) return refreshed.response;
-  return serveAvatar(key, refreshed.current, request, s);
+  return serveAvatar(key, refreshed.current, request, set);
 };

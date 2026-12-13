@@ -8,9 +8,7 @@ import { join } from "node:path";
 //
 // The module captures STORAGE_DIR / TERRENCE_BINARY_CACHE_DIR at import time
 // (module scope), so tests that exercise the managed download path run in a
-// child bun process with the env set BEFORE the import — the same pattern as
-// tests/worker/binaryManager.test.ts. fetch is always mocked inside the child
-// so no test ever contacts the real GitHub release endpoint.
+// child process with the environment set before import and an offline release fixture.
 // ---------------------------------------------------------------------------
 
 const BACKEND_ROOT = join(import.meta.dir, "../..");
@@ -37,8 +35,7 @@ async function runChild(script: string, env: { TEST_DIR: string } & Record<strin
   ]);
   if (exitCode !== 0) throw new Error(stderr || stdout);
   // The backend log module writes single-line JSON to stdout; the script's own
-  // console.log result is always the final line (same pattern as
-  // tests/worker/binaryManager.test.ts).
+  // console.log result is always the final line.
   return stdout.trim().split("\n").at(-1) ?? "";
 }
 
@@ -68,13 +65,18 @@ test("returns null for an invalid INFRACOST_VERSION without attempting a downloa
   const dir = await mkdtemp(join(tmpdir(), "terrence-infracost-inv-"));
   try {
     const script = `
-      process.env.INFRACOST_VERSION = "not-a-version";
-      globalThis.fetch = async () => { throw new Error("network must not be touched"); };
+      delete process.env.INFRACOST_BINARY;
+      let requests = 0;
+      globalThis.fetch = async () => { requests++; return new Response(null, {status: 404}); };
       const { resolveInfracostBinary } = await import("./src/lib/infracost-bin.ts");
-      console.log(JSON.stringify(await resolveInfracostBinary()));
+      for (const version of ["not-a-version", "", "1.2", "vv1.2.3", " v0.1.2-alpha "]) {
+        process.env.INFRACOST_VERSION = version;
+        if (await resolveInfracostBinary() !== null) throw new Error("resolved " + version);
+      }
+      console.log(JSON.stringify({requests}));
     `;
     const out = await runChild(script, { TEST_DIR: dir });
-    expect(JSON.parse(out.trim())).toBeNull();
+    expect(JSON.parse(out)).toEqual({ requests: 0 });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -1,56 +1,49 @@
-import { describe, expect, it } from "bun:test";
-import { render } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { expect, mock, test } from "bun:test";
+import { fireEvent, render } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { EmptyState } from "../src/components/EmptyState";
 
-describe("EmptyState (kanban 14.11)", () => {
-  it("renders title and description", () => {
-    const { getByText } = render(
-      <EmptyState title="No runs yet" description="There is no run history for this workspace." />,
-    );
-    expect(getByText("No runs yet")).toBeDefined();
-    expect(getByText("There is no run history for this workspace.")).toBeDefined();
-  });
+test("a read-only empty state keeps in-app help available without a creation action", async () => {
+  const view = render(
+    <MemoryRouter>
+      <Routes>
+        <Route
+          path="/"
+          element={
+            <EmptyState
+              title="No runs yet"
+              description="Run history will appear here."
+              headingLevel="h3"
+              actionLabel="Start run"
+              docsHref="/app/docs/runs"
+            />
+          }
+        />
+        <Route path="/app/docs/runs" element={<h1>Run documentation</h1>} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  expect(view.getByRole("heading", { name: "No runs yet", level: 3 })).toBeTruthy();
+  expect(view.getByText("Run history will appear here.")).toBeTruthy();
+  expect(view.queryByText("Start run")).toBeNull();
+  fireEvent.click(view.getByRole("link", { name: "Read the docs" }));
+  await view.findByRole("heading", { name: "Run documentation" });
+});
 
-  it("omits action and docs link when absent", () => {
-    const { queryByRole, queryByText } = render(<EmptyState title="No results" />);
-    expect(queryByRole("button")).toBeNull();
-    expect(queryByText("Read the docs")).toBeNull();
-  });
-
-  it("fires onAction from the action button", () => {
-    let clicked = 0;
-    const { getByRole, getByText } = render(
-      <EmptyState
-        title="No runs yet"
-        actionLabel="Start new run"
-        onAction={(): void => {
-          clicked += 1;
-        }}
-      />,
-    );
-    const button = getByRole("button");
-    expect(button.textContent).toBe("Start new run");
-    button.click();
-    expect(clicked).toBe(1);
-    expect(getByText("No runs yet")).toBeDefined();
-  });
-
-  it("renders a docs link when provided", () => {
-    const { getByText } = render(<EmptyState title="No runs yet" docsHref="https://example.com/docs/runs" />);
-    const link = getByText("Read the docs");
-    expect(link.getAttribute("href")).toBe("https://example.com/docs/runs");
-    expect(link.getAttribute("target")).toBe("_blank");
-  });
-
-  it("renders internal docs links as in-app navigation", () => {
-    const { getByText } = render(
-      <MemoryRouter>
-        <EmptyState title="No runs yet" docsHref="/app/docs/runs" />
-      </MemoryRouter>,
-    );
-    const link = getByText("Read the docs");
-    expect(link.getAttribute("href")).toBe("/app/docs/runs");
-    expect(link.getAttribute("target")).toBeNull();
-  });
+test("the primary action starts a run while external documentation opens separately", () => {
+  const start = mock(() => undefined);
+  const view = render(
+    <EmptyState
+      title="No runs yet"
+      actionLabel="Start run"
+      onAction={start}
+      docsHref="https://example.com/docs/runs"
+    />,
+  );
+  fireEvent.click(view.getByRole("button", { name: "Start run" }));
+  expect(start).toHaveBeenCalledTimes(1);
+  const docs = view.getByRole("link", { name: "Read the docs" });
+  expect(docs.getAttribute("href")).toBe("https://example.com/docs/runs");
+  expect(docs.getAttribute("target")).toBe("_blank");
+  expect(docs.getAttribute("rel")).toContain("noreferrer");
 });

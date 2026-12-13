@@ -286,6 +286,7 @@ func Serve(parent context.Context, c Config) (retErr error) {
 	defer kill()
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
+	journalEOF := make(chan struct{})
 	journalDone := make(chan error, 1)
 	go func() {
 		n, e := io.Copy(journal, io.LimitReader(jr, c.MaxJournalBytes+1))
@@ -293,6 +294,7 @@ func Serve(parent context.Context, c Config) (retErr error) {
 			e = errors.New("journal size limit exceeded")
 		}
 		if e == nil {
+			close(journalEOF)
 			e = journal.Sync()
 		}
 		journalDone <- e
@@ -391,30 +393,34 @@ func Serve(parent context.Context, c Config) (retErr error) {
 			stdoutDone <- nil
 		}
 	}()
-	journalClosed := false
-	stdoutClosed := false
 	stdoutResult := stdoutDone
 	journalResult := journalDone
 	drain := func() error {
 		timer := time.NewTimer(time.Second)
 		defer timer.Stop()
-		for !journalClosed || !stdoutClosed {
+		deadline, eof := timer.C, journalEOF
+		for journalResult != nil || stdoutResult != nil {
+			// Once both pipes reach EOF, only journal.Sync may be pending.
+			// Its result is still required within the supervisor lifetime.
+			if stdoutResult == nil && eof == nil {
+				deadline = nil
+			}
 			select {
+			case <-eof:
+				eof = nil
 			case e := <-journalResult:
 				if e != nil {
 					return e
 				}
-				journalClosed = true
 				journalResult = nil
 			case e := <-stdoutResult:
 				if e != nil {
 					return e
 				}
-				stdoutClosed = true
 				stdoutResult = nil
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-timer.C:
+			case <-deadline:
 				return errors.New("recorder pipes failed to close")
 			}
 		}
@@ -465,7 +471,6 @@ func Serve(parent context.Context, c Config) (retErr error) {
 				<-exited
 				return e
 			}
-			journalClosed = true
 			journalResult = nil
 		case e := <-stdoutResult:
 			if e != nil {
@@ -473,7 +478,6 @@ func Serve(parent context.Context, c Config) (retErr error) {
 				<-exited
 				return e
 			}
-			stdoutClosed = true
 			stdoutResult = nil
 		case e := <-disconnected:
 			if e != io.EOF {

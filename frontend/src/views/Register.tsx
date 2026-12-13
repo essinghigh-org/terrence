@@ -2,8 +2,9 @@ import { AuthLayout } from "../components/brand/AuthLayout";
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardFooter, CardHeader } from "@/components/ui/card";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { PasswordInput } from "@/components/ui/password-input";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { fetchApi } from "@/lib/api";
@@ -99,7 +100,7 @@ export function Register(): React.JSX.Element {
       <AuthLayout mode="signup">
         <Card className="login-card w-full max-w-sm">
           <CardHeader>
-            <CardTitle>Signup disabled</CardTitle>
+            <h1 className="text-2xl font-semibold">Signup disabled</h1>
             <CardDescription>Local account creation is disabled on this instance.</CardDescription>
           </CardHeader>
           <CardFooter>
@@ -116,9 +117,8 @@ export function Register(): React.JSX.Element {
     <AuthLayout mode="signup">
       <Card className="login-card w-full max-w-sm">
         <CardHeader>
-          <p className="mb-3 text-xs font-medium tracking-widest text-muted-foreground uppercase">Welcome aboard</p>
           <h1 className="font-heading text-3xl font-bold tracking-tight">Create your account</h1>
-          <CardDescription>Join this Terrence instance to manage your infrastructure with your team.</CardDescription>
+          <CardDescription>Use this account to sign in to this Terrence instance.</CardDescription>
         </CardHeader>
         <form onSubmit={handleRegister}>
           <CardContent>
@@ -155,10 +155,9 @@ export function Register(): React.JSX.Element {
               </Field>
               <Field data-invalid={Boolean(error)}>
                 <FieldLabel htmlFor="register-password">Password</FieldLabel>
-                <Input
+                <PasswordInput
                   id="register-password"
                   name="password"
-                  type="password"
                   value={password}
                   onInput={(event: React.SyntheticEvent<HTMLInputElement>): void => {
                     setPassword(event.currentTarget.value);

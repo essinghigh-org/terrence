@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import * as fc from "fast-check";
 import { configuredVcsSourceIdentity, vcsSourceMatchesConnection, vcsSourceIdentity } from "../../src/lib/vcs-source";
 
 describe("VCS source identity", () => {
@@ -52,24 +53,41 @@ describe("VCS source identity", () => {
     ).toBeUndefined();
   });
 
-  test("compares provider hosts and requires App installation identities", () => {
-    const github = vcsSourceIdentity("github", "https://github.com/acme/project", 12345);
-    const sameInstallation = vcsSourceIdentity("github", "https://api.github.com/repos/acme/project", 12345);
-    const otherInstallation = vcsSourceIdentity("github", "https://github.com/acme/project", 67890);
-    const gitlab = vcsSourceIdentity("gitlab", "https://github.com/acme/project");
-    if (
-      github === undefined ||
-      sameInstallation === undefined ||
-      otherInstallation === undefined ||
-      gitlab === undefined
-    ) {
-      throw new Error("test source identities should be valid");
-    }
-    expect(vcsSourceMatchesConnection(github, sameInstallation)).toBe(true);
-    expect(vcsSourceMatchesConnection(github, otherInstallation)).toBe(false);
-    expect(vcsSourceMatchesConnection(github, { provider: "github", host: "github.com" })).toBe(false);
-    expect(vcsSourceMatchesConnection({ provider: "github", host: "github.com" }, github)).toBe(true);
-    expect(vcsSourceMatchesConnection(github, gitlab)).toBe(false);
+  // Regression: 8986dce 5dc9b22
+  test("a connection accepts its own origin and installation only", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 1_000_000 }),
+        fc.integer({ min: 1024, max: 65534 }),
+        (installationId, port) => {
+          const host = `vcs-${installationId}.example:${port}`;
+          const app = configuredVcsSourceIdentity(
+            "github",
+            "github_enterprise",
+            `https://${host}/api/v3`,
+            null,
+            installationId,
+          );
+          const delivery = vcsSourceIdentity(
+            "github",
+            `https://${host.toUpperCase()}/acme/project.git`,
+            installationId,
+          );
+          if (app === undefined || delivery === undefined) throw new Error("Missing valid source identity");
+          expect(vcsSourceMatchesConnection(app, delivery)).toBe(true);
+          expect(vcsSourceMatchesConnection(app, { ...delivery, provider: "gitlab" })).toBe(false);
+          expect(vcsSourceMatchesConnection(app, { ...delivery, host: `other.${host}` })).toBe(false);
+          expect(
+            vcsSourceMatchesConnection(app, { ...delivery, host: `vcs-${installationId}.example:${port + 1}` }),
+          ).toBe(false);
+          expect(vcsSourceMatchesConnection(app, { ...delivery, installationId: installationId + 1 })).toBe(false);
+          const oauth = { provider: "github", host } as const;
+          expect(vcsSourceMatchesConnection(app, oauth)).toBe(false);
+          expect(vcsSourceMatchesConnection(oauth, delivery)).toBe(true);
+        },
+      ),
+      { seed: 195 },
+    );
   });
 });
 
