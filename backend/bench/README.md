@@ -28,7 +28,7 @@ for disposable SQLite and PostgreSQL databases.
 | `scim-groups.bench.ts` | Change group membership through authenticated SCIM requests |
 | `variables.bench.ts` | Prepare plan inputs and resolve workspace variables with overlapping sets. |
 | `engine-install.bench.ts` | Install a 64 MiB inert engine ZIP, then serve eight simultaneous requests for that version. |
-| `migration-digest.bench.ts` | Verify the SQLite source digest for a 128 MiB table of run-sized text values. |
+| `migration-digest.bench.ts` | Verify a 128 MiB SQLite source or a million-row PostgreSQL target with `--postgres`. |
 
 ## Additional request workloads (2026-12-13)
 
@@ -123,6 +123,27 @@ peak process RSS from 385,656 to 72,668 KiB. Reading the source through
 a cursor keeps the verifier from holding the entire table in memory.
 This measures SQLite verification alone. It excludes the PostgreSQL
 copy, network and file checks.
+
+### PostgreSQL migration verification
+
+From `backend`, set `PG_TEST_ADMIN_URL` to a disposable service and run
+`bun --no-env-file bench/migration-digest.bench.ts --postgres`. For the
+baseline, copy the same script to `1dacdc2`. Each process seeds a temporary
+table of one million synthetic log lines and checks the resulting SHA-256.
+Timing covers the ordered read and hashing, excluding fixture setup, copying
+and the SQLite source. The CPU figure only covers Bun.
+
+| Median of five alternating pairs, Bun 1.4.5 and PostgreSQL 19 on loopback | Before | After |
+|---|---:|---:|
+| Verification time | 21,147 ms | 712 ms |
+| Client CPU | 771 ms | 508 ms |
+| Index fetches | 251,500,000 | 1,000,512 |
+
+A forward-only cursor skips the first batch once. The old query scanned
+each preceding batch again on every request. Small tables fit in one
+query. Mixed-case text keys use the same byte ordering on both engines,
+which may require a sort if the PostgreSQL index uses another collation.
+Fetch counts depend on the selected query plan.
 
 ### Sign-in traffic
 

@@ -239,33 +239,42 @@ export type TableDigestResult = Readonly<{
   rows: number;
 }>;
 
-/**
- * Streaming content digest of one table, ordered by its primary key.
- * Both source and target must order by the same key; Terrence primary keys
- * are ASCII so SQLite BINARY and PostgreSQL locale collation agree.
- */
-export function digestTableSource(source: Readonly<Database>, table: CopyTable): TableDigestResult {
-  if (table.pkColumns.length === 0) {
-    throw new Error(`Table ${table.name} has no primary key; digest requires one`);
-  }
-  const order = table.pkColumns.map(quoted).join(", ");
-  const hash = createHash("sha256");
-  let rows = 0;
-  for (const row of sqliteRows(source, table, ` ORDER BY ${order}`)) {
-    const cells = table.columns.map((column): string => canonicalCell(row[column.name], column.mode));
-    hash.update(JSON.stringify(cells));
-    rows += 1;
-  }
-  return { digest: hash.digest("hex"), rows };
+// Text keys must sort in UTF-8 byte order even when the PostgreSQL server
+// uses a language-specific collation or the SQLite column uses NOCASE.
+function digestOrder(table: CopyTable, collation: string): string {
+  if (table.pkColumns.length === 0) throw new Error(`Table ${table.name} has no primary key; digest requires one`);
+  return table.pkColumns
+    .map((key): string => {
+      const text = table.columns.some((column) => column.name === key && column.mode === "text");
+      return text ? `${quoted(key)} COLLATE ${collation}` : quoted(key);
+    })
+    .join(", ");
 }
 
-export async function digestTableTarget(target: PostgresQueryable, table: CopyTable): Promise<TableDigestResult> {
-  if (table.pkColumns.length === 0) {
-    throw new Error(`Table ${table.name} has no primary key; digest requires one`);
-  }
-  const order = table.pkColumns.map(quoted).join(", ");
+function tableDigest(table: CopyTable) {
   const hash = createHash("sha256");
   let rows = 0;
+  return {
+    add(batch: Readonly<Iterable<DataRow>>): void {
+      for (const row of batch) {
+        hash.update(JSON.stringify(table.columns.map((column) => canonicalCell(row[column.name], column.mode))));
+        rows += 1;
+      }
+    },
+    finish: (): TableDigestResult => ({ digest: hash.digest("hex"), rows }),
+  };
+}
+
+export function digestTableSource(source: Readonly<Database>, table: CopyTable): TableDigestResult {
+  const digest = tableDigest(table);
+  digest.add(sqliteRows(source, table, ` ORDER BY ${digestOrder(table, "BINARY")}`));
+  return digest.finish();
+}
+
+/** The caller holds a repeatable-read transaction on one connection. */
+export async function digestTableTarget(target: PostgresQueryable, table: CopyTable): Promise<TableDigestResult> {
+  const digest = tableDigest(table);
+  const order = digestOrder(table, '"C"');
   // Read JSON as serialized text on both sides. The driver otherwise
   // unwraps strings and collapses JSON null into SQL NULL.
   const projection = table.columns
@@ -274,22 +283,21 @@ export async function digestTableTarget(target: PostgresQueryable, table: CopyTa
       return column.mode === "json" ? `${name}::text AS ${name}` : name;
     })
     .join(", ");
-  // OFFSET pagination: simple, and correct at homelab scale. The source side
-  // streams in one pass; both sides order by the same PK so row digests line
-  // up regardless of the pagination strategy.
-  const pageSize = 2000;
-  for (let offset = 0; ; offset += pageSize) {
-    const page = await target.unsafe(
-      `SELECT ${projection} FROM ${quoted(table.name)} ORDER BY ${order} LIMIT ${pageSize} OFFSET ${offset}`,
-    );
-    if (page.length === 0) break;
-    for (const row of page) {
-      const cells = table.columns.map((column): string => canonicalCell(row[column.name], column.mode));
-      hash.update(JSON.stringify(cells));
-      rows += 1;
-    }
+  // Most tables fit in one request. For large tables, skip the first page
+  // once and keep a forward-only cursor instead of rescanning every prefix.
+  const query = `SELECT ${projection} FROM ${quoted(table.name)} ORDER BY ${order}`;
+  const size = 512;
+  let page = await target.unsafe(`${query} LIMIT ${size}`);
+  digest.add(page);
+  if (page.length === size) {
+    await target.unsafe(`DECLARE verify_rows NO SCROLL CURSOR FOR ${query} OFFSET ${size}`);
+    do {
+      page = await target.unsafe(`FETCH FORWARD ${size} FROM verify_rows`);
+      digest.add(page);
+    } while (page.length === size);
+    await target.unsafe("CLOSE verify_rows");
   }
-  return { digest: hash.digest("hex"), rows };
+  return digest.finish();
 }
 
 /** Advance identity sequences to the copied max so future inserts do not collide. */

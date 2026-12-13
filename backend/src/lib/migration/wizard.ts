@@ -917,7 +917,9 @@ async function runMigrationJob(initial: WizardState, url: string): Promise<void>
     });
     await run("verify", async (ctx): Promise<void> => {
       const priorCopy = initial.steps.some((step) => step.key === "schema" && step.status === "passed");
+      await target.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       const verification = await verifyTables(sourceSnapshot, target, plans, priorCopy);
+      await target.unsafe("COMMIT");
       const fkNames = new Map(plans.map((plan): [string, readonly string[]] => [plan.def.name, plan.fkNames]));
       const violations = await validateForeignKeys(
         target,

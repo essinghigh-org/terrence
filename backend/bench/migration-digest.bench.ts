@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { digestTableSource } from "../src/lib/migration/copy";
+import { digestTableSource, digestTableTarget } from "../src/lib/migration/copy";
 
 function measure(path: string): void {
   const source = new Database(path, { readonly: true });
@@ -48,5 +48,51 @@ function trial(): void {
   }
 }
 
-if (process.argv[2] === "--measure" && process.argv[3] !== undefined) measure(process.argv[3]);
+async function postgres(): Promise<void> {
+  const url = process.env["PG_TEST_ADMIN_URL"];
+  if (url === undefined || url === "") throw new Error("Set PG_TEST_ADMIN_URL to a disposable PostgreSQL service");
+  const client = new Bun.SQL({ url, max: 1 });
+  try {
+    await client`CREATE TEMP TABLE migrationbench (id bigint PRIMARY KEY, line text NOT NULL)`;
+    await client`INSERT INTO migrationbench
+      SELECT i, concat('module.homelab.terraform_data.node[', i, ']: Refreshing state... [id=', md5(i::text), ']')
+      FROM generate_series(1, 1000000) i`;
+    await client`ANALYZE migrationbench`;
+    await client.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const start = performance.now();
+    const cpu = process.cpuUsage();
+    const result = await digestTableTarget(client, {
+      name: "migrationbench",
+      pkColumns: ["id"],
+      columns: [
+        { name: "id", mode: "integer" },
+        { name: "line", mode: "text" },
+      ],
+    });
+    const ms = performance.now() - start;
+    const used = process.cpuUsage(cpu);
+    if (
+      result.rows !== 1_000_000 ||
+      result.digest !== "1caea17cb3b32f7135ca6e7ce013a4f45ca62b8ce4dd0b8c1836df45a1e47bf0"
+    ) {
+      throw new Error("Target digest differs from the million-row fixture");
+    }
+    const [statistics] = await client<{ idx_tup_fetch: string }[]>`SELECT idx_tup_fetch FROM pg_stat_xact_user_tables
+      WHERE relid = 'pg_temp.migrationbench'::regclass`;
+    await client.unsafe("COMMIT");
+    console.log(
+      JSON.stringify({
+        ms,
+        cpuUs: used.user + used.system,
+        indexFetches: Number(statistics?.idx_tup_fetch),
+        ...result,
+      }),
+    );
+  } finally {
+    await client.close();
+  }
+}
+
+if (process.argv[2] === "--postgres") await postgres();
+else if (process.argv[2] === "--measure" && process.argv[3] !== undefined) measure(process.argv[3]);
 else trial();

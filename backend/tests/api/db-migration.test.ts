@@ -169,7 +169,7 @@ afterAll(async () => {
 
 describe("database migration wizard", () => {
   test.skipIf(!hasPostgres)(
-    "verification distinguishes serialized objects, scalar strings, SQL NULL and JSON null on resume",
+    "resuming a multi-page copy preserves mixed-case keys, large integers and distinct SQL and JSON nulls",
     async () => {
       const { SQL } = await import("bun");
       const client = new SQL({ url: targetUrl, max: 1 });
@@ -177,20 +177,26 @@ describe("database migration wizard", () => {
       const target = client as unknown as PostgresQueryable;
       const table: CopyTable = {
         name: "copy_fixture",
-        pkColumns: ["id"],
+        pkColumns: ["workspace", "id"],
         columns: [
+          { name: "workspace", mode: "text" },
           { name: "id", mode: "integer" },
           { name: "doc", mode: "json" },
           { name: "enabled", mode: "boolean" },
         ],
       };
       try {
-        source.run("CREATE TABLE copy_fixture (id INTEGER PRIMARY KEY, doc TEXT, enabled INTEGER)");
-        await client`CREATE TEMP TABLE copy_fixture (id bigint PRIMARY KEY, doc jsonb, enabled boolean)`;
-        const insert = source.query("INSERT INTO copy_fixture VALUES (?,?,?)");
+        source.run(`CREATE TABLE copy_fixture (
+          workspace TEXT COLLATE NOCASE, id INTEGER, doc TEXT, enabled INTEGER, PRIMARY KEY (workspace, id)
+        )`);
+        await client`CREATE TEMP TABLE copy_fixture (
+          workspace text, id bigint, doc jsonb, enabled boolean, PRIMARY KEY (workspace, id)
+        )`;
+        const insert = source.query("INSERT INTO copy_fixture VALUES (?,?,?,?)");
         const docs = ['{"z":1.235e-5,"a":[false,null]}', '"hello"', "null", null, "9007199254740993", "true"];
-        for (const [index, doc] of docs.entries()) insert.run(index, doc, index % 2);
-        insert.run("9223372036854775807", "[]", 0);
+        for (const [index, doc] of docs.entries()) insert.run("zürich", index, doc, index % 2);
+        for (let id = 10; id < 2110; id++) insert.run(id % 2 ? "Prod" : "dev", id, null, 1);
+        insert.run("zürich", "9223372036854775807", "[]", 0);
         const original = digestTableSource(source, table);
         let cancelled = false;
         expect(
@@ -202,7 +208,8 @@ describe("database migration wizard", () => {
             isCancelled: () => cancelled,
           }),
         ).toBe(2);
-        expect(await copyTable(source, target, table, { batchSize: 3 })).toBe(original.rows);
+        expect(await copyTable(source, target, table)).toBe(original.rows);
+        await client.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ");
         expect(await digestTableTarget(target, table)).toEqual(original);
         expect((await client`SELECT MAX(id)::text AS id FROM copy_fixture`)[0]?.id).toBe("9223372036854775807");
         for (const [index, changed] of [
@@ -216,6 +223,7 @@ describe("database migration wizard", () => {
           await client`UPDATE copy_fixture SET doc = ${docs[index]}::text::jsonb WHERE id = ${index}`;
           expect(await digestTableTarget(target, table)).toEqual(original);
         }
+        await client.unsafe("ROLLBACK");
       } finally {
         source.close();
         await client.close();
