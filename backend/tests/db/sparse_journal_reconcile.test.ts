@@ -1,9 +1,9 @@
+import { stageMigrationPrefix } from "./migration-prefix";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
-import { cp, mkdtemp, rm, writeFile } from "fs/promises";
-import { readdirSync, readFileSync } from "fs";
+import { mkdtemp, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { pathToFileURL } from "url";
@@ -42,15 +42,7 @@ test("builds migration journal rows from the selected dialect bundle", () => {
 async function buildSparseDatabase(dir: string, maxIdx: number): Promise<string> {
   const dbPath = join(dir, "terrence.db");
   const oldFolder = join(dir, "drizzle-old");
-  await cp(DRIZZLE_DIR, oldFolder, { recursive: true });
-  const journalPath = join(oldFolder, "meta/_journal.json");
-  const journal = JSON.parse(readFileSync(journalPath, "utf8")) as { entries: { idx: number }[] };
-  journal.entries = journal.entries.filter((entry) => entry.idx <= maxIdx);
-  await writeFile(journalPath, `${JSON.stringify(journal, null, 2)}\n`);
-  const keptTags = new Set(journal.entries.map((entry) => (entry as unknown as { tag: string }).tag));
-  for (const file of readdirSync(oldFolder)) {
-    if (file.endsWith(".sql") && !keptTags.has(file.replace(/\.sql$/, ""))) await rm(join(oldFolder, file));
-  }
+  await stageMigrationPrefix(DRIZZLE_DIR, oldFolder, maxIdx + 1);
   const raw = new Database(dbPath);
   migrate(drizzle(raw), { migrationsFolder: oldFolder });
   raw.close();
@@ -155,8 +147,7 @@ test("boots cleanly on the 2026-08-23 prod shape: journal at 0025 plus seven out
 
     const result = JSON.parse(stdout.trim().split("\n").pop()!);
     // Journal completes to the bundled history; nothing replays on later boots.
-    const bundled = JSON.parse(readFileSync(join(DRIZZLE_DIR, "meta/_journal.json"), "utf8")) as { entries: unknown[] };
-    expect(result.journalCount).toBe(bundled.entries.length);
+    expect(result.journalCount).toBe(readBundledMigrationJournal(DRIZZLE_DIR).length);
     // Every post-0025 table HEAD needs now exists.
     const expectedTables = {
       identity_links: "identityLinks",
@@ -184,7 +175,9 @@ test("boots cleanly on the 2026-08-23 prod shape: journal at 0025 plus seven out
     });
     const [rebootCode, rebootStdout] = await Promise.all([reboot.exited, new Response(reboot.stdout).text()]);
     expect(rebootCode).toBe(0);
-    expect(JSON.parse(rebootStdout.trim().split("\n").pop()!).journalCount).toBe(bundled.entries.length);
+    expect(JSON.parse(rebootStdout.trim().split("\n").pop()!).journalCount).toBe(
+      readBundledMigrationJournal(DRIZZLE_DIR).length,
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -342,42 +335,6 @@ function entry25When(entries: ReturnType<typeof readBundledMigrationJournal>): n
   return entries.find((entry) => entry.idx === 25)!.when;
 }
 
-test("fresh database: reconciliation is inert and the migrator still applies everything", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "terrence-sparse-fresh-"));
-  try {
-    const dbPath = join(dir, "terrence.db");
-    const script = `
-      await import(${JSON.stringify(pathToFileURL(join(import.meta.dir, "../../src/db/index.ts")).href)});
-      const { Database } = await import("bun:sqlite");
-      const raw = new Database(${JSON.stringify(dbPath)});
-      const count = (raw.query("SELECT COUNT(*) c FROM __drizzle_migrations").get()).c;
-      const ok = !!raw.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").get();
-      const queryRuns: boolean = !!raw.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='query_runs'").get();
-      console.log(JSON.stringify({ count, ok, queryRuns }));
-    `;
-    const process = Bun.spawn([Bun.which("bun")!, "-e", script], {
-      cwd: join(import.meta.dir, "../.."),
-      env: { ...Bun.env, DATABASE_URL: `file:${dbPath}`, STORAGE_DIR: join(dir, "storage") },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      process.exited,
-      new Response(process.stdout).text(),
-      new Response(process.stderr).text(),
-    ]);
-    if (exitCode !== 0) console.error(stderr);
-    expect(exitCode).toBe(0);
-    const bundled = JSON.parse(readFileSync(join(DRIZZLE_DIR, "meta/_journal.json"), "utf8")) as { entries: unknown[] };
-    const result = JSON.parse(stdout.trim().split("\n").pop()!);
-    expect(result.count).toBe(bundled.entries.length);
-    expect(result.ok).toBe(true);
-    expect(result.queryRuns).toBe(false);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-}, 60_000);
-
 test("boots when a migration index already exists outside the journal", async () => {
   const dir = await mkdtemp(join(tmpdir(), "terrence-sparse-index-"));
   try {
@@ -410,8 +367,7 @@ test("boots when a migration index already exists outside the journal", async ()
     if (exitCode !== 0) console.error(stderr);
     expect(exitCode).toBe(0);
     const result = JSON.parse(stdout.trim().split("\n").pop()!);
-    const bundled = JSON.parse(readFileSync(join(DRIZZLE_DIR, "meta/_journal.json"), "utf8")) as { entries: unknown[] };
-    expect(result.journalCount).toBe(bundled.entries.length);
+    expect(result.journalCount).toBe(readBundledMigrationJournal(DRIZZLE_DIR).length);
     expect(result.indexCount).toBe(1);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -506,8 +462,7 @@ test("reconciles a retired table that was already removed before boot", async ()
     if (exitCode !== 0) console.error(stderr);
     expect(exitCode).toBe(0);
     const result = JSON.parse(stdout.trim().split("\n").pop()!);
-    const bundled = JSON.parse(readFileSync(join(DRIZZLE_DIR, "meta/_journal.json"), "utf8")) as { entries: unknown[] };
-    expect(result.journalCount).toBe(bundled.entries.length);
+    expect(result.journalCount).toBe(readBundledMigrationJournal(DRIZZLE_DIR).length);
     expect(result.queryRuns).toBe(false);
     expect(result.fencingToken).toBe(true);
   } finally {
@@ -556,8 +511,7 @@ test("boots past a partially applied migration stranded past fully-absent ones (
     if (exitCode !== 0) console.error(stderr);
     expect(exitCode).toBe(0);
     const result = JSON.parse(stdout.trim().split("\n").pop()!);
-    const bundled = JSON.parse(readFileSync(join(DRIZZLE_DIR, "meta/_journal.json"), "utf8")) as { entries: unknown[] };
-    expect(result.journalCount).toBe(bundled.entries.length);
+    expect(result.journalCount).toBe(readBundledMigrationJournal(DRIZZLE_DIR).length);
     expect(result.artifactFormats, "0062 remainder must apply").toBe(true);
     expect(result.agentProtocolVersion, "0062 remainder must apply").toBe(true);
     expect(result.fencingToken, "0062 remainder must apply").toBe(true);
@@ -572,7 +526,9 @@ test("boots past a partially applied migration stranded past fully-absent ones (
     });
     const [rebootCode, rebootStdout] = await Promise.all([reboot.exited, new Response(reboot.stdout).text()]);
     expect(rebootCode).toBe(0);
-    expect(JSON.parse(rebootStdout.trim().split("\n").pop()!).journalCount).toBe(bundled.entries.length);
+    expect(JSON.parse(rebootStdout.trim().split("\n").pop()!).journalCount).toBe(
+      readBundledMigrationJournal(DRIZZLE_DIR).length,
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

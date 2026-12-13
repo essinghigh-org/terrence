@@ -1,10 +1,11 @@
+import { stageMigrationPrefix } from "./migration-prefix";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { drizzle as sqliteDrizzle } from "drizzle-orm/bun-sqlite";
 import { migrate as migrateSqlite } from "drizzle-orm/bun-sqlite/migrator";
 import { drizzle as pgDrizzle } from "drizzle-orm/bun-sql";
 import { migrate as migratePostgres } from "drizzle-orm/bun-sql/migrator";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { databaseConstraint } from "../../src/lib/database-errors";
@@ -59,11 +60,7 @@ for (const count of new Set([1, Math.max(1, journal.entries.length - 2), Math.ma
     let admin: Bun.SQL | undefined;
     const databaseName = `upgrade_${crypto.randomUUID().replaceAll("-", "")}`;
     try {
-      await cp(bundled, folder, { recursive: true });
-      await writeFile(
-        join(folder, "meta/_journal.json"),
-        JSON.stringify({ ...journal, entries: journal.entries.slice(0, count) }),
-      );
+      await stageMigrationPrefix(bundled, folder, count);
       let execute: (query: string, parameters?: readonly (string | number)[]) => Promise<unknown[]>;
       let migrate: (path: string) => Promise<void>;
       if (postgres) {

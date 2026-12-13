@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { eq } from "drizzle-orm";
 import { db } from "../../src/db";
 import { stateVersions, workspaces } from "../../src/db/schema";
@@ -12,19 +12,19 @@ import {
 } from "./compat_contract_helpers";
 
 describe("workspace configuration and state", () => {
-  let seed: ReturnType<typeof seedOrg>;
+  const seed = seedOrg("workspace-state");
   let workspaceId: string;
   const get = (path: string) =>
     request(`/api/v2/workspaces/${workspaceId}/${path}`, { headers: jsonHeaders(seed.token) });
 
+  // Each case owns a different workspace. Set up and remove the organization
+  // once, including the archived configurations, even on slower CI disks.
+  beforeAll(() => persistSeed(seed), 30_000);
+  afterAll(() => cleanupSeed(seed), 30_000);
   beforeEach(async () => {
-    seed = seedOrg("workspace-state");
-    workspaceId = `ws-${seed.suffix}`;
-    await persistSeed(seed);
-    await db.insert(workspaces).values({ id: workspaceId, orgId: seed.orgId, name: "network" });
+    workspaceId = `ws-${crypto.randomUUID()}`;
+    await db.insert(workspaces).values({ id: workspaceId, orgId: seed.orgId, name: workspaceId });
   });
-
-  afterEach(() => cleanupSeed(seed));
 
   it("returns the README from the latest run configuration", async () => {
     const path = `/api/v2/workspaces/${workspaceId}`;

@@ -1,8 +1,9 @@
+import { stageMigrationPrefix } from "./migration-prefix";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -21,11 +22,7 @@ test("startup preserves sibling triggers across generated SQLite table rebuilds 
     };
     const boundary = journal.entries.findIndex(({ tag }) => tag === "0047_gray_sentinel");
     expect(boundary).toBeGreaterThan(0);
-    const entries = journal.entries.slice(0, boundary);
-    await mkdir(join(root, "meta"));
-    await writeFile(join(root, "meta/_journal.json"), JSON.stringify({ ...journal, entries }));
-    await Promise.all(entries.map(({ tag }) => copyFile(join(bundle, tag + ".sql"), join(root, tag + ".sql"))));
-
+    await stageMigrationPrefix(bundle, root, boundary);
     const fixture = new Database(path);
     try {
       migrate(drizzle(fixture), { migrationsFolder: root });
