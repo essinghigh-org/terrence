@@ -2256,47 +2256,41 @@ type DefaultBranchCacheEntry = Readonly<{
 }>;
 const DEFAULT_BRANCH_CACHE_TTL_MS = 60_000;
 const DEFAULT_BRANCH_NEGATIVE_TTL_MS = 5_000;
+const MAX_DEFAULT_BRANCH_ENTRIES = 4096;
 const defaultBranchCache = new Map<string, DefaultBranchCacheEntry>();
-
-export function clearDefaultBranchCacheForTests(): void {
-  defaultBranchCache.clear();
-}
 
 async function resolveExpectedBranch(
   workspace: DeepReadonly<typeof workspaces.$inferSelect>,
   vcsRepo: DeepReadonly<NonNullable<(typeof workspaces.$inferSelect)["vcsRepo"]>>,
-  configuredSource?: VcsSourceIdentity,
+  source: VcsSourceIdentity,
 ): Promise<string | undefined> {
-  if (vcsRepo.branch !== undefined && vcsRepo.branch !== "") return vcsRepo.branch;
-  const source = configuredSource ?? (await configuredVcsSource(workspace));
+  if (requiredString(vcsRepo.branch) !== undefined) return vcsRepo.branch;
   const connectionId = vcsRepo.githubAppInstallationId ?? vcsRepo.oauthTokenId ?? "unknown";
-  const sourceKey =
-    source === undefined
-      ? "unknown"
-      : `${source.provider}:${source.host}:${source.installationId ?? "oauth"}:${connectionId}`;
+  const sourceKey = `${source.provider}:${source.host}:${source.installationId ?? "oauth"}:${connectionId}`;
   const cacheKey = `${workspace.orgId}:${sourceKey}:${vcsRepo.identifier ?? ""}`;
   const now = Date.now();
   const cached = defaultBranchCache.get(cacheKey);
-  let expectedBranch: string | undefined;
-  if (cached !== undefined && cached.expiresAt > now) {
-    expectedBranch = cached.value;
-  } else {
-    if (cached !== undefined) defaultBranchCache.delete(cacheKey);
-    expectedBranch = await fetchDefaultBranch(workspace);
-    defaultBranchCache.set(cacheKey, {
-      value: expectedBranch,
-      expiresAt: now + (expectedBranch === undefined ? DEFAULT_BRANCH_NEGATIVE_TTL_MS : DEFAULT_BRANCH_CACHE_TTL_MS),
-    });
+  if (cached !== undefined && cached.expiresAt > now) return cached.value;
+  const branch = await fetchDefaultBranch(workspace);
+  const value = requiredString(branch);
+  // A repository may never receive another event after this lookup.
+  defaultBranchCache.delete(cacheKey);
+  if (defaultBranchCache.size >= MAX_DEFAULT_BRANCH_ENTRIES) {
+    const oldest = defaultBranchCache.keys().next().value;
+    if (oldest !== undefined) defaultBranchCache.delete(oldest);
   }
-  if (expectedBranch === undefined || expectedBranch === "") return undefined;
-  return expectedBranch;
+  defaultBranchCache.set(cacheKey, {
+    value,
+    expiresAt: now + (value === undefined ? DEFAULT_BRANCH_NEGATIVE_TTL_MS : DEFAULT_BRANCH_CACHE_TTL_MS),
+  });
+  return value;
 }
 
 async function matchesConfiguredBranch(
   workspace: DeepReadonly<typeof workspaces.$inferSelect>,
   // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types
   details: DeepReadonly<WebhookDetails>,
-  configuredSource?: VcsSourceIdentity,
+  configuredSource: VcsSourceIdentity,
 ): Promise<boolean> {
   const vcsRepo = workspace.vcsRepo;
   if (vcsRepo === null || vcsRepo === undefined) return false;
@@ -2322,7 +2316,7 @@ async function matchesVcsTrigger(
   workspace: DeepReadonly<typeof workspaces.$inferSelect>,
   // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types
   details: DeepReadonly<WebhookDetails>,
-  configuredSource?: VcsSourceIdentity,
+  configuredSource: VcsSourceIdentity,
 ): Promise<boolean> {
   const vcsRepo = workspace.vcsRepo;
   if (vcsRepo === null || vcsRepo === undefined) return false;
