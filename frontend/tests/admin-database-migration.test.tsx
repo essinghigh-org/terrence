@@ -1,11 +1,12 @@
-import { afterEach, expect, mock, test } from "bun:test";
-import { fireEvent, render } from "@testing-library/react";
+import { afterEach, expect, jest, mock, test } from "bun:test";
+import { act, fireEvent, render } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { AdminDatabaseMigration } from "../src/views/AdminDatabaseMigration";
 import type { JsonObject, JsonValue } from "../src/lib/json";
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
+  jest.useRealTimers();
   globalThis.fetch = originalFetch;
 });
 
@@ -28,7 +29,7 @@ function status(phase: string, wizard: JsonObject = {}, flags: JsonObject = {}):
               copyProgress: null,
               ...wizard,
             },
-      running: phase === "copying",
+      running: ["draining", "copying", "verifying"].includes(phase),
       "source-database": { path: "/data/terrence.db", memory: false },
       "restart-disabled": false,
       "environment-database-url": null,
@@ -112,6 +113,21 @@ test("a connection error or a changed destination requires a fresh compatibility
     ["/api/v2/admin/db-migration/compatibility", attributes],
     ["/api/v2/admin/db-migration/start", attributes],
   ]);
+});
+
+test("polling updates the existing live region as a copy moves into verification", async () => {
+  jest.useFakeTimers();
+  const view = await act(async () => migration(status("copying"), status("verifying"), status("ready_to_switch")));
+  const announcement = view.getByText(/Copying records/i).closest('[aria-live="polite"]');
+  expect(announcement).not.toBeNull();
+  for (const phase of [/verifying/i, /ready to switch/i]) {
+    await act(async () => {
+      jest.advanceTimersByTime(5_000);
+    });
+    expect(announcement?.textContent).toMatch(phase);
+    expect(announcement?.isConnected).toBe(true);
+  }
+  expect(view.getByRole("button", { name: "Switch to PostgreSQL" }).hasAttribute("disabled")).toBe(false);
 });
 
 test("failed verification shows missing artifacts and row mismatches, then resumes without sending credentials", async () => {

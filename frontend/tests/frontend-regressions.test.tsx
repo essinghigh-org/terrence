@@ -2,7 +2,6 @@ import { afterEach, expect, jest, mock, test } from "bun:test";
 import { act, cleanup, render, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
-import { AdminDatabaseMigration } from "../src/views/AdminDatabaseMigration";
 import { ApplyOutput } from "../src/components/ApplyOutput";
 import { clearProviderIconCacheForTests, ProviderIcon } from "../src/components/ProviderIcon";
 import { RunList } from "../src/views/RunList";
@@ -259,43 +258,4 @@ test("the run history announces which run changed alongside the status", async (
   const announcement = applied.closest('[aria-live="polite"]')?.textContent;
   expect(announcement).toContain("Deploy production");
   expect(announcement).toContain("run-1");
-});
-
-test("a migration announces the new phase as polling advances", async () => {
-  jest.useFakeTimers();
-  let phase = "copying";
-  installFetch(async () =>
-    Response.json({
-      data: {
-        wizard: {
-          id: "migration-1",
-          phase,
-          createdAt: "2026-09-03T10:00:00.000Z",
-          updatedAt: "2026-09-03T10:00:01.000Z",
-          targetMasked: "postgres://***",
-          steps: [],
-          verification: null,
-          report: null,
-          error: null,
-          copyProgress: null,
-        },
-        running: true,
-        "source-database": { path: "/tmp/terrence.db", memory: false },
-        "restart-disabled": false,
-        "environment-database-url": null,
-      },
-    }),
-  );
-  const view = await act(async () =>
-    render(
-      <MemoryRouter>
-        <AdminDatabaseMigration />
-      </MemoryRouter>,
-    ),
-  );
-  expect(view.getByText("Copying records").closest('[aria-live="polite"]')).not.toBeNull();
-  phase = "verifying";
-  await advance(5_000);
-  expect(view.getByText("Verifying the target").closest('[aria-live="polite"]')).not.toBeNull();
-  expect(view.queryByText("Copying records")).toBeNull();
 });
