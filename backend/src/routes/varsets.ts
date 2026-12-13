@@ -556,18 +556,21 @@ async function buildVarsetVariable(
   };
 }
 
-async function refreshVarsetVariableEncryption(values: Record<string, unknown>, current: VarItem): Promise<void> {
-  // Re-encrypt when the value or sensitive flag changed (todo 167-169).
-  const sensitiveNow = values["sensitive"] === true;
-  const valueChanged = values["value"] !== current.value;
-  const sensitiveChanged = sensitiveNow !== (current.sensitive === true);
-  if (valueChanged || sensitiveChanged) {
-    const stored = await variableValueForWrite(sensitiveNow, values["value"] as string);
-    values["value"] = stored.value;
-    values["valueEncrypted"] = stored.valueEncrypted;
-  } else {
-    values["valueEncrypted"] = current.valueEncrypted;
+async function buildVarsetVariableUpdate(
+  current: VarItem,
+  attributes: Parameters<typeof variableSetVariableUpdate>[1] = {},
+): Promise<Record<string, unknown>> {
+  const values = variableSetVariableUpdate(current, attributes);
+  const sensitive = values["sensitive"] === true;
+  // Sensitive rows always have an empty plaintext column. Only omission
+  // preserves the secret, since an explicit empty string clears it.
+  if (attributes.value === undefined && sensitive === (current.sensitive === true)) {
+    delete values["value"];
+    delete values["sensitive"];
+    return values;
   }
+  const stored = await variableValueForWrite(sensitive, attributes.value ?? current.value);
+  return { ...values, ...stored };
 }
 
 export const varsetRoutes = new Elysia({ name: "varsets" })
@@ -772,12 +775,7 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
           async (item: ResItem): Promise<{ variable: VarItem; values: Record<string, unknown> }> => {
             const v = byId.get(item.id);
             if (v === undefined) throw new Error("Variable not found");
-            const base = variableSetVariableUpdate(
-              v,
-              item.attributes as Parameters<typeof variableSetVariableUpdate>[1],
-            );
-            await refreshVarsetVariableEncryption(base, v);
-            return { variable: v, values: base };
+            return { variable: v, values: await buildVarsetVariableUpdate(v, item.attributes) };
           },
         ),
       );
@@ -853,11 +851,7 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
       if (record === undefined || variable === undefined) return notFound(set);
       const parsed = parseVarsetVariableAttributes(body, set, true);
       if ("error" in parsed) return parsed.error;
-      const updated = variableSetVariableUpdate(
-        variable,
-        parsed.attributes as Parameters<typeof variableSetVariableUpdate>[1],
-      );
-      await refreshVarsetVariableEncryption(updated, variable);
+      const updated = await buildVarsetVariableUpdate(variable, parsed.attributes);
       try {
         await db.update(variableSetVariables).set(updated).where(eq(variableSetVariables.id, variable.id));
       } catch (error: unknown) {

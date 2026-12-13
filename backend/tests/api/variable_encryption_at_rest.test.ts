@@ -48,7 +48,7 @@ describe("sensitive variable encryption at rest", () => {
     ["workspace", workspace, workspaceRow],
     ["variable set", set, setRow],
   ] as const) {
-    it(`encrypts and rotates a ${scope} secret while masking create, update, detail and list responses`, async () => {
+    it(`encrypts, rotates and clears a ${scope} secret while masking every response`, async () => {
       const key = "api_key";
       const created = await write(path, "POST", { key, value: initial, category: "terraform", sensitive: true });
       const { id } = created;
@@ -57,29 +57,60 @@ describe("sensitive variable encryption at rest", () => {
       const updated = await write(url, "PATCH", { value: rotated });
       const after = await ciphertext(await lookup(id), rotated);
       expect(after).not.toBe(before);
+      const metadata = await write(url, "PATCH", { sensitive: true, description: "changed" });
+      expect(await ciphertext(await lookup(id), rotated)).toBe(after);
       const detail = await expectSuccessResponse(await request(url, { headers }), 200, "vars");
       const response = await request(path, { headers });
       expect(response.status).toBe(200);
       const items = expectCollection(await response.json(), "vars");
       const listed = items.find((item) => item.id === id);
-      for (const resource of [created, updated, detail, listed]) {
+      const cleared = await write(url, "PATCH", { sensitive: true, value: "" });
+      const empty = await ciphertext(await lookup(id), "");
+      for (const resource of [created, updated, metadata, cleared, detail, listed]) {
         expect(resource).toMatchObject({ id, attributes: { key, sensitive: true, value: null } });
         const serialized = JSON.stringify(resource);
-        for (const secret of [initial, rotated, before, after]) expect(serialized).not.toContain(secret);
+        for (const secret of [initial, rotated, before, after, empty]) expect(serialized).not.toContain(secret);
       }
+    });
+
+    it(`encrypts the existing ${scope} value when sensitivity is enabled without a replacement`, async () => {
+      const created = await write(path, "POST", {
+        key: "flip_key",
+        value: initial,
+        category: "terraform",
+        sensitive: false,
+      });
+      expect(await lookup(created.id)).toMatchObject({ value: initial, valueEncrypted: null, sensitive: false });
+      const updated = await write(`${path}/${created.id}`, "PATCH", { sensitive: true });
+      expect(updated.attributes).toMatchObject({ sensitive: true, value: null });
+      await ciphertext(await lookup(created.id), initial);
     });
   }
 
-  it("encrypts the existing workspace value when sensitivity is enabled without a replacement", async () => {
-    const created = await write(workspace, "POST", {
-      key: "flip_key",
-      value: initial,
-      category: "terraform",
-      sensitive: false,
-    });
-    expect(await workspaceRow(created.id)).toMatchObject({ value: initial, valueEncrypted: null, sensitive: false });
-    const updated = await write(`${workspace}/${created.id}`, "PATCH", { sensitive: true });
-    expect(updated.attributes).toMatchObject({ sensitive: true, value: null });
-    await ciphertext(await workspaceRow(created.id), initial);
+  it("clears only the supplied secret in a bulk PATCH and rolls back a conflicting batch", async () => {
+    const first = await write(set, "POST", { key: "first", value: initial, sensitive: true });
+    const second = await write(set, "POST", { key: "second", value: rotated, sensitive: true });
+    const retained = await ciphertext(await setRow(second.id), rotated);
+    const patch = (attributes: Record<string, string>) => {
+      const data = [
+        { id: first.id, type: "vars", attributes: { value: "" } },
+        { id: second.id, type: "vars", attributes },
+      ];
+      return request(set, { method: "PATCH", headers, body: JSON.stringify({ data }) });
+    };
+
+    expect((await patch({ key: "first" })).status).toBe(422);
+    await ciphertext(await setRow(first.id), initial);
+
+    const response = await patch({ description: "changed" });
+    expect(response.status).toBe(200);
+    const items = expectCollection(await response.json(), "vars");
+    expect(items).toHaveLength(2);
+    expect(items).toMatchObject([
+      { id: first.id, attributes: { sensitive: true, value: null } },
+      { id: second.id, attributes: { sensitive: true, value: null, description: "changed" } },
+    ]);
+    await ciphertext(await setRow(first.id), "");
+    expect(await ciphertext(await setRow(second.id), rotated)).toBe(retained);
   });
 });
