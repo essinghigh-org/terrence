@@ -80,13 +80,6 @@ export function userResource(
   user: UserParam,
   authenticatedResource: AuthenticatedResourceParam = { id: user.id, type: "users" },
 ) {
-  const rawAvatarUrl =
-    typeof user.email === "string" && user.email !== ""
-      ? `https://www.gravatar.com/avatar/${createHash("md5").update(user.email.toLowerCase().trim()).digest("hex")}?d=mp&s=80`
-      : `https://www.gravatar.com/avatar/00000000000000000000000000000000?d=mp&s=80&f=y`;
-  // Same-origin avatar service: the browser never contacts Gravatar directly.
-  const avatarUrl = AvatarService.resolveUrl("user-gravatar", rawAvatarUrl);
-
   return {
     id: user.id,
     type: "users",
@@ -101,7 +94,7 @@ export function userResource(
           : typeof user.ssoProvider === "string" && user.ssoProvider !== ""
             ? "sso"
             : "password",
-      "avatar-url": avatarUrl,
+      "avatar-url": AvatarService.userUrl(user.email),
       "v2-only": false,
       "is-site-admin": user.isSiteAdmin === true,
       "must-change-password": user.mustChangePassword === true,

@@ -1,165 +1,148 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
+import { eq } from "drizzle-orm";
 import * as fc from "fast-check";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { app } from "../../src/app";
+import { db } from "../../src/db";
+import { users } from "../../src/db/schema";
 import { AvatarService } from "../../src/lib/avatars";
+import { cleanupSeed, persistSeed, seedOrg } from "./compat_contract_helpers";
 
 const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
   "base64",
 );
-const SVG = Buffer.from(
-  '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect width="1" height="1"/></svg>',
-);
-
-let storage: string;
+const SVG = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect width="1" height="1"/></svg>';
+const previousOrigin = process.env["GITHUB_APP_HTTP_URL"];
 let origin: string;
-let server: { url: URL; stop: () => void };
+let upstream: Bun.Server<undefined>;
+let client: Bun.Server<undefined>;
+let reads = 0;
 
-const previousStorageDir = process.env["STORAGE_DIR"];
-const previousGithubAppHttpUrl = process.env["GITHUB_APP_HTTP_URL"];
-
-beforeAll(async (): Promise<void> => {
-  storage = mkdtempSync(join(tmpdir(), "avatar-test-"));
-  process.env["STORAGE_DIR"] = storage;
-  server = Bun.serve({
+beforeAll(async () => {
+  upstream = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
-    fetch(request: Request): Response {
-      const path = new URL(request.url).pathname;
-      if (path === "/avatar.png") return new Response(PNG, { headers: { "content-type": "image/png" } });
-      if (path === "/avatar.svg") {
-        const prefix = new URL(request.url).searchParams.get("prefix") ?? "";
-        return new Response(Buffer.concat([Buffer.from(prefix), SVG]), {
-          headers: { "content-type": "image/svg+xml" },
-        });
+    fetch(request) {
+      reads++;
+      const { pathname, searchParams } = new URL(request.url);
+      if (pathname === "/avatar.svg") {
+        return new Response((searchParams.get("prefix") ?? "") + SVG, { headers: { "content-type": "image/svg+xml" } });
       }
-      if (path === "/text.txt") return new Response("not an image", { headers: { "content-type": "text/plain" } });
-      if (path === "/fake.png")
-        return new Response("not real image bytes", { headers: { "content-type": "image/png" } });
-      return new Response("not found", { status: 404 });
+      if (pathname === "/text.txt") return new Response("not an image", { headers: { "content-type": "text/plain" } });
+      return new Response(pathname === "/fake.png" ? "not real image bytes" : PNG, {
+        headers: { "content-type": "image/png" },
+      });
     },
   });
-  origin = server.url.toString(); // http://127.0.0.1:<port>/
+  origin = upstream.url.origin;
+  process.env["GITHUB_APP_HTTP_URL"] = origin;
+  await app.modules;
+  client = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: app.fetch });
 });
 
-afterAll(async (): Promise<void> => {
-  server.stop();
-  rmSync(storage, { recursive: true, force: true });
-  if (previousStorageDir === undefined) delete process.env["STORAGE_DIR"];
-  else process.env["STORAGE_DIR"] = previousStorageDir;
-  if (previousGithubAppHttpUrl === undefined) delete process.env["GITHUB_APP_HTTP_URL"];
-  else process.env["GITHUB_APP_HTTP_URL"] = previousGithubAppHttpUrl;
+afterAll(async () => {
+  await client?.stop(true);
+  await upstream?.stop(true);
+  if (previousOrigin === undefined) delete process.env["GITHUB_APP_HTTP_URL"];
+  else process.env["GITHUB_APP_HTTP_URL"] = previousOrigin;
 });
 
-describe("avatar proxy route", (): void => {
-  it("serves a proxied avatar at its opaque key with a long cache; 404 for unknown keys", async (): Promise<void> => {
-    // The bound `github-app` integration origin makes this loopback host trusted.
-    process.env["GITHUB_APP_HTTP_URL"] = origin.slice(0, -1);
-    const key = AvatarService.record("github-app", `${origin}avatar.png`);
-    const res = await app.handle(new Request(`http://t/api/v2/avatars/${key}`));
-    expect(res.status).toBe(200);
-    expect(res.headers.get("cache-control")).toBe("private, max-age=86400");
-    expect(res.headers.get("content-type")).toBe("image/png");
-    // ETag derives from the image bytes (content hash), not the URL key.
-    expect(res.headers.get("etag")).toMatch(/^"[0-9a-f]{64}"$/);
-    expect(Buffer.from(new Uint8Array(await res.arrayBuffer())).equals(PNG)).toBeTrue();
-    delete process.env["GITHUB_APP_HTTP_URL"];
+const get = (path: string, headers: HeadersInit = {}) => fetch(new URL(path, client.url), { headers });
+const source = (path: string, provider = "github-app") => AvatarService.resolveVcsUrl(provider, origin + path)!;
 
-    // Unknown keys never fetch anything.
-    const unknown = "f".repeat(64);
-    const missing = await app.handle(new Request(`http://t/api/v2/avatars/${unknown}`));
-    expect(missing.status).toBe(404);
+async function expectImage(path: string, res: Response, type: string): Promise<Buffer> {
+  expect(res.status).toBe(200);
+  expect(res.headers.get("content-type")).toBe(type);
+  const bytes = Buffer.from(await res.arrayBuffer());
+  expect(bytes.length).toBeGreaterThan(0);
+  const etag = '"' + createHash("sha256").update(bytes).digest("hex") + '"';
+  const cached = await get(path, { "If-None-Match": etag });
+  expect(cached.status).toBe(304);
+  expect(await cached.text()).toBe("");
+  for (const response of [res, cached]) {
+    expect(response.headers.get("cache-control")).toBe("private, max-age=86400");
+    expect(response.headers.get("etag")).toBe(etag);
+  }
+  return bytes;
+}
+
+describe("avatar proxy over HTTP", () => {
+  it("renders a local default offline and agrees on the same photo in account and admin views", async () => {
+    const seed = seedOrg("avatar");
+    await persistSeed(seed);
+    try {
+      const avatar = async (url: string): Promise<string> => {
+        const response = await get(url, { authorization: "Bearer " + seed.token });
+        expect(response.status).toBe(200);
+        const path = (await response.json()).data.attributes["avatar-url"];
+        expect(path).toMatch(/^\/api\/v2\/avatars\/[0-9a-f]{64}$/);
+        return path;
+      };
+      const account = "/api/v2/account/details";
+      const path = await avatar(account);
+      const image = await expectImage(path, await get(path), "image/svg+xml");
+      expect(image.toString()).toContain("<svg");
+      expect(await AvatarService.readMeta(path.split("/").at(-1)!)).toBeNull();
+      await db.update(users).set({ isSiteAdmin: true, email: "alice@example.com" }).where(eq(users.id, seed.userId));
+      const photo = await avatar(account);
+      expect(photo).not.toBe(path);
+      expect(await avatar("/api/v2/admin/users/" + seed.userId)).toBe(photo);
+    } finally {
+      await cleanupSeed(seed);
+    }
+  });
+
+  it("shares one upstream read across simultaneous images and conditional requests", async () => {
+    const path = source("/avatar.png");
+    const before = reads;
+    const images = await Promise.all(Array.from({ length: 8 }, () => get(path)));
+    expect(await expectImage(path, images[0]!, "image/png")).toEqual(PNG);
+    for (const res of images.slice(1)) expect(Buffer.from(await res.arrayBuffer())).toEqual(PNG);
+    expect(reads - before).toBe(1);
   });
 
   // Regression: 0bd6a7e 7dfaeaf
-  it("serves SVG avatars as inert attachment downloads", async (): Promise<void> => {
-    const previousGithubAppHttpUrlForTest = process.env["GITHUB_APP_HTTP_URL"];
-    process.env["GITHUB_APP_HTTP_URL"] = origin.slice(0, -1);
-    try {
-      await fc.assert(
-        fc.asyncProperty(fc.boolean(), fc.integer({ min: 0, max: 64 }), async (withXml, padding) => {
-          const prefix = (withXml ? '<?xml version="1.0"?>' : "") + " ".repeat(padding);
-          const key = AvatarService.record("github-app", `${origin}avatar.svg?prefix=${encodeURIComponent(prefix)}`);
-          const res = await app.handle(new Request(`https://t/api/v2/avatars/${key}`));
-          expect(res.status).toBe(200);
-          expect(res.headers.get("content-type")).toBe("image/svg+xml");
-          expect(res.headers.get("content-disposition")).toBe('attachment; filename="avatar.svg"');
-          const csp = res.headers.get("content-security-policy") ?? "";
-          expect(csp).toContain("default-src 'none'");
-          expect(csp).toContain("script-src 'none'");
-          expect(csp).toContain("sandbox");
-          expect(Buffer.from(await res.arrayBuffer())).toEqual(Buffer.concat([Buffer.from(prefix), SVG]));
-        }),
-        {
-          seed: 561,
-          numRuns: 12,
-          examples: [
-            [false, 0],
-            [true, 0],
-          ],
-        },
-      );
-    } finally {
-      if (previousGithubAppHttpUrlForTest === undefined) delete process.env["GITHUB_APP_HTTP_URL"];
-      else process.env["GITHUB_APP_HTTP_URL"] = previousGithubAppHttpUrlForTest;
-    }
-  });
-
-  it("honours 304 revalidation when the browser sends If-None-Match", async (): Promise<void> => {
-    process.env["GITHUB_APP_HTTP_URL"] = origin.slice(0, -1);
-    const key = AvatarService.record("github-app", `${origin}avatar.png`);
-    // Prime the cache, then a revalidation request with the returned ETag must
-    // 304 — and the 304 must carry the cache metadata.
-    const primed = await app.handle(new Request(`https://t/api/v2/avatars/${key}`));
-    expect(primed.status).toBe(200);
-    const etag = primed.headers.get("etag");
-    expect(etag).not.toBeNull();
-    const res = await app.handle(
-      new Request(`https://t/api/v2/avatars/${key}`, {
-        headers: { "If-None-Match": etag ?? "" },
+  it("serves SVG avatars as inert attachments even with an XML declaration or leading whitespace", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.boolean(), fc.integer({ min: 0, max: 64 }), async (withXml, padding) => {
+        const prefix = (withXml ? '<?xml version="1.0"?>' : "") + " ".repeat(padding);
+        const res = await get(source("/avatar.svg?prefix=" + encodeURIComponent(prefix)));
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toBe("image/svg+xml");
+        expect(res.headers.get("content-disposition")).toBe('attachment; filename="avatar.svg"');
+        const csp = res.headers.get("content-security-policy") ?? "";
+        for (const rule of ["default-src 'none'", "script-src 'none'", "sandbox"]) expect(csp).toContain(rule);
+        expect(await res.text()).toBe(prefix + SVG);
       }),
+      {
+        seed: 561,
+        numRuns: 12,
+        examples: [
+          [false, 0],
+          [true, 0],
+        ],
+      },
     );
-    expect(res.status).toBe(304);
-    expect(res.headers.get("etag")).toBe(etag);
-    expect(res.headers.get("cache-control")).toBe("private, max-age=86400");
-    delete process.env["GITHUB_APP_HTTP_URL"];
   });
 
-  it("refuses a non-trusted private destination (SSRF), including shape-mismatch", async (): Promise<void> => {
-    // An UNBOUND provider id gets no private exception even when a GitHub App
-    // origin is configured — trust is integration-scoped, never global.
-    process.env["GITHUB_APP_HTTP_URL"] = "http://example.com";
-    try {
-      const key = AvatarService.record("probe", "http://127.0.0.1:1/avatar.png");
-      const res = await app.handle(new Request(`https://t/api/v2/avatars/${key}`));
-      expect([422, 502]).toContain(res.status);
-    } finally {
-      delete process.env["GITHUB_APP_HTTP_URL"];
+  it("never contacts a private origin for an unknown key or an unrelated integration", async () => {
+    const before = reads;
+    for (const key of ["bad", "f".repeat(64)]) expect((await get("/api/v2/avatars/" + key)).status).toBe(404);
+    for (const provider of ["vcs", "user-gravatar"]) {
+      expect((await get(source("/blocked", provider))).status).toBe(422);
     }
+    const wrongPort = AvatarService.resolveVcsUrl("github-app", client.url.origin + "/wrong-origin")!;
+    expect((await get(wrongPort)).status).toBe(422);
+    expect(reads).toBe(before);
   });
 
-  it("scopes the private exception to the matching integration origin", async (): Promise<void> => {
-    process.env["GITHUB_APP_HTTP_URL"] = origin.slice(0, -1);
-    try {
-      const key = AvatarService.record("github-app", "http://127.0.0.1:1/avatar.png");
-      const res = await app.handle(new Request(`https://t/api/v2/avatars/${key}`));
-      expect([422, 502]).toContain(res.status);
-    } finally {
-      delete process.env["GITHUB_APP_HTTP_URL"];
+  it("rejects non-image and mislabeled bytes and backs off a failing source", async () => {
+    const before = reads;
+    for (const path of [source("/text.txt"), source("/fake.png")]) {
+      expect((await get(path)).status).toBe(415);
+      expect((await get(path)).status).toBe(415);
     }
-  });
-
-  it("rejects non-image and mislabeled content from the upstream", async (): Promise<void> => {
-    process.env["GITHUB_APP_HTTP_URL"] = origin.slice(0, -1);
-    const text = AvatarService.record("github-app", `${origin}text.txt`);
-    const rText = await app.handle(new Request(`https://t/api/v2/avatars/${text}`));
-    expect(rText.status).toBe(415);
-    const fake = AvatarService.record("github-app", `${origin}fake.png`);
-    const rFake = await app.handle(new Request(`https://t/api/v2/avatars/${fake}`));
-    expect(rFake.status).toBe(415);
-    delete process.env["GITHUB_APP_HTTP_URL"];
+    expect(reads - before).toBe(2);
   });
 });

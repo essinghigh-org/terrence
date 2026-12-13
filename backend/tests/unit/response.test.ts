@@ -76,6 +76,7 @@ describe("userResource", () => {
     expect(fallback).toMatch(/^\/api\/v2\/avatars\/[0-9a-f]{64}$/);
     expect(avatar(" ALICE@EXAMPLE.COM ")).toBe(populated);
     expect(avatar("")).toBe(fallback);
+    expect(avatar("  ")).toBe(fallback);
     expect(fallback).not.toBe(populated);
   });
 });

@@ -2,7 +2,6 @@ import { isPolicyEvaluationCheckpoint, overridableWorkspacePolicyChecks } from "
 import { log } from "../lib/log";
 import { normalizeRunVariables, type runVariablesForWrite } from "../lib/run-variables";
 import { newResourceId } from "../lib/resource-id";
-import { createHash } from "node:crypto";
 import { exists } from "node:fs/promises";
 import { statePayloadError } from "../lib/validation";
 import { join } from "node:path";
@@ -359,14 +358,6 @@ async function usernamesById(
   );
 }
 
-function gravatarUrl(email: string | null | undefined): string | null {
-  const raw =
-    typeof email === "string" && email !== ""
-      ? `https://www.gravatar.com/avatar/${createHash("md5").update(email.toLowerCase().trim()).digest("hex")}?d=mp&s=80`
-      : `https://www.gravatar.com/avatar/00000000000000000000000000000000?d=mp&s=80&f=y`;
-  return AvatarService.resolveUrl("user-gravatar", raw);
-}
-
 function commentResource(
   comment:
     | CommentItem
@@ -416,7 +407,7 @@ async function enrichCommentsWithActors(
     return {
       ...c,
       username: u?.username ?? null,
-      avatarUrl: u !== undefined ? gravatarUrl(u.email) : null,
+      avatarUrl: u !== undefined ? AvatarService.userUrl(u.email) : null,
     };
   });
 }
@@ -1875,7 +1866,7 @@ function parseCommentCreateBody(body: unknown, set: SetObj): Readonly<{ text: st
 
 function commentActor(user: ParamCtx["user"]): { username?: string | null; avatarUrl?: string | null } {
   if (user === undefined || user === null) return {};
-  return { username: user.username, avatarUrl: gravatarUrl(user.email) };
+  return { username: user.username, avatarUrl: AvatarService.userUrl(user.email) };
 }
 
 function forceExecuteStatusLists(): Readonly<{ blocking: string[]; resting: string[] }> {
@@ -2081,7 +2072,7 @@ function eventHistoryResource(
         "actor-avatar-url":
           event.userId === null
             ? AvatarService.resolveVcsUrl(details["actorProviderId"], details["actorAvatarUrl"] ?? null)
-            : gravatarUrl(usernames.get(event.userId)?.email ?? null),
+            : AvatarService.userUrl(usernames.get(event.userId)?.email ?? null),
         details,
       },
     },
@@ -2104,7 +2095,8 @@ function commentHistoryResource(
         action: "comment",
         "created-at": new Date(comment.createdAt).toISOString(),
         "actor-username": comment.userId === null ? null : (usernames.get(comment.userId)?.username ?? null),
-        "actor-avatar-url": comment.userId === null ? null : gravatarUrl(usernames.get(comment.userId)?.email ?? null),
+        "actor-avatar-url":
+          comment.userId === null ? null : AvatarService.userUrl(usernames.get(comment.userId)?.email ?? null),
         details: { "comment-id": comment.id },
       },
       relationships: { comment: { data: { id: comment.id, type: "comments" } } },
