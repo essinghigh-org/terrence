@@ -4,8 +4,8 @@ import { preferredEncoding } from "./content-encoding";
 import { staticCacheControl, staticMimeFor } from "./security-headers";
 
 type Asset = Readonly<{
-  file: Bun.BunFile;
-  gzip?: Bun.BunFile;
+  file: Readonly<Blob>;
+  gzip?: Readonly<Blob>;
   mime: string;
   cache: string;
   version: string;
@@ -55,23 +55,46 @@ export function frontendAssets(directory: string): (pathname: string, headers: R
     if (asset === undefined) return undefined;
     // Without the slash the browser resolves the gallery's relative downloads at the site root.
     if (pathname === "/brand") return new Response(null, { status: 308, headers: { Location: "/brand/" } });
-    const encoding = preferredEncoding(headers.get("accept-encoding"), asset.gzip !== undefined);
-    if (encoding === null) {
-      return new Response(null, { status: 406, headers: { Vary: VARY, "Cache-Control": "no-store" } });
-    }
-
-    const tag = `"${asset.version}-${encoding}"`;
-    const common = { Vary: VARY, "Cache-Control": asset.cache, ETag: `W/${tag}` };
-    const condition = headers.get("if-none-match");
-    if (condition === "*" || condition?.split(",").some((part): boolean => part.trim().replace(/^W\//, "") === tag)) {
-      return new Response(null, { status: 304, headers: common });
-    }
-    return new Response(encoding === "gzip" ? asset.gzip : asset.file, {
-      headers: {
-        ...common,
-        "Content-Type": asset.mime,
-        ...(encoding === "gzip" ? { "Content-Encoding": "gzip" } : {}),
-      },
-    });
+    return serveAsset(asset, headers);
   };
+}
+
+// The OpenAPI schema is part of the deployment and immutable until restart.
+// Cache compact bytes on first use, without parsing it on each CLI/worker boot.
+export function jsonAsset(path: string): (headers: RequestHeaders) => Response {
+  let asset: Asset | undefined;
+  return (headers): Response => {
+    if (asset === undefined) {
+      const compact = JSON.stringify(JSON.parse(readFileSync(path, "utf8")));
+      asset = {
+        file: new Blob([compact]),
+        gzip: new Blob([Bun.gzipSync(compact)]),
+        mime: "application/json; charset=utf-8",
+        cache: "no-cache",
+        version: Bun.hash(compact).toString(16),
+      };
+    }
+    return serveAsset(asset, headers);
+  };
+}
+
+function serveAsset(asset: Asset, headers: RequestHeaders): Response {
+  const encoding = preferredEncoding(headers.get("accept-encoding"), asset.gzip !== undefined);
+  if (encoding === null) {
+    return new Response(null, { status: 406, headers: { Vary: VARY, "Cache-Control": "no-store" } });
+  }
+
+  const tag = `"${asset.version}-${encoding}"`;
+  const common = { Vary: VARY, "Cache-Control": asset.cache, ETag: `W/${tag}` };
+  const condition = headers.get("if-none-match");
+  if (condition === "*" || condition?.split(",").some((part): boolean => part.trim().replace(/^W\//, "") === tag)) {
+    return new Response(null, { status: 304, headers: common });
+  }
+  return new Response(encoding === "gzip" ? asset.gzip : asset.file, {
+    headers: {
+      ...common,
+      "Content-Type": asset.mime,
+      ...(encoding === "gzip" ? { "Content-Encoding": "gzip" } : {}),
+    },
+  });
 }

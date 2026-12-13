@@ -14,6 +14,7 @@ benches boot their own temp database.
 | `db-queries.ts` | The three hottest runs-table queries (queue scan, workspace run list, scheduled apply) at 60k rows, before/after index creation |
 | `pure.bench.ts` | Security headers, url-safety, plan-json counts, notification rendering, runResource serialization, request helpers |
 | `http-routes.bench.ts` | Real end-to-end HTTP: boot the app against a temp DB, time authed/unauth requests |
+| `openapi.bench.ts` | First request, repeat download and conditional revalidation of the API document. |
 | `run-history.bench.ts` | Authenticated run history with 10,000 additional runs, configuration versions, variables and policy diagnostics. Reports SQLite allocation, SQL count, response bytes and CPU time. |
 | `state.bench.ts` | Encrypted state writes, authenticated history, downloads, resources, dependency graph, outputs and MCP reads. |
 | `varsets.bench.ts` | Authenticated workspace variable set refresh with 100 sets and 1,600 variables. |
@@ -47,6 +48,28 @@ exclude network latency and browser rendering.
 The database workloads use temporary SQLite files. The overview replaces
 full account, audit and provider lists with counts and a short event list.
 The detailed collections are still available on their own pages.
+
+### API discovery
+
+Run `bun --no-env-file backend/bench/openapi.bench.ts` from the repository
+root. Copy the benchmark and the same `backend/openapi.json` to `7d67e9a`
+to compare handlers without changing the document. Each trial starts a
+fresh process with isolated SQLite storage, requests gzip, consumes the
+body, tries a conditional request, then warms up ten times and times 100
+ordinary downloads. The values below are medians of five paired trials
+on the shared host, excluding network time.
+
+| GET /openapi.json | Before | After |
+|---|---:|---:|
+| First request | 12.53 ms | 17.14 ms |
+| Warm request | 2.032 ms | 0.036 ms |
+| Process CPU for 100 warm requests | 225.23 ms | 11.51 ms |
+| Body with gzip accepted | 732,632 bytes | 25,976 bytes |
+| Conditional request | 200, 732,632 bytes | 304, no body |
+
+The first request now creates both representations. The process keeps those
+bytes until restart. Identity and gzip have separate validators. Clients
+without gzip support still receive the compact JSON.
 
 ### Managed tool installation
 

@@ -80,6 +80,38 @@ describe("openapi contract", () => {
     expect(spec).toEqual(artifact);
   });
 
+  it("negotiates and revalidates each OpenAPI representation independently", async () => {
+    const request = async (encoding: string, tag = ""): Promise<Response> =>
+      app.handle(
+        new Request("http://terrence.test/openapi.json", {
+          headers: { "Accept-Encoding": encoding, "If-None-Match": tag },
+        }),
+      );
+    const raw = await request("identity");
+    const compressed = await request("gzip");
+    const plain = await raw.text();
+    const bytes = new Uint8Array(await compressed.arrayBuffer());
+    expect(compressed.headers.get("content-encoding")).toBe("gzip");
+    expect(raw.headers.get("content-encoding")).toBeNull();
+    expect(new TextDecoder().decode(Bun.gunzipSync(bytes))).toBe(plain);
+    expect(bytes.length).toBeLessThan(plain.length / 4);
+    for (const [encoding, response] of [
+      ["identity", raw],
+      ["gzip", compressed],
+    ] as const) {
+      const tag = response.headers.get("etag") ?? "";
+      expect(tag).not.toBe("");
+      expect(response.headers.get("cache-control")).toContain("no-cache");
+      const cached = await request(encoding, `"other", ${tag}`);
+      expect(cached.status).toBe(304);
+      expect(cached.headers.get("vary")).toContain("Accept-Encoding");
+      expect(cached.headers.get("etag")).toBe(tag);
+      expect(await cached.text()).toBe("");
+      expect((await request(encoding === "gzip" ? "identity" : "gzip", tag)).status).toBe(200);
+    }
+    expect((await request("gzip;q=0, identity;q=0")).status).toBe(406);
+  });
+
   // Regression: b14800a
   it("regenerates both listeners without writing to the configured database or storage", () => {
     const dir = mkdtempSync(join(tmpdir(), "terrence-api-check-"));

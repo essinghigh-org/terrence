@@ -5,7 +5,7 @@ import { databaseConstraint } from "./lib/database-errors";
 import { executionSetting, integerSetting } from "./lib/runtime-config";
 import { Elysia } from "elysia";
 import { parseQuery } from "elysia/parse-query";
-import { frontendAssets } from "./lib/frontend-assets";
+import { frontendAssets, jsonAsset } from "./lib/frontend-assets";
 import { rateLimit, type Context as RateLimitContext } from "elysia-rate-limit";
 import { join } from "path";
 import { readFileSync } from "node:fs";
@@ -22,7 +22,6 @@ import { strongDocumentEtag } from "./lib/utils";
 import { setRequestTokenScopes, setRequestSiteAdmin, currentTokenScopes } from "./lib/request-scope";
 import { beginAuditRequest, resetAuditRequest, setAuditPrincipal } from "./lib/audit-trail";
 import { applySecurityHeaders, HSTS_VALUE, shouldSendHsts } from "./lib/security-headers";
-import openapiJson from "../openapi.json" with { type: "json" };
 import { recordRequestLatency, requestFinished, requestStarted } from "./lib/process-metrics";
 import { API_BODY_LIMIT_BYTES, BodyTooLargeError, readBytesWithLimit, readTextWithLimit } from "./lib/body-limit";
 import {
@@ -48,6 +47,7 @@ const FRONTEND_DIR = join(import.meta.dir, "../../frontend/dist");
 const FRONTEND_404 = join(FRONTEND_DIR, "404.html");
 const FRONTEND_PUBLIC_404 = join(import.meta.dir, "../../frontend/public/404.html");
 const serveFrontend = frontendAssets(FRONTEND_DIR);
+const serveOpenApi = jsonAsset(join(import.meta.dir, "../openapi.json"));
 
 // Branded server-level error page (built from frontend/public/404.html).
 // Loaded once at startup; unknown paths get a real 404 with this page instead
@@ -1308,7 +1308,7 @@ export const app = new Elysia()
   // Keep these routes below authentication, password-change, scope, and rate
   // limit hooks. The version endpoint performs outbound work and must not be
   // an unauthenticated, unbounded escape hatch from the application policy.
-  .get("/openapi.json", (): unknown => openapiJson)
+  .get("/openapi.json", ({ request }): Response => serveOpenApi(request.headers))
   .get(
     "/api/v2/available-versions",
     async ({

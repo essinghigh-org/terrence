@@ -11,7 +11,8 @@ The API serves Terrence's WebUI and supported Terraform/OpenTofu remote workflow
 
 Request `GET /openapi.json` from your Terrence host for the OpenAPI 3.1 document.
 It lists operations for the application and System API listeners. Some request
-and response schemas are partial.
+and response schemas are partial. Clients can request gzip and revalidate the
+same representation with `If-None-Match`.
 
 ## Base and format
 
