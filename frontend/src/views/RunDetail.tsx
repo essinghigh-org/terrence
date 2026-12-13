@@ -1,6 +1,5 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useState } from "react";
 import { useParams } from "react-router-dom";
-import { extractDiagnostics, type TerraformDiagnostic } from "../lib/diagnostics";
 import { CAPABILITY_PLAN_EXPLAINER, useCapability } from "../lib/capabilities";
 import { useUnsavedChangesWarning } from "../lib/use-unsaved-changes";
 import { resolveRunDecision } from "../lib/run-decision";
@@ -118,28 +117,6 @@ export function RunDetail({
   // count stays stable; with no run yet the statuses fall back to "".
   const earlyPhases = resolveRunPhasePreview(run, plan, apply);
   const phaseOpen = usePhaseOpen(runId, run?.attributes.status, earlyPhases.planStatus, earlyPhases.applyStatus);
-
-  // Terraform warnings and errors embedded in the phase logs surface as
-  // colored bubbles; they do not affect run or phase status. Declared before
-  // the early returns so the hook count stays stable across loading states.
-  const planDiagnostics = useMemo((): TerraformDiagnostic[] => extractDiagnostics(planLogs), [planLogs]);
-  const planWarnings = useMemo(
-    (): TerraformDiagnostic[] => planDiagnostics.filter((diag) => diag.severity === "warning"),
-    [planDiagnostics],
-  );
-  const planErrors = useMemo(
-    (): TerraformDiagnostic[] => planDiagnostics.filter((diag) => diag.severity === "error"),
-    [planDiagnostics],
-  );
-  const applyDiagnostics = useMemo((): TerraformDiagnostic[] => extractDiagnostics(applyLogs), [applyLogs]);
-  const applyWarnings = useMemo(
-    (): TerraformDiagnostic[] => applyDiagnostics.filter((diag) => diag.severity === "warning"),
-    [applyDiagnostics],
-  );
-  const applyErrors = useMemo(
-    (): TerraformDiagnostic[] => applyDiagnostics.filter((diag) => diag.severity === "error"),
-    [applyDiagnostics],
-  );
 
   useUnsavedChangesWarning(
     runActions.commentBody.trim() !== "",
@@ -296,13 +273,9 @@ export function RunDetail({
               void explainer.handleExplain(kind, refresh);
             }}
             timestamps={timestamps}
-            planWarnings={planWarnings}
-            planErrors={planErrors}
             planLogs={planLogs}
             planRawLogMessage={planRawLogMessage}
             planLogTruncated={view.planLog.truncated}
-            applyWarnings={applyWarnings}
-            applyErrors={applyErrors}
             applyLogs={applyLogs}
             applyRawLogMessage={applyRawLogMessage}
             applyLogTruncated={view.applyLog.truncated}

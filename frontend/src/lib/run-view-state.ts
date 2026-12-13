@@ -51,6 +51,7 @@ export type RunAttributes = Readonly<{
   source?: string;
   status: string;
   "status-timestamps"?: Readonly<Record<string, string>> | null;
+  "structured-run-output-enabled"?: boolean;
   "scheduled-at"?: string | null;
   "terraform-version"?: string | null;
   "trigger-reason"?: string;

@@ -45,6 +45,7 @@ type FetchMockOptions = Readonly<{
   beforeRun?: Promise<void>;
   onRead?: (path: string) => void;
   applyLog?: () => string;
+  structuredRunOutputEnabled?: boolean;
 }>;
 
 function installFetchMock(
@@ -69,6 +70,9 @@ function installFetchMock(
               attributes: {
                 message: "Polling run",
                 status,
+                ...(options.structuredRunOutputEnabled === undefined
+                  ? {}
+                  : { "structured-run-output-enabled": options.structuredRunOutputEnabled }),
                 actions: { "is-confirmable": false },
                 permissions: { "can-apply": false },
                 "created-at": "2026-07-29T10:00:00.000Z",
@@ -85,6 +89,15 @@ function installFetchMock(
     if (url.pathname.endsWith("/runs/run-polling/apply/log")) {
       onApplyLog(url.searchParams.get("offset"));
       return Promise.resolve(logSlice(options.applyLog?.() ?? "", url.searchParams.get("offset")));
+    }
+    if (url.pathname.endsWith("/plans/plan-run-polling/json-output")) {
+      return Promise.resolve(
+        json({
+          resource_changes: [
+            { address: "local_file.report", type: "local_file", change: { actions: ["create"], after: {} } },
+          ],
+        }),
+      );
     }
     return Promise.resolve(json({ data: null }));
   });
@@ -103,6 +116,58 @@ function renderDetail(): ReturnType<typeof render> {
     </MemoryRouter>,
   );
 }
+
+test("text-only runs open both raw logs and never request the structured plan", async () => {
+  const paths: string[] = [];
+  installFetchMock("applied", noteNothing, () => "Warning: A plan warning\n", noteNothing, {
+    structuredRunOutputEnabled: false,
+    applyLog: () => "Apply complete!\n",
+    onRead: (path): void => {
+      paths.push(path);
+    },
+  });
+  const view = await act(async () => renderDetail());
+  expect((await view.findByText("Warning: A plan warning")).closest("details")?.open).toBe(true);
+  expect(view.getByText("Apply complete!").closest("details")?.open).toBe(true);
+  expect(view.queryByText("Warnings")).toBeNull();
+  expect(view.queryByLabelText("Apply details for local_file.report")).toBeNull();
+  expect(paths.filter((path) => path.endsWith("/json-output"))).toHaveLength(0);
+  expect(paths.filter((path) => path.includes("/workspaces/"))).toHaveLength(0);
+});
+
+test("missing text logs do not promise a structured plan in text-only workspaces", async () => {
+  installFetchMock("applied", noteNothing, () => "", noteNothing, { structuredRunOutputEnabled: false });
+  const view = await act(async () => renderDetail());
+  expect(view.getByText("No raw plan log was captured for this run.")).toBeTruthy();
+  expect(view.getByText("No raw apply log was captured for this run.")).toBeTruthy();
+});
+
+test("an active run switches to text logs on refresh without keeping the previous plan summary", async () => {
+  const options = { structuredRunOutputEnabled: true, applyLog: (): string => "Applying changes\n" };
+  installFetchMock("applying", noteNothing, () => "Plan complete\n", noteNothing, options);
+  const view = await act(async () => renderDetail());
+  expect(await view.findByLabelText("Apply details for local_file.report")).toBeTruthy();
+  expect(view.getByText("0 to invoke")).toBeTruthy();
+  options.structuredRunOutputEnabled = false;
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(view.queryByLabelText("Apply details for local_file.report")).toBeNull();
+  expect(view.queryByText("0 to invoke")).toBeNull();
+  expect(view.getByLabelText("Apply operational log output").closest("details")?.open).toBe(true);
+});
+
+test.each([{}, { structuredRunOutputEnabled: true }])(
+  "structured output remains available with %j",
+  async (options) => {
+    installFetchMock("applied", noteNothing, () => "Warning: A plan warning\n", noteNothing, options);
+    const view = await act(async () => renderDetail());
+    expect(await view.findByLabelText("Apply details for local_file.report")).toBeTruthy();
+    expect(view.getByText("Warnings")).toBeTruthy();
+    expect(view.getByText("Raw plan log").closest("details")?.open).toBe(false);
+    expect(view.getByText("Raw apply log").closest("details")?.open).toBe(false);
+  },
+);
 
 // Regression: 1641912
 test("an active run tails its plan log from committed byte offsets every two seconds", async () => {

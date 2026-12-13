@@ -1,9 +1,9 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "@testing-library/react";
 
 import { WorkspaceSettings } from "../src/components/WorkspaceSettings";
 import { isString } from "../src/lib/type-guards";
-import type { JsonValue } from "../src/lib/json";
+import type { JsonObject, JsonValue } from "../src/lib/json";
 
 const originalFetch = globalThis.fetch;
 
@@ -64,4 +64,60 @@ test.each([
   else expect(view.queryByText(message)).toBeNull();
   expect((view.getByLabelText("Execution engine") as HTMLSelectElement).value).toBe(explicit ?? "");
   expect(view.queryByRole("button", { name: "Save settings" })).toBeNull();
+});
+
+test("structured output defaults on and is read-only without workspace update access", () => {
+  const workspace = {
+    id: "ws-output",
+    attributes: { name: "logs", "iac-binary": "tofu", permissions: { "can-update": false } },
+  };
+  const view = render(<WorkspaceSettings orgName="acme" workspace={workspace} onSaved={mock()} />);
+  const checkbox = view.getByRole("checkbox", { name: "Structured run output" });
+  expect(checkbox.getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(checkbox);
+  expect(checkbox.getAttribute("aria-checked")).toBe("true");
+});
+
+test("only saves structured output changes when edited and preserves the saved preference on discard", async () => {
+  const workspace = {
+    id: "ws-output",
+    attributes: {
+      name: "logs",
+      "iac-binary": "tofu",
+      "global-remote-state": true,
+      "structured-run-output-enabled": true,
+      permissions: { "can-update": true },
+    },
+  };
+  const changes: JsonObject[] = [];
+  let saved: JsonObject = workspace.attributes;
+  const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (getUrl(input) !== "/api/v2/workspaces/ws-output" || init?.method !== "PATCH" || !isString(init.body)) {
+      throw new Error("Expected a workspace PATCH");
+    }
+    const { data } = JSON.parse(init.body) as { data: { attributes: JsonObject } };
+    changes.push(data.attributes);
+    saved = { ...saved, ...data.attributes };
+    return json({ data: { ...workspace, attributes: saved } });
+  });
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const view = render(<WorkspaceSettings orgName="acme" workspace={workspace} onSaved={mock()} />);
+  const checkbox = view.getByRole("checkbox", { name: "Structured run output" });
+  fireEvent.click(checkbox);
+  fireEvent.click(view.getByRole("button", { name: "Discard" }));
+  expect(checkbox.getAttribute("aria-checked")).toBe("true");
+  expect(changes).toHaveLength(0);
+
+  for (const enabled of [false, true]) {
+    fireEvent.click(checkbox);
+    fireEvent.click(view.getByRole("button", { name: "Save settings" }));
+    await view.findByText("Settings saved.");
+    expect(changes.at(-1)?.["structured-run-output-enabled"]).toBe(enabled);
+    expect(checkbox.getAttribute("aria-checked")).toBe(String(enabled));
+  }
+  fireEvent.input(view.getByLabelText("Description"), { target: { value: "Changed" } });
+  fireEvent.click(view.getByRole("button", { name: "Save settings" }));
+  await view.findByText("Settings saved.");
+  expect(changes).toHaveLength(3);
+  expect(changes.at(-1)).not.toHaveProperty("structured-run-output-enabled");
 });

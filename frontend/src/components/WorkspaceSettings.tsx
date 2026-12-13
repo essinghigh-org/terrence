@@ -38,6 +38,7 @@ type WorkspaceSettingsResource = {
     "iac-binary"?: string;
     "project-remote-state"?: boolean;
     "setting-overwrites"?: Readonly<Record<string, boolean>>;
+    "structured-run-output-enabled"?: boolean;
     "terraform-version"?: string;
     "working-directory"?: string | null;
     permissions?: { "can-update"?: boolean };
@@ -73,6 +74,7 @@ type WorkspaceSettingsUpdate = {
   "terraform-version": string;
   "auto-apply": boolean;
   "auto-apply-run-trigger": boolean;
+  "structured-run-output-enabled"?: boolean;
   "setting-overwrites": {
     "execution-mode": boolean;
     "agent-pool": boolean;
@@ -157,6 +159,7 @@ type WorkspaceSettingsForm = Readonly<{
   remoteStateSharing: RemoteStateSharing;
   autoApply: boolean;
   autoApplyRunTrigger: boolean;
+  structuredRunOutputEnabled: boolean;
 }>;
 
 function formValues(workspace: WorkspaceSettingsResource): WorkspaceSettingsForm {
@@ -172,6 +175,7 @@ function formValues(workspace: WorkspaceSettingsResource): WorkspaceSettingsForm
     remoteStateSharing: snapshotSharing(workspace),
     autoApply: attrs["auto-apply"] === true,
     autoApplyRunTrigger: attrs["auto-apply-run-trigger"] === true,
+    structuredRunOutputEnabled: attrs["structured-run-output-enabled"] ?? true,
   };
 }
 
@@ -202,6 +206,8 @@ function buildSettingsUpdate(
   // The API can return an effective engine. Echoing it on unrelated edits pins
   // that value and silently stops following the organization default.
   if (form.iacBinary !== null && form.iacBinary !== saved.iacBinary) attributes["iac-binary"] = form.iacBinary;
+  if (form.structuredRunOutputEnabled !== saved.structuredRunOutputEnabled)
+    attributes["structured-run-output-enabled"] = form.structuredRunOutputEnabled;
   if (form.executionMode !== "inherit") attributes["execution-mode"] = form.executionMode;
   if (overridePool) attributes["agent-pool-id"] = form.agentPoolId;
   return attributes;
@@ -311,7 +317,15 @@ const ExecutionSettingsSection = memo(function ExecutionSettingsSection({
   inheritedEngine,
   ...form
 }: SectionProps &
-  Pick<WorkspaceSettingsForm, "executionMode" | "iacBinary" | "agentPoolId" | "terraformVersion" | "workingDirectory"> &
+  Pick<
+    WorkspaceSettingsForm,
+    | "executionMode"
+    | "iacBinary"
+    | "agentPoolId"
+    | "terraformVersion"
+    | "workingDirectory"
+    | "structuredRunOutputEnabled"
+  > &
   Readonly<{
     orgName: string;
     projectMode: ExecutionMode;
@@ -445,6 +459,24 @@ const ExecutionSettingsSection = memo(function ExecutionSettingsSection({
           <FieldDescription id="workspace-directory-hint">
             Enter a relative path or leave blank to use the repository root.
           </FieldDescription>
+        </Field>
+        <Field orientation="horizontal" data-disabled={!canUpdate} className="gap-3">
+          <Checkbox
+            id="workspace-structured-run-output"
+            checked={form.structuredRunOutputEnabled}
+            aria-describedby="workspace-structured-run-output-hint"
+            onCheckedChange={(structuredRunOutputEnabled: boolean): void => {
+              edit({ structuredRunOutputEnabled });
+            }}
+            disabled={!canUpdate}
+          />
+          <FieldContent>
+            <FieldLabel htmlFor="workspace-structured-run-output">Structured run output</FieldLabel>
+            <FieldDescription id="workspace-structured-run-output-hint">
+              Show resource changes for plans and applies when available. Turn off to show only text logs for all runs
+              in this workspace.
+            </FieldDescription>
+          </FieldContent>
         </Field>
       </FieldGroup>
     </SettingsSection>
@@ -961,6 +993,7 @@ export function WorkspaceSettings({
           agentPoolId={form.agentPoolId}
           terraformVersion={form.terraformVersion}
           workingDirectory={form.workingDirectory}
+          structuredRunOutputEnabled={form.structuredRunOutputEnabled}
           orgDefault={orgDefaultIacBinary}
           inheritedEngine={snapshot.iacBinary === null}
         />

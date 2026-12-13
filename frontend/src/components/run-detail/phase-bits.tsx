@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { AlertCircle, CheckCircle2, ChevronRight, Circle, Clock, Maximize2, Sparkles, XCircle } from "lucide-react";
 import { cn, formatDateTime, formatRelativeTime } from "@/lib/utils";
 import { isNumber } from "@/lib/type-guards";
@@ -6,7 +6,7 @@ import { resolvePhaseCompletion } from "@/lib/run-detail-model";
 import { formatPhaseState, phaseTone, TONE_ACCENT } from "@/lib/run-status";
 import type { PhaseResource } from "@/lib/run-view-state";
 import type { PhaseOpen } from "@/lib/use-phase-open";
-import type { TerraformDiagnostic } from "@/lib/diagnostics";
+import { extractDiagnostics, type TerraformDiagnostic } from "@/lib/diagnostics";
 import { DiagnosticsBanner } from "../DiagnosticsBanner";
 import { RunLogOutput } from "../RunLogOutput";
 import { Button } from "../ui/button";
@@ -130,8 +130,7 @@ type RunPhaseProps = Readonly<{
   status: string;
   artifact: PhaseResource | null;
   timestamps: Readonly<Record<string, string>>;
-  warnings: readonly TerraformDiagnostic[];
-  errors: readonly TerraformDiagnostic[];
+  structured: boolean;
   log: string;
   fallback: string;
   truncated: boolean;
@@ -144,6 +143,26 @@ type RunPhaseProps = Readonly<{
   counts?: ReactNode;
   children: ReactNode;
 }>;
+
+function PhaseDiagnostics({ phase, status, log }: Pick<RunPhaseProps, "phase" | "status" | "log">): React.JSX.Element {
+  const { errors, warnings } = useMemo((): { errors: TerraformDiagnostic[]; warnings: TerraformDiagnostic[] } => {
+    const diagnostics = extractDiagnostics(log);
+    return {
+      errors: diagnostics.filter((item): boolean => item.severity === "error"),
+      warnings: diagnostics.filter((item): boolean => item.severity === "warning"),
+    };
+  }, [log]);
+  return (
+    <>
+      {errors.length > 0 ? (
+        <DiagnosticsBanner severity="error" diagnostics={errors} collapsible />
+      ) : (
+        phase === "apply" && <ApplyDiagnosticsFallback applyStatus={status} />
+      )}
+      {warnings.length > 0 && <DiagnosticsBanner severity="warning" diagnostics={warnings} collapsible />}
+    </>
+  );
+}
 
 /** The target can be inside two closed native disclosures. Opening them also
  * fires their normal toggle events, preserving the choice on live refresh. */
@@ -161,6 +180,7 @@ function scrollToPhaseLog(phase: "plan" | "apply"): void {
 function PhaseLog({
   phase,
   status,
+  structured,
   showApply,
   onOpenFullscreen,
   log,
@@ -171,7 +191,8 @@ function PhaseLog({
   fallback,
 }: RunPhaseProps): React.JSX.Element {
   const [expanded, setExpanded] = useState<boolean | null>(null);
-  const open = expanded ?? (phase === "plan" && ["running", "errored", "unreachable"].includes(status));
+  const open =
+    expanded ?? (!structured || (phase === "plan" && ["running", "errored", "unreachable"].includes(status)));
   return (
     <div id={`${phase}-log-viewer`} className="relative scroll-mt-20 border-t">
       <Disclosure
@@ -264,7 +285,7 @@ function PhaseSummary({ phase, status, timestamps, artifact, counts, explain }: 
 }
 
 export function RunPhase(props: RunPhaseProps): React.JSX.Element {
-  const { phase, status, warnings, errors, phaseOpen, children } = props;
+  const { phase, status, structured, phaseOpen, children } = props;
   const isPlan = phase === "plan";
   const rendered = isPlan ? phaseOpen.planOpenRendered : phaseOpen.applyOpenRendered;
   const setExpanded = isPlan ? phaseOpen.setPlanExpanded : phaseOpen.setApplyExpanded;
@@ -285,16 +306,11 @@ export function RunPhase(props: RunPhaseProps): React.JSX.Element {
         <div className="border-b border-destructive/20 bg-destructive/5 px-5 py-3">
           <p className="font-medium text-destructive">Plan failed</p>
           <p className="mt-1 text-sm text-muted-foreground">
-            Review the diagnostics and logs below before starting another run.
+            Review the plan output below before starting another run.
           </p>
         </div>
       )}
-      {errors.length > 0 ? (
-        <DiagnosticsBanner severity="error" diagnostics={errors} collapsible />
-      ) : (
-        !isPlan && <ApplyDiagnosticsFallback applyStatus={status} />
-      )}
-      {warnings.length > 0 && <DiagnosticsBanner severity="warning" diagnostics={warnings} collapsible />}
+      {structured && <PhaseDiagnostics phase={phase} status={status} log={props.log} />}
       {children}
       <PhaseLog {...props} />
     </details>

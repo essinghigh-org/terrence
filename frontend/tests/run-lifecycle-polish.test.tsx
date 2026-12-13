@@ -2,6 +2,8 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import * as diagnostics from "../src/lib/diagnostics";
+import { RunPhase } from "../src/components/run-detail/phase-bits";
+import { usePhaseOpen } from "../src/lib/use-phase-open";
 import { RunDetail } from "../src/views/RunDetail";
 import { RunList } from "../src/views/RunList";
 import { WorkspaceDetail } from "../src/views/WorkspaceDetail";
@@ -600,6 +602,48 @@ test("omits stages that cannot run for a finished plan-only run", async () => {
   expect(view.getByText("No run activity or comments yet.")).toBeTruthy();
   expect(view.getByText("Plan duration").nextElementSibling?.textContent).toBe("Unavailable");
 });
+
+// Regression: 558e0bb
+test.each(["plan", "apply"] as const)(
+  "parses the %s log once across progress updates and skips raw output",
+  (phase) => {
+    const parse = spyOn(diagnostics, "extractDiagnostics");
+    const log = "Warning: selected resources only\n\nError: missing attribute\n";
+    function Phase({
+      status,
+      text,
+      structured = true,
+    }: Readonly<{ status: string; text: string; structured?: boolean }>): React.JSX.Element {
+      return (
+        <RunPhase
+          phase={phase}
+          phaseOpen={usePhaseOpen("run-1", "applying", "finished", status)}
+          status={status}
+          log={text}
+          structured={structured}
+          timestamps={{}}
+          artifact={null}
+          truncated={false}
+          fallback=""
+          wrap={false}
+          onOpenFullscreen={(): void => undefined}
+          onToggleWrap={(): void => undefined}
+          showApply
+          explain={null}
+        >
+          {null}
+        </RunPhase>
+      );
+    }
+    const view = render(<Phase status="running" text={log} />);
+    view.rerender(<Phase status="errored" text={log} />);
+    expect(parse.mock.calls).toEqual([[log]]);
+    const more = log + "\nError: invalid reference\n";
+    view.rerender(<Phase status="errored" text={more} />);
+    view.rerender(<Phase status="errored" text="Raw output" structured={false} />);
+    expect(parse.mock.calls).toEqual([[log], [more]]);
+  },
+);
 
 // Regression: 23bf6e9 558e0bb
 test.each(["plain", "boxed"])("opens failed applies and presents %s diagnostics once", async (format) => {

@@ -157,13 +157,18 @@ export function resolvePlanCounts(
     "resource-imports": args.attributes["resource-imports"],
   };
   const backendPlanImportCount = planCounts["resource-imports"];
-  const artifactImportCount = args.planSummary?.runId === args.runId ? args.planSummary.summary.importCount : null;
+  // A refreshed run can switch to text logs while its old summary is still mounted.
+  const summary =
+    args.attributes["structured-run-output-enabled"] !== false && args.planSummary?.runId === args.runId
+      ? args.planSummary.summary
+      : null;
+  const artifactImportCount = summary?.importCount;
   const planImportCount = isNumber(backendPlanImportCount)
     ? isNumber(artifactImportCount)
       ? Math.max(backendPlanImportCount, artifactImportCount)
       : backendPlanImportCount
-    : artifactImportCount;
-  const planActionCount = args.planSummary?.runId === args.runId ? args.planSummary.summary.actionCount : null;
+    : (artifactImportCount ?? null);
+  const planActionCount = summary?.actionCount ?? null;
   return { planCounts, planImportCount, planActionCount };
 }
 
@@ -240,6 +245,12 @@ export type DurationModel = Readonly<{
   applyRawLogMessage: string;
 }>;
 
+function emptyLogMessage(phase: "plan" | "apply", status: string): string {
+  if (["finished", "canceled", "errored", "failed", "unreachable"].includes(status))
+    return `No raw ${phase} log was captured for this run.`;
+  return phase === "plan" ? "Plan output is not available yet." : "Apply output is not available yet.";
+}
+
 export function resolveDurationModel(
   args: Readonly<{
     timestamps: Readonly<Record<string, string>>;
@@ -256,16 +267,8 @@ export function resolveDurationModel(
         : "In progress"
       : formatDurationMilliseconds(durationMilliseconds);
   const durationLabel = args.planOnly ? "Plan duration" : "Plan & apply duration";
-  // When a phase completed but left no captured raw log (e.g. structured JSON
-  // output exists), don't claim the phase never produced output.
-  const planRawLogMessage =
-    args.planStatus === "finished"
-      ? "No raw plan log was captured for this run (structured output is shown above)."
-      : "Plan output is not available yet.";
-  const applyRawLogMessage =
-    args.applyStatus === "finished"
-      ? "No raw apply log was captured for this run."
-      : "Apply output is not available yet.";
+  const planRawLogMessage = emptyLogMessage("plan", args.planStatus);
+  const applyRawLogMessage = emptyLogMessage("apply", args.applyStatus);
   return { duration, durationLabel, planRawLogMessage, applyRawLogMessage };
 }
 

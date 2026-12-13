@@ -1,5 +1,4 @@
 import type { ExplainKind } from "@/lib/api";
-import type { TerraformDiagnostic } from "@/lib/diagnostics";
 import type { CostModel, PlanCountSource } from "@/lib/run-detail-model";
 import type { PhaseOpen } from "@/lib/use-phase-open";
 import type { AssessmentCheck, PhaseResource, PolicyCheck, RunAttributes } from "@/lib/run-view-state";
@@ -22,13 +21,9 @@ export type RunDetailMainProps = Readonly<{
   planExplainerEnabled: boolean;
   onExplain: (kind: ExplainKind, refresh: boolean) => void;
   timestamps: Readonly<Record<string, string>>;
-  planWarnings: readonly TerraformDiagnostic[];
-  planErrors: readonly TerraformDiagnostic[];
   planLogs: string;
   planRawLogMessage: string;
   planLogTruncated: boolean;
-  applyWarnings: readonly TerraformDiagnostic[];
-  applyErrors: readonly TerraformDiagnostic[];
   applyLogs: string;
   applyRawLogMessage: string;
   applyLogTruncated: boolean;
@@ -72,7 +67,9 @@ function ApplyCounts({
 /** The run page's main column: recovery, plan, cost, policy, health, apply. */
 export function RunDetailMain(props: RunDetailMainProps): React.JSX.Element {
   const { attributes, runId, status, plan, apply, planStatus, applyStatus } = props;
+  const structured = attributes["structured-run-output-enabled"] !== false;
   const shared = {
+    structured,
     timestamps: props.timestamps,
     wrap: props.logWrap,
     onToggleWrap: props.onToggleWrap,
@@ -99,8 +96,6 @@ export function RunDetailMain(props: RunDetailMainProps): React.JSX.Element {
         phase="plan"
         status={planStatus}
         artifact={plan}
-        errors={props.planErrors}
-        warnings={props.planWarnings}
         log={props.planLogs}
         fallback={props.planRawLogMessage}
         truncated={props.planLogTruncated}
@@ -123,7 +118,9 @@ export function RunDetailMain(props: RunDetailMainProps): React.JSX.Element {
           )
         }
       >
-        <PlanOutput runId={runId} status={status} planStatus={planStatus} onSummaryChange={props.onSummaryChange} />
+        {structured && (
+          <PlanOutput runId={runId} status={status} planStatus={planStatus} onSummaryChange={props.onSummaryChange} />
+        )}
       </RunPhase>
 
       {props.cost.showCostEstimate && <CostSection cost={props.cost} />}
@@ -145,8 +142,6 @@ export function RunDetailMain(props: RunDetailMainProps): React.JSX.Element {
           phase="apply"
           status={applyStatus}
           artifact={apply}
-          errors={props.applyErrors}
-          warnings={props.applyWarnings}
           log={props.applyLogs}
           fallback={props.applyRawLogMessage}
           truncated={props.applyLogTruncated}
@@ -162,7 +157,7 @@ export function RunDetailMain(props: RunDetailMainProps): React.JSX.Element {
           {props.applyWaitingReason !== null && (
             <p className="bg-muted/50 px-5 py-3 text-sm text-muted-foreground">{props.applyWaitingReason}</p>
           )}
-          {applyStatus !== "pending" && (
+          {structured && applyStatus !== "pending" && (
             <ApplyOutput runId={runId} status={status} applyStatus={applyStatus} applyLogs={props.applyLogs} />
           )}
         </RunPhase>
