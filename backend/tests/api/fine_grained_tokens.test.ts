@@ -270,6 +270,20 @@ describe("fine-grained user tokens", () => {
     await expectErrorResponse(await get(runPath, workspaceOnly.secret), 404);
     expect((await read(runPath, both.secret)).data.id).toBe(runId);
     expect((await read(workspacePath, both.secret)).data.id).toBe(s.wsA1);
+    const note = await expectSuccessResponse(
+      await post(runPath + "/comments", s.token, { type: "comments", attributes: { body: "Check the plan" } }),
+      201,
+      "comments",
+    );
+    const event = `/api/v2/run-events/re-${note.id}`;
+    const elsewhere = await issue({ "runs:read": true }, { workspaces: [s.wsA2] });
+    for (const path of [runPath + "/run-events", event]) {
+      await expectErrorResponse(await get(path, workspaceOnly.secret), 404);
+      await expectErrorResponse(await get(path, elsewhere.secret), 404);
+    }
+    expect((await read(runPath + "/run-events", runsOnly.secret)).data).toContainEqual(
+      (await read(event, runsOnly.secret)).data,
+    );
     for (const query of ["", "?include=plan", "?include=apply,workspace"]) {
       const history = `${workspacePath}/runs${query}`;
       await expectErrorResponse(await get(history, workspaceOnly.secret), 404);

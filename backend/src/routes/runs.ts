@@ -39,7 +39,7 @@ import {
 import { tfPolicyEvaluationResource, tfStageTypesForEvaluations } from "./policy-evaluations";
 import { configurationVersionResource, configurationVersionIngressResource } from "./configuration-versions";
 import { costEstimateResource } from "./misc";
-import { validateVersion, auditLog } from "../lib/utils";
+import { validateVersion, auditLog, notFound } from "../lib/utils";
 import { createConfigurationVersionFromVcs } from "../lib/webhooks";
 import { deleteRunLogArchive, parseLogSliceParams, readRunLogSlice, readRunLogsPage } from "../lib/run-logs";
 import {
@@ -2051,57 +2051,30 @@ async function stopAuthorizedRun(
 
 type RunActorLookup = ReadonlyMap<string, { username: string; email: string | null }>;
 
-function eventHistoryResource(
-  rowId: string,
-  eventById: ReadonlyMap<string, AuditItem>,
-  usernames: RunActorLookup,
-): Record<string, unknown>[] {
-  const event = eventById.get(rowId);
-  if (event === undefined) return [];
-  const details = safeRunEventDetails(event);
-  return [
-    {
-      id: event.id,
-      type: "run-events",
-      createdAt: event.createdAt,
-      attributes: {
-        action: event.action,
-        "created-at": new Date(event.createdAt).toISOString(),
-        "actor-username":
-          event.userId === null ? (details["actorUsername"] ?? null) : (usernames.get(event.userId)?.username ?? null),
-        "actor-avatar-url":
-          event.userId === null
-            ? AvatarService.resolveVcsUrl(details["actorProviderId"], details["actorAvatarUrl"] ?? null)
-            : AvatarService.userUrl(usernames.get(event.userId)?.email ?? null),
-        details,
-      },
-    },
-  ];
-}
+// Comments have a synthetic event ID. Both the timeline and the related
+// link use the same projection, which deliberately omits the comment body.
+const commentEventColumns = { id: true, runId: true, userId: true, createdAt: true } as const;
+type CommentEvent = Pick<CommentItem, keyof typeof commentEventColumns>;
 
-function commentHistoryResource(
-  rowId: string,
-  commentById: ReadonlyMap<string, CommentItem>,
-  usernames: RunActorLookup,
-): Record<string, unknown>[] {
-  const comment = commentById.get(rowId);
-  if (comment === undefined) return [];
-  return [
-    {
-      id: `re-${comment.id}`,
-      type: "run-events",
-      createdAt: comment.createdAt,
-      attributes: {
-        action: "comment",
-        "created-at": new Date(comment.createdAt).toISOString(),
-        "actor-username": comment.userId === null ? null : (usernames.get(comment.userId)?.username ?? null),
-        "actor-avatar-url":
-          comment.userId === null ? null : AvatarService.userUrl(usernames.get(comment.userId)?.email ?? null),
-        details: { "comment-id": comment.id },
-      },
-      relationships: { comment: { data: { id: comment.id, type: "comments" } } },
+function runEventResource(event: AuditItem | CommentEvent, usernames: RunActorLookup): Record<string, unknown> {
+  const comment = "runId" in event;
+  const details: Readonly<Record<string, string>> = comment ? { "comment-id": event.id } : safeRunEventDetails(event);
+  const actor = event.userId === null ? undefined : usernames.get(event.userId);
+  return {
+    id: comment ? `re-${event.id}` : event.id,
+    type: "run-events",
+    attributes: {
+      action: comment ? "comment" : event.action,
+      "created-at": new Date(event.createdAt).toISOString(),
+      "actor-username": event.userId === null ? (details["actorUsername"] ?? null) : (actor?.username ?? null),
+      "actor-avatar-url":
+        event.userId === null
+          ? AvatarService.resolveVcsUrl(details["actorProviderId"], details["actorAvatarUrl"])
+          : AvatarService.userUrl(actor?.email),
+      details,
     },
-  ];
+    ...(comment ? { relationships: { comment: { data: { id: event.id, type: "comments" } } } } : {}),
+  };
 }
 
 async function authorizePolicyOverride(
@@ -2996,6 +2969,17 @@ export const runRoutes = new Elysia({ name: "runs" })
       return new Response(null, { status: 307, headers: { Location: location } });
     },
   )
+  .get("/api/v2/run-events/:run_event_id", async ({ params, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {
+    const id = params["run_event_id"] ?? "";
+    const event = id.startsWith("re-")
+      ? await db.query.runComments.findFirst({ where: eq(runComments.id, id.slice(3)), columns: commentEventColumns })
+      : await db.query.auditLogs.findFirst({ where: and(eq(auditLogs.resourceType, "runs"), eq(auditLogs.id, id)) });
+    if (event === undefined) return notFound(set);
+    const runId = "runId" in event ? event.runId : event.resourceId;
+    if (runId === null || !(await findAuthorizedRun(runId, user?.id, orgId ?? null, teamId ?? null)))
+      return notFound(set);
+    return { data: runEventResource(event, await usernamesById([event.userId])) };
+  })
   .get(
     "/api/v2/runs/:run_id/run-events",
     async ({ params, user, orgId, teamId, request, set }: ParamCtx): Promise<unknown> => {
@@ -3049,25 +3033,19 @@ export const runRoutes = new Elysia({ name: "runs" })
           ? Promise.resolve([] as AuditItem[])
           : db.query.auditLogs.findMany({ where: and(eventWhere, inArray(auditLogs.id, eventIds)) }),
         commentIds.length === 0
-          ? Promise.resolve([] as CommentItem[])
-          : db.query.runComments.findMany({ where: and(commentWhere, inArray(runComments.id, commentIds)) }),
+          ? Promise.resolve([] as CommentEvent[])
+          : db.query.runComments.findMany({
+              columns: commentEventColumns,
+              where: and(commentWhere, inArray(runComments.id, commentIds)),
+            }),
       ]);
-      const usernames = await usernamesById([
-        ...events.map((event: AuditItem): string | null => event.userId),
-        ...comments.map((comment: CommentItem): string | null => comment.userId),
-      ]);
-      const eventById = new Map(events.map((event): [string, AuditItem] => [event.id, event]));
-      const commentById = new Map(comments.map((comment): [string, CommentItem] => [comment.id, comment]));
-      const eventResources = historyRows
-        .flatMap((row): Record<string, unknown>[] => {
-          if (row.kind === "event") return eventHistoryResource(row.id, eventById, usernames);
-          if (row.kind !== "comment") return [];
-          return commentHistoryResource(row.id, commentById, usernames);
-        })
-        .map(
-          (resource): Record<string, unknown> =>
-            Object.fromEntries(Object.entries(resource).filter(([key]): boolean => key !== "createdAt")),
-        );
+      const usernames = await usernamesById([...events, ...comments].map((event) => event.userId));
+      const eventById = new Map(events.map((event) => [event.id, event]));
+      const commentById = new Map(comments.map((comment) => [comment.id, comment]));
+      const eventResources = historyRows.flatMap((row) => {
+        const event = row.kind === "event" ? eventById.get(row.id) : commentById.get(row.id);
+        return event === undefined ? [] : [runEventResource(event, usernames)];
+      });
       return {
         data: eventResources,
         ...pagination(request, page.number, page.size, totalCount),

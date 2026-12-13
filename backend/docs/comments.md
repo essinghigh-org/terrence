@@ -2,35 +2,24 @@
 title: Comments
 category: Workspaces and runs
 order: 90
-description: Discuss runs in place with run comments.
+description: Discuss a plan, follow its timeline and remove a comment.
 ---
 
 # Comments
 
-Run comments let team members discuss a run in context. Comments are attached to a run and appear on the run page.
+Open a run to see the discussion alongside its activity. Readers can view comments. Posting requires permission to plan in the workspace. The author or a workspace administrator can delete a comment. Terrence records the deletion in the audit trail.
 
-## Create a comment
+## Follow the discussion through the API
 
-Any user with access to the run can comment. The comment form is on the run page. Comments support plain text with basic formatting.
+| Request | Result |
+|---|---|
+| `GET /api/v2/runs/:id/comments` | A page of comments in creation order |
+| `POST /api/v2/runs/:id/comments` | The new comment, including its author and creation time |
+| `GET /api/v2/comments/:id` | One comment and its link to the run event |
+| `GET /api/v2/runs/:id/run-events` | Comments interleaved with run activity |
+| `GET /api/v2/run-events/:id` | The same event a reader sees in the timeline |
+| `DELETE /api/v2/comments/:id` | An empty response with status 204 |
 
-## Real-time delivery
+Follow `data.relationships.run-event.links.related` on a comment to retrieve its event. The event references the comment ID. Read the comment itself for the text. A deleted comment and its event both return 404. A token needs `runs:read` for the workspace to follow either link.
 
-New comments stream to open run pages in real time. The web interface subscribes to `comment.created` events over the server-sent events stream. No polling is involved.
-
-## Comment metadata
-
-Each comment records:
-
-- The run it belongs to.
-- The author.
-- The creation time.
-- The content.
-
-Comments are permanent. There is no editing or deletion surface in the API.
-
-## API surface
-
-- `GET /api/v2/runs/:id/comments`
-- `POST /api/v2/runs/:id/comments`
-
-Run actions that create comments through the worker (apply, schedule, discard) record them the same way.
+The web interface listens for `comment.created` on the event stream. Comments attached to approval and other run actions appear in the same discussion.
