@@ -45,6 +45,10 @@ type WorkspaceVariable = {
 
 type VariableSet = {
   id: string;
+  relationships?: {
+    workspaces?: { data: { id: string }[] };
+    vars?: { data: (VariableRowValue | { id: string })[]; meta?: { "can-read-values": boolean } };
+  };
   attributes: {
     name: string;
     description: string | null;
@@ -58,19 +62,19 @@ type VariableSet = {
   };
 };
 
-type VariableSetVariable = {
-  id: string;
-  attributes: {
-    key: string;
-    value: string | null;
-    category: VariableCategory;
-    sensitive: boolean;
-    hcl: boolean;
-    description: string | null;
-  };
-};
+type VariableRowValue = WorkspaceVariable;
 
-type VariableRowValue = WorkspaceVariable | VariableSetVariable;
+function canReadValues(set: VariableSet): boolean {
+  return set.relationships?.vars?.meta?.["can-read-values"] !== false;
+}
+
+async function variablesForSet(set: VariableSet): Promise<VariableRowValue[]> {
+  if (!canReadValues(set)) return [];
+  const rows = set.relationships?.vars?.data;
+  if (rows?.every((row): row is VariableRowValue => "attributes" in row) === true) return rows;
+  // Older servers return linkage only, even with include=vars.
+  return fetchAllApiPages<VariableRowValue>(`/varsets/${set.id}/relationships/vars?page[size]=100`);
+}
 
 type VariableCandidate = Readonly<{
   id: string;
@@ -462,11 +466,10 @@ function AttachSetDialog({
           )}
           {attachSetsLoading && <p className="text-sm text-muted-foreground">Loading organization variable sets…</p>}
           {!attachSetsLoading && unattachedSets.length === 0 && attachError === "" && (
-            <p className="text-sm text-muted-foreground">No variable sets exist in this organization.</p>
-          )}
-          {allSetsCount > 0 && unattachedSets.length === 0 && (
             <p className="text-sm text-muted-foreground">
-              All variable sets in this organization are already attached.
+              {allSetsCount === 0
+                ? "No variable sets exist in this organization."
+                : "No other variable sets are available for this workspace."}
             </p>
           )}
           {unattachedSets.map(
@@ -715,7 +718,26 @@ function WorkspaceVariablesCard({
   );
 }
 
+function directlyAttached(set: VariableSet, workspaceId: string): boolean {
+  return set.relationships?.workspaces?.data.some((link): boolean => link.id === workspaceId) ?? true;
+}
+
+function VariableSetBadges({
+  attributes,
+  direct,
+}: Readonly<{ attributes: VariableSet["attributes"]; direct: boolean }>): React.JSX.Element {
+  return (
+    <>
+      {attributes.global && <Badge variant="secondary">Global</Badge>}
+      {!direct && !attributes.global && <Badge variant="secondary">Via project</Badge>}
+      {attributes.priority && <Badge variant="secondary">Priority</Badge>}
+      {!attributes.global && attributes["parent-project-id"] != null && <Badge variant="outline">Project-owned</Badge>}
+    </>
+  );
+}
+
 function VariableSetsCard({
+  workspaceId,
   sets,
   setsVars,
   setsLoading,
@@ -726,8 +748,9 @@ function VariableSetsCard({
   onOpenAttach,
   renderRow,
 }: Readonly<{
+  workspaceId: string;
   sets: readonly VariableSet[];
-  setsVars: Readonly<Record<string, VariableSetVariable[]>>;
+  setsVars: Readonly<Record<string, VariableRowValue[]>>;
   setsLoading: boolean;
   setsError: string;
   canUpdate: boolean;
@@ -744,9 +767,7 @@ function VariableSetsCard({
           <Badge variant="secondary">{sets.length}</Badge>
         </CardTitle>
         <CardDescription>
-          Variable sets attached to this workspace. Inherited variables are read-only here and managed on the variable
-          set itself; sensitive values remain hidden. Precedence is visible per row: non-priority sets, then workspace
-          values, then priority sets; same-rank ties go to the alphabetically-first set name.
+          Edit shared values on the variable set. Only direct links can be detached here.
         </CardDescription>
         {canUpdate && (
           <CardAction>
@@ -770,16 +791,13 @@ function VariableSetsCard({
         {!setsLoading &&
           sets.map((set: VariableSet): React.JSX.Element => {
             const inherited = setsVars[set.id] ?? [];
+            const direct = directlyAttached(set, workspaceId);
             return (
               <div key={set.id} className="rounded-md border">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
-                  <div className="flex items-center gap-2">
-                    <span className="font-medium">{set.attributes.name}</span>
-                    {set.attributes.global && <Badge variant="secondary">Global</Badge>}
-                    {set.attributes.priority && <Badge variant="secondary">Priority</Badge>}
-                    {!set.attributes.global && set.attributes["parent-project-id"] != null && (
-                      <Badge variant="outline">Project-owned</Badge>
-                    )}
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="break-all font-medium">{set.attributes.name}</span>
+                    <VariableSetBadges attributes={set.attributes} direct={direct} />
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="text-xs text-muted-foreground">
@@ -791,7 +809,7 @@ function VariableSetsCard({
                         </>
                       )}
                     </span>
-                    {canUpdate && (
+                    {canUpdate && direct && (
                       <Button
                         size="sm"
                         variant="outline"
@@ -829,7 +847,9 @@ function VariableSetsCard({
                       {inherited.length === 0 && (
                         <TableRow>
                           <TableCell colSpan={6} className="h-12 text-center text-muted-foreground">
-                            This variable set has no variables.
+                            {canReadValues(set)
+                              ? "This variable set has no variables."
+                              : "You need variable set read access to see these values."}
                           </TableCell>
                         </TableRow>
                       )}
@@ -849,9 +869,11 @@ function VariableSetsCard({
 
 export function WorkspaceVariables({
   workspaceId,
+  projectId,
   orgName,
   canUpdate,
 }: Readonly<{
+  projectId?: string | undefined;
   workspaceId: string;
   orgName: string;
   canUpdate: boolean;
@@ -876,7 +898,7 @@ export function WorkspaceVariables({
   // Attached variable sets: inherited variables stay on their set and are
   // rendered read-only below the workspace-owned variables.
   const [sets, setSets] = useState<VariableSet[]>([]);
-  const [setsVars, setSetsVars] = useState<Record<string, VariableSetVariable[]>>({});
+  const [setsVars, setSetsVars] = useState<Record<string, VariableRowValue[]>>({});
   const [setsLoading, setSetsLoading] = useState(true);
   const [setsError, setSetsError] = useState("");
   const [attachOpen, setAttachOpen] = useState(false);
@@ -1019,16 +1041,13 @@ export function WorkspaceVariables({
     const isCurrent = (): boolean => attachedLoadGeneration.current === generation;
     setSetsLoading(true);
     setSetsError("");
-    fetchAllApiPages<VariableSet>(`/workspaces/${workspaceId}/varsets?page[size]=100`)
+    fetchAllApiPages<VariableSet>(`/workspaces/${workspaceId}/varsets?page[size]=100&include=vars`)
       .then(async (attached: VariableSet[]): Promise<void> => {
         if (!isCurrent()) return;
         const varsBySet = await Promise.all(
-          attached.map(async (set: VariableSet): Promise<[string, VariableSetVariable[]]> => {
-            const vars = await fetchAllApiPages<VariableSetVariable>(
-              `/varsets/${set.id}/relationships/vars?page[size]=100`,
-            );
-            return [set.id, vars];
-          }),
+          attached.map(
+            async (set: VariableSet): Promise<[string, VariableRowValue[]]> => [set.id, await variablesForSet(set)],
+          ),
         );
         if (!isCurrent()) return;
         setSets(attached);
@@ -1211,9 +1230,13 @@ export function WorkspaceVariables({
     if (pendingDelete !== null) void deleteVariable(pendingDelete);
   };
 
-  const unattachedSets = allSets.filter(
-    (set: VariableSet): boolean => !sets.some((attached: VariableSet): boolean => attached.id === set.id),
-  );
+  const unattachedSets = useMemo((): VariableSet[] => {
+    const applied = new Set(sets.map((set): string => set.id));
+    return allSets.filter((set): boolean => {
+      const owner = set.attributes["parent-project-id"];
+      return (owner == null || owner === projectId) && !applied.has(set.id);
+    });
+  }, [sets, allSets, projectId]);
 
   const renderVariableRow = (
     variable: VariableRowValue,
@@ -1322,6 +1345,7 @@ export function WorkspaceVariables({
         />
 
         <VariableSetsCard
+          workspaceId={workspaceId}
           sets={sets}
           setsVars={setsVars}
           setsLoading={setsLoading}

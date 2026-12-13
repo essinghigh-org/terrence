@@ -11,7 +11,6 @@ import {
   resolveDecisionContext,
   resolveDurationModel,
   resolveFreshnessModel,
-  resolvePhaseStatuses,
   resolvePlanCounts,
   resolvePolicyModel,
   resolveRerunModel,
@@ -21,6 +20,7 @@ import {
   resolveSummaryCounts,
   resolveWorkspaceId,
 } from "../lib/run-detail-model";
+import type { RunAttributes } from "../lib/run-view-state";
 import { usePhaseOpen } from "../lib/use-phase-open";
 import { usePlanExplainer } from "../lib/use-plan-explainer";
 import { useFullscreenLog } from "../lib/use-fullscreen-log";
@@ -58,6 +58,12 @@ function useRunRoute(): Readonly<{
   const workspacePath = `${orgPath}/workspaces/${encodeURIComponent(workspaceName)}`;
   const runPermalink = `${window.location.origin}${workspacePath}/runs/${encodeURIComponent(runId)}`;
   return { orgName, workspaceName, runId, orgPath, workspacePath, runPermalink };
+}
+
+function presentationStatus(attributes: RunAttributes): string {
+  const { status } = attributes;
+  const preview = attributes["plan-only"] === true && ["planned", "needs_confirmation"].includes(status);
+  return preview ? "planned_and_finished" : status;
 }
 
 export function RunDetail({
@@ -172,6 +178,8 @@ export function RunDetail({
 
   const attributes = run.attributes;
   const { status } = attributes;
+  const planOnly = attributes["plan-only"] === true;
+  const displayStatus = presentationStatus(attributes);
   const { canApply, canComment } = resolveRunPermissions(attributes, fresh);
 
   // The run's single pending decision. Everything that used to derive its own
@@ -184,18 +192,18 @@ export function RunDetail({
   });
 
   const timestamps = resolveRunTimestamps(attributes);
-  const { planStatus, applyStatus } = resolvePhaseStatuses({ status, timestamps, plan, apply });
+  const { planStatus, applyStatus } = earlyPhases;
   const { planCounts, planImportCount, planActionCount } = resolvePlanCounts({ plan, attributes, planSummary, runId });
   const { duration, durationLabel, planRawLogMessage, applyRawLogMessage } = resolveDurationModel({
     timestamps,
-    planOnly: attributes["plan-only"] === true,
+    planOnly,
     planStatus,
     applyStatus,
   });
   const cost = resolveCostModel(costEstimate);
   const policy = resolvePolicyModel(policyChecks, status);
   const applyModel = resolveApplyModel({
-    planOnly: attributes["plan-only"] === true,
+    planOnly,
     status,
     applyStatus,
     timestamps,
@@ -225,7 +233,7 @@ export function RunDetail({
   });
 
   const stages = resolveStages(status, timestamps, {
-    planOnly: attributes["plan-only"] === true,
+    planOnly,
     hasPolicyChecks: policyChecks.length > 0,
     executionMode: attributes["execution-mode"],
     positionInQueue: attributes["position-in-queue"],
@@ -241,7 +249,7 @@ export function RunDetail({
     <>
       {/* The background page goes inert while the fullscreen log overlay is
           open so assistive tech cannot walk out of the modal (issue #625). */}
-      <div className="mx-auto w-full max-w-[1600px]" inert={fullscreenLog !== null}>
+      <div className="@container/run mx-auto w-full max-w-[1680px] pb-12" inert={fullscreenLog !== null}>
         {showBreadcrumb && (
           <Breadcrumbs
             items={[
@@ -256,16 +264,13 @@ export function RunDetail({
         <RunAlerts fresh={fresh} loadError={loadError} failedSections={failedSections} onRetry={refreshAll} />
 
         <RunHeader
-          orgName={orgName}
-          orgPath={orgPath}
-          workspaceName={workspaceName}
           workspacePath={workspacePath}
           runId={runId}
           runPermalink={route.runPermalink}
           attributes={attributes}
-          status={status}
+          status={displayStatus}
           speculativeRun={speculativeRun}
-          canRerun={rerunModel.canRerun}
+          canRerun={fresh && rerunModel.canRerun}
           rerunBlockedReason={rerunModel.rerunBlockedReason}
           rerunPending={rerun.rerunPending}
           pendingAction={runActions.pendingAction}
@@ -277,7 +282,7 @@ export function RunDetail({
 
         <RunStageStrip stages={stages} className="mb-5" />
 
-        <div className="grid min-w-0 items-start gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(18rem,24rem)]">
+        <div className="grid min-w-0 items-start gap-4 @min-[58rem]/run:grid-cols-[minmax(0,1fr)_clamp(20rem,30cqw,23rem)] @min-[58rem]/run:gap-5">
           <RunDetailMain
             attributes={attributes}
             runId={runId}
@@ -336,10 +341,12 @@ export function RunDetail({
             provenanceManifest={provenanceManifest}
             provenanceError={provenanceError}
             attributes={attributes}
+            displayStatus={displayStatus}
             duration={duration}
             durationLabel={durationLabel}
             summaryCounts={summaryCounts}
             summaryImportCount={summaryImportCount}
+            planImportCount={planImportCount}
             planActionCount={planActionCount}
             planStatus={planStatus}
             applyStatus={applyStatus}

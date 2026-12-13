@@ -1,34 +1,29 @@
-/* eslint-disable @typescript-eslint/naming-convention -- Terraform plan/apply JSON fields are snake_case. */
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, CheckCircle2, ChevronRight, Clock, Copy, FileCode, XCircle } from "lucide-react";
-import { ApiError, fetchApi } from "../lib/api";
+import { memo, useEffect, useMemo, useState } from "react";
+import { CheckCircle2, Clock, FileCode, XCircle } from "lucide-react";
+import { ApiError } from "../lib/api";
+import { loadPlanArtifact, type PlanJson } from "../lib/plan-artifact";
 import { Spinner } from "./ui/spinner";
 import { Badge } from "./ui/badge";
-import { ProviderIcon } from "./ProviderIcon";
-import { AttributeDiff } from "./PlanOutput";
-import { OperationFilterDropdown } from "./OperationFilterDropdown";
+import { ResourceRow } from "./PlanOutput";
+import { ResourcePager } from "./ResourcePager";
+import { ResourceFilter } from "./OperationFilterDropdown";
 import {
   APPLY_OPERATION_OPTIONS,
   DEFAULT_APPLY_OPS,
-  operationConfig,
+  countOperations,
   operationForResource,
+  resourceMatches,
   type Operation,
+  type OperationCounts,
   type ResourceChange,
 } from "../lib/plan-operations";
 import { isNumber, isRecord, isString } from "../lib/type-guards";
-import { copyTextToClipboard } from "../lib/utils";
-import type { JsonObject } from "@/lib/json";
-
-type PlanJson = {
-  resource_changes?: ResourceChange[];
-  terraform_version?: string;
-  format_version?: string;
-};
 
 // Reads are data-source refreshes, not real changes: they never execute
 // during an apply, so they are excluded from the apply resource list and
 // from the operation filter entirely.
 type ExecutionState =
+  | "unknown"
   | "pending"
   | "creating"
   | "created"
@@ -50,53 +45,33 @@ type ResourceExecutionProgress = {
   state: ExecutionState;
   elapsed?: string | undefined;
   resourceId?: string | undefined;
-  error?: string | undefined;
 };
 
 type ResourceExecutionInfo = ResourceExecutionProgress & {
   deposed?: ReadonlyMap<string, ResourceExecutionProgress>;
 };
 
-const DESTRUCTION_PROGRESS = /\[(?:id=(.*), )?([^\]]+) elapsed\]/;
+const APPLY_PROGRESS = /\[(?:id=(.*), )?([^\]]+) elapsed\]/;
 
 type LoadState =
   | Readonly<{ kind: "loading" }>
-  | Readonly<{ kind: "waiting" }>
   | Readonly<{ kind: "unavailable" }>
   | Readonly<{ kind: "error"; message: string }>
   | Readonly<{ kind: "ready"; plan: PlanJson }>;
 
-type DerivedApplyOutput = Readonly<{
-  planJson: PlanJson;
-  changedResources: ResourceChange[];
-  execMap: Map<string, ResourceExecutionInfo>;
-  opCounts: Readonly<{
-    create: number;
-    update: number;
-    delete: number;
-    replace: number;
-    read: number;
-    import: number;
-    move: number;
-    remove: number;
-  }>;
-  filteredResources: ResourceChange[];
-}>;
+const EXECUTION_STATES: Partial<Record<Operation, readonly [ExecutionState, ExecutionState]>> = {
+  create: ["creating", "created"],
+  update: ["modifying", "modified"],
+  delete: ["destroying", "destroyed"],
+  replace: ["replacing", "replaced"],
+  import: ["importing", "imported"],
+  move: ["moving", "moved"],
+  remove: ["removing", "removed"],
+};
 
-function finalExecState(op: Operation): ExecutionState {
-  return op === "create"
-    ? "created"
-    : op === "update"
-      ? "modified"
-      : op === "delete"
-        ? "destroyed"
-        : op === "replace"
-          ? "replaced"
-          : op === "import"
-            ? "imported"
-            : op === "move"
-              ? "moved"
-              : "removed";
+function initialState(resource: ResourceChange, completed: boolean): ExecutionState {
+  if (!completed) return "pending";
+  return EXECUTION_STATES[operationForResource(resource)]?.[1] ?? "unknown";
 }
 
 function seedExecMap(
@@ -106,63 +81,44 @@ function seedExecMap(
 ): Map<string, ResourceExecutionInfo> {
   const map = new Map<string, ResourceExecutionInfo>();
   for (const resource of resources) {
-    const op = operationForResource(resource);
-    if (op === "no-op" || op === "read") continue;
-    if (applyFinished && !applyFailed) {
-      map.set(resource.address, { state: finalExecState(op) });
-    } else {
-      map.set(resource.address, { state: "pending" });
-    }
+    // An explicit previous instance can share an address with the current one.
+    // Its final state must never replace the current resource's outcome.
+    if (resource.deposed !== undefined && map.has(resource.address)) continue;
+    map.set(resource.address, { state: initialState(resource, applyFinished && !applyFailed) });
   }
   return map;
 }
 
-function hookResourceAddr(json: JsonObject): string | undefined {
-  const hook = isRecord(json["hook"]) ? json["hook"] : undefined;
-  const rawResource = hook?.["resource"];
-  const resObj = isRecord(rawResource) ? rawResource : undefined;
-  const rawAddr = resObj?.["addr"];
-  return isString(rawAddr) ? rawAddr : undefined;
-}
-
-function applyStartState(hook: JsonObject | undefined): ExecutionState {
-  const rawAction = hook?.["action"];
-  const act = isString(rawAction) ? rawAction : "";
-  return act === "create" ? "creating" : act === "update" ? "modifying" : act === "delete" ? "destroying" : "creating";
-}
-
-function applyCompleteResult(hook: JsonObject | undefined): { state: ExecutionState; resourceId: string | undefined } {
-  const rawAction = hook?.["action"];
-  const act = isString(rawAction) ? rawAction : "";
-  const rawIdValue = hook?.["id_value"];
-  const idVal = isString(rawIdValue) ? rawIdValue : undefined;
-  const st: ExecutionState =
-    act === "create" ? "created" : act === "update" ? "modified" : act === "delete" ? "destroyed" : "created";
-  return { state: st, resourceId: idVal };
+function hookState(action: unknown, completed: boolean): ExecutionState {
+  const op = action === "forget" ? "remove" : action;
+  if (!isString(op)) return "unknown";
+  const operation = APPLY_OPERATION_OPTIONS.find((candidate): boolean => candidate === op);
+  return operation === undefined ? "unknown" : (EXECUTION_STATES[operation]?.[completed ? 1 : 0] ?? "unknown");
 }
 
 function applyJsonLineToMap(map: Map<string, ResourceExecutionInfo>, line: string): boolean {
   try {
-    // SAFETY: the fixture object is read as a record; each field is typed below.
-    const json = JSON.parse(line) as JsonObject;
-    const addr = hookResourceAddr(json);
-    if (addr === undefined || !map.has(addr)) return true;
-    const hook = isRecord(json["hook"]) ? json["hook"] : undefined;
+    const json: unknown = JSON.parse(line);
+    if (!isRecord(json) || !isRecord(json["hook"])) return true;
+    const hook = json["hook"];
+    const resource = hook["resource"];
+    const addr = isRecord(resource) ? resource["addr"] : undefined;
+    if (!isString(addr) || !map.has(addr)) return true;
     const type = json["type"];
     if (type === "apply_start") {
-      map.set(addr, { state: applyStartState(hook) });
+      map.set(addr, { state: hookState(hook["action"], false) });
     } else if (type === "apply_progress") {
       const current = map.get(addr);
-      const rawElapsed = hook?.["elapsed_seconds"];
+      const rawElapsed = hook["elapsed_seconds"];
       const elapsed = isNumber(rawElapsed) ? `${rawElapsed}s` : undefined;
       if (current !== undefined) {
         map.set(addr, { ...current, elapsed });
       }
     } else if (type === "apply_complete") {
-      const result = applyCompleteResult(hook);
-      map.set(addr, { state: result.state, resourceId: result.resourceId });
+      const id = hook["id_value"];
+      map.set(addr, { state: hookState(hook["action"], true), resourceId: isString(id) ? id : undefined });
     } else if (type === "apply_errored") {
-      map.set(addr, { state: "failed", error: "Apply errored" });
+      map.set(addr, { state: "failed" });
     }
     return true;
   } catch {
@@ -182,8 +138,8 @@ function applyCreationLine(map: Map<string, ResourceExecutionInfo>, address: str
     return true;
   }
   if (line.includes(": Still creating...")) {
-    const match = /\[(.*?) elapsed\]/.exec(line);
-    map.set(address, { state: "creating", elapsed: match?.[1] });
+    const match = APPLY_PROGRESS.exec(line);
+    map.set(address, { state: "creating", elapsed: match?.[2] });
     return true;
   }
   return false;
@@ -200,8 +156,8 @@ function applyModificationLine(map: Map<string, ResourceExecutionInfo>, address:
     return true;
   }
   if (line.includes(": Still modifying...")) {
-    const match = /\[(.*?) elapsed\]/.exec(line);
-    map.set(address, { state: "modifying", elapsed: match?.[1] });
+    const match = APPLY_PROGRESS.exec(line);
+    map.set(address, { state: "modifying", elapsed: match?.[2] });
     return true;
   }
   return false;
@@ -218,7 +174,7 @@ function applyDestructionLine(map: Map<string, ResourceExecutionInfo>, address: 
     return true;
   }
   if (line.includes(": Still destroying...")) {
-    const match = DESTRUCTION_PROGRESS.exec(line);
+    const match = APPLY_PROGRESS.exec(line);
     const current = map.get(address);
     map.set(address, {
       state: "destroying",
@@ -232,7 +188,7 @@ function applyDestructionLine(map: Map<string, ResourceExecutionInfo>, address: 
 
 function applyErrorLine(map: Map<string, ResourceExecutionInfo>, address: string, line: string): boolean {
   if (line.includes(": Error") || line.includes("Error: ")) {
-    map.set(address, { state: "failed", error: line });
+    map.set(address, { state: "failed" });
     return true;
   }
   return false;
@@ -254,7 +210,7 @@ function deposedProgressKey(
     if (execution.state === "destroying") candidates.push({ key, execution });
   }
   if (candidates.length === 0) return undefined;
-  const resourceId = DESTRUCTION_PROGRESS.exec(progress)?.[1];
+  const resourceId = APPLY_PROGRESS.exec(progress)?.[1];
   const matches = candidates.filter(
     ({ execution }): boolean =>
       resourceId === undefined || execution.resourceId === undefined || execution.resourceId === resourceId,
@@ -270,15 +226,14 @@ function applyTextLineToMap(
   // Match the address once, rather than scanning every planned resource for
   // every line. Quoted instance keys can contain colons and escaped quotes;
   // only the colon outside those keys separates the address from progress.
-  const trimmed = line.trimStart();
-  const fullAddress = /^((?:[^":]|"(?:\\.|[^"\\])*")+): /.exec(trimmed)?.[1];
+  const fullAddress = /^((?:[^":]|"(?:\\.|[^"\\])*")+): /.exec(line)?.[1];
   if (fullAddress === undefined) return;
   const suffix = /^(.*) \(deposed object ([0-9a-f]{8})\)$/.exec(fullAddress);
   const address = suffix?.[1] ?? fullAddress;
   if (!map.has(address)) return;
   let target = map;
   let key = address;
-  const progress = trimmed.slice(fullAddress.length);
+  const progress = line.slice(fullAddress.length);
   const deposedKey = deposedProgressKey(suffix?.[2], progress, map.get(address), deposed.get(address));
   if (deposedKey === null) return;
   if (deposedKey !== undefined) {
@@ -296,38 +251,41 @@ function applyTextLineToMap(
   applyErrorLine(target, key, progress);
 }
 
+function isInProgress(state: ExecutionState): boolean {
+  return ["creating", "modifying", "destroying", "replacing", "importing", "moving", "removing"].includes(state);
+}
+
 function markInterruptedFailed(map: Map<string, ResourceExecutionInfo>, applyFailed: boolean): void {
   if (!applyFailed) return;
   for (const [address, current] of map.entries()) {
-    if (["creating", "modifying", "destroying", "replacing"].includes(current.state)) {
-      map.set(address, { state: "failed", error: "Apply failed during execution" });
+    if (isInProgress(current.state)) {
+      map.set(address, { state: "failed" });
     }
   }
 }
 
-function parseApplyLogsToExecMap(
+function updateExecutions(
   logs: string,
-  resources: readonly ResourceChange[],
-  applyFinished: boolean,
+  map: Map<string, ResourceExecutionInfo>,
   applyFailed: boolean,
 ): Map<string, ResourceExecutionInfo> {
-  const map = seedExecMap(resources, applyFinished, applyFailed);
   // Old replacement instances can still be destroying after the new one is
   // created. Keep their lifecycle separate so cleanup cannot overwrite it.
   const deposed = new Map<string, Map<string, ResourceExecutionInfo>>();
 
-  if (logs === "") return map;
+  if (logs === "" || map.size === 0) return map;
 
-  const lines = logs.split("\n");
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed === "") continue;
-
-    if (trimmed.startsWith("{")) {
-      if (applyJsonLineToMap(map, trimmed)) continue;
-    }
-
-    applyTextLineToMap(map, line, deposed);
+  for (const [address, execution] of map) {
+    if (execution.deposed !== undefined) deposed.set(address, new Map(execution.deposed));
+  }
+  // Avoid allocating a second array of every line of a large apply log.
+  let start = 0;
+  while (start < logs.length) {
+    const end = logs.indexOf("\n", start);
+    const line = logs.slice(start, end === -1 ? logs.length : end).trim();
+    start = end === -1 ? logs.length : end + 1;
+    if (line.startsWith("{") && applyJsonLineToMap(map, line)) continue;
+    if (line.includes(": ")) applyTextLineToMap(map, line, deposed);
   }
 
   markInterruptedFailed(map, applyFailed);
@@ -340,24 +298,55 @@ function parseApplyLogsToExecMap(
   return map;
 }
 
+// Keep one immutable snapshot per mounted plan and status. A tail can be
+// replaced, truncated or split mid-line. Reuse it only on an exact append
+// at a line boundary, otherwise replay the new snapshot from scratch.
+function executionReader(
+  resources: readonly ResourceChange[],
+  finished: boolean,
+  failed: boolean,
+): (logs: string) => ReadonlyMap<string, ResourceExecutionInfo> {
+  let previousLogs = "";
+  let previous: Map<string, ResourceExecutionInfo> | undefined;
+  return (logs): ReadonlyMap<string, ResourceExecutionInfo> => {
+    if (previous !== undefined && logs === previousLogs) return previous;
+    const append =
+      previous !== undefined &&
+      !failed &&
+      (previousLogs.endsWith("\n") || logs[previousLogs.length] === "\n") &&
+      logs.startsWith(previousLogs);
+    const next = append
+      ? updateExecutions(logs.slice(previousLogs.length), new Map(previous), failed)
+      : updateExecutions(logs, seedExecMap(resources, finished, failed), failed);
+    previousLogs = logs;
+    previous = next;
+    return next;
+  };
+}
+
 function ExecutionBadge({ execution }: Readonly<{ execution: ResourceExecutionProgress }>): React.JSX.Element {
   const { state, elapsed } = execution;
 
+  if (state === "unknown") {
+    return (
+      <Badge variant="outline" className="text-muted-foreground">
+        Unknown
+      </Badge>
+    );
+  }
+
   if (state === "pending") {
     return (
-      <Badge variant="outline" className="gap-1 rounded-md border-input bg-muted font-medium text-muted-foreground">
+      <Badge variant="secondary" className="gap-1 font-medium text-muted-foreground">
         <Clock className="size-3 text-muted-foreground/70" />
         Pending
       </Badge>
     );
   }
 
-  if (["creating", "modifying", "destroying", "replacing", "importing", "moving", "removing"].includes(state)) {
+  if (isInProgress(state)) {
     return (
-      <Badge
-        variant="outline"
-        className="gap-1.5 rounded-md border-primary/40 bg-primary/10 font-medium text-primary animate-pulse"
-      >
+      <Badge variant="info" className="gap-1.5 font-medium">
         <Spinner className="size-3 text-primary" />
         <span className="capitalize">{state}…</span>
         {elapsed !== undefined && <span className="font-mono text-2xs text-primary">[{elapsed}]</span>}
@@ -367,10 +356,7 @@ function ExecutionBadge({ execution }: Readonly<{ execution: ResourceExecutionPr
 
   if (state === "failed") {
     return (
-      <Badge
-        variant="outline"
-        className="gap-1 rounded-md border-destructive/50 bg-destructive/10 font-semibold text-destructive"
-      >
+      <Badge variant="destructive" className="gap-1">
         <XCircle className="size-3 text-destructive" />
         Failed
       </Badge>
@@ -378,101 +364,49 @@ function ExecutionBadge({ execution }: Readonly<{ execution: ResourceExecutionPr
   }
 
   return (
-    <Badge variant="outline" className="gap-1 rounded-md border-success/40 bg-success/10 font-medium text-success">
+    <Badge variant="success" className="gap-1 font-medium">
       <CheckCircle2 className="size-3 text-success" />
       <span className="capitalize">{state}</span>
-      {elapsed !== undefined && <span className="font-mono text-2xs text-success">({elapsed})</span>}
+      {elapsed !== undefined && <span className="font-mono text-2xs text-success-text">({elapsed})</span>}
     </Badge>
   );
 }
 
-function ApplyResourceRow({
+const ApplyResourceRow = memo(function ApplyResourceRow({
   resource,
   execution,
+  plannedPrevious,
+  completed,
 }: Readonly<{
   resource: ResourceChange;
   execution: ResourceExecutionInfo;
+  plannedPrevious: ReadonlySet<string>;
+  completed: boolean;
 }>): React.JSX.Element {
-  const [copied, setCopied] = useState(false);
-  const copiedResetTimerRef = useRef<number | undefined>(undefined);
-  const mountedRef = useRef(true);
-  const operation = operationForResource(resource);
-  const config = operationConfig[operation];
-
-  useEffect((): (() => void) => {
-    mountedRef.current = true;
-    return (): void => {
-      mountedRef.current = false;
-      if (copiedResetTimerRef.current !== undefined) window.clearTimeout(copiedResetTimerRef.current);
-    };
-  }, []);
-
-  const handleCopy = (event: React.MouseEvent): void => {
-    event.preventDefault();
-    event.stopPropagation();
-    void copyTextToClipboard(resource.address).then((didCopy): void => {
-      if (!didCopy || !mountedRef.current) return;
-      setCopied(true);
-      if (copiedResetTimerRef.current !== undefined) window.clearTimeout(copiedResetTimerRef.current);
-      copiedResetTimerRef.current = window.setTimeout((): void => {
-        copiedResetTimerRef.current = undefined;
-        setCopied(false);
-      }, 1500);
-    });
-  };
+  const previous = resource.deposed;
+  // A cleanup with its own plan row belongs only there. Other cleanup
+  // events are listed under the replacement that triggered them.
+  const cleanup: [string, ResourceExecutionProgress][] =
+    previous === undefined
+      ? Array.from(execution.deposed ?? []).filter(
+          ([key]): boolean => !plannedPrevious.has(`${resource.address}:${key}`),
+        )
+      : [[previous, execution.deposed?.get(previous) ?? { state: initialState(resource, completed) }]];
 
   return (
-    <details
-      className="group/resource border-b border-border last:border-b-0"
-      aria-label={`Apply details for ${resource.address}`}
-    >
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-xs hover:bg-muted/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5">
-          <ChevronRight
-            className="size-4 shrink-0 rotate-0 text-muted-foreground/70 transition-transform group-open/resource:rotate-90"
-            aria-hidden="true"
-          />
-          <span
-            className={`inline-flex shrink-0 items-center justify-center text-sm font-bold leading-none ${config.className}`}
-          >
-            {"icon" in config ? (
-              <config.icon className="size-3.5" aria-hidden="true" />
-            ) : (
-              <span aria-hidden="true">{config.symbol}</span>
-            )}
-          </span>
-
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
-              <ProviderIcon providerName={resource.provider_name} size={22} />
-              <code
-                className="truncate font-mono text-xs font-semibold text-foreground"
-                title={resource.provider_name ?? undefined}
-              >
-                {resource.address}
-              </code>
-              <button
-                type="button"
-                aria-label={`Copy ${resource.address} address`}
-                title={copied ? "Copied address!" : "Copy resource address"}
-                className="size-6 shrink-0 rounded p-1 text-muted-foreground/60 opacity-0 transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/resource:opacity-100"
-                onClick={handleCopy}
-              >
-                {copied ? <Check className="size-3 text-success" /> : <Copy className="size-3" />}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div className="flex shrink-0 flex-col items-end gap-1">
-          <ExecutionBadge execution={execution} />
-          {Array.from(execution.deposed ?? []).map(
+    <ResourceRow
+      resource={resource}
+      label={`Apply details for ${resource.address}${previous === undefined ? "" : ` (deposed object ${previous})`}`}
+      trailing={
+        <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5 pb-2 pl-16 @md/resource:pt-2 @md/resource:w-auto @md/resource:flex-col @md/resource:items-end @md/resource:pl-0">
+          {previous === undefined && <ExecutionBadge execution={execution} />}
+          {cleanup.map(
             ([key, progress]): React.JSX.Element => (
               <span
                 key={key}
                 role="group"
                 aria-label={`Cleanup of deposed object ${key}`}
-                className="flex items-center gap-1.5 text-2xs text-muted-foreground"
+                className="flex flex-wrap items-center gap-1.5 text-2xs text-muted-foreground @md/resource:flex-col @md/resource:items-end @2xl/resource:flex-row @2xl/resource:items-center"
               >
                 <span>
                   Previous object <code>{key}</code>
@@ -482,34 +416,34 @@ function ApplyResourceRow({
             ),
           )}
         </div>
-      </summary>
-      <AttributeDiff change={resource.change} address={resource.address} type={resource.type} name={resource.name} />
-    </details>
+      }
+    />
   );
-}
+});
 
-export function ApplyOutput({
-  runId,
-  status,
-  applyStatus,
-  applyLogs,
-}: Readonly<{
+type ApplyOutputProps = Readonly<{
   runId: string;
   status: string;
   applyStatus: string;
   applyLogs: string;
-}>): React.JSX.Element {
+}>;
+
+export function ApplyOutput(props: ApplyOutputProps): React.JSX.Element {
+  return <ApplySession key={props.runId} {...props} />;
+}
+
+function ApplySession({ runId, status, applyStatus, applyLogs }: ApplyOutputProps): React.JSX.Element {
   const [loadState, setLoadState] = useState<LoadState>({ kind: "loading" });
   const [retry, setRetry] = useState(0);
   const [search, setSearch] = useState("");
-  const [selectedOps, setSelectedOps] = useState<ReadonlySet<Operation>>(new Set(DEFAULT_APPLY_OPS));
+  const [selectedOps, setSelectedOps] = useState<ReadonlySet<Operation>>(DEFAULT_APPLY_OPS);
 
   useEffect((): (() => void) => {
     let cancelled = false;
 
     const load = async (): Promise<void> => {
       try {
-        const data = await fetchApi(`/plans/plan-${runId}/json-output`);
+        const data = await loadPlanArtifact(runId);
         if (cancelled) return;
         if (data === null) {
           // A 204 has no structured plan payload; keep the apply log fallback
@@ -517,8 +451,7 @@ export function ApplyOutput({
           setLoadState({ kind: "unavailable" });
           return;
         }
-        // SAFETY: the run phase payload is plan JSON per the endpoint contract.
-        setLoadState({ kind: "ready", plan: data as PlanJson });
+        setLoadState({ kind: "ready", plan: data });
       } catch (reason: unknown) {
         if (cancelled) return;
         setLoadState({
@@ -537,54 +470,33 @@ export function ApplyOutput({
     };
   }, [runId, retry]);
 
-  const derived = useMemo((): DerivedApplyOutput | null => {
-    if (loadState.kind !== "ready") return null;
-    const planJson = loadState.plan;
-    const changedResources = (planJson.resource_changes ?? []).filter((resource): boolean => {
+  const changedResources = useMemo((): ResourceChange[] => {
+    if (loadState.kind !== "ready") return [];
+    return (loadState.plan.resource_changes ?? []).filter((resource): boolean => {
       const op = operationForResource(resource);
       return op !== "no-op" && op !== "read";
     });
-    const applyFinished = applyStatus === "finished" || status === "applied";
-    const applyFailed = ["errored", "failed", "unreachable"].includes(applyStatus);
-    const execMap = parseApplyLogsToExecMap(applyLogs, changedResources, applyFinished, applyFailed);
-    const importCount = changedResources.filter((resource): boolean => resource.change.importing !== undefined).length;
-    const moveCount = changedResources.filter((resource): boolean => resource.previous_address !== undefined).length;
-    const opCounts = {
-      create: changedResources.filter((resource): boolean => operationForResource(resource) === "create").length,
-      update: changedResources.filter((resource): boolean => operationForResource(resource) === "update").length,
-      delete: changedResources.filter((resource): boolean => operationForResource(resource) === "delete").length,
-      replace: changedResources.filter((resource): boolean => operationForResource(resource) === "replace").length,
-      read: changedResources.filter((resource): boolean => operationForResource(resource) === "read").length,
-      import: importCount,
-      move: moveCount,
-      remove: changedResources.filter((resource): boolean => operationForResource(resource) === "remove").length,
-    };
-    const query = search.trim().toLocaleLowerCase();
-    const filteredResources = changedResources.filter((resource): boolean => {
-      const primaryOp = operationForResource(resource);
-      const matchesOp =
-        selectedOps.has(primaryOp) ||
-        (resource.previous_address !== undefined && selectedOps.has("move")) ||
-        (resource.change.importing !== undefined && selectedOps.has("import"));
-      if (!matchesOp) return false;
-      if (query === "") return true;
-      return [
-        resource.address,
-        resource.previous_address,
-        resource.type,
-        resource.name,
-        resource.module_address,
-        resource.provider_name,
-      ].some((val): boolean => val?.toLocaleLowerCase().includes(query) === true);
-    });
-    return {
-      planJson,
-      changedResources,
-      execMap,
-      opCounts,
-      filteredResources,
-    };
-  }, [applyLogs, applyStatus, loadState, search, selectedOps, status]);
+  }, [loadState]);
+  const plannedPrevious = useMemo((): ReadonlySet<string> => {
+    const keys = new Set<string>();
+    for (const resource of changedResources) {
+      if (resource.deposed !== undefined) keys.add(`${resource.address}:${resource.deposed}`);
+    }
+    return keys;
+  }, [changedResources]);
+  const opCounts = useMemo((): OperationCounts => countOperations(changedResources), [changedResources]);
+  const query = search.trim().toLocaleLowerCase();
+  const filteredResources = useMemo(
+    (): ResourceChange[] =>
+      changedResources.filter((resource): boolean => resourceMatches(resource, selectedOps, query)),
+    [changedResources, query, selectedOps],
+  );
+  const finished = applyStatus === "finished" || status === "applied";
+  const failed = ["errored", "failed", "unreachable"].includes(applyStatus);
+  const readExecutions = useMemo(
+    (): ReturnType<typeof executionReader> => executionReader(changedResources, finished, failed),
+    [changedResources, finished, failed],
+  );
 
   if (loadState.kind === "loading") {
     return (
@@ -617,7 +529,7 @@ export function ApplyOutput({
     );
   }
 
-  if (loadState.kind !== "ready" || derived === null) {
+  if (loadState.kind !== "ready") {
     return (
       <div role="status" className="border-t border-border bg-muted px-5 py-4 text-xs text-muted-foreground">
         Apply view is unavailable. See raw apply logs below.
@@ -625,19 +537,17 @@ export function ApplyOutput({
     );
   }
 
-  const { planJson, changedResources, execMap, opCounts, filteredResources } = derived;
+  const planJson = loadState.plan;
+  const execMap = readExecutions(applyLogs);
 
   return (
-    <section aria-label="Apply output" className="border-t border-border">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-muted px-5 py-2.5">
-        <div className="flex items-center gap-2">
-          <FileCode className="size-4 text-muted-foreground/70" />
-          <span className="text-xs font-medium text-foreground/85">Apply output</span>
+    <section aria-label="Apply output" className="@container/resources border-t border-border">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-3 sm:px-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <FileCode className="size-4 text-muted-foreground" aria-hidden="true" />
+          <span className="text-sm font-semibold text-foreground">Apply output</span>
           {applyStatus === "running" && (
-            <Badge
-              variant="outline"
-              className="gap-1 rounded border-primary/40 bg-primary/10 text-2xs text-primary animate-pulse"
-            >
+            <Badge variant="info" className="gap-1 text-2xs">
               <Spinner className="size-3 text-primary" />
               Apply in progress
             </Badge>
@@ -652,57 +562,39 @@ export function ApplyOutput({
         </span>
       </div>
 
-      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-border px-4 py-3">
-        <div className="flex flex-1 flex-wrap gap-2">
-          <label className="min-w-[220px] flex-1 text-xs font-medium text-muted-foreground">
-            <span className="sr-only">Filter resources by address or type</span>
-            <input
-              id="apply-resource-search"
-              name="resource-search"
-              type="search"
-              autoComplete="off"
-              spellCheck={false}
-              value={search}
-              placeholder="Filter resources by address…"
-              aria-label="Filter resources by address or type"
-              className="h-8 w-full rounded-md border border-input bg-background px-2.5 text-sm font-normal text-foreground focus-visible:outline-none focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20"
-              onInput={(event): void => {
-                setSearch(event.currentTarget.value);
-              }}
-            />
-          </label>
-          <OperationFilterDropdown
-            options={APPLY_OPERATION_OPTIONS}
-            defaultOps={DEFAULT_APPLY_OPS}
-            selectedOps={selectedOps}
-            onChange={setSelectedOps}
-            opCounts={opCounts}
-          />
-        </div>
-        <span aria-live="polite" className="text-xs text-muted-foreground">
-          Showing {filteredResources.length} of {changedResources.length}
-        </span>
-      </div>
+      <ResourceFilter
+        phase="apply"
+        query={search}
+        onSearch={setSearch}
+        count={filteredResources.length}
+        total={changedResources.length}
+        options={APPLY_OPERATION_OPTIONS}
+        defaultOps={DEFAULT_APPLY_OPS}
+        selectedOps={selectedOps}
+        onChange={setSelectedOps}
+        opCounts={opCounts}
+      />
 
       {filteredResources.length === 0 ? (
         <p className="px-5 py-6 text-center text-sm text-muted-foreground">
           {changedResources.length === 0 ? "No resources to apply." : "No resources match these filters."}
         </p>
       ) : (
-        <div
-          aria-label={`Apply resource list, ${filteredResources.length} items`}
-          className="divide-y divide-border/60"
-        >
-          {filteredResources.map((resource): React.JSX.Element => {
-            const exec = execMap.get(resource.address) ?? { state: "pending" };
-            return (
-              <ApplyResourceRow
-                key={`${resource.address}:${resource.deposed ?? ""}`}
-                resource={resource}
-                execution={exec}
-              />
-            );
-          })}
+        <div role="group" aria-label={`Apply resource list, ${filteredResources.length} items`}>
+          <ResourcePager items={filteredResources} label="Apply resources">
+            {(resource): React.JSX.Element => {
+              const exec = execMap.get(resource.address) ?? { state: "pending" };
+              return (
+                <ApplyResourceRow
+                  key={`${resource.address}:${resource.deposed ?? ""}`}
+                  resource={resource}
+                  execution={exec}
+                  completed={finished && !failed}
+                  plannedPrevious={plannedPrevious}
+                />
+              );
+            }}
+          </ResourcePager>
         </div>
       )}
     </section>

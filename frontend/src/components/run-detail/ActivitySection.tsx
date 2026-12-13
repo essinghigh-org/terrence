@@ -22,8 +22,8 @@ function ActivityEventRow({ event }: Readonly<{ event: RunEvent }>): React.JSX.E
     formatRunStatus(event.attributes.action);
   const actorAvatarUrl = event.attributes["actor-avatar-url"];
   return (
-    <li className="flex gap-3 px-5 py-3">
-      <Avatar className="size-8 rounded-full">
+    <li className="flex gap-3 wrap-anywhere px-5 py-3">
+      <Avatar className="size-7 shrink-0 rounded-full">
         {hasAvatarUrl(actorAvatarUrl) ? (
           <AvatarImage src={actorAvatarUrl} alt={actor} className="rounded-full object-cover" />
         ) : (
@@ -60,10 +60,10 @@ function CommentRow({ comment }: Readonly<{ comment: RunComment }>): React.JSX.E
   const commentAvatarUrl = comment.attributes["actor-avatar-url"];
   const commentActorName = comment.attributes["actor-username"];
   return (
-    <article className="px-5 py-4">
+    <article className="wrap-anywhere px-5 py-4">
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex items-center gap-2 font-medium text-foreground/85">
-          <Avatar className="size-5 rounded-full">
+          <Avatar className="size-5 shrink-0 rounded-full">
             {hasAvatarUrl(commentAvatarUrl) ? (
               <AvatarImage
                 src={commentAvatarUrl}
@@ -71,7 +71,7 @@ function CommentRow({ comment }: Readonly<{ comment: RunComment }>): React.JSX.E
                 className="rounded-full object-cover"
               />
             ) : (
-              <AvatarFallback className="rounded-full bg-muted text-[9px] text-muted-foreground">
+              <AvatarFallback className="rounded-full bg-muted text-2xs text-muted-foreground">
                 {(commentActorName ?? "S").slice(0, 2).toUpperCase()}
               </AvatarFallback>
             )}
@@ -156,11 +156,11 @@ export function ActivitySection(props: ActivitySectionProps): React.JSX.Element 
     return (
       <section aria-labelledby="activity-heading" className="rounded-lg border border-border bg-card">
         <div className="flex items-center gap-3 border-b border-border px-5 py-4">
-          <History className="size-5 text-muted-foreground/70" aria-hidden="true" />
-          <MessageSquare className="size-5 text-muted-foreground/70" aria-hidden="true" />
-          <h3 id="activity-heading" className="font-semibold text-foreground">
+          <History className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <MessageSquare className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <h2 id="activity-heading" className="font-semibold text-foreground">
             Activity &amp; comments
-          </h3>
+          </h2>
           <span className="text-xs text-muted-foreground">0</span>
         </div>
         <p className="px-5 py-4 text-sm text-muted-foreground">No run activity or comments yet.</p>
@@ -172,10 +172,10 @@ export function ActivitySection(props: ActivitySectionProps): React.JSX.Element 
     <>
       <section aria-labelledby="activity-heading" className="rounded-lg border border-border bg-card">
         <div className="flex items-center gap-3 border-b border-border px-5 py-4">
-          <History className="size-5 text-muted-foreground/70" aria-hidden="true" />
-          <h3 id="activity-heading" className="font-semibold text-foreground">
+          <History className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <h2 id="activity-heading" className="font-semibold text-foreground">
             Activity
-          </h3>
+          </h2>
           <span className="text-xs text-muted-foreground">{runEvents.length}</span>
         </div>
         {runEvents.length === 0 ? (
@@ -193,10 +193,10 @@ export function ActivitySection(props: ActivitySectionProps): React.JSX.Element 
 
       <section aria-labelledby="comments-heading" className="rounded-lg border border-border bg-card">
         <div className="flex items-center gap-3 border-b border-border px-5 py-4">
-          <MessageSquare className="size-5 text-muted-foreground/70" aria-hidden="true" />
-          <h3 id="comments-heading" className="font-semibold text-foreground">
+          <MessageSquare className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <h2 id="comments-heading" className="font-semibold text-foreground">
             Comments
-          </h3>
+          </h2>
           <span className="text-xs text-muted-foreground">{comments.length}</span>
         </div>
         <div className="divide-y divide-border/60">

@@ -60,7 +60,7 @@ export function StatusBadge({
       <Badge
         variant="secondary"
         className={cn(
-          "inline-flex items-center gap-1.5 border-success/25 bg-success/10 text-success font-medium",
+          "inline-flex items-center gap-1.5 border-success/25 bg-success/10 text-success-text font-medium",
           className,
         )}
       >
@@ -76,7 +76,7 @@ export function StatusBadge({
       <Badge
         variant="secondary"
         className={cn(
-          "inline-flex items-center gap-1.5 border-warning/30 bg-warning/10 text-warning font-medium",
+          "inline-flex items-center gap-1.5 border-warning/30 bg-warning/10 text-warning-text font-medium",
           className,
         )}
       >

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { fetchApi } from "../lib/api";
+import { fetchApi, fetchAllApiPages } from "../lib/api";
 import { Breadcrumbs, type BreadcrumbItem } from "../components/Breadcrumbs";
 import { PageShell } from "../components/PageHeader";
 import { Button } from "../components/ui/button";
@@ -1533,18 +1533,15 @@ export function PolicySetDetail({ section = "overview" }: Readonly<{ section?: T
     const controller = new AbortController();
     const o = orgName;
     void Promise.allSettled([
-      fetchApi(`/organizations/${encodeURIComponent(o)}/workspaces?page%5Bsize%5D=1000`, { signal: controller.signal }),
-      fetchApi(`/organizations/${encodeURIComponent(o)}/projects?page%5Bsize%5D=1000`, { signal: controller.signal }),
+      fetchAllApiPages<Workspace>(
+        `/organizations/${encodeURIComponent(o)}/workspaces?page[size]=100&fields[workspaces]=name`,
+        controller.signal,
+      ),
+      fetchAllApiPages<Project>(`/organizations/${encodeURIComponent(o)}/projects?page[size]=100`, controller.signal),
     ]).then(([wsResult, projResult]): void => {
       if (controller.signal.aborted || requestedOrg.current !== o) return;
-      if (wsResult.status === "fulfilled") {
-        // SAFETY: the settled promises carry the JSON:API envelope per endpoint contract.
-        setWorkspaces((wsResult.value as { data?: Workspace[] }).data ?? []);
-      }
-      if (projResult.status === "fulfilled") {
-        // SAFETY: the settled promises carry the JSON:API envelope per endpoint contract.
-        setProjects((projResult.value as { data?: Project[] }).data ?? []);
-      }
+      setWorkspaces(wsResult.status === "fulfilled" ? wsResult.value : []);
+      setProjects(projResult.status === "fulfilled" ? projResult.value : []);
     });
     return (): void => {
       controller.abort();

@@ -71,33 +71,27 @@ export const DEFAULT_SELECTED_OPS: ReadonlySet<Operation> = new Set(
 export const DEFAULT_APPLY_OPS: ReadonlySet<Operation> = new Set(APPLY_OPERATION_OPTIONS);
 
 export const operationConfig = {
-  create: { symbol: "+", className: "text-success" },
+  create: { symbol: "+", className: "text-success-text" },
   update: { symbol: "~", className: "text-primary" },
   delete: { icon: Trash2, className: "text-destructive" },
-  replace: { symbol: "±", className: "text-warning" },
+  replace: { symbol: "±", className: "text-warning-text" },
   read: { symbol: "◎", className: "text-primary" },
   import: { symbol: "&", className: "text-foreground" },
   move: { symbol: "→", className: "text-foreground/85" },
-  remove: { icon: Trash2, className: "text-muted-foreground/70" },
-  unsupported: { symbol: "?", className: "text-warning" },
-  "no-op": { symbol: "·", className: "text-muted-foreground/70" },
+  remove: { icon: Trash2, className: "text-muted-foreground" },
+  unsupported: { symbol: "?", className: "text-warning-text" },
+  "no-op": { symbol: "·", className: "text-muted-foreground" },
 } satisfies Record<Operation, Readonly<{ symbol?: string; icon?: typeof Trash2; className: string }>>;
 
 export function operationFor(actions: readonly string[]): Operation {
   // Action reasons explain why; only the action says whether an object is destroyed.
-  if (
-    actions.length === 0 ||
-    actions.some((action): boolean => !["no-op", "create", "read", "update", "delete", "forget"].includes(action))
-  )
-    return "unsupported";
   if (actions.length === 2 && actions.includes("create") && actions.includes("delete")) return "replace";
   if (actions.length !== 1) return "unsupported";
-  if (actions[0] === "forget") return "remove";
-  if (actions[0] === "create") return "create";
-  if (actions[0] === "delete") return "delete";
-  if (actions[0] === "update") return "update";
-  if (actions[0] === "read") return "read";
-  return "no-op";
+  const action = actions[0];
+  if (action === "forget") return "remove";
+  if (action === "create" || action === "delete" || action === "update" || action === "read" || action === "no-op")
+    return action;
+  return "unsupported";
 }
 
 export function operationForResource(resource: DeepReadonly<ResourceChange>): Operation {
@@ -106,4 +100,52 @@ export function operationForResource(resource: DeepReadonly<ResourceChange>): Op
   if (resource.change.importing !== undefined) return "import";
   if (resource.previous_address !== undefined) return "move";
   return "no-op";
+}
+
+export type OperationCounts = Record<Exclude<Operation, "no-op">, number>;
+
+// Import and move can accompany a change to the same object. Count each
+// dimension once, even when a resource is both imported and moved.
+export function countOperations(resources: readonly DeepReadonly<ResourceChange>[]): OperationCounts {
+  const counts: OperationCounts = {
+    create: 0,
+    update: 0,
+    delete: 0,
+    replace: 0,
+    read: 0,
+    import: 0,
+    move: 0,
+    remove: 0,
+    unsupported: 0,
+  };
+  for (const resource of resources) {
+    const op = operationForResource(resource);
+    if (op !== "no-op" && op !== "import" && op !== "move") counts[op]++;
+    if (resource.change.importing !== undefined) counts.import++;
+    if (resource.previous_address !== undefined) counts.move++;
+  }
+  return counts;
+}
+
+export function resourceMatches(
+  resource: DeepReadonly<ResourceChange>,
+  selectedOps: Readonly<Pick<ReadonlySet<Operation>, "has">>,
+  query: string,
+): boolean {
+  const primaryOp = operationForResource(resource);
+  const matchesOp =
+    selectedOps.has(primaryOp) ||
+    (resource.previous_address !== undefined && selectedOps.has("move")) ||
+    (resource.change.importing !== undefined && selectedOps.has("import"));
+  if (!matchesOp) return false;
+  if (query === "") return true;
+  return [
+    resource.address,
+    resource.deposed,
+    resource.previous_address,
+    resource.type,
+    resource.name,
+    resource.module_address,
+    resource.provider_name,
+  ].some((value): boolean => value?.toLocaleLowerCase().includes(query) === true);
 }

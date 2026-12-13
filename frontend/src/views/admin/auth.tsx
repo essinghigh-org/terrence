@@ -2,8 +2,12 @@ import { SamlCertificates } from "./saml-certificates";
 import { useState } from "react";
 import { Select } from "../../components/ui/select";
 import { Disclosure } from "../../components/ui/disclosure";
-import { AlertCircle } from "lucide-react";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/card";
+import { Copy } from "lucide-react";
+import { SettingsSection } from "../../components/PageHeader";
+import { Callout } from "../../components/ui/callout";
+import { Label } from "../../components/ui/label";
+import { toast } from "../../components/ui/toast";
+import { copyTextToClipboard } from "../../lib/utils";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Textarea } from "../../components/ui/textarea";
@@ -25,6 +29,7 @@ export type AuthAdminProps = Readonly<{
     setLocalAuthEnabled: React.Dispatch<React.SetStateAction<boolean>>;
     trustedClientIpHeaders: string;
     setTrustedClientIpHeaders: React.Dispatch<React.SetStateAction<string>>;
+    persistedLocalAuthEnabled: boolean | null;
     persistedSamlEnabled: boolean | null;
     persistedOidcEnabled: boolean | null;
     persistedLdapEnabled: boolean | null;
@@ -120,986 +125,700 @@ export type AuthAdminProps = Readonly<{
   }>;
 }>;
 
-function GeneralAuthSection({ section }: Readonly<{ section: AuthAdminProps["general"] }>): React.JSX.Element {
-  const {
-    loading: generalLoading,
-    saving: generalSaving,
-    error: generalError,
-    localAuthEnabled,
-    localSignup,
-    setLocalSignup,
-    setLocalAuthEnabled,
-    trustedClientIpHeaders,
-    setTrustedClientIpHeaders,
-    persistedSamlEnabled,
-    persistedOidcEnabled,
-    persistedLdapEnabled,
-    handleSave: handleSaveGeneral,
-  } = section;
+function TextSetting({
+  id,
+  label,
+  name = id,
+  value,
+  setValue,
+  hint,
+  ...input
+}: Readonly<{
+  id: string;
+  label: string;
+  name?: string;
+  value: string;
+  setValue: (value: string) => void;
+  hint?: React.ReactNode;
+  placeholder?: string;
+  type?: "password" | "text";
+  autoComplete?: string;
+  "aria-label"?: string;
+}>): React.JSX.Element {
   return (
-    <Card>
-      <CardHeader variant="section">
-        <CardTitle className="text-lg">Local authentication</CardTitle>
-        <CardDescription>Username and password sign-in for this instance</CardDescription>
-      </CardHeader>
-      <CardContent>
-        {generalLoading ? (
-          <div role="status" className="py-6 text-center text-sm text-muted-foreground">
-            Loading sign-in settings…
-          </div>
-        ) : (
-          <form onSubmit={handleSaveGeneral} className="space-y-5">
-            {generalError !== null && (
-              <div
-                role="alert"
-                className="p-3 bg-destructive/10 border border-destructive/30 rounded-md text-destructive text-sm flex items-center gap-2"
-              >
-                <AlertCircle className="h-4 w-4 shrink-0" />
-                <span>{generalError}</span>
-              </div>
-            )}
-            <label className="flex items-center gap-2 text-sm cursor-pointer">
-              <input
-                id="local-auth-enabled"
-                name="local-auth-enabled"
-                type="checkbox"
-                checked={localAuthEnabled}
-                onChange={(e): void => {
-                  setLocalAuthEnabled(e.target.checked);
-                }}
-                className="size-4 accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                aria-label="Allow local password authentication"
-              />
-              Allow local password authentication
-            </label>
-            <p className="text-xs text-muted-foreground">
-              When disabled, the sign-in page accepts only single sign-on (SAML, OIDC, or LDAP where configured).
-              Existing local accounts cannot sign in with a password until this is re-enabled.
+    <div className="min-w-0 space-y-2">
+      <Label htmlFor={id} className="leading-snug">
+        {label}
+      </Label>
+      <Input
+        id={id}
+        name={name}
+        value={value}
+        autoComplete="off"
+        spellCheck={false}
+        aria-describedby={hint == null ? undefined : `${id}-hint`}
+        onChange={(event): void => {
+          setValue(event.currentTarget.value);
+        }}
+        {...input}
+      />
+      {hint != null && (
+        <p id={`${id}-hint`} className="text-xs leading-relaxed text-muted-foreground">
+          {hint}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function SignInOption({
+  id,
+  label,
+  checked,
+  onChange,
+}: Readonly<{
+  id: string;
+  label: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}>): React.JSX.Element {
+  return (
+    <label className="flex min-h-9 cursor-pointer items-center gap-2.5 text-sm font-medium">
+      <input
+        id={id}
+        name={id}
+        type="checkbox"
+        checked={checked}
+        onChange={(event): void => {
+          onChange(event.currentTarget.checked);
+        }}
+        className="size-4 shrink-0 rounded accent-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+      />
+      {label}
+    </label>
+  );
+}
+
+type ProviderSettings = AuthAdminProps["saml" | "oidc" | "ldap"];
+
+function providerStatus(settings: ProviderSettings, persisted: boolean | null): React.ReactNode {
+  if (settings.loading) return "Loading…";
+  if (persisted === null) return "Unavailable";
+  if (settings.saving) return "Saving…";
+  if (settings.error !== null) return <span className="text-destructive">Save failed</span>;
+  if (persisted !== settings.enabled) return <span className="text-warning-text">Unsaved</span>;
+  return persisted ? <span className="text-success-text">Enabled</span> : "Disabled";
+}
+
+function SettingsUnavailable({ error }: Readonly<{ error: string | null }>): React.JSX.Element {
+  return (
+    <Callout role="alert" tone="danger" title="Refresh the page to load these settings before editing.">
+      {error}
+    </Callout>
+  );
+}
+
+function ProviderPanel({
+  id,
+  title,
+  persisted,
+  settings,
+  saveLabel,
+  disabled = false,
+  children,
+  afterForm,
+}: Readonly<{
+  id: string;
+  title: string;
+  persisted: boolean | null;
+  settings: ProviderSettings;
+  saveLabel: string;
+  disabled?: boolean;
+  children: React.ReactNode;
+  afterForm?: React.ReactNode;
+}>): React.JSX.Element {
+  const { loading, saving, enabled, setEnabled, error, handleSave } = settings;
+  // Keep fields mounted after the first visit so closing a panel preserves drafts,
+  // including certificate edits. A disabled SAML integration needs no initial request.
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? (persisted === true || error !== null);
+  const labelId = `${id}-label`;
+  return (
+    <Disclosure
+      label={<span id={labelId}>{title}</span>}
+      labelledById={labelId}
+      className="rounded-xl"
+      summaryClassName="px-5 py-4 text-base font-semibold"
+      bodyClassName="@container px-4 py-5 sm:px-5"
+      meta={<span className="text-xs font-medium text-muted-foreground">{providerStatus(settings, persisted)}</span>}
+      open={open}
+      onToggle={setUserOpen}
+    >
+      {(open || userOpen !== null) && (
+        <>
+          {loading ? (
+            <p role="status" className="text-muted-foreground">
+              Loading settings…
             </p>
-            <div className="space-y-2">
-              <label htmlFor="local-signup-enabled" className="block text-sm font-medium">
-                New account registration
-              </label>
-              <Select
-                id="local-signup-enabled"
-                name="local-signup-enabled"
-                value={localSignup}
-                onValueChange={(value: string): void => {
-                  if (isLocalSignupMode(value)) setLocalSignup(value);
-                }}
-              >
-                <option value="environment">Use deployment setting</option>
-                <option value="disabled">Invite only — admins create accounts</option>
-                <option value="enabled">Allow anyone to register</option>
-              </Select>
-              <p className="text-xs text-muted-foreground">
-                Invite only is a good fit for a private lab or small team. Registered users still need organization
-                access. Changes take effect immediately after saving.
-              </p>
-              {localSignup === "environment" && (
-                <p className="text-xs text-muted-foreground">
-                  Uses TERRENCE_ENABLE_LOCAL_SIGNUP from the server environment.
+          ) : persisted === null ? (
+            <SettingsUnavailable error={error} />
+          ) : (
+            <form onSubmit={handleSave} aria-labelledby={labelId}>
+              <fieldset disabled={saving} className="min-w-0 space-y-5">
+                {children}
+                {error !== null && (
+                  <Callout role="alert" tone="danger">
+                    {error}
+                  </Callout>
+                )}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
+                  <SignInOption
+                    id={`${id}-enabled`}
+                    label={`Enable ${title}`}
+                    checked={enabled}
+                    onChange={setEnabled}
+                  />
+                  <Button type="submit" disabled={saving || disabled}>
+                    {saving ? "Saving…" : saveLabel}
+                  </Button>
+                </div>
+              </fieldset>
+            </form>
+          )}
+          {persisted !== null && afterForm}
+        </>
+      )}
+    </Disclosure>
+  );
+}
+
+function GeneralAuthSection({
+  settings,
+  providersLoading,
+}: Readonly<{ settings: AuthAdminProps["general"]; providersLoading: boolean }>): React.JSX.Element {
+  const unknownProvider =
+    settings.persistedSamlEnabled === null ||
+    settings.persistedOidcEnabled === null ||
+    settings.persistedLdapEnabled === null;
+  return (
+    <SettingsSection
+      title="Local authentication"
+      description="Manage password sign-in and registration for everyone on this instance."
+    >
+      {settings.loading ? (
+        <p role="status" className="text-muted-foreground">
+          Loading sign-in settings…
+        </p>
+      ) : settings.persistedLocalAuthEnabled === null ? (
+        <SettingsUnavailable error={settings.error} />
+      ) : (
+        <form onSubmit={settings.handleSave}>
+          <fieldset disabled={settings.saving} className="min-w-0 space-y-5">
+            <div>
+              <SignInOption
+                id="local-auth-enabled"
+                label="Allow local password authentication"
+                checked={settings.localAuthEnabled}
+                onChange={settings.setLocalAuthEnabled}
+              />
+              {!settings.localAuthEnabled && (
+                <p className="text-xs leading-relaxed text-warning-text">
+                  Only accounts with a configured identity provider can sign in while local passwords are disabled.
                 </p>
               )}
             </div>
-            <div className="space-y-2 pt-1">
-              <label htmlFor="trusted-client-ip-headers" className="block text-sm font-medium text-foreground">
-                Trusted client-IP headers
-              </label>
-              <Input
-                id="trusted-client-ip-headers"
-                name="trusted-client-ip-headers"
-                type="text"
-                autoComplete="off"
-                spellCheck={false}
-                value={trustedClientIpHeaders}
-                onChange={(e): void => {
-                  setTrustedClientIpHeaders(e.target.value);
+            <div className="space-y-2">
+              <Label htmlFor="local-signup-enabled">New account registration</Label>
+              <Select
+                id="local-signup-enabled"
+                name="local-signup-enabled"
+                value={settings.localSignup}
+                aria-describedby="registration-help"
+                onValueChange={(value: string): void => {
+                  if (isLocalSignupMode(value)) settings.setLocalSignup(value);
                 }}
-                placeholder="CF-Connecting-IP, X-Forwarded-For"
-                className="max-w-md"
-              />
-              <p className="text-xs text-muted-foreground">
-                Comma-separated proxy headers, ordered by priority, used to determine the real client IP for browser
-                sessions and rate limiting. Only set this when the app sits behind a trusting reverse proxy (e.g.
-                Cloudflare). Leave empty to always trust the direct connection.
+              >
+                <option value="environment">Use deployment setting</option>
+                <option value="disabled">Disable self-registration</option>
+                <option value="enabled">Allow anyone to register</option>
+              </Select>
+              <p id="registration-help" className="text-xs leading-relaxed text-muted-foreground">
+                {settings.localSignup === "environment" && (
+                  <>
+                    Uses <code className="break-all">TERRENCE_ENABLE_LOCAL_SIGNUP</code> on the server.{" "}
+                  </>
+                )}
+                New accounts still need access to an organization.
               </p>
             </div>
-            <Button
-              type="submit"
-              disabled={
-                generalSaving ||
-                persistedSamlEnabled === null ||
-                persistedOidcEnabled === null ||
-                persistedLdapEnabled === null
-              }
-            >
-              {generalSaving ? "Saving…" : "Save sign-in settings"}
-            </Button>
-            {(persistedSamlEnabled === null || persistedOidcEnabled === null || persistedLdapEnabled === null) && (
-              <p className="text-xs text-warning">
-                Waiting for all SSO settings to load before saving local authentication.
+            <TextSetting
+              id="trusted-client-ip-headers"
+              label="Trusted client-IP headers"
+              value={settings.trustedClientIpHeaders}
+              setValue={settings.setTrustedClientIpHeaders}
+              placeholder="CF-Connecting-IP, X-Forwarded-For"
+              hint="Leave blank to use the direct connection. List only headers your trusted proxy overwrites, in priority order."
+            />
+            {settings.error !== null && (
+              <Callout role="alert" tone="danger">
+                {settings.error}
+              </Callout>
+            )}
+            {unknownProvider && !providersLoading && (
+              <p className="text-sm text-warning-text">
+                Refresh to load all identity providers before saving local sign-in settings.
               </p>
             )}
-          </form>
+            <div className="flex justify-end">
+              <Button type="submit" disabled={settings.saving || unknownProvider}>
+                {settings.saving ? "Saving…" : "Save sign-in settings"}
+              </Button>
+            </div>
+          </fieldset>
+        </form>
+      )}
+    </SettingsSection>
+  );
+}
+
+function ServiceEndpoint({ label, url }: Readonly<{ label: string; url: string }>): React.JSX.Element {
+  async function copy(): Promise<void> {
+    const copied = await copyTextToClipboard(url);
+    toast.add(
+      copied
+        ? { type: "success", title: `${label} copied` }
+        : { type: "error", title: "Select the URL and copy it manually." },
+    );
+  }
+  return (
+    <div className="min-w-0">
+      <dt className="text-xs font-medium">{label}</dt>
+      <dd className="flex items-center justify-between gap-2">
+        <span className="select-all break-all font-mono text-xs text-muted-foreground">
+          {url !== "" ? url : "Unavailable"}
+        </span>
+        {url !== "" && (
+          <Button size="icon" variant="ghost" aria-label={`Copy ${label}`} onClick={copy}>
+            <Copy aria-hidden="true" />
+          </Button>
         )}
-      </CardContent>
-    </Card>
+      </dd>
+    </div>
   );
 }
 
 function SamlAuthSection({
-  section,
-  userOpen,
-  onToggle,
-}: Readonly<{
-  section: AuthAdminProps["saml"];
-  userOpen: boolean;
-  onToggle: (open: boolean) => void;
-}>): React.JSX.Element {
+  saml,
+  persisted,
+}: Readonly<{ saml: AuthAdminProps["saml"]; persisted: boolean | null }>): React.JSX.Element {
   const [certificatesSaving, setCertificatesSaving] = useState(false);
-  const {
-    loading: samlLoading,
-    saving: samlSaving,
-    error: samlError,
-    enabled: samlEnabled,
-    setEnabled: setSamlEnabled,
-    debug: samlDebug,
-    setDebug: setSamlDebug,
-    linkByEmail: samlLinkByEmail,
-    setLinkByEmail: setSamlLinkByEmail,
-    ssoUrl: samlSsoUrl,
-    setSsoUrl: setSamlSsoUrl,
-    idpEntityId: samlIdpEntityId,
-    setIdpEntityId: setSamlIdpEntityId,
-    sloUrl: samlSloUrl,
-    setSloUrl: setSamlSloUrl,
-    idpCert: samlIdpCert,
-    setIdpCert: setSamlIdpCert,
-    attrUsername: samlAttrUsername,
-    setAttrUsername: setSamlAttrUsername,
-    attrGroups: samlAttrGroups,
-    setAttrGroups: setSamlAttrGroups,
-    attrEmail: samlAttrEmail,
-    setAttrEmail: setSamlAttrEmail,
-    attrSiteAdmin: samlAttrSiteAdmin,
-    setAttrSiteAdmin: setSamlAttrSiteAdmin,
-    siteAdminRole: samlSiteAdminRole,
-    setSiteAdminRole: setSamlSiteAdminRole,
-    timeout: samlTimeout,
-    setTimeout: setSamlTimeout,
-    acsUrl: samlAcsUrl,
-    metadataUrl: samlMetadataUrl,
-    handleSave: handleSaveSaml,
-  } = section;
   return (
-    <Disclosure
-      label="SAML single sign-on"
-      meta={
-        <span className="text-xs font-normal text-muted-foreground">{samlEnabled ? "Enabled" : "Not enabled"}</span>
+    <ProviderPanel
+      id="saml"
+      title="SAML SSO"
+      settings={saml}
+      persisted={persisted}
+      saveLabel="Save SAML settings"
+      disabled={certificatesSaving}
+      afterForm={
+        <SamlCertificates
+          refreshKey={saml.saving || saml.loading}
+          onBusyChange={setCertificatesSaving}
+          onLegacyPrimaryRemoved={(): void => {
+            saml.setIdpCert("");
+          }}
+        />
       }
-      open={samlEnabled || samlError !== null || userOpen}
-      onToggle={onToggle}
     >
-      {/* SAML SSO */}
-      <Card className="border-0 border-t rounded-t-none shadow-none">
-        <CardHeader variant="section">
-          <div className="flex items-center justify-between">
-            <div>
-              <CardTitle className="text-lg">SAML SSO</CardTitle>
-              <CardDescription>Security Assertion Markup Language single sign-on configuration</CardDescription>
-            </div>
-          </div>
-        </CardHeader>
-        <CardContent>
-          {samlLoading ? (
-            <div role="status" className="py-6 text-center text-sm text-muted-foreground">
-              Loading SAML settings…
-            </div>
-          ) : (
-            <form onSubmit={handleSaveSaml} className="space-y-5">
-              {samlError !== null && (
-                <div
-                  role="alert"
-                  className="p-3 bg-destructive/10 border border-destructive/30 rounded-md text-destructive text-sm flex items-center gap-2"
-                >
-                  <AlertCircle className="h-4 w-4 shrink-0" />
-                  <span>{samlError}</span>
-                </div>
-              )}
-              <div className="grid gap-5 sm:grid-cols-2">
-                <label className="flex items-center gap-2 text-sm cursor-pointer">
-                  <input
-                    id="saml-enabled"
-                    name="saml-enabled"
-                    type="checkbox"
-                    checked={samlEnabled}
-                    onChange={(e): void => {
-                      setSamlEnabled(e.target.checked);
-                    }}
-                    className="size-4 accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    aria-label="Enable SAML SSO"
-                  />
-                  Enable SAML SSO
-                </label>
-                <label className="flex items-center gap-2 text-sm cursor-pointer">
-                  <input
-                    id="saml-debug"
-                    name="saml-debug"
-                    type="checkbox"
-                    checked={samlDebug}
-                    onChange={(e): void => {
-                      setSamlDebug(e.target.checked);
-                    }}
-                    className="size-4 accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    aria-label="Enable SAML debug mode"
-                  />
-                  Debug mode
-                </label>
-                <label className="flex items-center gap-2 text-sm cursor-pointer">
-                  <input
-                    id="saml-link-by-email"
-                    name="saml-link-by-email"
-                    type="checkbox"
-                    checked={samlLinkByEmail}
-                    onChange={(e): void => {
-                      setSamlLinkByEmail(e.target.checked);
-                    }}
-                    className="size-4 accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    aria-label="Allow SAML email linking"
-                  />
-                  Link verified email addresses to existing accounts
-                </label>
-              </div>
-              <div className="space-y-2">
-                <label htmlFor="saml-sso-url" className="text-sm font-medium text-foreground">
-                  SSO Endpoint URL
-                </label>
-                <Input
-                  id="saml-sso-url"
-                  name="saml-sso-url"
-                  autoComplete="url"
-                  placeholder="https://idp.example.com/sso"
-                  value={samlSsoUrl}
-                  onChange={(e): void => {
-                    setSamlSsoUrl(e.target.value);
-                  }}
-                  aria-label="SSO Endpoint URL"
-                />
-              </div>
-              <div className="space-y-2">
-                <label htmlFor="saml-idp-entity-id" className="text-sm font-medium text-foreground">
-                  IdP Entity ID
-                </label>
-                <Input
-                  id="saml-idp-entity-id"
-                  name="saml-idp-entity-id"
-                  autoComplete="url"
-                  placeholder="https://idp.example.com/metadata"
-                  value={samlIdpEntityId}
-                  onChange={(e): void => {
-                    setSamlIdpEntityId(e.target.value);
-                  }}
-                  aria-label="IdP Entity ID"
-                />
-              </div>
-              <div className="space-y-2">
-                <label htmlFor="saml-slo-url" className="text-sm font-medium text-foreground">
-                  SLO Endpoint URL
-                </label>
-                <Input
-                  id="saml-slo-url"
-                  name="saml-slo-url"
-                  autoComplete="url"
-                  placeholder="https://idp.example.com/slo"
-                  value={samlSloUrl}
-                  onChange={(e): void => {
-                    setSamlSloUrl(e.target.value);
-                  }}
-                  aria-label="SLO Endpoint URL"
-                />
-              </div>
-              <div className="space-y-2">
-                <label htmlFor="saml-idp-cert" className="text-sm font-medium text-foreground">
-                  IdP Certificate (PEM)
-                </label>
-                <Textarea
-                  id="saml-idp-cert"
-                  name="saml-idp-certificate"
-                  autoComplete="off"
-                  spellCheck={false}
-                  rows={5}
-                  placeholder="Paste IdP certificate"
-                  value={samlIdpCert}
-                  onChange={(e): void => {
-                    setSamlIdpCert(e.target.value);
-                  }}
-                  aria-label="IdP Certificate (PEM)"
-                  className="font-mono"
-                />
-              </div>
-              <div className="border-t pt-4">
-                <p className="text-xs font-semibold text-foreground/85 mb-3">Attribute mappings</p>
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="space-y-2">
-                    <label htmlFor="saml-attr-username" className="text-sm font-medium text-foreground">
-                      Username attribute
-                    </label>
-                    <Input
-                      id="saml-attr-username"
-                      name="saml-username-attribute"
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={samlAttrUsername}
-                      onChange={(e): void => {
-                        setSamlAttrUsername(e.target.value);
-                      }}
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <label htmlFor="saml-attr-groups" className="text-sm font-medium text-foreground">
-                      Groups attribute
-                    </label>
-                    <Input
-                      id="saml-attr-groups"
-                      name="saml-groups-attribute"
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={samlAttrGroups}
-                      onChange={(e): void => {
-                        setSamlAttrGroups(e.target.value);
-                      }}
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <label htmlFor="saml-attr-email" className="text-sm font-medium text-foreground">
-                      Email attribute
-                    </label>
-                    <Input
-                      id="saml-attr-email"
-                      name="saml-email-attribute"
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={samlAttrEmail}
-                      onChange={(e): void => {
-                        setSamlAttrEmail(e.target.value);
-                      }}
-                      aria-label="SAML email attribute"
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <label htmlFor="saml-attr-site-admin" className="text-sm font-medium text-foreground">
-                      Site admin attribute
-                    </label>
-                    <Input
-                      id="saml-attr-site-admin"
-                      name="saml-site-admin-attribute"
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={samlAttrSiteAdmin}
-                      onChange={(e): void => {
-                        setSamlAttrSiteAdmin(e.target.value);
-                      }}
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <label htmlFor="saml-site-admin-role" className="text-sm font-medium text-foreground">
-                      Site admin role value
-                    </label>
-                    <Input
-                      id="saml-site-admin-role"
-                      name="saml-site-admin-role"
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={samlSiteAdminRole}
-                      onChange={(e): void => {
-                        setSamlSiteAdminRole(e.target.value);
-                      }}
-                    />
-                  </div>
-                </div>
-              </div>
-              <div className="space-y-2">
-                <label htmlFor="saml-timeout" className="text-sm font-medium text-foreground">
-                  SSO API token session timeout (seconds)
-                </label>
-                <Input
-                  id="saml-timeout"
-                  name="saml-session-timeout"
-                  inputMode="numeric"
-                  type="number"
-                  value={samlTimeout}
-                  onChange={(e): void => {
-                    setSamlTimeout(Number(e.target.value));
-                  }}
-                />
-              </div>
-              <div className="border-t pt-4">
-                <p className="text-xs font-semibold text-foreground/85 mb-2">Service provider endpoints</p>
-                <p className="text-xs text-muted-foreground">
-                  Use these URLs to register this instance with your identity provider.
-                </p>
-                <dl className="mt-2 space-y-1 text-xs">
-                  <div className="flex flex-col gap-0.5">
-                    <dt className="font-medium text-foreground/85">ACS consumer URL</dt>
-                    <dd className="break-all text-muted-foreground font-mono">
-                      {samlAcsUrl !== "" ? samlAcsUrl : "—"}
-                    </dd>
-                  </div>
-                  <div className="flex flex-col gap-0.5">
-                    <dt className="font-medium text-foreground/85">Metadata URL</dt>
-                    <dd className="break-all text-muted-foreground font-mono">
-                      {samlMetadataUrl !== "" ? samlMetadataUrl : "—"}
-                    </dd>
-                  </div>
-                </dl>
-              </div>
-              <Button type="submit" disabled={samlSaving || certificatesSaving}>
-                {samlSaving ? "Saving…" : "Save SAML settings"}
-              </Button>
-            </form>
-          )}
-          <SamlCertificates
-            refreshKey={samlSaving}
-            onBusyChange={setCertificatesSaving}
-            onLegacyPrimaryRemoved={(): void => {
-              setSamlIdpCert("");
+      <div className="space-y-3">
+        <p className="text-sm text-muted-foreground">
+          Register these URLs with your identity provider, then enter its sign-in details below.
+        </p>
+        <dl className="grid gap-4 rounded-lg bg-muted/60 p-3 @2xl:grid-cols-2">
+          <ServiceEndpoint label="ACS consumer URL" url={saml.acsUrl} />
+          <ServiceEndpoint label="Metadata URL" url={saml.metadataUrl} />
+        </dl>
+      </div>
+      <div className="grid gap-4 @xl:grid-cols-2">
+        <TextSetting
+          id="saml-sso-url"
+          label="SSO endpoint URL"
+          placeholder="https://idp.example.com/sso"
+          value={saml.ssoUrl}
+          setValue={saml.setSsoUrl}
+        />
+        <TextSetting
+          id="saml-slo-url"
+          label="SLO endpoint URL (optional)"
+          placeholder="https://idp.example.com/slo"
+          value={saml.sloUrl}
+          setValue={saml.setSloUrl}
+        />
+        <TextSetting
+          id="saml-idp-entity-id"
+          label="IdP entity ID"
+          placeholder="https://idp.example.com/metadata"
+          value={saml.idpEntityId}
+          setValue={saml.setIdpEntityId}
+        />
+        <div className="space-y-2">
+          <Label htmlFor="saml-timeout" className="leading-snug">
+            SSO API token session timeout (seconds)
+          </Label>
+          <Input
+            id="saml-timeout"
+            name="saml-session-timeout"
+            inputMode="numeric"
+            type="number"
+            min={0}
+            value={saml.timeout}
+            onChange={(event): void => {
+              saml.setTimeout(Number(event.currentTarget.value));
             }}
           />
-        </CardContent>
-      </Card>
-    </Disclosure>
+        </div>
+      </div>
+      <div className="space-y-2">
+        <Label htmlFor="saml-idp-cert">IdP certificate (PEM)</Label>
+        <Textarea
+          id="saml-idp-cert"
+          name="saml-idp-certificate"
+          autoComplete="off"
+          spellCheck={false}
+          rows={4}
+          placeholder="Paste the primary IdP certificate"
+          value={saml.idpCert}
+          onChange={(event): void => {
+            saml.setIdpCert(event.currentTarget.value);
+          }}
+          aria-describedby="saml-idp-cert-help"
+          className="font-mono sm:text-xs"
+        />
+        <p id="saml-idp-cert-help" className="text-xs text-muted-foreground">
+          To rotate certificates, add a second certificate under Trusted IdP certificates below.
+        </p>
+      </div>
+      <fieldset className="min-w-0">
+        <legend className="mb-3 font-semibold">Attribute mappings</legend>
+        <div className="grid gap-4 @xl:grid-cols-2 @4xl:grid-cols-3">
+          <TextSetting
+            id="saml-attr-username"
+            name="saml-username-attribute"
+            label="Username attribute"
+            value={saml.attrUsername}
+            setValue={saml.setAttrUsername}
+          />
+          <TextSetting
+            id="saml-attr-groups"
+            name="saml-groups-attribute"
+            label="Groups attribute"
+            value={saml.attrGroups}
+            setValue={saml.setAttrGroups}
+          />
+          <TextSetting
+            id="saml-attr-email"
+            name="saml-email-attribute"
+            label="Email attribute"
+            aria-label="SAML email attribute"
+            value={saml.attrEmail}
+            setValue={saml.setAttrEmail}
+          />
+          <TextSetting
+            id="saml-attr-site-admin"
+            name="saml-site-admin-attribute"
+            label="Site admin attribute"
+            value={saml.attrSiteAdmin}
+            setValue={saml.setAttrSiteAdmin}
+          />
+          <TextSetting
+            id="saml-site-admin-role"
+            label="Site admin role value"
+            value={saml.siteAdminRole}
+            setValue={saml.setSiteAdminRole}
+          />
+        </div>
+      </fieldset>
+      <div className="space-y-1">
+        <SignInOption
+          id="saml-link-by-email"
+          label="Link verified email addresses to existing accounts"
+          checked={saml.linkByEmail}
+          onChange={saml.setLinkByEmail}
+        />
+        <SignInOption id="saml-debug" label="Enable SAML debug mode" checked={saml.debug} onChange={saml.setDebug} />
+      </div>
+    </ProviderPanel>
   );
 }
 
 function OidcAuthSection({
-  section,
-  userOpen,
-  onToggle,
-}: Readonly<{
-  section: AuthAdminProps["oidc"];
-  userOpen: boolean;
-  onToggle: (open: boolean) => void;
-}>): React.JSX.Element {
-  const {
-    loading: oidcLoading,
-    saving: oidcSaving,
-    error: oidcError,
-    enabled: oidcEnabled,
-    setEnabled: setOidcEnabled,
-    linkByEmail: oidcLinkByEmail,
-    setLinkByEmail: setOidcLinkByEmail,
-    issuer: oidcIssuer,
-    setIssuer: setOidcIssuer,
-    clientId: oidcClientId,
-    setClientId: setOidcClientId,
-    clientSecret: oidcClientSecret,
-    setClientSecret: setOidcClientSecret,
-    clientSecretSet: oidcClientSecretSet,
-    scopes: oidcScopes,
-    setScopes: setOidcScopes,
-    pkceMethod: oidcPkceMethod,
-    setPkceMethod: setOidcPkceMethod,
-    signingAlg: oidcSigningAlg,
-    setSigningAlg: setOidcSigningAlg,
-    handleSave: handleSaveOidc,
-  } = section;
+  oidc,
+  persisted,
+}: Readonly<{ oidc: AuthAdminProps["oidc"]; persisted: boolean | null }>): React.JSX.Element {
+  const noClient = oidc.clientId.trim() === "";
+  const newSecret = oidc.clientSecret.trim() !== "";
   return (
-    <Disclosure
-      label="OpenID Connect sign-in"
-      meta={
-        <span className="text-xs font-normal text-muted-foreground">{oidcEnabled ? "Enabled" : "Not enabled"}</span>
-      }
-      open={oidcEnabled || oidcError !== null || userOpen}
-      onToggle={onToggle}
+    <ProviderPanel
+      id="oidc"
+      title="OpenID Connect"
+      settings={oidc}
+      persisted={persisted}
+      saveLabel="Save OIDC settings"
+      disabled={noClient && newSecret}
     >
-      {/* OIDC */}
-      <Card className="border-0 border-t rounded-t-none shadow-none">
-        <CardHeader variant="section">
-          <CardTitle className="text-lg">OpenID Connect</CardTitle>
-          <CardDescription>OpenID Connect provider configuration</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {oidcLoading ? (
-            <div role="status" className="py-6 text-center text-sm text-muted-foreground">
-              Loading OIDC settings…
-            </div>
-          ) : (
-            <form onSubmit={handleSaveOidc} className="space-y-5">
-              {oidcError !== null && (
-                <div
-                  role="alert"
-                  className="p-3 bg-destructive/10 border border-destructive/30 rounded-md text-destructive text-sm flex items-center gap-2"
-                >
-                  <AlertCircle className="h-4 w-4 shrink-0" />
-                  <span>{oidcError}</span>
-                </div>
-              )}
-              <label className="flex items-center gap-2 text-sm cursor-pointer">
-                <input
-                  id="oidc-enabled"
-                  name="oidc-enabled"
-                  type="checkbox"
-                  checked={oidcEnabled}
-                  onChange={(e): void => {
-                    setOidcEnabled(e.target.checked);
-                  }}
-                  className="size-4 accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-label="Enable OIDC"
-                />
-                Enable OpenID Connect
-              </label>
-              <label className="flex items-center gap-2 text-sm cursor-pointer">
-                <input
-                  id="oidc-link-by-email"
-                  name="oidc-link-by-email"
-                  type="checkbox"
-                  checked={oidcLinkByEmail}
-                  onChange={(e): void => {
-                    setOidcLinkByEmail(e.target.checked);
-                  }}
-                  className="size-4 accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-label="Allow OIDC email linking"
-                />
-                Link verified email addresses to existing accounts
-              </label>
-              <div className="grid gap-5 sm:grid-cols-2">
-                <div className="space-y-2">
-                  <label htmlFor="oidc-issuer" className="text-sm font-medium text-foreground">
-                    Issuer URL
-                  </label>
-                  <Input
-                    id="oidc-issuer"
-                    name="oidc-issuer"
-                    autoComplete="url"
-                    placeholder="https://accounts.example.com"
-                    value={oidcIssuer}
-                    onChange={(e): void => {
-                      setOidcIssuer(e.target.value);
-                    }}
-                    aria-label="Issuer URL"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <label htmlFor="oidc-client-id" className="text-sm font-medium text-foreground">
-                    Client ID
-                  </label>
-                  <Input
-                    id="oidc-client-id"
-                    name="oidc-client-id"
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={oidcClientId}
-                    onChange={(e): void => {
-                      setOidcClientId(e.target.value);
-                    }}
-                    aria-label="Client ID"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <label htmlFor="oidc-client-secret" className="text-sm font-medium text-foreground">
-                    Client Secret
-                  </label>
-                  <Input
-                    id="oidc-client-secret"
-                    name="oidc-client-secret"
-                    autoComplete="new-password"
-                    type="password"
-                    placeholder={oidcClientSecretSet ? "····· (leave blank to keep)" : undefined}
-                    value={oidcClientSecret}
-                    onChange={(e): void => {
-                      setOidcClientSecret(e.target.value);
-                    }}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <label htmlFor="oidc-scopes" className="text-sm font-medium text-foreground">
-                    Scopes
-                  </label>
-                  <Input
-                    id="oidc-scopes"
-                    name="oidc-scopes"
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={oidcScopes}
-                    onChange={(e): void => {
-                      setOidcScopes(e.target.value);
-                    }}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <label htmlFor="oidc-pkce-method" className="text-sm font-medium text-foreground">
-                    PKCE Method
-                  </label>
-                  <Input
-                    id="oidc-pkce-method"
-                    name="oidc-pkce-method"
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder="S256"
-                    value={oidcPkceMethod}
-                    onChange={(e): void => {
-                      setOidcPkceMethod(e.target.value);
-                    }}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <label htmlFor="oidc-signing-alg" className="text-sm font-medium text-foreground">
-                    ID token signing algorithm
-                  </label>
-                  <Select
-                    id="oidc-signing-alg"
-                    name="oidc-signing-algorithm"
-                    value={oidcSigningAlg}
-                    onChange={(e): void => {
-                      setOidcSigningAlg(e.target.value);
-                    }}
-                    aria-label="OIDC signing algorithm"
-                  >
-                    <option value="">Provider-advertised asymmetric algorithm</option>
-                    {[
-                      "RS256",
-                      "RS384",
-                      "RS512",
-                      "ES256",
-                      "ES384",
-                      "ES512",
-                      "PS256",
-                      "PS384",
-                      "PS512",
-                      "HS256",
-                      "HS384",
-                      "HS512",
-                    ].map(
-                      (algorithm): React.JSX.Element => (
-                        <option key={algorithm} value={algorithm}>
-                          {algorithm}
-                        </option>
-                      ),
-                    )}
-                  </Select>
-                </div>
-              </div>
-              <Button type="submit" disabled={oidcSaving}>
-                {oidcSaving ? "Saving…" : "Save OIDC settings"}
-              </Button>
-            </form>
-          )}
-        </CardContent>
-      </Card>
-    </Disclosure>
+      <div className="grid gap-4 @xl:grid-cols-2">
+        <TextSetting
+          id="oidc-issuer"
+          label="Issuer URL"
+          placeholder="https://accounts.example.com"
+          value={oidc.issuer}
+          setValue={oidc.setIssuer}
+        />
+        <TextSetting id="oidc-scopes" label="Scopes" value={oidc.scopes} setValue={oidc.setScopes} />
+        <TextSetting id="oidc-client-id" label="Client ID" value={oidc.clientId} setValue={oidc.setClientId} />
+        <TextSetting
+          id="oidc-client-secret"
+          label="Client secret"
+          type="password"
+          autoComplete="new-password"
+          value={oidc.clientSecret}
+          setValue={oidc.setClientSecret}
+          hint={
+            noClient && newSecret ? (
+              <span role="alert" className="text-destructive">
+                Enter a client ID to save this secret.
+              </span>
+            ) : oidc.clientSecretSet && noClient ? (
+              <span role="status" className="text-warning-text">
+                Saving without a client ID removes the stored secret.
+              </span>
+            ) : oidc.clientSecretSet ? (
+              "Leave blank to keep the stored secret."
+            ) : null
+          }
+        />
+        <TextSetting
+          id="oidc-pkce-method"
+          label="PKCE method"
+          placeholder="S256"
+          value={oidc.pkceMethod}
+          setValue={oidc.setPkceMethod}
+        />
+        <div className="min-w-0 space-y-2">
+          <Label htmlFor="oidc-signing-alg" className="leading-snug">
+            ID token signing algorithm
+          </Label>
+          <Select
+            id="oidc-signing-alg"
+            name="oidc-signing-algorithm"
+            value={oidc.signingAlg}
+            onValueChange={oidc.setSigningAlg}
+          >
+            <option value="">Provider default (asymmetric)</option>
+            {[
+              "RS256",
+              "RS384",
+              "RS512",
+              "ES256",
+              "ES384",
+              "ES512",
+              "PS256",
+              "PS384",
+              "PS512",
+              "HS256",
+              "HS384",
+              "HS512",
+            ].map(
+              (algorithm): React.JSX.Element => (
+                <option key={algorithm} value={algorithm}>
+                  {algorithm}
+                </option>
+              ),
+            )}
+          </Select>
+        </div>
+      </div>
+      <SignInOption
+        id="oidc-link-by-email"
+        label="Link verified email addresses to existing accounts"
+        checked={oidc.linkByEmail}
+        onChange={oidc.setLinkByEmail}
+      />
+    </ProviderPanel>
   );
 }
 
 function LdapAuthSection({
-  section,
-  userOpen,
-  onToggle,
-}: Readonly<{
-  section: AuthAdminProps["ldap"];
-  userOpen: boolean;
-  onToggle: (open: boolean) => void;
-}>): React.JSX.Element {
-  const {
-    loading: ldapLoading,
-    saving: ldapSaving,
-    error: ldapError,
-    enabled: ldapEnabled,
-    setEnabled: setLdapEnabled,
-    linkByEmail: ldapLinkByEmail,
-    setLinkByEmail: setLdapLinkByEmail,
-    host: ldapHost,
-    setHost: setLdapHost,
-    port: ldapPort,
-    setPort: setLdapPort,
-    encryption: ldapEncryption,
-    setEncryption: setLdapEncryption,
-    baseDn: ldapBaseDn,
-    setBaseDn: setLdapBaseDn,
-    bindDn: ldapBindDn,
-    setBindDn: setLdapBindDn,
-    bindPassword: ldapBindPassword,
-    setBindPassword: setLdapBindPassword,
-    bindPasswordSet: ldapBindPasswordSet,
-    userFilter: ldapUserFilter,
-    setUserFilter: setLdapUserFilter,
-    attrUsername: ldapAttrUsername,
-    setAttrUsername: setLdapAttrUsername,
-    attrEmail: ldapAttrEmail,
-    setAttrEmail: setLdapAttrEmail,
-    attrDisplayName: ldapAttrDisplayName,
-    setAttrDisplayName: setLdapAttrDisplayName,
-    handleSave: handleSaveLdap,
-  } = section;
+  ldap,
+  persisted,
+}: Readonly<{ ldap: AuthAdminProps["ldap"]; persisted: boolean | null }>): React.JSX.Element {
+  const noBind = ldap.bindDn.trim() === "";
+  const newPassword = ldap.bindPassword !== "";
   return (
-    <Disclosure
-      label="LDAP directory"
-      meta={
-        <span className="text-xs font-normal text-muted-foreground">{ldapEnabled ? "Enabled" : "Not enabled"}</span>
-      }
-      open={ldapEnabled || ldapError !== null || userOpen}
-      onToggle={onToggle}
+    <ProviderPanel
+      id="ldap"
+      title="LDAP"
+      settings={ldap}
+      persisted={persisted}
+      saveLabel="Save LDAP settings"
+      disabled={noBind && newPassword}
     >
-      {/* LDAP */}
-      <Card className="border-0 border-t rounded-t-none shadow-none">
-        <CardHeader variant="section">
-          <CardTitle className="text-lg">LDAP</CardTitle>
-          <CardDescription>Lightweight Directory Access Protocol password authentication</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {ldapLoading ? (
-            <div role="status" className="py-6 text-center text-sm text-muted-foreground">
-              Loading LDAP settings…
-            </div>
-          ) : (
-            <form onSubmit={handleSaveLdap} className="space-y-5">
-              {ldapError !== null && (
-                <div
-                  role="alert"
-                  className="p-3 bg-destructive/10 border border-destructive/30 rounded-md text-destructive text-sm flex items-center gap-2"
-                >
-                  <AlertCircle className="h-4 w-4 shrink-0" />
-                  <span>{ldapError}</span>
-                </div>
-              )}
-              <label className="flex items-center gap-2 text-sm cursor-pointer">
-                <input
-                  id="ldap-enabled"
-                  name="ldap-enabled"
-                  type="checkbox"
-                  checked={ldapEnabled}
-                  onChange={(e): void => {
-                    setLdapEnabled(e.target.checked);
-                  }}
-                  className="size-4 accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-label="Enable LDAP"
-                />
-                Enable LDAP authentication
-              </label>
-              <label className="flex items-center gap-2 text-sm cursor-pointer">
-                <input
-                  id="ldap-link-by-email"
-                  name="ldap-link-by-email"
-                  type="checkbox"
-                  checked={ldapLinkByEmail}
-                  onChange={(e): void => {
-                    setLdapLinkByEmail(e.target.checked);
-                  }}
-                  className="size-4 accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-label="Allow LDAP email linking"
-                />
-                Link directory email addresses to existing accounts
-              </label>
-              <div className="grid gap-5 sm:grid-cols-2">
-                <div className="space-y-2">
-                  <label htmlFor="ldap-host" className="text-sm font-medium text-foreground">
-                    Host
-                  </label>
-                  <Input
-                    id="ldap-host"
-                    name="ldap-host"
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder="ldap.example.com"
-                    value={ldapHost}
-                    onChange={(e): void => {
-                      setLdapHost(e.target.value);
-                    }}
-                    aria-label="LDAP host"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <label htmlFor="ldap-port" className="text-sm font-medium text-foreground">
-                    Port
-                  </label>
-                  <Input
-                    id="ldap-port"
-                    name="ldap-port"
-                    inputMode="numeric"
-                    type="number"
-                    value={ldapPort}
-                    onChange={(e): void => {
-                      setLdapPort(Number(e.target.value));
-                    }}
-                    aria-label="LDAP port"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <label htmlFor="ldap-encryption" className="text-sm font-medium text-foreground">
-                    Encryption
-                  </label>
-                  <Select
-                    id="ldap-encryption"
-                    name="ldap-encryption"
-                    value={ldapEncryption}
-                    onChange={(e): void => {
-                      setLdapEncryption(e.target.value);
-                    }}
-                    aria-label="LDAP encryption"
-                  >
-                    <option value="plain">Plain (LDAP)</option>
-                    <option value="starttls">StartTLS</option>
-                    <option value="ldaps">LDAPS</option>
-                  </Select>
-                  {ldapEncryption === "plain" && (
-                    <p className="text-xs text-warning">
-                      Warning: plain LDAP transmits the bind password and user passwords without encryption. Use
-                      StartTLS or LDAPS when possible.
-                    </p>
-                  )}
-                </div>
-                <div className="space-y-2">
-                  <label htmlFor="ldap-base-dn" className="text-sm font-medium text-foreground">
-                    Base DN
-                  </label>
-                  <Input
-                    id="ldap-base-dn"
-                    name="ldap-base-dn"
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder="dc=example,dc=com"
-                    value={ldapBaseDn}
-                    onChange={(e): void => {
-                      setLdapBaseDn(e.target.value);
-                    }}
-                    aria-label="LDAP base DN"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <label htmlFor="ldap-bind-dn" className="text-sm font-medium text-foreground">
-                    Bind DN (service account, optional)
-                  </label>
-                  <Input
-                    id="ldap-bind-dn"
-                    name="ldap-bind-dn"
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder="cn=service,dc=example,dc=com"
-                    value={ldapBindDn}
-                    onChange={(e): void => {
-                      setLdapBindDn(e.target.value);
-                    }}
-                    aria-label="LDAP bind DN"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <label htmlFor="ldap-bind-password" className="text-sm font-medium text-foreground">
-                    Bind password
-                  </label>
-                  <Input
-                    id="ldap-bind-password"
-                    name="ldap-bind-password"
-                    autoComplete="new-password"
-                    type="password"
-                    placeholder={ldapBindPasswordSet ? "····· (leave blank to keep)" : undefined}
-                    value={ldapBindPassword}
-                    onChange={(e): void => {
-                      setLdapBindPassword(e.target.value);
-                    }}
-                    aria-label="LDAP bind password"
-                  />
-                </div>
-              </div>
-              <div className="border-t pt-4">
-                <p className="text-xs font-semibold text-foreground/85 mb-3">User mapping</p>
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="space-y-2">
-                    <label htmlFor="ldap-user-filter" className="text-sm font-medium text-foreground">
-                      User filter (containing &#123;&#123;username&#125;&#125;)
-                    </label>
-                    <Input
-                      id="ldap-user-filter"
-                      name="ldap-user-filter"
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={ldapUserFilter}
-                      onChange={(e): void => {
-                        setLdapUserFilter(e.target.value);
-                      }}
-                      aria-label="LDAP user filter"
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <label htmlFor="ldap-attr-username" className="text-sm font-medium text-foreground">
-                      Username attribute
-                    </label>
-                    <Input
-                      id="ldap-attr-username"
-                      name="ldap-username-attribute"
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={ldapAttrUsername}
-                      onChange={(e): void => {
-                        setLdapAttrUsername(e.target.value);
-                      }}
-                      aria-label="LDAP username attribute"
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <label htmlFor="ldap-attr-email" className="text-sm font-medium text-foreground">
-                      Email attribute
-                    </label>
-                    <Input
-                      id="ldap-attr-email"
-                      name="ldap-email-attribute"
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={ldapAttrEmail}
-                      onChange={(e): void => {
-                        setLdapAttrEmail(e.target.value);
-                      }}
-                      aria-label="LDAP email attribute"
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <label htmlFor="ldap-attr-display-name" className="text-sm font-medium text-foreground">
-                      Display name attribute
-                    </label>
-                    <Input
-                      id="ldap-attr-display-name"
-                      name="ldap-display-name-attribute"
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={ldapAttrDisplayName}
-                      onChange={(e): void => {
-                        setLdapAttrDisplayName(e.target.value);
-                      }}
-                      aria-label="LDAP display name attribute"
-                    />
-                  </div>
-                </div>
-                <p className="mt-3 text-xs text-muted-foreground">
-                  The sign-in form first attempts LDAP, then falls back to local passwords (when enabled). A user who
-                  already exists locally with the same username will block LDAP provisioning to avoid account takeover.
-                </p>
-              </div>
-              <Button type="submit" disabled={ldapSaving}>
-                {ldapSaving ? "Saving…" : "Save LDAP settings"}
-              </Button>
-            </form>
-          )}
-        </CardContent>
-      </Card>
-    </Disclosure>
+      <p className="text-sm text-muted-foreground">
+        Terrence tries the directory first, then local passwords if enabled. A matching local username can prevent a new
+        directory account from being created.
+      </p>
+      <div className="grid gap-4 @xl:grid-cols-4 @xl:[&>div:first-child]:col-span-2">
+        <TextSetting
+          id="ldap-host"
+          label="Host"
+          aria-label="LDAP host"
+          placeholder="ldap.example.com"
+          value={ldap.host}
+          setValue={ldap.setHost}
+        />
+        <div className="space-y-2">
+          <Label htmlFor="ldap-port" className="leading-snug">
+            Port
+          </Label>
+          <Input
+            id="ldap-port"
+            name="ldap-port"
+            inputMode="numeric"
+            type="number"
+            min={1}
+            max={65535}
+            value={ldap.port}
+            onChange={(event): void => {
+              ldap.setPort(Number(event.currentTarget.value));
+            }}
+            aria-label="LDAP port"
+          />
+        </div>
+        <div className="min-w-0 space-y-2">
+          <Label htmlFor="ldap-encryption" className="leading-snug">
+            Encryption
+          </Label>
+          <Select
+            id="ldap-encryption"
+            name="ldap-encryption"
+            value={ldap.encryption}
+            onValueChange={ldap.setEncryption}
+            aria-label="LDAP encryption"
+          >
+            <option value="plain">Plain LDAP</option>
+            <option value="starttls">StartTLS</option>
+            <option value="ldaps">LDAPS</option>
+          </Select>
+        </div>
+      </div>
+      {ldap.encryption === "plain" && (
+        <Callout tone="warning" role="status" title="Plain LDAP sends passwords without encryption">
+          Choose StartTLS or LDAPS to protect the bind password and user passwords.
+        </Callout>
+      )}
+      <div className="grid gap-4 @xl:grid-cols-2">
+        <TextSetting
+          id="ldap-base-dn"
+          label="Base DN"
+          aria-label="LDAP base DN"
+          placeholder="dc=example,dc=com"
+          value={ldap.baseDn}
+          setValue={ldap.setBaseDn}
+        />
+        <TextSetting
+          id="ldap-user-filter"
+          label="User filter"
+          aria-label="LDAP user filter"
+          value={ldap.userFilter}
+          setValue={ldap.setUserFilter}
+          hint={
+            <>
+              Include <code>{"{{username}}"}</code> in the search filter.
+            </>
+          }
+        />
+        <TextSetting
+          id="ldap-bind-dn"
+          label="Bind DN (optional service account)"
+          aria-label="LDAP bind DN"
+          placeholder="cn=service,dc=example,dc=com"
+          value={ldap.bindDn}
+          setValue={ldap.setBindDn}
+        />
+        <TextSetting
+          id="ldap-bind-password"
+          label="Bind password"
+          aria-label="LDAP bind password"
+          type="password"
+          autoComplete="new-password"
+          value={ldap.bindPassword}
+          setValue={ldap.setBindPassword}
+          hint={
+            noBind && newPassword ? (
+              <span role="alert" className="text-destructive">
+                Enter a bind DN to save this password.
+              </span>
+            ) : ldap.bindPasswordSet && noBind ? (
+              <span role="status" className="text-warning-text">
+                Saving without a bind DN removes the stored password.
+              </span>
+            ) : ldap.bindPasswordSet ? (
+              "Leave blank to keep the stored password."
+            ) : null
+          }
+        />
+      </div>
+      <fieldset className="min-w-0">
+        <legend className="mb-3 font-semibold">User mapping</legend>
+        <div className="grid gap-4 @xl:grid-cols-3">
+          <TextSetting
+            id="ldap-attr-username"
+            name="ldap-username-attribute"
+            label="Username attribute"
+            aria-label="LDAP username attribute"
+            value={ldap.attrUsername}
+            setValue={ldap.setAttrUsername}
+          />
+          <TextSetting
+            id="ldap-attr-email"
+            name="ldap-email-attribute"
+            label="Email attribute"
+            aria-label="LDAP email attribute"
+            value={ldap.attrEmail}
+            setValue={ldap.setAttrEmail}
+          />
+          <TextSetting
+            id="ldap-attr-display-name"
+            name="ldap-display-name-attribute"
+            label="Display name attribute"
+            aria-label="LDAP display name attribute"
+            value={ldap.attrDisplayName}
+            setValue={ldap.setAttrDisplayName}
+          />
+        </div>
+      </fieldset>
+      <SignInOption
+        id="ldap-link-by-email"
+        label="Link directory email addresses to existing accounts"
+        checked={ldap.linkByEmail}
+        onChange={ldap.setLinkByEmail}
+      />
+    </ProviderPanel>
   );
 }
 
-export function AuthAdmin(props: AuthAdminProps): React.JSX.Element {
-  const { general, saml, oidc, ldap } = props;
-  // Each panel's open state is separate from its enabled/error state: the
-  // old controlled `open={enabled || error !== null}` collapsed the form on
-  // every render while editing a disabled panel. Enabled panels and panels
-  // with an error still force themselves open; otherwise the reader's last
-  // toggle wins.
-  const [samlUserOpen, setSamlUserOpen] = useState(false);
-  const [oidcUserOpen, setOidcUserOpen] = useState(false);
-  const [ldapUserOpen, setLdapUserOpen] = useState(false);
+export function AuthAdmin({ general, saml, oidc, ldap }: AuthAdminProps): React.JSX.Element {
   return (
-    <div className="space-y-6">
-      <GeneralAuthSection section={general} />
-      <SamlAuthSection section={saml} userOpen={samlUserOpen} onToggle={setSamlUserOpen} />
-      <OidcAuthSection section={oidc} userOpen={oidcUserOpen} onToggle={setOidcUserOpen} />
-      <LdapAuthSection section={ldap} userOpen={ldapUserOpen} onToggle={setLdapUserOpen} />
-    </div>
+    <>
+      <GeneralAuthSection settings={general} providersLoading={saml.loading || oidc.loading || ldap.loading} />
+      <section className="space-y-3 text-sm" aria-labelledby="identity-provider-heading">
+        <h2 id="identity-provider-heading" className="text-base font-semibold">
+          Identity providers
+        </h2>
+        <SamlAuthSection saml={saml} persisted={general.persistedSamlEnabled} />
+        <OidcAuthSection oidc={oidc} persisted={general.persistedOidcEnabled} />
+        <LdapAuthSection ldap={ldap} persisted={general.persistedLdapEnabled} />
+      </section>
+    </>
   );
 }

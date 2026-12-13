@@ -9,7 +9,7 @@ function CostEstimateGrid({ cost }: Readonly<{ cost: CostModel }>): React.JSX.El
   return (
     <dl
       aria-label="Cost estimate details"
-      className="grid grid-cols-2 gap-4 border-t border-border px-5 py-4 text-sm md:grid-cols-4"
+      className="grid grid-cols-2 gap-4 wrap-anywhere border-t border-border px-5 py-4 text-sm @min-[44rem]/run:grid-cols-4"
     >
       {!cost.costUnavailable && (
         <>
@@ -88,7 +88,14 @@ function CostIncreaseRow({
   const address = change.address ?? "unknown resource";
   return (
     <li key={`${moduleName}:${address}`}>
-      <a href="#plan-heading" className="font-mono text-primary underline-offset-2 hover:underline">
+      <a
+        href="#plan-heading"
+        onClick={(): void => {
+          const plan = document.getElementById("plan-heading")?.closest("details");
+          if (plan != null) plan.open = true;
+        }}
+        className="wrap-anywhere font-mono text-primary underline-offset-2 hover:underline"
+      >
         {moduleName}:{address}
       </a>
       <span className="ml-2">
@@ -101,22 +108,22 @@ function CostIncreaseRow({
 export function CostSection({ cost }: Readonly<{ cost: CostModel }>): React.JSX.Element {
   return (
     <section aria-labelledby="cost-heading" className="overflow-hidden rounded-lg border border-border bg-card">
-      <div className="flex items-center justify-between gap-4 px-5 py-4">
-        <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+        <div className="flex items-center gap-2">
           {cost.costPending ? (
-            <Clock className="size-5 text-primary" aria-hidden="true" />
+            <Clock className="size-5 shrink-0 text-primary" aria-hidden="true" />
           ) : cost.costFailed ? (
-            <XCircle className="size-5 text-destructive" aria-hidden="true" />
+            <XCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
           ) : cost.costUnavailable ? (
-            <Info className="size-5 text-muted-foreground" aria-hidden="true" />
+            <Info className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
           ) : (
-            <CheckCircle2 className="size-5 text-muted-foreground/70" aria-hidden="true" />
+            <CheckCircle2 className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
           )}
-          <h3 id="cost-heading" className="font-semibold text-foreground">
+          <h2 id="cost-heading" className="font-semibold text-foreground">
             Cost estimation
-          </h3>
+          </h2>
         </div>
-        <Badge variant={cost.costFailed ? "destructive" : "secondary"} className="rounded capitalize">
+        <Badge variant={cost.costFailed ? "destructive" : "secondary"} className="capitalize">
           {cost.costStatus}
         </Badge>
       </div>

@@ -9,7 +9,7 @@ import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLab
 import { Select, SelectItem } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { fetchApi } from "@/lib/api";
+import { fetchApi, fetchAllApiPages } from "@/lib/api";
 import { formatDate } from "@/lib/utils";
 
 const messageFrom = (error: unknown, fallback: string): string => (error instanceof Error ? error.message : fallback);
@@ -151,31 +151,43 @@ export function WorkspaceRunTriggers({
   // Pending trigger removal, confirmed through a dialog (issue #588).
   const [pendingDetach, setPendingDetach] = useState<{ sourceId: string; sourceName: string } | null>(null);
 
-  const load = useCallback(async (): Promise<void> => {
-    // SAFETY: both endpoints return the JSON:API envelope per contract.
-    const [workspaceResponse, triggerResponse] = (await Promise.all([
-      fetchApi(`/organizations/${encodeURIComponent(orgName)}/workspaces?page[size]=100`),
-      fetchApi(`/workspaces/${workspaceId}/run-triggers`),
-    ])) as [{ data?: WorkspaceSummary[] }, { data?: RunTrigger[] }];
-    setWorkspaces(Array.isArray(workspaceResponse.data) ? workspaceResponse.data : []);
-    setTriggers(Array.isArray(triggerResponse.data) ? triggerResponse.data : []);
-  }, [orgName, workspaceId]);
+  const loadTriggers = useCallback(
+    async (signal?: AbortSignal): Promise<RunTrigger[]> =>
+      fetchAllApiPages<RunTrigger>(`/workspaces/${workspaceId}/run-triggers`, signal),
+    [workspaceId],
+  );
 
   useEffect((): (() => void) => {
-    let active = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     setLoading(true);
     setError("");
-    load()
+    setSelectedSourceId("");
+    setWorkspaces([]);
+    setTriggers([]);
+    setPendingDetach(null);
+    void Promise.all([
+      fetchAllApiPages<WorkspaceSummary>(
+        `/organizations/${encodeURIComponent(orgName)}/workspaces?page[size]=100&fields[workspaces]=name`,
+        signal,
+      ),
+      loadTriggers(signal),
+    ])
+      .then(([sources, rows]): void => {
+        if (signal.aborted) return;
+        setWorkspaces(sources);
+        setTriggers(rows);
+      })
       .catch((caught: unknown): void => {
-        if (active) setError(messageFrom(caught, "Failed to load run triggers"));
+        if (!signal.aborted) setError(messageFrom(caught, "Failed to load run triggers"));
       })
       .finally((): void => {
-        if (active) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       });
     return (): void => {
-      active = false;
+      controller.abort();
     };
-  }, [load]);
+  }, [orgName, loadTriggers]);
 
   const attachedIds = useMemo(
     (): Set<string> =>
@@ -204,7 +216,7 @@ export function WorkspaceRunTriggers({
         body: JSON.stringify({ data: [{ id: selectedSourceId, type: "workspaces" }] }),
       });
       setSelectedSourceId("");
-      await load();
+      setTriggers(await loadTriggers());
     } catch (caught: unknown) {
       setError(messageFrom(caught, "Failed to add run trigger"));
     } finally {

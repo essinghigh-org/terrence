@@ -29,7 +29,7 @@ function Select({
         onValueChange?.(event.target.value);
       }}
       className={cn(
-        "h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 py-1.5 text-base text-foreground shadow-2xs sm:text-sm transition-colors outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:pointer-events-none aria-invalid:border-destructive aria-invalid:focus-visible:ring-destructive/30 disabled:cursor-not-allowed disabled:opacity-50",
+        "h-10 w-full min-w-0 rounded-md border border-input bg-card px-3 py-1.5 text-base text-foreground shadow-[0_1px_2px_hsl(var(--foreground)/.04)] sm:text-sm transition-colors outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/15 disabled:pointer-events-none aria-invalid:border-destructive aria-invalid:focus-visible:ring-destructive/30 disabled:cursor-not-allowed disabled:opacity-50",
         className,
       )}
       {...props}

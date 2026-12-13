@@ -1,5 +1,7 @@
-import { useOutletContext, useSearchParams } from "react-router-dom";
+import { BookOpen } from "lucide-react";
+import { Link, useOutletContext, useSearchParams } from "react-router-dom";
 import { PageHeader, PageShell } from "../components/PageHeader";
+import { buttonVariants } from "../components/ui/button";
 import type { LayoutOutletContext } from "../components/Layout";
 import { InsightLoading, InsightNotice, InsightTabs } from "../components/insights/InsightUI";
 import { OperationsOverview } from "../components/operations/OperationsOverview";
@@ -32,11 +34,16 @@ export function AdminOperationsCenter(): React.JSX.Element {
       </PageShell>
     );
   return (
-    <PageShell variant="wide">
+    <PageShell>
       <PageHeader
         eyebrow="Site administration"
         title="Operations center"
-        description="Inspect execution health, verify recovery evidence and investigate integration failures."
+        action={
+          <Link to="/app/docs/operations" className={buttonVariants({ variant: "outline", size: "sm" })}>
+            <BookOpen aria-hidden="true" />
+            Operations guide
+          </Link>
+        }
       />
       <InsightTabs tabs={TABS} current={tab} />
       {tab === "overview" && <OperationsOverview />}

@@ -54,7 +54,9 @@ export function getActiveUserId(): string | null {
  */
 export function setActiveUserId(userId: string | null | undefined): void {
   const normalized = typeof userId === "string" && userId.trim() !== "" ? userId.trim() : null;
-  if (inMemoryUserId === normalized) return;
+  // A reload can leave a previous user in sessionStorage before any view
+  // has read that identity into memory. Logout must clear it there too.
+  if (getActiveUserId() === normalized) return;
 
   inMemoryUserId = normalized;
   try {

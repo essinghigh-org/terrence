@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { Copy, Pencil, Plus, Trash2 } from "lucide-react";
+import { Copy, Pencil, Plus, Trash2, Settings2, Users, CalendarDays, Server, Layers } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Breadcrumbs, type BreadcrumbItem } from "@/components/Breadcrumbs";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { ErrorPanel } from "@/components/ui/error-panel";
 import { EmptyState } from "@/components/EmptyState";
-import { PageShell } from "@/components/PageHeader";
+import { PageHeader, PageShell, SettingsSection } from "@/components/PageHeader";
 import {
   Dialog,
   DialogContent,
@@ -20,27 +20,17 @@ import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/c
 import { Input } from "@/components/ui/input";
 import { Select, SelectItem } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
-import { StatusBadge } from "@/components/ui/status-badge";
+import { ProjectWorkspaces } from "./ProjectWorkspaces";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { toast } from "@/components/ui/toast";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { fetchApi, fetchAllApiPages } from "@/lib/api";
-import { cn, copyTextToClipboard, formatDate, formatDateTime, formatRelativeTime } from "@/lib/utils";
+import { cn, copyTextToClipboard, formatDate } from "@/lib/utils";
 import { useAgentPools } from "@/hooks/useAgentPools";
 import type { AgentPoolResource } from "@/hooks/useAgentPools";
 import { WorkspaceNotifications } from "@/components/WorkspaceNotifications";
-import { WorkspaceRepositoryLink } from "@/components/WorkspaceRepositoryLink";
-import { isString } from "@/lib/type-guards";
-
-/** Read the data array from a JSON:API list envelope, or [] when absent. */
-function dataArray<T>(response: unknown): T[] {
-  // SAFETY: JSON:API list endpoints return { data: [...] }; Array.isArray
-  // guards the shape and non-array payloads degrade to [].
-  const data = (response as { data?: unknown }).data;
-  // SAFETY: guarded by Array.isArray above; elements are consumed through
-  // the typed caller contract.
-  return Array.isArray(data) ? (data as T[]) : [];
-}
+import { fetchNavigationData, useNavigationSession } from "@/lib/navigation-data";
+import { useUnsavedChangesWarning } from "@/lib/use-unsaved-changes";
 
 export type ProjectSection = "overview" | "workspaces" | "settings" | "variable-sets" | "notifications";
 
@@ -49,6 +39,7 @@ type Project = Readonly<{
   attributes: Readonly<{
     name: string;
     description?: string | null;
+    "is-default"?: boolean;
     "workspace-count"?: number;
     "team-count"?: number;
     "default-execution-mode"?: string;
@@ -57,6 +48,7 @@ type Project = Readonly<{
     permissions?: Readonly<{ "can-update"?: boolean; "can-destroy"?: boolean }>;
   }>;
   relationships?: Readonly<{
+    organization?: Readonly<{ data: Readonly<{ id: string }> }>;
     "default-agent-pool"?: Readonly<{ data?: Readonly<{ id: string }> | null }>;
   }>;
 }>;
@@ -71,24 +63,7 @@ function projectAgentPoolId(project: Project | null): string {
   return project?.relationships?.["default-agent-pool"]?.data?.id ?? "";
 }
 
-type Workspace = Readonly<{
-  id: string;
-  attributes: Readonly<{
-    name: string;
-    locked?: boolean;
-    "vcs-repo"?: Readonly<{
-      identifier: string;
-      "github-app-installation-id"?: string | null;
-    }> | null;
-    "tag-names"?: readonly string[];
-  }>;
-}>;
-
-type RunSummary = Readonly<{
-  id?: string;
-  attributes: Readonly<{ "created-at"?: string; message?: string | null; status: string }>;
-  relationships: Readonly<{ workspace: Readonly<{ data: Readonly<{ id: string }> }> }>;
-}>;
+type Workspace = Readonly<{ id: string; attributes: Readonly<{ name: string }> }>;
 
 type VariableSet = Readonly<{
   id: string;
@@ -111,62 +86,68 @@ const runStatusFilters = {
   completed: ["applied", "planned_and_finished", "discarded", "canceled"],
 };
 
-function LatestChange({ run }: Readonly<{ run: RunSummary | undefined }>): React.JSX.Element {
-  if (run === undefined) return <span className="text-muted-foreground">—</span>;
-  const createdAt = run.attributes["created-at"];
-  return (
-    <div className="max-w-56">
-      <p className="truncate text-sm">{run.attributes.message ?? "Manual run"}</p>
-      {createdAt !== undefined && createdAt !== "" && (
-        <p className="text-xs text-muted-foreground" title={formatDateTime(createdAt, "")}>
-          {formatRelativeTime(createdAt)}
-        </p>
-      )}
-    </div>
-  );
-}
-
-type ProjectDataBundle = {
-  project: Project | null;
-  workspaces: Workspace[];
-  runs: RunSummary[];
-  varsets: VariableSet[];
-};
-
 async function fetchProjectData(
   orgName: string,
   projectId: string,
-  signal: Readonly<AbortSignal> | undefined,
-): Promise<ProjectDataBundle> {
-  const [projectResponse, workspaceResponse, runResponse, varsetResponse] = await Promise.all([
-    fetchApi<{ data?: Project }>(`/projects/${encodeURIComponent(projectId)}`, signal === undefined ? {} : { signal }),
-    // Load EVERY workspace in the project: a project with more than one
-    // page of workspaces must still expose all of them for the exclusion
-    // editor (the notification section renders before/after this load).
-    fetchAllApiPages<Workspace>(
-      `/organizations/${encodeURIComponent(orgName)}/workspaces?page%5Bsize%5D=100&filter%5Bproject%5D%5Bid%5D=${encodeURIComponent(projectId)}`,
-      signal,
-    ),
-    fetchApi(
-      `/organizations/${encodeURIComponent(orgName)}/runs?page%5Bsize%5D=100`,
-      signal === undefined ? {} : { signal },
-    )
-      .then((response): RunSummary[] => dataArray<RunSummary>(response))
-      .catch((): RunSummary[] => []),
-    fetchApi(
-      `/organizations/${encodeURIComponent(orgName)}/varsets?filter%5Bproject%5D%5Bid%5D=${encodeURIComponent(projectId)}`,
-      signal === undefined ? {} : { signal },
-    )
-      .then((response): VariableSet[] => dataArray<VariableSet>(response))
-      .catch((): VariableSet[] => []),
+  section: ProjectSection,
+  signal: AbortSignal,
+): Promise<{ project: Project; workspaces: Workspace[]; varsets: VariableSet[] }> {
+  const base = `/organizations/${encodeURIComponent(orgName)}`;
+  const filter = `page%5Bsize%5D=100&filter%5Bproject%5D%5Bid%5D=${encodeURIComponent(projectId)}`;
+  const [response, workspaces, varsets] = await Promise.all([
+    fetchNavigationData<{ data?: Project }>(`/projects/${encodeURIComponent(projectId)}`, { signal }),
+    // Only the exclusion editor needs the complete workspace list. The
+    // other sections fetch a single visible page with current runs included.
+    section === "notifications"
+      ? fetchAllApiPages<Workspace>(`${base}/workspaces?${filter}&fields%5Bworkspaces%5D=name`, signal)
+      : [],
+    section === "variable-sets" ? fetchAllApiPages<VariableSet>(`${base}/varsets?${filter}`, signal) : [],
   ]);
-  // SAFETY: the project endpoint returns the JSON:API project envelope.
-  return {
-    project: projectResponse.data ?? null,
-    workspaces: workspaceResponse,
-    runs: runResponse,
-    varsets: varsetResponse,
-  };
+  if (response.data?.id !== projectId) throw new Error("Project unavailable.");
+  const owner = response.data.relationships?.organization?.data.id;
+  if (owner !== undefined && owner !== orgName) throw new Error("This project belongs to another organization.");
+  return { project: response.data, workspaces, varsets };
+}
+
+function ProjectMetadata({ project }: Readonly<{ project: Project }>): React.JSX.Element {
+  const { description, "team-count": teams, "created-at": createdAt } = project.attributes;
+  const execution =
+    project.attributes["setting-overwrites"]?.["execution-mode"] === true
+      ? project.attributes["default-execution-mode"]
+      : "Organization default";
+  return (
+    <>
+      {description != null && description !== "" && (
+        <span className="mb-2 block [overflow-wrap:anywhere]">{description}</span>
+      )}
+      <span className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
+        <span className="inline-flex min-w-0 items-center gap-1">
+          <code className="select-all font-mono [overflow-wrap:anywhere]">{project.id}</code>
+          <CopyProjectId projectId={project.id} />
+        </span>
+        {teams !== undefined && (
+          <span className="inline-flex items-center gap-1.5">
+            <Users className="size-3.5" aria-hidden="true" />
+            {teams} team{teams === 1 ? "" : "s"}
+          </span>
+        )}
+        {execution !== undefined && (
+          <span className="inline-flex items-center gap-1.5">
+            <Server className="size-3.5" aria-hidden="true" />
+            {execution === "Organization default"
+              ? "Inherits execution mode"
+              : `${execution[0]?.toUpperCase() ?? ""}${execution.slice(1)} execution`}
+          </span>
+        )}
+        {createdAt !== undefined && (
+          <span className="inline-flex items-center gap-1.5">
+            <CalendarDays className="size-3.5" aria-hidden="true" />
+            Created {formatDate(createdAt)}
+          </span>
+        )}
+      </span>
+    </>
+  );
 }
 
 function ProjectHeader({
@@ -186,57 +167,42 @@ function ProjectHeader({
   isSettings: boolean;
   onEditRequest: (project: Project) => void;
 }>): React.JSX.Element {
-  const crumbs: readonly BreadcrumbItem[] = [
-    { label: "Projects", to: `${orgPath}/projects` },
-    ...(project === null
-      ? [{ label: "Loading…" }]
-      : isSettings
-        ? [{ label: project.attributes.name, to: projectPath }, { label: "Settings" }]
-        : [{ label: project.attributes.name }]),
-  ];
+  const title = project?.attributes.name ?? "Project";
   return (
-    <header className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-6">
-      <div className="min-w-0">
-        <Breadcrumbs items={crumbs} />
-        <div className="flex items-center gap-3">
-          <h1 className="truncate text-3xl font-bold tracking-tight text-foreground">
-            {project === null ? "Project" : project.attributes.name}
-          </h1>
-          {project?.attributes["workspace-count"] !== undefined && (
-            <Badge variant="secondary">
-              {project.attributes["workspace-count"]} workspace{project.attributes["workspace-count"] === 1 ? "" : "s"}
-            </Badge>
-          )}
-        </div>
-        <p className="mt-1 max-w-3xl text-pretty text-sm text-muted-foreground">
-          {project?.attributes.description ?? "No description provided."}
-        </p>
-        {project !== null && (
-          <div className="mt-1 flex items-center gap-1 text-xs text-muted-foreground">
-            <span>ID:</span>
-            <code className="select-all font-mono">{project.id}</code>
-            <CopyProjectId projectId={project.id} />
+    <PageHeader
+      breadcrumbs={[
+        { label: "Projects", to: `${orgPath}/projects` },
+        ...(isSettings ? [{ label: title, to: projectPath }, { label: "Settings" }] : [{ label: title }]),
+      ]}
+      title={<span className="[overflow-wrap:anywhere]">{title}</span>}
+      description={project === null ? undefined : <ProjectMetadata project={project} />}
+      action={
+        project === null ? undefined : activeSection === "settings" ? (
+          <Link to={`${projectPath}/workspaces`} className={buttonVariants({ variant: "outline" })}>
+            <Layers data-icon="inline-start" />
+            View workspaces
+          </Link>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            {canUpdate && (
+              <Button
+                variant="outline"
+                onClick={(): void => {
+                  onEditRequest(project);
+                }}
+              >
+                <Pencil data-icon="inline-start" />
+                Edit project
+              </Button>
+            )}
+            <Link to={`${projectPath}/settings`} className={buttonVariants({ variant: "outline" })}>
+              <Settings2 data-icon="inline-start" />
+              Settings
+            </Link>
           </div>
-        )}
-      </div>
-      <div className="flex shrink-0 items-center gap-2">
-        {project !== null && canUpdate && activeSection !== "settings" && (
-          <Button
-            variant="outline"
-            onClick={(): void => {
-              onEditRequest(project);
-            }}
-          >
-            <Pencil data-icon="inline-start" />
-            Edit project
-          </Button>
-        )}
-        <Link to={`${projectPath}/workspaces`} className={buttonVariants()}>
-          <Plus data-icon="inline-start" />
-          View workspaces
-        </Link>
-      </div>
-    </header>
+        )
+      }
+    />
   );
 }
 
@@ -304,166 +270,6 @@ function ProjectTabs({
   );
 }
 
-function WorkspaceTable({
-  orgPath,
-  workspaces,
-  latestRuns,
-}: Readonly<{
-  orgPath: string;
-  workspaces: readonly Workspace[];
-  latestRuns: ReadonlyMap<string, RunSummary>;
-}>): React.JSX.Element {
-  return (
-    <Table>
-      <TableHeader>
-        <TableRow>
-          <TableHead>Workspace name</TableHead>
-          <TableHead>Repository</TableHead>
-          <TableHead>Latest change</TableHead>
-          <TableHead>Status</TableHead>
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {workspaces.map(
-          (workspace): React.JSX.Element => (
-            <TableRow key={workspace.id}>
-              <TableCell>
-                <Link
-                  to={`${orgPath}/workspaces/${encodeURIComponent(workspace.attributes.name)}`}
-                  className="font-semibold text-primary hover:underline"
-                >
-                  {workspace.attributes.name}
-                </Link>
-                {workspace.attributes.locked === true && (
-                  <Badge variant="outline" className="ml-2">
-                    Locked
-                  </Badge>
-                )}
-              </TableCell>
-              <TableCell>
-                <WorkspaceRepositoryLink repo={workspace.attributes["vcs-repo"]} />
-              </TableCell>
-              <TableCell>
-                <LatestChange run={latestRuns.get(workspace.id)} />
-              </TableCell>
-              <TableCell>
-                {latestRuns.get(workspace.id) === undefined ? (
-                  <span className="text-muted-foreground">No runs</span>
-                ) : (
-                  <StatusBadge status={latestRuns.get(workspace.id)?.attributes.status} />
-                )}
-              </TableCell>
-            </TableRow>
-          ),
-        )}
-      </TableBody>
-    </Table>
-  );
-}
-
-function ProjectOverview({
-  project,
-  orgPath,
-  projectPath,
-  workspaces,
-  latestRuns,
-}: Readonly<{
-  project: Project | null;
-  orgPath: string;
-  projectPath: string;
-  workspaces: readonly Workspace[];
-  latestRuns: ReadonlyMap<string, RunSummary>;
-}>): React.JSX.Element {
-  return (
-    <div className="flex flex-col gap-6">
-      <Card>
-        <CardHeader>
-          <CardTitle>Project details</CardTitle>
-          <CardDescription>Organize workspaces under this project.</CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-4 sm:grid-cols-3">
-          <div>
-            <p className="text-xs font-medium text-muted-foreground">Workspaces</p>
-            <p className="mt-1 text-2xl font-bold">{project?.attributes["workspace-count"] ?? 0}</p>
-          </div>
-          <div>
-            <p className="text-xs font-medium text-muted-foreground">Teams</p>
-            <p className="mt-1 text-2xl font-bold">{project?.attributes["team-count"] ?? 0}</p>
-          </div>
-          <div>
-            <p className="text-xs font-medium text-muted-foreground">Created</p>
-            <p className="mt-1 text-sm">{formatDate(project?.attributes["created-at"])}</p>
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Workspaces recently updated</CardTitle>
-          <CardDescription>
-            <Link to={`${projectPath}/workspaces`} className="text-primary hover:underline">
-              View all workspaces
-            </Link>
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="p-0">
-          {workspaces.length === 0 ? (
-            <EmptyState
-              compact
-              illustration="empty"
-              headingLevel="h3"
-              title="No workspaces in this project yet"
-              description="A workspace holds the code, state and run history for one piece of infrastructure."
-              actionLabel="Add a workspace"
-              actionHref={`${orgPath}/workspaces`}
-              docsHref="/app/docs/workspaces"
-            />
-          ) : (
-            <WorkspaceTable orgPath={orgPath} workspaces={workspaces.slice(0, 10)} latestRuns={latestRuns} />
-          )}
-        </CardContent>
-      </Card>
-    </div>
-  );
-}
-
-function ProjectWorkspacesTab({
-  orgPath,
-  workspaces,
-  latestRuns,
-}: Readonly<{
-  orgPath: string;
-  workspaces: readonly Workspace[];
-  latestRuns: ReadonlyMap<string, RunSummary>;
-}>): React.JSX.Element {
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Workspaces</CardTitle>
-        <CardDescription>
-          {workspaces.length} workspace{workspaces.length === 1 ? "" : "s"} in this project.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="p-0">
-        {workspaces.length === 0 ? (
-          <EmptyState
-            compact
-            illustration="empty"
-            headingLevel="h3"
-            title="No workspaces in this project yet"
-            description="A workspace holds the code, state and run history for one piece of infrastructure."
-            actionLabel="Add a workspace"
-            actionHref={`${orgPath}/workspaces`}
-            docsHref="/app/docs/workspaces"
-          />
-        ) : (
-          <WorkspaceTable orgPath={orgPath} workspaces={workspaces} latestRuns={latestRuns} />
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
 function ProjectVariableSets({
   orgPath,
   projectId,
@@ -477,15 +283,14 @@ function ProjectVariableSets({
 }>): React.JSX.Element {
   return (
     <Card>
-      <CardHeader className="flex flex-row items-start justify-between gap-4">
-        <div className="flex flex-col gap-1">
-          <CardTitle>Variable sets</CardTitle>
-          <CardDescription>Reusable bundles of variables, shared by every workspace in this project.</CardDescription>
-        </div>
-        <Button type="button" onClick={onNew}>
-          <Plus data-icon="inline-start" />
-          New variable set
-        </Button>
+      <CardHeader className="flex flex-wrap items-center justify-between gap-4">
+        <h2 className="font-heading text-base font-semibold">Variable sets</h2>
+        {variableSets.length > 0 && (
+          <Button type="button" onClick={onNew}>
+            <Plus data-icon="inline-start" />
+            New variable set
+          </Button>
+        )}
       </CardHeader>
       <CardContent className="p-0">
         {variableSets.length === 0 ? (
@@ -493,10 +298,9 @@ function ProjectVariableSets({
             compact
             headingLevel="h3"
             title="No variable sets yet"
-            description="A variable set is a reusable bundle of Terraform variables and environment variables that several workspaces can share, so credentials and common settings live in one place."
+            description="Share Terraform and environment variables across workspaces in this project."
             actionLabel="New variable set"
             onAction={onNew}
-            docsHref={`${orgPath}/variable-sets`}
           />
         ) : (
           <Table>
@@ -512,7 +316,7 @@ function ProjectVariableSets({
               {variableSets.map(
                 (vs): React.JSX.Element => (
                   <TableRow key={vs.id}>
-                    <TableCell className="font-medium">
+                    <TableCell className="font-medium whitespace-normal [overflow-wrap:anywhere]">
                       <Link to={`${orgPath}/variable-sets`} className="text-primary hover:underline">
                         {vs.attributes.name}
                       </Link>
@@ -543,7 +347,33 @@ function ProjectVariableSets({
   );
 }
 
+function projectSettingsChanged(
+  project: Project | null,
+  name: string,
+  description: string,
+  overridden: boolean,
+  mode: ExecutionMode,
+  poolId: string,
+): boolean {
+  if (project === null) return false;
+  const original = project.attributes;
+  return (
+    name !== original.name ||
+    description !== (original.description ?? "") ||
+    overridden !== (original["setting-overwrites"]?.["execution-mode"] === true) ||
+    (overridden &&
+      (mode !== parseExecutionMode(original["default-execution-mode"]) ||
+        (mode === "agent" && poolId !== projectAgentPoolId(project))))
+  );
+}
+
+function withConfiguredPool(pools: readonly AgentPoolResource[], id: string): readonly AgentPoolResource[] {
+  if (id === "" || pools.some((pool): boolean => pool.id === id)) return pools;
+  return [{ id, attributes: { name: `Configured pool (${id})` } }, ...pools];
+}
+
 function ProjectSettingsForm({
+  project,
   name,
   onNameChange,
   description,
@@ -564,6 +394,7 @@ function ProjectSettingsForm({
   onSubmit,
   onDeleteRequest,
 }: Readonly<{
+  project: Project | null;
   name: string;
   onNameChange: (value: string) => void;
   description: string;
@@ -584,32 +415,40 @@ function ProjectSettingsForm({
   onSubmit: (event: React.SyntheticEvent) => Promise<void>;
   onDeleteRequest: () => void;
 }>): React.JSX.Element {
-  const agentPoolOptions: AgentPoolResource[] =
-    defaultAgentPoolId !== "" && !agentPools.some((pool): boolean => pool.id === defaultAgentPoolId)
-      ? [
-          {
-            id: defaultAgentPoolId,
-            attributes: { name: `Configured pool (${defaultAgentPoolId})` },
-          },
-          ...agentPools,
-        ]
-      : [...agentPools];
+  const dirty = projectSettingsChanged(
+    project,
+    name,
+    description,
+    executionModeOverridden,
+    defaultExecutionMode,
+    defaultAgentPoolId,
+  );
+  useUnsavedChangesWarning(dirty);
+  const agentPoolOptions = withConfiguredPool(agentPools, defaultAgentPoolId);
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>General settings</CardTitle>
-        <CardDescription>
-          Set the default execution mode and agent pool for workspaces in this project. Workspaces can override these
-          defaults.
-        </CardDescription>
-      </CardHeader>
-      <CardContent>
-        <form onSubmit={onSubmit} className="flex flex-col gap-4">
+    <div className="space-y-6">
+      <form onSubmit={onSubmit}>
+        <SettingsSection
+          title="General settings"
+          description={
+            canUpdate
+              ? "Workspaces inherit these settings unless they override them."
+              : "You have read-only access to these settings."
+          }
+          footer={
+            canUpdate && (
+              <Button type="submit" disabled={saving}>
+                {saving ? "Saving…" : "Save changes"}
+              </Button>
+            )
+          }
+        >
           <FieldGroup>
             <Field>
               <FieldLabel htmlFor="project-edit-name">Project name</FieldLabel>
               <Input
                 id="project-edit-name"
+                disabled={!canUpdate}
                 name="project-name"
                 autoComplete="off"
                 spellCheck={false}
@@ -624,6 +463,7 @@ function ProjectSettingsForm({
               <FieldLabel htmlFor="project-edit-description">Project description (Optional)</FieldLabel>
               <Input
                 id="project-edit-description"
+                disabled={!canUpdate}
                 name="project-description"
                 autoComplete="off"
                 spellCheck={false}
@@ -690,20 +530,23 @@ function ProjectSettingsForm({
             )}
           </FieldGroup>
           {formError !== "" && <FieldError>{formError}</FieldError>}
-          <div className="flex gap-2">
-            <Button type="submit" disabled={saving || !canUpdate}>
-              {saving ? "Saving…" : "Save changes"}
-            </Button>
-            {canDestroy && (
-              <Button type="button" variant="destructive" onClick={onDeleteRequest}>
-                <Trash2 data-icon="inline-start" />
-                Delete project
-              </Button>
-            )}
-          </div>
-        </form>
-      </CardContent>
-    </Card>
+        </SettingsSection>
+      </form>
+      {canDestroy && (
+        <SettingsSection
+          title="Delete project"
+          tone="danger"
+          description={
+            dirty ? "Save your changes before deleting this project." : "This permanently removes the empty project."
+          }
+        >
+          <Button type="button" disabled={dirty || saving} variant="destructive" onClick={onDeleteRequest}>
+            <Trash2 data-icon="inline-start" />
+            Delete project
+          </Button>
+        </SettingsSection>
+      )}
+    </div>
   );
 }
 
@@ -800,7 +643,10 @@ function ProjectDeleteConfirm({
       onOpenChange={onOpenChange}
       title="Delete project"
       description={`Permanently delete "${projectName ?? "this project"}"? Only empty projects can be deleted.`}
-      confirmText={deleting ? "Deleting…" : "Delete project"}
+      confirmText="Delete project"
+      confirmVariant="destructive"
+      requireText={projectName}
+      loading={deleting}
       onConfirm={onConfirm}
     />
   );
@@ -886,152 +732,62 @@ function ProjectCreateVsDialog({
   );
 }
 
-function resolveActiveSection(
-  sectionProp: ProjectSection | undefined,
-  embeddedSection: ProjectSection,
-): ProjectSection {
-  return sectionProp ?? embeddedSection;
-}
-
 function projectPermissions(project: Project | null): Readonly<{ canUpdate: boolean; canDestroy: boolean }> {
   const permissions = project?.attributes.permissions;
   return {
     canUpdate: permissions?.["can-update"] === true,
-    canDestroy: permissions?.["can-destroy"] === true,
+    canDestroy:
+      permissions?.["can-destroy"] === true &&
+      project?.attributes["is-default"] !== true &&
+      (project?.attributes["workspace-count"] ?? 0) === 0,
   };
 }
 
-function shouldQueryAgentPools(canUpdate: boolean, overridden: boolean, mode: ExecutionMode): boolean {
-  return canUpdate && overridden && mode === "agent";
+function workspaceSection(section: ProjectSection): section is "overview" | "workspaces" {
+  return section === "overview" || section === "workspaces";
 }
 
-function ProjectSectionBody({
-  activeSection,
-  projectId,
-  project,
-  orgPath,
-  projectPath,
-  workspaces,
-  latestRuns,
-  variableSets,
-  name,
-  onNameChange,
-  description,
-  onDescriptionChange,
-  executionModeOverridden,
-  onExecutionModeOverriddenChange,
-  defaultExecutionMode,
-  onDefaultExecutionModeChange,
-  defaultAgentPoolId,
-  onDefaultAgentPoolIdChange,
-  agentPools,
-  agentPoolsLoading,
-  agentPoolsError,
-  formError,
-  saving,
-  canUpdate,
-  canDestroy,
-  onSubmitSettings,
-  onDeleteRequest,
-  onNewVariableSet,
-}: Readonly<{
-  activeSection: ProjectSection;
-  projectId: string | undefined;
-  project: Project | null;
-  orgPath: string;
-  projectPath: string;
-  workspaces: readonly Workspace[];
-  latestRuns: ReadonlyMap<string, RunSummary>;
-  variableSets: readonly VariableSet[];
-  name: string;
-  onNameChange: (value: string) => void;
-  description: string;
-  onDescriptionChange: (value: string) => void;
-  executionModeOverridden: boolean;
-  onExecutionModeOverriddenChange: (overridden: boolean) => void;
-  defaultExecutionMode: ExecutionMode;
-  onDefaultExecutionModeChange: (mode: ExecutionMode) => void;
-  defaultAgentPoolId: string;
-  onDefaultAgentPoolIdChange: (value: string) => void;
-  agentPools: readonly AgentPoolResource[];
-  agentPoolsLoading: boolean;
-  agentPoolsError: string;
-  formError: string;
-  saving: boolean;
-  canUpdate: boolean;
-  canDestroy: boolean;
-  onSubmitSettings: (event: React.SyntheticEvent) => Promise<void>;
-  onDeleteRequest: () => void;
-  onNewVariableSet: () => void;
-}>): React.JSX.Element {
-  if (activeSection === "overview") {
-    return (
-      <ProjectOverview
-        project={project}
-        orgPath={orgPath}
-        projectPath={projectPath}
-        workspaces={workspaces}
-        latestRuns={latestRuns}
-      />
-    );
-  }
-  if (activeSection === "workspaces") {
-    return <ProjectWorkspacesTab orgPath={orgPath} workspaces={workspaces} latestRuns={latestRuns} />;
-  }
-  if (activeSection === "notifications" && projectId !== undefined) {
-    return <WorkspaceNotifications projectId={projectId} projectWorkspaces={workspaces} />;
-  }
-  if (activeSection === "variable-sets") {
-    return (
-      <ProjectVariableSets
-        orgPath={orgPath}
-        projectId={projectId}
-        variableSets={variableSets}
-        onNew={onNewVariableSet}
-      />
-    );
-  }
+export function ProjectDetail({ section }: Readonly<{ section?: ProjectSection }>): React.JSX.Element {
+  const { orgName = "", projectId = "" } = useParams<{ orgName: string; projectId: string }>();
+  const session = useNavigationSession();
+  const [embeddedSection, setEmbeddedSection] = useState<ProjectSection>("overview");
+  const activeSection = section ?? embeddedSection;
   return (
-    <ProjectSettingsForm
-      name={name}
-      onNameChange={onNameChange}
-      description={description}
-      onDescriptionChange={onDescriptionChange}
-      executionModeOverridden={executionModeOverridden}
-      onExecutionModeOverriddenChange={onExecutionModeOverriddenChange}
-      defaultExecutionMode={defaultExecutionMode}
-      onDefaultExecutionModeChange={onDefaultExecutionModeChange}
-      defaultAgentPoolId={defaultAgentPoolId}
-      onDefaultAgentPoolIdChange={onDefaultAgentPoolIdChange}
-      agentPools={agentPools}
-      agentPoolsLoading={agentPoolsLoading}
-      agentPoolsError={agentPoolsError}
-      formError={formError}
-      saving={saving}
-      canUpdate={canUpdate}
-      canDestroy={canDestroy}
-      onSubmit={onSubmitSettings}
-      onDeleteRequest={onDeleteRequest}
+    <ProjectPage
+      key={JSON.stringify([session, orgName, projectId, activeSection])}
+      orgName={orgName}
+      projectId={projectId}
+      activeSection={activeSection}
+      embedded={section === undefined}
+      setEmbeddedSection={setEmbeddedSection}
     />
   );
 }
 
-export function ProjectDetail({ section: sectionProp }: Readonly<{ section?: ProjectSection }>): React.JSX.Element {
-  const { orgName: rawOrgName, projectId } = useParams<{ orgName: string; projectId: string }>();
-  const orgName = rawOrgName ?? "";
+function ProjectPage({
+  orgName,
+  projectId,
+  activeSection,
+  embedded,
+  setEmbeddedSection,
+}: Readonly<{
+  orgName: string;
+  projectId: string;
+  activeSection: ProjectSection;
+  embedded: boolean;
+  setEmbeddedSection: (section: ProjectSection) => void;
+}>): React.JSX.Element {
   const navigate = useNavigate();
   const orgPath = `/app/${encodeURIComponent(orgName)}`;
-  const projectPath = `${orgPath}/projects/${encodeURIComponent(projectId ?? "")}`;
+  const projectPath = `${orgPath}/projects/${encodeURIComponent(projectId)}`;
   const projectSettingsPath = `${projectPath}/settings`;
 
   const [project, setProject] = useState<Project | null>(null);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
-  const [latestRuns, setLatestRuns] = useState<ReadonlyMap<string, RunSummary>>(new Map());
   const [variableSets, setVariableSets] = useState<VariableSet[]>([]);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState("");
-  const [embeddedSection, setEmbeddedSection] = useState<ProjectSection>("overview");
-  const activeSection = resolveActiveSection(sectionProp, embeddedSection);
+  const [loadError, setLoadError] = useState<Error | null>(null);
+  const [revision, setRevision] = useState(0);
 
   // Edit dialog state
   const [editOpen, setEditOpen] = useState(false);
@@ -1052,77 +808,59 @@ export function ProjectDetail({ section: sectionProp }: Readonly<{ section?: Pro
   const [vsError, setVsError] = useState("");
   const [savingVs, setSavingVs] = useState(false);
 
-  const loadData = useCallback(
-    async (signal?: Readonly<AbortSignal>): Promise<void> => {
-      if (projectId === undefined) return;
-      setLoading(true);
-      setLoadError("");
-      try {
-        const bundle = await fetchProjectData(orgName, projectId, signal);
-        if (signal?.aborted === true) return;
-        const loadedProject = bundle.project;
-        setProject(loadedProject);
-        if (loadedProject !== null) {
-          setName(loadedProject.attributes.name);
-          setDescription(loadedProject.attributes.description ?? "");
-          setDefaultExecutionMode(parseExecutionMode(loadedProject.attributes["default-execution-mode"]));
-          setExecutionModeOverridden(loadedProject.attributes["setting-overwrites"]?.["execution-mode"] === true);
-          setDefaultAgentPoolId(projectAgentPoolId(loadedProject));
-        }
-        setWorkspaces(bundle.workspaces);
-        setVariableSets(bundle.varsets);
-        const byWorkspace = new Map<string, RunSummary>();
-        for (const run of bundle.runs) {
-          const wsId = run.relationships.workspace.data.id;
-          if (!byWorkspace.has(wsId)) byWorkspace.set(wsId, run);
-        }
-        setLatestRuns(byWorkspace);
-      } catch (error: unknown) {
-        if (signal?.aborted === true) return;
-        setLoadError(error instanceof Error ? error.message : "Could not load project");
-      } finally {
-        if (signal?.aborted !== true) setLoading(false);
-      }
-    },
-    [orgName, projectId],
-  );
+  const loadFields = useCallback((loaded: Project): void => {
+    setProject(loaded);
+    setName(loaded.attributes.name);
+    setDescription(loaded.attributes.description ?? "");
+    setDefaultExecutionMode(parseExecutionMode(loaded.attributes["default-execution-mode"]));
+    setExecutionModeOverridden(loaded.attributes["setting-overwrites"]?.["execution-mode"] === true);
+    setDefaultAgentPoolId(projectAgentPoolId(loaded));
+  }, []);
 
   useEffect((): (() => void) => {
     const controller = new AbortController();
-    if (projectId !== undefined) void loadData(controller.signal);
+    const { signal } = controller;
+    setLoading(true);
+    setLoadError(null);
+    void fetchProjectData(orgName, projectId, activeSection, signal)
+      .then(({ project: loaded, workspaces: choices, varsets }): void => {
+        if (signal.aborted) return;
+        loadFields(loaded);
+        setWorkspaces(choices);
+        setVariableSets(varsets);
+      })
+      .catch((error: unknown): void => {
+        if (!signal.aborted) setLoadError(error instanceof Error ? error : new Error("Could not load project."));
+      })
+      .finally((): void => {
+        if (!signal.aborted) setLoading(false);
+      });
     return (): void => {
       controller.abort();
     };
-  }, [loadData, projectId]);
-
-  useEffect((): void => {
-    setEditOpen(false);
-    setDeleteOpen(false);
-  }, [projectId]);
+  }, [orgName, projectId, activeSection, revision, loadFields]);
 
   const { canUpdate, canDestroy } = projectPermissions(project);
   const projectName = project?.attributes.name;
-  const agentPoolsState = useAgentPools(
-    orgName,
-    shouldQueryAgentPools(canUpdate, executionModeOverridden, defaultExecutionMode),
-  );
+  const projectOverride = activeSection === "settings" && executionModeOverridden;
+  const agentExecution = projectOverride && defaultExecutionMode === "agent";
+  const agentPoolsState = useAgentPools(orgName, canUpdate && agentExecution);
 
   const saveProject = async (event: React.SyntheticEvent): Promise<void> => {
     event.preventDefault();
-    if (project === null || !canUpdate || !isString(projectId)) return;
+    if (project === null || !canUpdate || saving) return;
     if (name.trim() === "") {
       setFormError("Name is required");
       return;
     }
-    if (executionModeOverridden && defaultExecutionMode === "agent" && defaultAgentPoolId === "") {
+    if (agentExecution && defaultAgentPoolId === "") {
       setFormError("Select an agent pool for agent execution mode");
       return;
     }
     setSaving(true);
     setFormError("");
     try {
-      // SAFETY: the endpoint contract returns { data: Project } on success.
-      const response = (await fetchApi(`/projects/${encodeURIComponent(projectId)}`, {
+      const response = await fetchApi<{ data: Project }>(`/projects/${encodeURIComponent(projectId)}`, {
         method: "PATCH",
         body: JSON.stringify({
           data: {
@@ -1131,24 +869,28 @@ export function ProjectDetail({ section: sectionProp }: Readonly<{ section?: Pro
             attributes: {
               name: name.trim(),
               description: description.trim() === "" ? null : description.trim(),
-              "default-execution-mode": defaultExecutionMode,
-              "setting-overwrites": { "execution-mode": executionModeOverridden },
+              ...(activeSection === "settings"
+                ? {
+                    "default-execution-mode": defaultExecutionMode,
+                    "setting-overwrites": { "execution-mode": executionModeOverridden },
+                  }
+                : {}),
             },
-            relationships: executionModeOverridden
+            relationships: projectOverride
               ? {
                   "default-agent-pool": {
-                    data: defaultExecutionMode === "agent" ? { id: defaultAgentPoolId, type: "agent-pools" } : null,
+                    data: agentExecution ? { id: defaultAgentPoolId, type: "agent-pools" } : null,
                   },
                 }
               : {},
           },
         }),
-      })) as { data?: Project };
-      const savedProject = response.data ?? project;
-      setProject(savedProject);
-      setDefaultExecutionMode(parseExecutionMode(savedProject.attributes["default-execution-mode"]));
-      setExecutionModeOverridden(savedProject.attributes["setting-overwrites"]?.["execution-mode"] === true);
-      setDefaultAgentPoolId(projectAgentPoolId(savedProject));
+      });
+      const savedProject = response.data;
+      loadFields({
+        ...savedProject,
+        attributes: { ...savedProject.attributes, permissions: project.attributes.permissions ?? {} },
+      });
       setEditOpen(false);
       toast.add({ title: "Project updated", type: "success" });
     } catch (error: unknown) {
@@ -1159,7 +901,7 @@ export function ProjectDetail({ section: sectionProp }: Readonly<{ section?: Pro
   };
 
   const deleteProject = async (): Promise<void> => {
-    if (projectId === undefined) return;
+    if (!canDestroy || deleting) return;
     setDeleting(true);
     try {
       await fetchApi(`/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" });
@@ -1179,7 +921,7 @@ export function ProjectDetail({ section: sectionProp }: Readonly<{ section?: Pro
 
   const createVariableSet = async (event: React.SyntheticEvent): Promise<void> => {
     event.preventDefault();
-    if (projectId === undefined || vsName.trim() === "") return;
+    if (savingVs || vsName.trim() === "") return;
     setSavingVs(true);
     setVsError("");
     try {
@@ -1240,8 +982,7 @@ export function ProjectDetail({ section: sectionProp }: Readonly<{ section?: Pro
     { id: "workspaces", label: "Workspaces" },
     { id: "settings", label: "Settings" },
   ];
-  const isSettings =
-    activeSection === "settings" || activeSection === "variable-sets" || activeSection === "notifications";
+  const isSettings = !workspaceSection(activeSection);
 
   // Settings sections are forms, so they take the narrower form measure —
   // the same rule WorkspaceDetail follows, so the two detail pages don't
@@ -1258,40 +999,43 @@ export function ProjectDetail({ section: sectionProp }: Readonly<{ section?: Pro
         onEditRequest={handleEditRequest}
       />
 
-      {sectionProp === undefined && (
+      {embedded && (
         <ProjectTabs tabs={tabs} activeSection={activeSection} isSettings={isSettings} onSelect={handleSelectTab} />
       )}
 
       <div>
         {loading ? (
           <Spinner className="mx-auto my-12" />
-        ) : loadError !== "" && project === null ? (
-          <div
-            role="alert"
-            className="rounded-md border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive"
-          >
-            Could not load project: {loadError}
-            <Button
-              size="sm"
-              variant="outline"
-              className="ml-3"
-              onClick={(): void => {
-                void loadData();
-              }}
-            >
-              Try again
-            </Button>
-          </div>
-        ) : (
-          <ProjectSectionBody
-            activeSection={activeSection}
-            projectId={projectId}
-            project={project}
+        ) : loadError !== null ? (
+          <ErrorPanel
+            title="Could not load project"
+            error={loadError}
+            onRetry={(): void => {
+              setRevision(revision + 1);
+            }}
+          />
+        ) : workspaceSection(activeSection) ? (
+          <Card className="pb-0">
+            <CardHeader className="flex flex-row flex-wrap items-center gap-2">
+              <h2 className="font-heading text-base font-semibold">Workspaces</h2>
+              {project?.attributes["workspace-count"] !== undefined && (
+                <Badge variant="secondary">{project.attributes["workspace-count"]}</Badge>
+              )}
+            </CardHeader>
+            <ProjectWorkspaces mode={activeSection} orgName={orgName} projectId={projectId} />
+          </Card>
+        ) : activeSection === "notifications" ? (
+          <WorkspaceNotifications projectId={projectId} projectWorkspaces={workspaces} />
+        ) : activeSection === "variable-sets" ? (
+          <ProjectVariableSets
             orgPath={orgPath}
-            projectPath={projectPath}
-            workspaces={workspaces}
-            latestRuns={latestRuns}
+            projectId={projectId}
             variableSets={variableSets}
+            onNew={handleNewVariableSet}
+          />
+        ) : (
+          <ProjectSettingsForm
+            project={project}
             name={name}
             onNameChange={setName}
             description={description}
@@ -1309,11 +1053,10 @@ export function ProjectDetail({ section: sectionProp }: Readonly<{ section?: Pro
             saving={saving}
             canUpdate={canUpdate}
             canDestroy={canDestroy}
-            onSubmitSettings={saveProject}
+            onSubmit={saveProject}
             onDeleteRequest={(): void => {
               setDeleteOpen(true);
             }}
-            onNewVariableSet={handleNewVariableSet}
           />
         )}
       </div>

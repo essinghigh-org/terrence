@@ -62,16 +62,18 @@ export function PageShell({ children, className, variant = "standard", ...props 
 
 export function PageHeader({ action, breadcrumbs, description, eyebrow, title }: PageHeaderProps): React.JSX.Element {
   return (
-    <header className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-6">
-      <div className="min-w-0">
+    <header className="flex flex-wrap items-center justify-between gap-x-6 gap-y-4">
+      <div className="min-w-0 flex-1 basis-64">
         {breadcrumbs !== undefined && breadcrumbs.length > 0 && <Breadcrumbs items={breadcrumbs} />}
         {eyebrow !== undefined && <div className="mb-3 text-xs font-medium text-muted-foreground">{eyebrow}</div>}
-        <h1 className="font-heading text-balance text-3xl font-bold tracking-tight text-foreground">{title}</h1>
+        <h1 className="font-heading text-balance text-[1.65rem] leading-tight font-bold tracking-[-0.04em] sm:text-3xl text-foreground">
+          {title}
+        </h1>
         {description !== undefined && (
-          <p className="mt-2 max-w-3xl text-pretty text-sm leading-relaxed text-muted-foreground">{description}</p>
+          <p className="mt-1.5 max-w-[68ch] text-pretty text-sm leading-relaxed text-muted-foreground">{description}</p>
         )}
       </div>
-      {action !== undefined && <div className="flex shrink-0 items-center gap-2">{action}</div>}
+      {action !== undefined && <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{action}</div>}
     </header>
   );
 }
@@ -82,7 +84,7 @@ export function PageHeader({ action, breadcrumbs, description, eyebrow, title }:
  * index rather than a single narrow column of stacked cards.
  *
  * The rail is a container query, not a viewport one. What decides whether two
- * columns fit is the width of this card, and with a permanent 280px sidebar
+ * columns fit is the width of this card, and with a permanent sidebar
  * that is not a function of the viewport: a `lg:` breakpoint would split the
  * card into columns while the content area was still narrow. Keying off the
  * card's own width also makes the component reusable anywhere.
@@ -105,7 +107,10 @@ export function SettingsSection({
           {createElement(
             headingLevel,
             {
-              className: cn("font-heading text-base font-medium leading-snug", tone === "danger" && "text-destructive"),
+              className: cn(
+                "font-heading text-base font-semibold leading-snug",
+                tone === "danger" && "text-destructive",
+              ),
             },
             title,
           )}

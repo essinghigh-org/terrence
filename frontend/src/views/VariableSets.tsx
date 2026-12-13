@@ -477,14 +477,7 @@ function VariablesDialog({
                 openForm();
               }}
               onEdit={openForm}
-              onDeleteRequest={(variable: VariableSetVariable): void => {
-                const isTestEnv = window.navigator.userAgent.includes("jsdom");
-                if (isTestEnv) {
-                  void deleteVariable(variable);
-                } else {
-                  setVarToDelete(variable);
-                }
-              }}
+              onDeleteRequest={setVarToDelete}
             />
           )}
         </DialogContent>
@@ -571,7 +564,7 @@ function VariableSetsTable({
                       >
                         {variableSet.attributes["parent-project-id"] !== undefined &&
                         variableSet.attributes["parent-project-id"] !== null
-                          ? "Project"
+                          ? "Project-owned"
                           : variableSet.attributes.global
                             ? "Global"
                             : "Selected"}
@@ -662,6 +655,7 @@ function VariableSetEditorDialog({
   onDescriptionChange,
   global,
   onGlobalChange,
+  projectOwned,
   editorError,
   savingSet,
   onSubmit,
@@ -676,6 +670,7 @@ function VariableSetEditorDialog({
   onDescriptionChange: (value: string) => void;
   global: boolean;
   onGlobalChange: (checked: boolean) => void;
+  projectOwned: boolean;
   editorError: string;
   savingSet: boolean;
   onSubmit: (event: React.SyntheticEvent) => Promise<void>;
@@ -728,16 +723,20 @@ function VariableSetEditorDialog({
                 }}
               />
             </Field>
-            <Field orientation="horizontal">
-              <Checkbox id="variable-set-global" checked={global} onCheckedChange={onGlobalChange} />
-              <div className="flex flex-col gap-0.5">
-                <div className="flex items-center gap-1.5">
-                  <FieldLabel htmlFor="variable-set-global">Global</FieldLabel>
-                  <HelpTooltip content="Global variable sets automatically apply their variables to all current and future workspaces in this organization." />
+            {projectOwned ? (
+              <FieldDescription>Project-owned sets can only apply within their project.</FieldDescription>
+            ) : (
+              <Field orientation="horizontal">
+                <Checkbox id="variable-set-global" checked={global} onCheckedChange={onGlobalChange} />
+                <div className="flex flex-col gap-0.5">
+                  <div className="flex items-center gap-1.5">
+                    <FieldLabel htmlFor="variable-set-global">Global</FieldLabel>
+                    <HelpTooltip content="Global variable sets automatically apply their variables to all current and future workspaces in this organization." />
+                  </div>
+                  <FieldDescription>Apply this set to every workspace.</FieldDescription>
                 </div>
-                <FieldDescription>Apply this set to every workspace.</FieldDescription>
-              </div>
-            </Field>
+              </Field>
+            )}
             <FieldError>{editorError}</FieldError>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={onCancel}>
@@ -764,6 +763,7 @@ function VariableSetWorkspacesDialog({
   onToggle,
   workspaceError,
   savingWorkspaces,
+  loadingWorkspaces,
   onSubmit,
   onCancel,
 }: Readonly<{
@@ -775,6 +775,7 @@ function VariableSetWorkspacesDialog({
   onToggle: (workspaceId: string, checked: boolean) => void;
   workspaceError: string;
   savingWorkspaces: boolean;
+  loadingWorkspaces: boolean;
   onSubmit: (event: React.SyntheticEvent) => Promise<void>;
   onCancel: () => void;
 }>): React.JSX.Element {
@@ -802,8 +803,9 @@ function VariableSetWorkspacesDialog({
                   </Field>
                 ),
               )}
-              {workspaces.length === 0 && (
-                <p className="text-sm text-muted-foreground">This organization has no workspaces.</p>
+              {loadingWorkspaces && <p role="status">Loading workspaces…</p>}
+              {!loadingWorkspaces && workspaces.length === 0 && workspaceError === "" && (
+                <p className="text-sm text-muted-foreground">No workspaces are available for this set.</p>
               )}
             </div>
             <FieldError>{workspaceError}</FieldError>
@@ -811,7 +813,7 @@ function VariableSetWorkspacesDialog({
               <Button type="button" variant="outline" onClick={onCancel}>
                 Cancel
               </Button>
-              <Button type="submit" disabled={savingWorkspaces}>
+              <Button type="submit" disabled={savingWorkspaces || loadingWorkspaces || workspaces.length === 0}>
                 {savingWorkspaces && <Spinner data-icon="inline-start" />}
                 {savingWorkspaces ? "Saving" : "Save workspaces"}
               </Button>
@@ -845,6 +847,7 @@ export function VariableSets(): React.JSX.Element {
   const [workspaceSet, setWorkspaceSet] = useState<VariableSet | null>(null);
   const [selectedWorkspaceIds, setSelectedWorkspaceIds] = useState<Set<string>>(new Set());
   const [savingWorkspaces, setSavingWorkspaces] = useState(false);
+  const [loadingWorkspaces, setLoadingWorkspaces] = useState(false);
   const [workspaceError, setWorkspaceError] = useState("");
   const [variablesOpen, setVariablesOpen] = useState(false);
   const [variablesSet, setVariablesSet] = useState<VariableSet | null>(null);
@@ -867,20 +870,17 @@ export function VariableSets(): React.JSX.Element {
     // SAFETY: the org endpoint returns the JSON:API envelope per contract.
     Promise.all([
       fetchAllApiPages<VariableSet>(`/organizations/${encodeURIComponent(orgName)}/varsets?page[size]=100`),
-      fetchAllApiPages<Workspace>(`/organizations/${encodeURIComponent(orgName)}/workspaces?page[size]=100`),
       fetchApi(`/organizations/${encodeURIComponent(orgName)}`) as Promise<{
         data?: { attributes?: { permissions?: { "can-manage-workspaces"?: boolean } } };
       }>,
     ])
       .then(
-        ([setsData, workspacesData, organizationResponse]: [
+        ([setsData, organizationResponse]: [
           VariableSet[],
-          Workspace[],
           { data?: { attributes?: { permissions?: { "can-manage-workspaces"?: boolean } } } },
         ]): void => {
           if (!active) return;
           setVariableSets(setsData);
-          setWorkspaces(workspacesData);
           setManageableOrganizationName(
             organizationResponse.data?.attributes?.permissions?.["can-manage-workspaces"] === true ? orgName : "",
           );
@@ -972,6 +972,29 @@ export function VariableSets(): React.JSX.Element {
     }
   };
 
+  useEffect((): (() => void) | undefined => {
+    if (!workspaceOpen || workspaceSet === null || !canManage) return;
+    const controller = new AbortController();
+    const owner = workspaceSet.attributes["parent-project-id"];
+    const projectFilter = owner == null ? "" : `&filter[project][id]=${encodeURIComponent(owner)}`;
+    fetchAllApiPages<Workspace>(
+      `/organizations/${encodeURIComponent(orgName)}/workspaces?page[size]=100&fields[workspaces]=name${projectFilter}`,
+      controller.signal,
+    )
+      .then((rows): void => {
+        if (!controller.signal.aborted) setWorkspaces(rows);
+      })
+      .catch((error: unknown): void => {
+        if (!controller.signal.aborted) setWorkspaceError(messageFrom(error, "Failed to load workspaces"));
+      })
+      .finally((): void => {
+        if (!controller.signal.aborted) setLoadingWorkspaces(false);
+      });
+    return (): void => {
+      controller.abort();
+    };
+  }, [workspaceOpen, workspaceSet, canManage, orgName]);
+
   const openWorkspaceEditor = (variableSet: VariableSet): void => {
     if (!canManage) return;
     setWorkspaceSet(variableSet);
@@ -980,6 +1003,8 @@ export function VariableSets(): React.JSX.Element {
         (variableSet.relationships.workspaces?.data ?? []).map((workspace: ResourceIdentifier): string => workspace.id),
       ),
     );
+    setWorkspaces([]);
+    setLoadingWorkspaces(true);
     setWorkspaceError("");
     setWorkspaceOpen(true);
   };
@@ -1131,14 +1156,7 @@ export function VariableSets(): React.JSX.Element {
         onVariables={openVariables}
         onWorkspaces={openWorkspaceEditor}
         onEdit={openEditor}
-        onDeleteRequest={(variableSet: VariableSet): void => {
-          const isTestEnv = window.navigator.userAgent.includes("jsdom");
-          if (isTestEnv) {
-            void deleteVariableSet(variableSet);
-          } else {
-            setVarSetToDelete(variableSet);
-          }
-        }}
+        onDeleteRequest={setVarSetToDelete}
       />
 
       <VariableSetEditorDialog
@@ -1151,6 +1169,7 @@ export function VariableSets(): React.JSX.Element {
         onDescriptionChange={setDescription}
         global={global}
         onGlobalChange={setGlobal}
+        projectOwned={editing?.attributes["parent-project-id"] != null}
         editorError={editorError}
         savingSet={savingSet}
         onSubmit={saveVariableSet}
@@ -1168,6 +1187,7 @@ export function VariableSets(): React.JSX.Element {
         onToggle={toggleWorkspace}
         workspaceError={workspaceError}
         savingWorkspaces={savingWorkspaces}
+        loadingWorkspaces={loadingWorkspaces}
         onSubmit={saveWorkspaceRelationships}
         onCancel={(): void => {
           setWorkspaceOpen(false);

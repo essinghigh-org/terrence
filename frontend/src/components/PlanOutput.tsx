@@ -1,56 +1,29 @@
 import { Terrence } from "./brand/Terrence";
-/* eslint-disable @typescript-eslint/naming-convention -- Terraform plan JSON fields are snake_case. */
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronRight, Copy } from "lucide-react";
-import { ApiError, fetchApi } from "../lib/api";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronRight, Copy, FileCode } from "lucide-react";
+import { ApiError } from "../lib/api";
+import { loadPlanArtifact, type ActionInvocation, type PlanJson } from "../lib/plan-artifact";
+import { Button } from "./ui/button";
+import { ResourcePager } from "./ResourcePager";
 import { ProviderIcon } from "./ProviderIcon";
 import { useTerrenceEvent } from "../lib/event-provider";
 import { Spinner } from "./ui/spinner";
-import { OperationFilterDropdown } from "./OperationFilterDropdown";
+import { ResourceFilter } from "./OperationFilterDropdown";
 import {
   DEFAULT_SELECTED_OPS,
+  countOperations,
+  resourceMatches,
   OPERATION_OPTIONS,
   operationConfig,
   operationFor,
   operationForResource,
   type Change,
   type Operation,
+  type OperationCounts,
   type ResourceChange,
 } from "../lib/plan-operations";
 import { isBoolean, isNumber, isRecord, isString } from "../lib/type-guards";
 import { copyTextToClipboard } from "../lib/utils";
-import type { JsonObject } from "@/lib/json";
-
-type ActionInvocation = {
-  address?: string;
-  type?: string;
-  name?: string;
-  provider_name?: string;
-  lifecycle_action_trigger?: {
-    triggering_resource_address?: string;
-    action_trigger_event?: string;
-  };
-  invoke_action_trigger?: JsonObject;
-};
-
-type PlanJson = {
-  action_invocations?: ActionInvocation[];
-  configuration?: unknown;
-  resource_drift?: ResourceChange[];
-  resource_changes?: ResourceChange[];
-  output_changes?: Record<string, Change>;
-  terraform_version?: string;
-  format_version?: string;
-};
-
-type DiffRow = Readonly<{
-  path: string;
-  before: unknown;
-  after: unknown;
-  sensitive: boolean;
-  unknown: boolean;
-  unchanged: boolean;
-}>;
 
 type LoadState =
   | Readonly<{ kind: "loading" }>
@@ -83,86 +56,6 @@ const PLANLESS_TERMINAL_STATUSES = new Set([
   "unreachable",
 ]);
 
-function isChange(value: unknown): value is Change {
-  if (
-    !isRecord(value) ||
-    !Array.isArray(value["actions"]) ||
-    !value["actions"].every((action: unknown): boolean => isString(action))
-  )
-    return false;
-  const importing = value["importing"];
-  const replacePaths = value["replace_paths"];
-  return (
-    (importing === undefined ||
-      (isRecord(importing) &&
-        (importing["id"] === undefined || isString(importing["id"])) &&
-        (importing["unknown"] === undefined || isBoolean(importing["unknown"])))) &&
-    (replacePaths === undefined ||
-      (Array.isArray(replacePaths) &&
-        replacePaths.every(
-          (path: unknown): boolean =>
-            Array.isArray(path) && path.every((step: unknown): boolean => isString(step) || isNumber(step)),
-        )))
-  );
-}
-
-function hasOptionalStringFields(value: JsonObject, fields: readonly string[]): boolean {
-  return fields.every((field): boolean => value[field] === undefined || isString(value[field]));
-}
-
-function isOptionalList(value: unknown, isItem: (item: unknown) => boolean): boolean {
-  return value === undefined || (Array.isArray(value) && value.every(isItem));
-}
-
-function isOutputChangeRecord(value: unknown): boolean {
-  return value === undefined || (isRecord(value) && Object.values(value).every(isChange));
-}
-
-const RESOURCE_CHANGE_STRING_FIELDS = [
-  "deposed",
-  "module_address",
-  "mode",
-  "name",
-  "previous_address",
-  "provider_name",
-  "action_reason",
-];
-
-const ACTION_INVOCATION_STRING_FIELDS = ["address", "type", "name", "provider_name"];
-
-function isResourceChange(value: unknown): value is ResourceChange {
-  return (
-    isRecord(value) &&
-    isString(value["address"]) &&
-    isString(value["type"]) &&
-    hasOptionalStringFields(value, RESOURCE_CHANGE_STRING_FIELDS) &&
-    isChange(value["change"])
-  );
-}
-
-function isLifecycleTrigger(value: unknown): boolean {
-  if (value === undefined) return true;
-  if (!isRecord(value)) return false;
-  return hasOptionalStringFields(value, ["triggering_resource_address", "action_trigger_event"]);
-}
-
-function isActionInvocation(value: unknown): value is ActionInvocation {
-  if (!isRecord(value)) return false;
-  if (!hasOptionalStringFields(value, ACTION_INVOCATION_STRING_FIELDS)) return false;
-  if (!isLifecycleTrigger(value["lifecycle_action_trigger"])) return false;
-  return value["invoke_action_trigger"] === undefined || isRecord(value["invoke_action_trigger"]);
-}
-
-function parsePlanJson(value: unknown): PlanJson | null {
-  if (!isRecord(value)) return null;
-  if (!isOptionalList(value["action_invocations"], isActionInvocation)) return null;
-  if (!isOptionalList(value["resource_changes"], isResourceChange)) return null;
-  if (!isOptionalList(value["resource_drift"], isResourceChange)) return null;
-  if (!isOutputChangeRecord(value["output_changes"])) return null;
-  if (!hasOptionalStringFields(value, ["terraform_version", "format_version"])) return null;
-  return value;
-}
-
 function collectionKeys(values: readonly unknown[]): readonly (string | number)[] {
   const arrays = values.filter(Array.isArray);
   if (arrays.length > 0) {
@@ -187,68 +80,6 @@ function formatPath(path: readonly (string | number)[]): string {
   return path.reduce<string>(
     (value, step): string => (isNumber(step) ? `${value}[${step}]` : value === "" ? step : `${value}.${step}`),
     "",
-  );
-}
-
-function collectDiffRows(
-  path: string,
-  before: unknown,
-  after: unknown,
-  beforeSensitive: unknown,
-  afterSensitive: unknown,
-  afterUnknown: unknown,
-): readonly DiffRow[] {
-  const sensitive = beforeSensitive === true || afterSensitive === true;
-  const unknown = afterUnknown === true;
-  const equal = JSON.stringify(before) === JSON.stringify(after);
-  if (sensitive || unknown) {
-    return [
-      {
-        path: path === "" ? "value" : path,
-        before,
-        after,
-        sensitive,
-        unknown,
-        unchanged: equal && !unknown,
-      },
-    ];
-  }
-
-  const values = [before, after, beforeSensitive, afterSensitive, afterUnknown];
-  const keys = collectionKeys(values);
-  if (keys.length > 0) {
-    return keys.flatMap((key): readonly DiffRow[] => {
-      const childPath = isNumber(key) ? `${path}[${key}]` : path === "" ? key : `${path}.${key}`;
-      return collectDiffRows(
-        childPath,
-        childValue(before, key),
-        childValue(after, key),
-        childValue(beforeSensitive, key),
-        childValue(afterSensitive, key),
-        childValue(afterUnknown, key),
-      );
-    });
-  }
-  return [
-    {
-      path: path === "" ? "value" : path,
-      before,
-      after,
-      sensitive: false,
-      unknown: false,
-      unchanged: equal,
-    },
-  ];
-}
-
-function attributeDiff(change: Change): readonly DiffRow[] {
-  return collectDiffRows(
-    "",
-    change.before,
-    change.after,
-    change.before_sensitive,
-    change.after_sensitive,
-    change.after_unknown,
   );
 }
 
@@ -283,80 +114,6 @@ type DiffNode =
       children: readonly DiffNode[];
     }>;
 
-function buildArrayNode(
-  key: string | number | null,
-  path: string,
-  before: unknown,
-  after: unknown,
-  beforeSensitive: unknown,
-  afterSensitive: unknown,
-  afterUnknown: unknown,
-  equal: boolean,
-): DiffNode {
-  const length = Math.max(Array.isArray(before) ? before.length : 0, Array.isArray(after) ? after.length : 0);
-  const children: DiffNode[] = [];
-  for (let index = 0; index < length; index++) {
-    children.push(
-      buildDiffNode(
-        index,
-        path === "" ? `[${index}]` : `${path}[${index}]`,
-        Array.isArray(before) ? before[index] : undefined,
-        Array.isArray(after) ? after[index] : undefined,
-        Array.isArray(beforeSensitive) ? beforeSensitive[index] : undefined,
-        Array.isArray(afterSensitive) ? afterSensitive[index] : undefined,
-        Array.isArray(afterUnknown) ? afterUnknown[index] : undefined,
-      ),
-    );
-  }
-  return {
-    kind: "array",
-    key,
-    path,
-    before,
-    after,
-    unchanged: equal,
-    added: before === undefined || before === null,
-    removed: after === undefined || after === null,
-    children,
-  };
-}
-
-function buildObjectNode(
-  key: string | number | null,
-  path: string,
-  before: unknown,
-  after: unknown,
-  beforeSensitive: unknown,
-  afterSensitive: unknown,
-  afterUnknown: unknown,
-  equal: boolean,
-): DiffNode {
-  const keys = collectionKeys([before, after, beforeSensitive, afterSensitive, afterUnknown]);
-  const children = keys.map(
-    (childKey): DiffNode =>
-      buildDiffNode(
-        childKey,
-        path === "" ? String(childKey) : `${path}.${childKey}`,
-        childValue(before, childKey),
-        childValue(after, childKey),
-        childValue(beforeSensitive, childKey),
-        childValue(afterSensitive, childKey),
-        childValue(afterUnknown, childKey),
-      ),
-  );
-  return {
-    kind: "object",
-    key,
-    path,
-    before,
-    after,
-    unchanged: equal,
-    added: before === undefined || before === null,
-    removed: after === undefined || after === null,
-    children,
-  };
-}
-
 function buildDiffNode(
   key: string | number | null,
   path: string,
@@ -366,35 +123,54 @@ function buildDiffNode(
   afterSensitive: unknown,
   afterUnknown: unknown,
 ): DiffNode {
-  const equal = JSON.stringify(before) === JSON.stringify(after);
-  if (beforeSensitive === true || afterSensitive === true || afterUnknown === true) {
-    return {
-      kind: "leaf",
-      key,
-      path,
-      before,
-      after,
-      unchanged: equal,
-      sensitive: beforeSensitive === true || afterSensitive === true,
-      unknown: afterUnknown === true,
-    };
+  const sensitive = beforeSensitive === true || afterSensitive === true;
+  const unknown = afterUnknown === true;
+  const values = [before, after, beforeSensitive, afterSensitive, afterUnknown];
+  const array = values.some(Array.isArray);
+  if (sensitive || unknown || (!array && !values.some(isRecord))) {
+    // Don't descend into redacted objects. Only compare a protected subtree
+    // as a whole, and never treat unknown values as unchanged nulls.
+    const unchanged = !unknown && (before === after || (sensitive && JSON.stringify(before) === JSON.stringify(after)));
+    return { kind: "leaf", key, path, before, after, unchanged, sensitive, unknown };
   }
-  if (Array.isArray(before) || Array.isArray(after)) {
-    return buildArrayNode(key, path, before, after, beforeSensitive, afterSensitive, afterUnknown, equal);
-  }
-  if (isRecord(before) || isRecord(after)) {
-    return buildObjectNode(key, path, before, after, beforeSensitive, afterSensitive, afterUnknown, equal);
-  }
+  const children = collectionKeys(values).map(
+    (childKey): DiffNode =>
+      buildDiffNode(
+        childKey,
+        isNumber(childKey) ? `${path}[${childKey}]` : path === "" ? childKey : `${path}.${childKey}`,
+        childValue(before, childKey),
+        childValue(after, childKey),
+        childValue(beforeSensitive, childKey),
+        childValue(afterSensitive, childKey),
+        childValue(afterUnknown, childKey),
+      ),
+  );
   return {
-    kind: "leaf",
+    kind: array ? "array" : "object",
     key,
     path,
     before,
     after,
-    unchanged: equal,
-    sensitive: false,
-    unknown: false,
+    unchanged:
+      Array.isArray(before) === Array.isArray(after) &&
+      isRecord(before) === isRecord(after) &&
+      children.every((child): boolean => child.unchanged),
+    added: before === undefined || before === null,
+    removed: after === undefined || after === null,
+    children,
   };
+}
+
+function countHidden(node: DiffNode, context: Set<string>): number {
+  if (node.kind !== "leaf") {
+    return node.children.reduce((sum, child): number => sum + countHidden(child, context), 0);
+  }
+  if (!node.unchanged) return 0;
+  if (!node.sensitive && (node.path === "id" || node.path === "name")) {
+    context.add(node.path);
+    return 0;
+  }
+  return 1;
 }
 
 type DiffLine = {
@@ -418,18 +194,9 @@ function semanticKeys<T>(values: readonly T[], identity: (value: T) => string): 
   });
 }
 
-function diffLineIdentity(line: DiffLine): string {
-  return JSON.stringify({
-    depth: line.depth,
-    path: line.path,
-    parts: line.parts,
-    replacement: line.replacement,
-  });
-}
-
 type DiffMarker = "add" | "del" | "mod";
 const diffMarkerClasses = {
-  add: "text-success",
+  add: "text-success-text",
   del: "text-destructive",
   mod: "text-primary",
 };
@@ -494,7 +261,7 @@ function emitArrayItemBlock(
   lines.push({
     depth,
     path: node.path,
-    parts: [{ text: close, cls: "text-muted-foreground/70" }],
+    parts: [{ text: close, cls: "text-muted-foreground" }],
     replacement: false,
   });
 }
@@ -511,7 +278,7 @@ function pushLeafReplacementLines(
     parts: [
       { text: "- ", cls: diffMarkerClasses.del },
       { text: formatValue(node.before), cls: "text-foreground/85" },
-      { text: ",", cls: "text-muted-foreground/70" },
+      { text: ",", cls: "text-muted-foreground" },
     ],
     replacement: forcesReplacement(node.path),
   });
@@ -521,7 +288,7 @@ function pushLeafReplacementLines(
     parts: [
       { text: "+ ", cls: diffMarkerClasses.add },
       { text: formatValue(node.after), cls: "text-foreground/85" },
-      { text: ",", cls: "text-muted-foreground/70" },
+      { text: ",", cls: "text-muted-foreground" },
     ],
     replacement: forcesReplacement(node.path),
   });
@@ -536,7 +303,7 @@ function leafValueParts(
   if (marker !== null) parts.push({ text: `${diffMarkerText[marker]} `, cls: diffMarkerClasses[marker] });
   if (keyText !== null) {
     parts.push({ text: keyText, cls: "text-foreground" });
-    parts.push({ text: " = ", cls: "text-muted-foreground/70" });
+    parts.push({ text: " = ", cls: "text-muted-foreground" });
   }
   if (node.sensitive) {
     parts.push({ text: "Sensitive value", cls: "font-medium italic text-muted-foreground" });
@@ -544,7 +311,7 @@ function leafValueParts(
     parts.push({ text: "Known after apply", cls: "font-medium italic text-primary" });
   } else if (marker === "mod") {
     parts.push({ text: formatValue(node.before), cls: "text-foreground/85" });
-    parts.push({ text: " -> ", cls: "text-muted-foreground/70" });
+    parts.push({ text: " -> ", cls: "text-muted-foreground" });
     parts.push({ text: formatValue(node.after), cls: "text-foreground/85" });
   } else {
     parts.push({
@@ -567,12 +334,12 @@ function flattenLeafNode(
 ): void {
   if (node.unchanged && force === null && !context.has(node.path)) return;
   const marker = diffMarkerFor(node, force);
-  if (inArray && marker === "mod") {
+  if (inArray && marker === "mod" && !node.sensitive && !node.unknown) {
     pushLeafReplacementLines(node, depth, forcesReplacement, lines);
     return;
   }
   const parts = leafValueParts(node, marker, keyText);
-  if (inArray) parts.push({ text: ",", cls: "text-muted-foreground/70" });
+  if (inArray) parts.push({ text: ",", cls: "text-muted-foreground" });
   lines.push({ depth, path: node.path, parts, replacement: forcesReplacement(node.path) });
 }
 
@@ -634,10 +401,10 @@ function flattenContainerChildren(
   const keyedParts: { text: string; cls: string }[] = [];
   if (marker !== null) keyedParts.push({ text: `${diffMarkerText[marker]} `, cls: diffMarkerClasses[marker] });
   keyedParts.push({ text: keyText ?? "", cls: "text-foreground" });
-  keyedParts.push({ text: ` = ${open}`, cls: "text-muted-foreground/70" });
+  keyedParts.push({ text: ` = ${open}`, cls: "text-muted-foreground" });
   lines.push({ depth, path: node.path, parts: keyedParts, replacement: forcesReplacement(node.path) });
   flattenChildNodes(node, context, childForce, childDepth, forcesReplacement, lines, width);
-  lines.push({ depth, path: node.path, parts: [{ text: close, cls: "text-muted-foreground/70" }], replacement: false });
+  lines.push({ depth, path: node.path, parts: [{ text: close, cls: "text-muted-foreground" }], replacement: false });
 }
 
 function flattenContainerNode(
@@ -712,14 +479,17 @@ export function AttributeDiff({
   name?: string | undefined;
   actionReason?: string | undefined;
 }>): React.JSX.Element {
-  const rows = attributeDiff(change);
-  const contextualUnchanged = new Set(
-    rows
-      .filter((row): boolean => row.unchanged && !row.sensitive && ["id", "name"].includes(row.path))
-      .map((row): string => row.path),
+  const root = buildDiffNode(
+    null,
+    "",
+    change.before,
+    change.after,
+    change.before_sensitive,
+    change.after_sensitive,
+    change.after_unknown,
   );
-  const visibleRows = rows.filter((row) => !row.unchanged || contextualUnchanged.has(row.path));
-  const hiddenUnchanged = rows.filter((row) => row.unchanged).length - contextualUnchanged.size;
+  const contextualUnchanged = new Set<string>();
+  const hiddenUnchanged = countHidden(root, contextualUnchanged);
   const replacementPaths = (change.replace_paths ?? []).map(formatPath);
   const forcesReplacement = (path: string): boolean =>
     replacementPaths.some(
@@ -728,7 +498,7 @@ export function AttributeDiff({
     );
   const unchangedSummary =
     hiddenUnchanged > 0 ? `${hiddenUnchanged} unchanged attribute${hiddenUnchanged === 1 ? "" : "s"} hidden` : "";
-  if (visibleRows.length === 0) {
+  if (root.unchanged && contextualUnchanged.size === 0) {
     return (
       <p className="px-4 py-3 text-xs text-muted-foreground">
         No attribute-level changes to show.{unchangedSummary === "" ? "" : ` ${unchangedSummary}.`}
@@ -742,21 +512,12 @@ export function AttributeDiff({
           const op = operationFor(change.actions);
           if (op === "create") return { text: "+", cls: diffMarkerClasses.add };
           if (op === "delete" || op === "remove") return { text: "-", cls: diffMarkerClasses.del };
-          if (op === "replace") return { text: "-/", cls: "text-warning" };
+          if (op === "replace") return { text: "-/", cls: "text-warning-text" };
           return { text: "~", cls: diffMarkerClasses.mod };
         })()
       : null;
   const hasHeader = header !== null;
 
-  const root = buildDiffNode(
-    null,
-    "",
-    change.before,
-    change.after,
-    change.before_sensitive,
-    change.after_sensitive,
-    change.after_unknown,
-  );
   const lines: DiffLine[] = [];
   if (hasHeader) {
     lines.push({
@@ -788,22 +549,24 @@ export function AttributeDiff({
     });
   }
   if (hasHeader) {
-    lines.push({ depth: 0, path: "", parts: [{ text: "}", cls: "text-muted-foreground/70" }], replacement: false });
+    lines.push({ depth: 0, path: "", parts: [{ text: "}", cls: "text-muted-foreground" }], replacement: false });
   }
 
-  const lineKeys = semanticKeys(lines, diffLineIdentity);
+  const lineKeys = semanticKeys(lines, (line): string => line.path);
   return (
     <div
       aria-label={`Attribute changes for ${address}`}
-      className="overflow-x-auto border-t border-border bg-muted px-4 pb-3"
+      tabIndex={0}
+      role="region"
+      className="overflow-x-auto border-t border-border bg-muted/50 px-3 py-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-4"
     >
-      <div className="min-w-[560px] py-2 font-mono text-xs leading-5">
+      <div className="w-max min-w-full py-1 font-mono text-xs leading-5">
         {lines.map((line, lineIndex): React.JSX.Element => {
-          const partKeys = semanticKeys(line.parts, (part): string => JSON.stringify(part));
+          const partKeys = semanticKeys(line.parts, (part): string => part.cls);
           return (
             <div key={lineKeys[lineIndex]} className="flex items-baseline whitespace-pre">
               <code>
-                <span className="text-muted-foreground/70">{" ".repeat(line.depth * 2)}</span>
+                <span className="text-muted-foreground">{" ".repeat(line.depth * 2)}</span>
                 {line.parts.map(
                   (part, partIndex): React.JSX.Element => (
                     <span key={partKeys[partIndex]} className={part.cls}>
@@ -813,7 +576,7 @@ export function AttributeDiff({
                 )}
               </code>
               {line.replacement && (
-                <span className="ml-1 text-2xs font-semibold uppercase tracking-wide text-warning">
+                <span className="ml-2 rounded bg-warning/10 px-1 font-sans text-xs font-medium text-warning-text">
                   <span>Forces replacement</span>
                   {actionReason !== undefined && actionReason !== "" && (
                     <span>{` · ${formatActionReason(actionReason)}`}</span>
@@ -832,7 +595,42 @@ function resourceIdentity(resource: ResourceChange): string {
   return `${resource.address}:${resource.deposed ?? ""}`;
 }
 
-function ResourceRow({ resource }: Readonly<{ resource: ResourceChange }>): React.JSX.Element {
+function ResourceName({
+  resource,
+  operation,
+  open,
+  showPrevious,
+}: Readonly<{
+  resource: ResourceChange;
+  operation: Operation;
+  open: boolean;
+  showPrevious: boolean;
+}>): React.JSX.Element {
+  return (
+    <span className="flex min-w-0 flex-wrap items-center gap-x-2 text-xs">
+      <code className="break-all font-mono font-medium leading-5 text-foreground" title={resource.provider_name}>
+        {resource.address}
+      </code>
+      {resource.deposed !== undefined && showPrevious && (
+        <span className="font-medium text-muted-foreground" title={resource.deposed}>
+          Previous object{open && <code className="ml-1">{resource.deposed}</code>}
+        </span>
+      )}
+      {resource.change.importing !== undefined && operation !== "import" && (
+        <span className="font-medium capitalize text-muted-foreground">import</span>
+      )}
+      {resource.previous_address !== undefined && operation !== "move" && (
+        <span className="font-medium capitalize text-muted-foreground">move</span>
+      )}
+    </span>
+  );
+}
+
+export const ResourceRow = memo(function ResourceRow({
+  resource,
+  label,
+  trailing,
+}: Readonly<{ resource: ResourceChange; label?: string; trailing?: React.ReactNode }>): React.JSX.Element {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const copiedResetTimerRef = useRef<number | undefined>(undefined);
@@ -850,9 +648,7 @@ function ResourceRow({ resource }: Readonly<{ resource: ResourceChange }>): Reac
   // so the structured header renders for hand-built fixtures too.
   const fallbackName = resource.name ?? resource.address.split(".").pop() ?? undefined;
 
-  const handleCopy = (event: React.MouseEvent): void => {
-    event.preventDefault();
-    event.stopPropagation();
+  const handleCopy = (): void => {
     void copyTextToClipboard(resource.address).then((didCopy): void => {
       if (!didCopy || !mountedRef.current) return;
       setCopied(true);
@@ -865,66 +661,59 @@ function ResourceRow({ resource }: Readonly<{ resource: ResourceChange }>): Reac
   };
 
   return (
-    <details
-      className="group/resource border-b border-border last:border-b-0"
-      onToggle={(event): void => {
-        setOpen(event.currentTarget.open);
-      }}
+    <div
+      role={label === undefined ? undefined : "group"}
+      aria-label={label}
+      className="group/resource @container/resource border-b border-border last:border-b-0"
     >
-      <summary className="flex cursor-pointer list-none items-center gap-2.5 px-4 py-3 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-        <ChevronRight
-          className="size-4 shrink-0 rotate-0 text-muted-foreground/70 transition-transform group-open/resource:rotate-90"
-          aria-hidden="true"
-        />
-        <span
-          className={`inline-flex shrink-0 items-center justify-center text-sm font-bold leading-none ${config.className}`}
+      <div className="flex flex-wrap items-center pr-2 hover:bg-muted/60 focus-within:bg-muted/60">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={(): void => {
+            setOpen(!open);
+          }}
+          className="group/row order-[-2] @md/resource:order-0 flex min-h-11 min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-4"
         >
-          {"icon" in config ? (
-            <config.icon className="size-3.5" aria-hidden="true" />
-          ) : (
-            <span aria-hidden="true">{config.symbol}</span>
-          )}
-        </span>
-        <ProviderIcon providerName={resource.provider_name} size={22} />
-        {resource.change.importing !== undefined && operationForResource(resource) !== "import" && (
-          <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-semibold leading-5 capitalize text-foreground">
-            <span aria-hidden="true">&</span>
-            <span>import</span>
+          <ChevronRight
+            className="size-4 shrink-0 text-muted-foreground transition-transform group-aria-expanded/row:rotate-90"
+            aria-hidden="true"
+          />
+          <span
+            title={operation}
+            className={`inline-flex size-5 shrink-0 items-center justify-center text-sm font-bold leading-none ${config.className}`}
+          >
+            <span className="sr-only">{operation}</span>
+            {"icon" in config ? (
+              <config.icon className="size-3.5" aria-hidden="true" />
+            ) : (
+              <span aria-hidden="true">{config.symbol}</span>
+            )}
           </span>
-        )}
-        {resource.previous_address !== undefined && operationForResource(resource) !== "move" && (
-          <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-semibold leading-5 capitalize text-foreground/85">
-            <span aria-hidden="true">→</span>
-            <span>move</span>
-          </span>
-        )}
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <code
-              className="truncate font-mono text-xs font-semibold text-foreground"
-              title={resource.provider_name ?? undefined}
-            >
-              {resource.address}
-            </code>
-            <button
-              type="button"
-              aria-label={`Copy ${resource.address} address`}
-              title={copied ? "Copied address!" : "Copy resource address"}
-              className="size-6 shrink-0 rounded p-1 text-muted-foreground/60 opacity-0 transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/resource:opacity-100"
-              onClick={handleCopy}
-            >
-              {copied ? <Check className="size-3 text-success" /> : <Copy className="size-3" />}
-            </button>
-          </div>
-        </div>
-      </summary>
+          <ProviderIcon providerName={resource.provider_name} size={20} />
+          <ResourceName resource={resource} operation={operation} open={open} showPrevious={trailing === undefined} />
+        </button>
+        {trailing}
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label={`Copy ${resource.address} address`}
+          title={copied ? "Copied address" : "Copy resource address"}
+          className="order-[-1] @md/resource:order-0 text-muted-foreground [@media(hover:hover)]:opacity-0 focus-visible:opacity-100 group-hover/resource:opacity-100 group-focus-within/resource:opacity-100"
+          onClick={handleCopy}
+        >
+          {copied ? <Check className="size-3.5 text-success-text" /> : <Copy className="size-3.5" />}
+        </Button>
+      </div>
       {operation === "unsupported" && (
-        <p role="alert" className="px-4 py-2 text-sm text-warning">
-          Unsupported operation: review the CLI plan before approval. Actions:{" "}
-          {resource.change.actions.join(" → ") || "missing"}.
+        <p role="alert" className="px-4 py-2 text-sm text-warning-text">
+          {trailing === undefined
+            ? "Unsupported operation: review the CLI plan before approval."
+            : "Unsupported operation. Review the raw apply log."}{" "}
+          Actions: {resource.change.actions.join(" → ") || "missing"}.
         </p>
       )}
-      {operation === "remove" && (
+      {open && operation === "remove" && (
         <p className="px-4 py-2 text-sm text-muted-foreground">Remove from state without destroying the object.</p>
       )}
       {open && (
@@ -936,9 +725,9 @@ function ResourceRow({ resource }: Readonly<{ resource: ResourceChange }>): Reac
           actionReason={resource.action_reason}
         />
       )}
-    </details>
+    </div>
   );
-}
+});
 
 function actionInvocationIdentity(action: ActionInvocation): string {
   return JSON.stringify({
@@ -960,66 +749,49 @@ function ActionInvocations({ actions }: Readonly<{ actions: readonly ActionInvoc
         Actions to invoke <span className="font-normal text-muted-foreground">({actions.length})</span>
       </summary>
       <div className="divide-y divide-border/60 border-t border-border/60">
-        {actions.map((action, index): React.JSX.Element => {
-          const configuredLabel =
-            action.address ??
-            [action.type, action.name]
-              .filter((value): value is string => value !== undefined && value !== "")
-              .join(".");
-          const label = configuredLabel === "" ? `Action ${index + 1}` : configuredLabel;
-          const trigger = action.lifecycle_action_trigger;
-          return (
-            <div key={actionKeys[index]} className="flex items-start gap-3 px-5 py-3 text-xs">
-              <span className="inline-flex items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-xs font-semibold leading-5 text-primary">
-                invoke
-              </span>
-              <div className="min-w-0">
-                <code className="break-all font-mono font-semibold text-foreground">{label}</code>
-                <div className="mt-1 flex flex-wrap gap-x-3 text-2xs text-muted-foreground">
-                  {action.provider_name !== undefined && (
-                    <span className="inline-flex items-center gap-1.5">
-                      <ProviderIcon providerName={action.provider_name} size={14} />
-                      <code className="font-mono text-foreground/70">
-                        {action.provider_name.split("/").pop() ?? action.provider_name}
-                      </code>
-                    </span>
-                  )}
-                  {trigger?.action_trigger_event !== undefined && (
-                    <span>{trigger.action_trigger_event.replace(/_/g, " ")}</span>
-                  )}
-                  {trigger?.triggering_resource_address !== undefined && (
-                    <span>
-                      Triggered by <code className="font-mono">{trigger.triggering_resource_address}</code>
-                    </span>
-                  )}
-                  {action.invoke_action_trigger !== undefined && <span>Explicit invocation</span>}
+        <ResourcePager items={actions} label="Actions to invoke">
+          {(action, index): React.JSX.Element => {
+            const configuredLabel =
+              action.address ??
+              [action.type, action.name]
+                .filter((value): value is string => value !== undefined && value !== "")
+                .join(".");
+            const label = configuredLabel === "" ? `Action ${index + 1}` : configuredLabel;
+            const trigger = action.lifecycle_action_trigger;
+            return (
+              <div key={actionKeys[index]} className="flex items-start gap-3 px-5 py-3 text-xs">
+                <span className="inline-flex items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-xs font-semibold leading-5 text-primary">
+                  invoke
+                </span>
+                <div className="min-w-0">
+                  <code className="break-all font-mono font-semibold text-foreground">{label}</code>
+                  <div className="mt-1 flex flex-wrap gap-x-3 text-2xs text-muted-foreground">
+                    {action.provider_name !== undefined && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <ProviderIcon providerName={action.provider_name} size={14} />
+                        <code className="font-mono text-foreground/70">
+                          {action.provider_name.split("/").pop() ?? action.provider_name}
+                        </code>
+                      </span>
+                    )}
+                    {trigger?.action_trigger_event !== undefined && (
+                      <span>{trigger.action_trigger_event.replace(/_/g, " ")}</span>
+                    )}
+                    {trigger?.triggering_resource_address !== undefined && (
+                      <span>
+                        Triggered by <code className="font-mono">{trigger.triggering_resource_address}</code>
+                      </span>
+                    )}
+                    {action.invoke_action_trigger !== undefined && <span>Explicit invocation</span>}
+                  </div>
                 </div>
               </div>
-            </div>
-          );
-        })}
+            );
+          }}
+        </ResourcePager>
       </div>
     </details>
   );
-}
-
-function summaryCounts(resources: readonly ResourceChange[]) {
-  let add = 0;
-  let change = 0;
-  let destroy = 0;
-  let replace = 0;
-  for (const resource of resources) {
-    const operation = operationForResource(resource);
-    if (operation === "create") add++;
-    if (operation === "update") change++;
-    if (operation === "delete") destroy++;
-    if (operation === "replace") {
-      add++;
-      destroy++;
-      replace++;
-    }
-  }
-  return { add, change, destroy, replace };
 }
 
 /**
@@ -1058,23 +830,37 @@ export function planSummaryMarkdown(
   ].join("\n");
 }
 
-function resourceMatches(resource: ResourceChange, selectedOps: ReadonlySet<Operation>, query: string): boolean {
-  const primaryOp = operationForResource(resource);
-  const matchesOp =
-    selectedOps.has(primaryOp) ||
-    (resource.previous_address !== undefined && selectedOps.has("move")) ||
-    (resource.change.importing !== undefined && selectedOps.has("import"));
-  if (!matchesOp) return false;
-  if (query === "") return true;
-  return [
-    resource.address,
-    resource.deposed,
-    resource.previous_address,
-    resource.type,
-    resource.name,
-    resource.module_address,
-    resource.provider_name,
-  ].some((value): boolean => value?.toLocaleLowerCase().includes(query) === true);
+function OutputChange({ name, change }: Readonly<{ name: string; change: Change }>): React.JSX.Element {
+  const [open, setOpen] = useState(false);
+  const operation = operationFor(change.actions);
+  const config = operationConfig[operation];
+  return (
+    <div className="border-b border-border/60 last:border-b-0">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={(): void => {
+          setOpen(!open);
+        }}
+        className="group/output flex w-full items-center gap-2 px-4 py-3 text-left text-xs hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <ChevronRight
+          className="size-4 shrink-0 text-muted-foreground transition-transform group-aria-expanded/output:rotate-90"
+          aria-hidden="true"
+        />
+        <span className={config.className}>
+          <span className="sr-only">{operation}</span>
+          {"icon" in config ? (
+            <config.icon className="size-3.5" aria-hidden="true" />
+          ) : (
+            <span aria-hidden="true">{config.symbol}</span>
+          )}
+        </span>
+        <code className="break-all font-mono text-xs font-medium">{name}</code>
+      </button>
+      {open && <AttributeDiff change={change} address={`output.${name}`} name={name} />}
+    </div>
+  );
 }
 
 function OutputChanges({ outputs }: Readonly<{ outputs: readonly [string, Change][] }>): React.JSX.Element {
@@ -1085,40 +871,9 @@ function OutputChanges({ outputs }: Readonly<{ outputs: readonly [string, Change
         Output changes <span className="font-normal text-muted-foreground">({outputs.length})</span>
       </summary>
       <div className="border-t border-border/60">
-        {outputs.map(
-          ([name, output]): React.JSX.Element => (
-            <details key={name} className="border-b border-border/60 last:border-b-0">
-              <summary className="flex cursor-pointer items-center gap-2 px-5 py-2 text-xs hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-                <span className="inline-flex items-center rounded border border-input bg-muted px-1.5 py-0.5 font-mono text-2xs font-medium leading-5">
-                  {name}
-                </span>
-                <span className="text-muted-foreground">
-                  {(() => {
-                    const op = operationFor(output.actions);
-                    return op === "delete"
-                      ? "−"
-                      : op === "no-op"
-                        ? "·"
-                        : op === "create"
-                          ? "+"
-                          : op === "update"
-                            ? "~"
-                            : op === "read"
-                              ? "◎"
-                              : op === "replace"
-                                ? "±"
-                                : op === "import"
-                                  ? "&"
-                                  : op === "move"
-                                    ? "→"
-                                    : "";
-                  })()}
-                </span>
-              </summary>
-              <AttributeDiff change={output} address={`output.${name}`} name={name} />
-            </details>
-          ),
-        )}
+        <ResourcePager items={outputs} label="Output changes">
+          {([name, change]): React.JSX.Element => <OutputChange key={name} name={name} change={change} />}
+        </ResourcePager>
       </div>
     </details>
   );
@@ -1214,74 +969,60 @@ type PlanDerived = {
   planJson: PlanJson;
   changedResources: ResourceChange[];
   driftResources: ResourceChange[];
-  counts: { add: number; change: number; destroy: number; replace: number };
-  filteredResources: ResourceChange[];
-  filteredDrift: ResourceChange[];
-  importCount: number;
-  moveCount: number;
   outputs: [string, Change][];
   actionInvocations: ActionInvocation[];
-  operationSummary: { count: number; label: string; symbol: string; className: string }[];
-  opCounts: {
-    create: number;
-    update: number;
-    delete: number;
-    replace: number;
-    read: number;
-    import: number;
-    move: number;
-    remove: number;
-    unsupported: number;
-  };
+  opCounts: OperationCounts;
 };
 
-function operationForSummaryLabel(label: string): Operation | null {
-  if (label === "to remove from state") return "remove";
-  if (label === "unsupported operations") return "unsupported";
-  if (label === "to move") return "move";
-  if (label === "to import") return "import";
-  if (label === "to create") return "create";
-  if (label === "to change") return "update";
-  if (label === "to destroy") return "delete";
-  return null;
+const summaryOptions = [
+  { operation: "remove", label: "to remove from state", symbol: "−" },
+  { operation: "unsupported", label: "unsupported operations", symbol: "?" },
+  { operation: "move", label: "to move", symbol: "→" },
+  { operation: "import", label: "to import", symbol: "&" },
+  { operation: "create", label: "to create", symbol: "+" },
+  { operation: "update", label: "to change", symbol: "~" },
+  { operation: "delete", label: "to destroy", symbol: "−" },
+] as const;
+
+// Replacements are counted in both creation and destruction totals.
+function summaryCount(counts: Readonly<OperationCounts>, operation: keyof OperationCounts): number {
+  return counts[operation] + (operation === "create" || operation === "delete" ? counts.replace : 0);
 }
 
 function PlanOperationSummary({
-  operationSummary,
+  counts,
   onSelect,
 }: Readonly<{
-  operationSummary: PlanDerived["operationSummary"];
-  onSelect: (label: string) => void;
-}>): React.JSX.Element {
+  counts: OperationCounts;
+  onSelect: (operation: Operation) => void;
+}>): React.JSX.Element | null {
+  const items = summaryOptions.filter(({ operation }): boolean => summaryCount(counts, operation) > 0);
+  if (items.length === 0) return null;
   return (
-    <div aria-label="Resource change summary" className="flex flex-wrap gap-2 border-b border-border p-4">
-      {operationSummary.length === 0 ? (
-        <div
-          aria-label="No resource changes"
-          className="w-full rounded-md bg-muted px-3 py-2 text-sm font-medium text-muted-foreground"
-        >
-          No resource changes
-        </div>
-      ) : (
-        operationSummary.map(
-          (item): React.JSX.Element => (
-            <button
-              type="button"
-              key={item.label}
-              aria-label={`${item.count} ${item.label}`}
-              aria-controls="plan-resource-list"
-              title="Show these changes"
-              className={`inline-flex items-center gap-1 rounded px-1 text-xs font-semibold leading-5 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${item.className}`}
-              onClick={(): void => {
-                onSelect(item.label);
-              }}
-            >
-              <span aria-hidden="true">{item.symbol}</span>
-              {item.count} <span className="font-normal">{item.label}</span>
-            </button>
-          ),
-        )
-      )}
+    <div
+      role="group"
+      aria-label="Resource change summary"
+      className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-3 sm:px-4"
+    >
+      {items.map(({ operation, label, symbol }): React.JSX.Element => {
+        const count = summaryCount(counts, operation);
+        return (
+          <button
+            type="button"
+            key={operation}
+            aria-label={`${count} ${label}`}
+            aria-controls="plan-resource-list"
+            title="Show these changes"
+            className={`inline-flex min-h-8 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-sm font-semibold tabular-nums leading-5 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${operationConfig[operation].className}`}
+            onClick={(): void => {
+              onSelect(operation);
+            }}
+          >
+            <span aria-hidden="true">{symbol}</span>
+            {count} <span className="font-normal">{label}</span>
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -1325,6 +1066,7 @@ function PlanExtraCounts({
 }
 
 function PlanResourceList({
+  hasResourceList,
   filteredResources,
   changedResources,
   driftResources,
@@ -1332,7 +1074,8 @@ function PlanResourceList({
   outputs,
   planStatus,
 }: Readonly<{
-  filteredResources: PlanDerived["filteredResources"];
+  hasResourceList: boolean;
+  filteredResources: PlanDerived["changedResources"];
   changedResources: PlanDerived["changedResources"];
   driftResources: PlanDerived["driftResources"];
   actionInvocations: PlanDerived["actionInvocations"];
@@ -1341,30 +1084,31 @@ function PlanResourceList({
 }>): React.JSX.Element {
   if (filteredResources.length !== 0) {
     return (
-      <div id="plan-resource-list" aria-label={`Resource list, ${filteredResources.length} items`}>
-        {filteredResources.map(
-          (resource): React.JSX.Element => (
-            <ResourceRow key={resourceIdentity(resource)} resource={resource} />
-          ),
-        )}
+      <div id="plan-resource-list" role="group" aria-label={`Resource list, ${filteredResources.length} items`}>
+        <ResourcePager items={filteredResources} label="Planned resources">
+          {(resource): React.JSX.Element => <ResourceRow key={resourceIdentity(resource)} resource={resource} />}
+        </ResourcePager>
       </div>
     );
   }
   const showMascot =
+    hasResourceList &&
     changedResources.length === 0 &&
     driftResources.length === 0 &&
     actionInvocations.length === 0 &&
     outputs.length === 0 &&
     planStatus === "finished";
   return (
-    <div className="px-5 py-6 text-center text-sm text-muted-foreground">
+    <div id="plan-resource-list" className="px-5 py-6 text-center text-sm text-muted-foreground">
       {showMascot && <Terrence pose="healthy" detail="small" className="mx-auto mb-3 w-32" />}
       <p>
-        {changedResources.length === 0
-          ? actionInvocations.length === 0
-            ? "This plan has no resource changes."
-            : `This plan has no resource changes, but it will invoke ${actionInvocations.length} action${actionInvocations.length === 1 ? "" : "s"}.`
-          : "No resources match these filters."}
+        {!hasResourceList
+          ? "This artifact does not include a resource list."
+          : changedResources.length === 0
+            ? actionInvocations.length === 0
+              ? "This plan has no resource changes."
+              : `This plan has no resource changes, but it will invoke ${actionInvocations.length} action${actionInvocations.length === 1 ? "" : "s"}.`
+            : "No resources match these filters."}
       </p>
     </div>
   );
@@ -1375,7 +1119,7 @@ function PlanDriftSection({
   filteredDrift,
 }: Readonly<{
   driftResources: PlanDerived["driftResources"];
-  filteredDrift: PlanDerived["filteredDrift"];
+  filteredDrift: PlanDerived["driftResources"];
 }>): React.JSX.Element | null {
   if (driftResources.length === 0) return null;
   return (
@@ -1389,11 +1133,9 @@ function PlanDriftSection({
         </p>
       ) : (
         <div className="border-t border-border/60">
-          {filteredDrift.map(
-            (resource): React.JSX.Element => (
-              <ResourceRow key={resourceIdentity(resource)} resource={resource} />
-            ),
-          )}
+          <ResourcePager items={filteredDrift} label="Drifted resources">
+            {(resource): React.JSX.Element => <ResourceRow key={resourceIdentity(resource)} resource={resource} />}
+          </ResourcePager>
         </div>
       )}
     </details>
@@ -1410,13 +1152,15 @@ function PlanSummaryHeader({
   onCopySummary: () => void;
 }>): React.JSX.Element {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-muted px-5 py-2.5">
-      <div className="flex items-center gap-2">
-        <button
-          type="button"
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-2 sm:px-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <FileCode className="size-4 text-muted-foreground" aria-hidden="true" />
+        <span className="text-sm font-semibold text-foreground">Plan output</span>
+        <Button
+          variant="ghost"
+          size="sm"
           aria-label="Copy plan summary as markdown"
           title={summaryCopied ? "Copied!" : "Copy plan summary as markdown"}
-          className="rounded border border-border bg-background p-1 text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
           onClick={onCopySummary}
         >
           {summaryCopied ? (
@@ -1424,7 +1168,8 @@ function PlanSummaryHeader({
           ) : (
             <Copy className="size-3.5" aria-hidden="true" />
           )}
-        </button>
+          {summaryCopied ? "Copied" : "Copy summary"}
+        </Button>
       </div>
       <span className="text-xs text-muted-foreground">
         Terraform {planJson.terraform_version ?? "unknown"}
@@ -1468,7 +1213,7 @@ export function PlanOutput({
   }, []);
 
   useEffect((): (() => void) => {
-    let cancelled = false;
+    let generation = 0;
     const shouldPoll = PLAN_PENDING_STATUSES.has(status);
 
     const runChanged = activeRunId.current !== runId;
@@ -1484,11 +1229,13 @@ export function PlanOutput({
       if (degradedTimerRef.current !== undefined) window.clearTimeout(degradedTimerRef.current);
       degradedTimerRef.current = window.setTimeout((): void => {
         degradedTimerRef.current = undefined;
-        if (!cancelled) void load();
+        void load();
       }, DEGRADED_POLL_INTERVAL_MS);
     };
 
     const load = async (): Promise<void> => {
+      // A ready event can supersede a pending 204 request. Ignore older responses.
+      const request = ++generation;
       // A load supersedes any pending degraded retry: its result decides the
       // next schedule, so a stale timer must not double-fetch afterwards.
       if (degradedTimerRef.current !== undefined) {
@@ -1496,9 +1243,9 @@ export function PlanOutput({
         degradedTimerRef.current = undefined;
       }
       try {
-        const data = await fetchApi(`/plans/plan-${runId}/json-output`);
-        if (cancelled) return;
-        if (data === null) {
+        const plan = await loadPlanArtifact(runId);
+        if (request !== generation) return;
+        if (plan === null) {
           // 204: plan JSON supported but the plan has not completed (the
           // reference format contract). Wait for the SSE event; the degraded timer is the
           // safety net if the stream is down.
@@ -1510,12 +1257,10 @@ export function PlanOutput({
           }
           return;
         }
-        const plan = parsePlanJson(data);
-        if (plan === null) throw new Error("The structured plan response was invalid.");
         readyRunId.current = runId;
         setLoadState({ kind: "ready", plan });
       } catch (reason: unknown) {
-        if (cancelled) return;
+        if (request !== generation) return;
         settleLoadFailure(reason, shouldPoll, planStatus, status, setLoadState, scheduleDegraded);
       }
     };
@@ -1525,7 +1270,7 @@ export function PlanOutput({
 
     if (readyRunId.current !== runId) void load();
     return (): void => {
-      cancelled = true;
+      generation++;
       if (degradedTimerRef.current !== undefined) {
         window.clearTimeout(degradedTimerRef.current);
         degradedTimerRef.current = undefined;
@@ -1544,20 +1289,6 @@ export function PlanOutput({
     },
   );
 
-  useEffect((): void => {
-    const ready = activeRunId.current === runId && readyRunId.current === runId && loadState.kind === "ready";
-    onSummaryChange?.(
-      ready
-        ? {
-            actionCount: loadState.plan.action_invocations?.length ?? 0,
-            importCount: (loadState.plan.resource_changes ?? []).filter(
-              (resource): boolean => resource.change.importing !== undefined,
-            ).length,
-          }
-        : null,
-    );
-  }, [loadState, onSummaryChange, runId]);
-
   const derived = useMemo((): PlanDerived | null => {
     if (loadState.kind !== "ready") return null;
     const planJson = loadState.plan;
@@ -1567,79 +1298,31 @@ export function PlanOutput({
     const driftResources = (planJson.resource_drift ?? []).filter(
       (resource): boolean => operationForResource(resource) !== "no-op",
     );
-    const counts = summaryCounts(changedResources);
-    const query = search.trim().toLocaleLowerCase();
-    const filteredResources = changedResources.filter((resource): boolean =>
-      resourceMatches(resource, selectedOps, query),
-    );
-    const filteredDrift = driftResources.filter((resource): boolean => resourceMatches(resource, selectedOps, query));
-    const importCount = changedResources.filter((resource): boolean => resource.change.importing !== undefined).length;
-    const moveCount = changedResources.filter((resource): boolean => resource.previous_address !== undefined).length;
+    const opCounts = countOperations(changedResources);
     const outputs = Object.entries(planJson.output_changes ?? {}).filter(([, change]): boolean =>
       change.actions.some((action): boolean => action !== "no-op"),
     );
     const actionInvocations = planJson.action_invocations ?? [];
-    const removeCount = changedResources.filter(
-      (resource): boolean => operationForResource(resource) === "remove",
-    ).length;
-    const unsupportedCount = changedResources.filter(
-      (resource): boolean => operationForResource(resource) === "unsupported",
-    ).length;
-    const operationSummary = [
-      { count: removeCount, label: "to remove from state", symbol: "−", className: "text-muted-foreground" },
-      { count: unsupportedCount, label: "unsupported operations", symbol: "?", className: "text-warning" },
-      { count: moveCount, label: "to move", symbol: "→", className: "text-foreground" },
-      {
-        count: importCount,
-        label: "to import",
-        symbol: "&",
-        className: "text-foreground",
-      },
-      {
-        count: counts.add,
-        label: "to create",
-        symbol: "+",
-        className: "text-success",
-      },
-      {
-        count: counts.change,
-        label: "to change",
-        symbol: "~",
-        className: "text-primary",
-      },
-      {
-        count: counts.destroy,
-        label: "to destroy",
-        symbol: "−",
-        className: "text-destructive",
-      },
-    ].filter((item): boolean => item.count > 0);
-    const opCounts = {
-      create: changedResources.filter((resource): boolean => operationForResource(resource) === "create").length,
-      update: changedResources.filter((resource): boolean => operationForResource(resource) === "update").length,
-      delete: changedResources.filter((resource): boolean => operationForResource(resource) === "delete").length,
-      replace: changedResources.filter((resource): boolean => operationForResource(resource) === "replace").length,
-      read: changedResources.filter((resource): boolean => operationForResource(resource) === "read").length,
-      import: importCount,
-      move: moveCount,
-      remove: removeCount,
-      unsupported: unsupportedCount,
-    };
+    return { planJson, changedResources, driftResources, outputs, actionInvocations, opCounts };
+  }, [loadState]);
+
+  const filtered = useMemo(() => {
+    if (derived === null) return null;
+    const query = search.trim().toLocaleLowerCase();
+    const match = (resource: ResourceChange): boolean => resourceMatches(resource, selectedOps, query);
     return {
-      planJson,
-      changedResources,
-      driftResources,
-      counts,
-      filteredResources,
-      filteredDrift,
-      importCount,
-      moveCount,
-      outputs,
-      actionInvocations,
-      operationSummary,
-      opCounts,
+      filteredResources: derived.changedResources.filter(match),
+      filteredDrift: derived.driftResources.filter(match),
     };
-  }, [loadState, search, selectedOps]);
+  }, [derived, search, selectedOps]);
+
+  useEffect((): void => {
+    const ready = activeRunId.current === runId && readyRunId.current === runId && derived !== null;
+    onSummaryChange?.(
+      ready ? { actionCount: derived.actionInvocations.length, importCount: derived.opCounts.import } : null,
+    );
+  }, [derived, onSummaryChange, runId]);
+
   if (activeRunId.current !== runId || loadState.kind === "loading") {
     return <PlanLoadingState planStatus={planStatus} />;
   }
@@ -1664,40 +1347,29 @@ export function PlanOutput({
     );
   }
 
-  if (derived === null) return <></>;
+  if (derived === null || filtered === null) return <></>;
 
-  const {
-    planJson,
-    changedResources,
-    driftResources,
-    counts,
-    filteredResources,
-    filteredDrift,
-    importCount,
-    moveCount,
-    outputs,
-    actionInvocations,
-    operationSummary,
-    opCounts,
-  } = derived;
+  const { filteredResources, filteredDrift } = filtered;
 
-  const handleSelectOperation = (label: string): void => {
-    const operation = operationForSummaryLabel(label);
-    if (operation !== null) {
-      // Replacement resources contribute to both the create and
-      // destroy summary counts, so keep them in either summary
-      // filter as well.
-      setSelectedOps(new Set(operation === "create" || operation === "delete" ? [operation, "replace"] : [operation]));
-    }
-    document.getElementById("plan-resource-list")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  const { planJson, changedResources, driftResources, outputs, actionInvocations, opCounts } = derived;
+
+  const handleSelectOperation = (operation: Operation): void => {
+    setSelectedOps(new Set(operation === "create" || operation === "delete" ? [operation, "replace"] : [operation]));
+    document.getElementById("plan-resource-list")?.scrollIntoView({
+      behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+      block: "start",
+    });
   };
 
   const handleCopySummary = (): void => {
     void copyTextToClipboard(
       planSummaryMarkdown({
-        ...counts,
-        importCount,
-        moveCount,
+        add: summaryCount(opCounts, "create"),
+        change: opCounts.update,
+        destroy: summaryCount(opCounts, "delete"),
+        replace: opCounts.replace,
+        importCount: opCounts.import,
+        moveCount: opCounts.move,
         removeCount: opCounts.remove,
         unsupportedCount: opCounts.unsupported,
       }),
@@ -1713,51 +1385,33 @@ export function PlanOutput({
   };
 
   return (
-    <section aria-label="Plan output" className="border-t border-border">
+    <section aria-label="Plan output" className="@container/resources border-t border-border">
       <PlanSummaryHeader planJson={planJson} summaryCopied={summaryCopied} onCopySummary={handleCopySummary} />
 
-      <PlanOperationSummary operationSummary={operationSummary} onSelect={handleSelectOperation} />
+      <PlanOperationSummary counts={opCounts} onSelect={handleSelectOperation} />
       <PlanExtraCounts
-        replaceCount={counts.replace}
-        moveCount={moveCount}
+        replaceCount={opCounts.replace}
+        moveCount={opCounts.move}
         driftCount={driftResources.length}
         actionCount={actionInvocations.length}
       />
 
-      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-border px-4 py-3">
-        <div className="flex flex-1 flex-wrap gap-2">
-          <label className="min-w-[220px] flex-1 text-xs font-medium text-muted-foreground">
-            <span className="sr-only">Filter resources by address or type</span>
-            <input
-              id="plan-resource-search"
-              name="resource-search"
-              type="search"
-              autoComplete="off"
-              spellCheck={false}
-              value={search}
-              placeholder="Filter resources by address…"
-              aria-label="Filter resources by address or type"
-              className="h-8 w-full rounded-md border border-input bg-background px-2.5 text-sm font-normal text-foreground focus-visible:outline-none focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20"
-              onInput={(event): void => {
-                setSearch(event.currentTarget.value);
-              }}
-            />
-          </label>
-          <OperationFilterDropdown
-            options={OPERATION_OPTIONS}
-            defaultOps={DEFAULT_SELECTED_OPS}
-            selectedOps={selectedOps}
-            onChange={setSelectedOps}
-            opCounts={opCounts}
-          />
-        </div>
-        <span aria-live="polite" className="text-xs text-muted-foreground">
-          Showing {filteredResources.length} of {changedResources.length}
-          {driftResources.length > 0 && ` · ${filteredDrift.length} of ${driftResources.length} drift`}
-        </span>
-      </div>
+      <ResourceFilter
+        phase="plan"
+        query={search}
+        onSearch={setSearch}
+        count={filteredResources.length}
+        total={changedResources.length}
+        drift={{ count: filteredDrift.length, total: driftResources.length }}
+        options={OPERATION_OPTIONS}
+        defaultOps={DEFAULT_SELECTED_OPS}
+        selectedOps={selectedOps}
+        onChange={setSelectedOps}
+        opCounts={opCounts}
+      />
 
       <PlanResourceList
+        hasResourceList={planJson.resource_changes !== undefined}
         filteredResources={filteredResources}
         changedResources={changedResources}
         driftResources={driftResources}

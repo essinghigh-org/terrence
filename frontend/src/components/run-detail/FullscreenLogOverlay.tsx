@@ -1,5 +1,4 @@
 import { X } from "lucide-react";
-import { truncateLogForDisplay } from "@/lib/log-display";
 import type { FullscreenLogPhase } from "@/lib/use-fullscreen-log";
 import type { RefObject } from "react";
 import { RunLogOutput } from "../RunLogOutput";
@@ -32,7 +31,7 @@ export function FullscreenLogOverlay(props: FullscreenLogOverlayProps): React.JS
       role="dialog"
       aria-modal="true"
       aria-label={isPlan ? "Raw plan log" : "Raw apply log"}
-      className="fixed inset-0 z-50 flex flex-col bg-background"
+      className="fixed inset-0 z-50 flex flex-col bg-card"
     >
       <div className="flex items-center justify-between gap-4 border-b border-border px-5 py-3">
         <h2 className="text-sm font-semibold text-foreground">{isPlan ? "Raw plan log" : "Raw apply log"}</h2>
@@ -56,14 +55,14 @@ export function FullscreenLogOverlay(props: FullscreenLogOverlayProps): React.JS
         wrap={props.logWrap}
         onToggleWrap={props.onToggleWrap}
         logUrl={isPlan ? props.planLogUrl : props.applyLogUrl}
-        className={`flex-1 overflow-auto ${props.logWrap ? "whitespace-pre-wrap" : "whitespace-pre"} bg-code-background p-4 font-mono text-xs leading-5 text-code-foreground`}
+        className={`flex-1 min-h-0 overflow-auto ${props.logWrap ? "whitespace-pre-wrap" : "whitespace-pre"} bg-code-background p-4 font-mono text-xs leading-5 text-code-foreground`}
       >
         {isPlan
           ? props.planLogs !== ""
-            ? truncateLogForDisplay(props.planLogs)
+            ? props.planLogs
             : props.planRawLogMessage
           : props.applyLogs !== ""
-            ? truncateLogForDisplay(props.applyLogs)
+            ? props.applyLogs
             : props.applyRawLogMessage}
       </RunLogOutput>
     </div>

@@ -55,7 +55,7 @@ function RunTimeline({
             </div>
           ),
         )}
-        {inputStateSerial !== undefined && /^\d+$/.test(inputStateSerial) && (
+        {isNumericSerial && (
           <div>
             <dt className="text-muted-foreground">Input state serial</dt>
             <dd className="mt-0.5 text-foreground" title="The workspace state snapshot used as this run's plan input.">
@@ -86,13 +86,8 @@ export function RunDetailsCard(props: RunDetailsCardProps): React.JSX.Element {
       </h2>
       <MetaList
         columns={2}
-        className="grid-cols-1 px-5 py-4 sm:grid-cols-1"
+        className="grid-cols-2 gap-x-3 gap-y-4 px-5 py-4 [&>div:nth-child(-n+2)]:col-span-full [&>div>dd]:wrap-anywhere [&_dt]:normal-case [&_dt]:tracking-normal [&_dt]:font-medium"
         items={[
-          {
-            label: props.durationLabel,
-            value: props.duration,
-            ...(slowRunNote === null ? {} : { note: slowRunNote }),
-          },
           {
             label: "Resources changed",
             value: (
@@ -104,6 +99,19 @@ export function RunDetailsCard(props: RunDetailsCardProps): React.JSX.Element {
                 status={props.applyStatus === "finished" ? props.applyStatus : props.planStatus}
               />
             ),
+          },
+          {
+            label: "Workspace",
+            value: (
+              <Link to={props.workspacePath} className="wrap-anywhere text-primary hover:underline">
+                {props.workspaceName}
+              </Link>
+            ),
+          },
+          {
+            label: props.durationLabel,
+            value: props.duration,
+            ...(slowRunNote === null ? {} : { note: slowRunNote }),
           },
           {
             label: "Actions",
@@ -119,8 +127,8 @@ export function RunDetailsCard(props: RunDetailsCardProps): React.JSX.Element {
                 {
                   label: "Created by",
                   value: (
-                    <span className="flex items-center gap-2">
-                      <Avatar className="size-6 rounded-full">
+                    <span className="flex items-center gap-2 wrap-anywhere">
+                      <Avatar className="size-6 shrink-0 rounded-full">
                         {props.creatorAvatarUrl !== "" ? (
                           <AvatarImage
                             src={props.creatorAvatarUrl}
@@ -138,14 +146,6 @@ export function RunDetailsCard(props: RunDetailsCardProps): React.JSX.Element {
                   ),
                 },
               ]),
-          {
-            label: "Workspace",
-            value: (
-              <Link to={props.workspacePath} className="break-all text-primary hover:underline">
-                {props.workspaceName}
-              </Link>
-            ),
-          },
           { label: "Operation", value: formatRunStatus(attributes.operation ?? "plan_and_apply") },
           { label: "Auto apply", value: attributes["auto-apply"] === true ? "Enabled" : "Disabled" },
           { label: "Engine version", value: attributes["terraform-version"] ?? "Workspace default" },

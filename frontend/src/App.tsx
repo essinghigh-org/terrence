@@ -1,8 +1,19 @@
 import { SitePresentationProvider } from "./components/SitePresentation";
-import { lazy, Suspense, useEffect, type ComponentType, type JSX, type ReactNode } from "react";
+import { isValidElement, Suspense, useEffect, type JSX, type ReactNode } from "react";
 import { UnsavedChangesProvider } from "./lib/use-unsaved-changes";
-import { isFunction } from "./lib/type-guards";
-import { Routes, Route, Navigate, useNavigate, useParams, useLocation } from "react-router-dom";
+import { lazyView, preloadView } from "./lib/lazy-view";
+import { RunDetail, RunList } from "./lib/workspace-views";
+import {
+  createRoutesFromElements,
+  matchRoutes,
+  useRoutes,
+  useMatch,
+  Route,
+  Navigate,
+  useNavigate,
+  useParams,
+  useLocation,
+} from "react-router-dom";
 import { Login } from "./views/Login";
 import { Register } from "./views/Register";
 import { Spinner } from "./components/ui/spinner";
@@ -15,60 +26,16 @@ import {
   getAuthTokenExpiry,
   isRefreshableSession,
 } from "./lib/api";
-import { Layout } from "./components/Layout";
 import { loginPathWithReturnTo } from "./lib/return-to";
+import { useNavigationSession } from "./lib/navigation-data";
 import { markLegacyUrlRedirect } from "./components/LegacyUrlNotice";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { RunSandboxGate } from "./components/RunSandboxGate";
 import { EventProvider } from "./lib/event-provider";
 import { DocsIndexProvider } from "./lib/docs-index";
 import { Toaster, toast } from "./components/ui/toast";
 import { useDisplayTimezone } from "./lib/useDisplayTimezone";
-import type { JsonObject } from "./lib/json";
 
-/**
- * Route-level code splitting (10.16): every view is a separate Vite chunk,
- * loaded on first navigation. Login/Register stay eager so the entry
- * screens never wait on a chunk fetch.
- */
-function lazyView<TModule extends object>(
-  importer: () => Promise<TModule>,
-  name: keyof TModule,
-): ComponentType<JsonObject> {
-  const load = async (): Promise<{ default: ComponentType<JsonObject> }> => {
-    const module = await importer();
-    const component = module[name];
-    // SAFETY: chunk exports are components; anything else is a broken build.
-    if (!isFunction(component)) {
-      throw new Error(`View ${String(name)} is missing from its chunk`);
-    }
-    // SAFETY: the isFunction check above narrows the chunk export to a component.
-    return { default: component as ComponentType<JsonObject> };
-  };
-  return lazy(async (): Promise<{ default: ComponentType<JsonObject> }> => {
-    try {
-      return await load();
-    } catch (firstError: unknown) {
-      // A failed chunk fetch is often a stale deployment mid-swap: wait
-      // briefly, retry once, then reload so the new asset manifest is
-      // fetched. The reload fires at most once per browser session.
-      if (sessionStorage.getItem("terrence:chunk-reload") === "1") {
-        throw firstError;
-      }
-      await new Promise((resolve): void => {
-        setTimeout(resolve, 500);
-      });
-      try {
-        return await load();
-      } catch {
-        sessionStorage.setItem("terrence:chunk-reload", "1");
-        window.location.reload();
-        throw firstError;
-      }
-    }
-  });
-}
-
+const Layout = lazyView(() => import("./components/Layout"), "Layout");
 const Dashboard = lazyView(() => import("./views/Dashboard"), "Dashboard");
 const Workspaces = lazyView(() => import("./views/Workspaces"), "Workspaces");
 const WorkspaceDetail = lazyView(() => import("./views/WorkspaceDetail"), "WorkspaceDetail");
@@ -148,6 +115,9 @@ function RouteFallback(): JSX.Element {
 }
 
 export function ProtectedRoute({ children }: Readonly<{ readonly children?: ReactNode }>): JSX.Element {
+  // Unmount authenticated views as soon as logout clears the access token,
+  // before the server finishes revoking the refresh cookie.
+  useNavigationSession();
   const token = getAuthToken();
   const location = useLocation();
   if (token === null || token === "") {
@@ -223,24 +193,26 @@ export function AuthSessionManager(): null {
   return null;
 }
 
-function AppRoutes(): JSX.Element {
+function AuthenticatedLayout(): JSX.Element {
+  const readingDocs = useMatch("/app/docs/*") !== null;
   return (
-    <Routes>
+    <ProtectedRoute>
+      <EventProvider>
+        <DocsIndexProvider enabled={readingDocs}>
+          <Layout />
+        </DocsIndexProvider>
+      </EventProvider>
+    </ProtectedRoute>
+  );
+}
+
+function routeElements(): JSX.Element {
+  return (
+    <>
       <Route path="/login" element={<Login />} />
       <Route path="/register" element={<Register />} />
       <Route path="/" element={<Navigate to="/app" replace />} />
-      <Route
-        path="/app"
-        element={
-          <ProtectedRoute>
-            <EventProvider>
-              <DocsIndexProvider>
-                <Layout />
-              </DocsIndexProvider>
-            </EventProvider>
-          </ProtectedRoute>
-        }
-      >
+      <Route path="/app" element={<AuthenticatedLayout />} handle={Layout}>
         <Route index element={<Dashboard />} />
         <Route path="admin" element={<AdminDashboard section="security" />} />
         <Route path="admin/users" element={<AdminDashboard section="users" />} />
@@ -308,7 +280,11 @@ function AppRoutes(): JSX.Element {
         <Route path=":orgName/settings" element={<OrganizationSettings />} />
 
         <Route path=":orgName/workspaces/:workspaceName" element={<WorkspaceDetail section="overview" />} />
-        <Route path=":orgName/workspaces/:workspaceName/runs" element={<WorkspaceDetail section="runs" />} />
+        <Route
+          path=":orgName/workspaces/:workspaceName/runs"
+          handle={RunList}
+          element={<WorkspaceDetail section="runs" />}
+        />
         <Route path=":orgName/workspaces/:workspaceName/insights" element={<WorkspaceInsights />} />
         <Route path=":orgName/workspaces/:workspaceName/runs/:runId/insights" element={<RunInsights />} />
         <Route path=":orgName/workspaces/:workspaceName/states" element={<WorkspaceDetail section="states" />} />
@@ -369,6 +345,7 @@ function AppRoutes(): JSX.Element {
         />
         <Route
           path=":orgName/workspaces/:workspaceName/runs/:runId"
+          handle={RunDetail}
           element={<WorkspaceDetail section="run-detail" />}
         />
         {/* Terraform CLI / TFE remote-backend legacy URL aliases (no /workspaces/ segment).
@@ -378,8 +355,26 @@ function AppRoutes(): JSX.Element {
         <Route path=":orgName/:workspaceName/variables" element={<LegacyWorkspaceRedirect destination="variables" />} />
       </Route>
       <Route path="*" element={<NotFound />} />
-    </Routes>
+    </>
   );
+}
+
+const routes = createRoutesFromElements(routeElements());
+
+/**
+ * Use the router's ranking (including legacy aliases), never a second path
+ * table. Handles name nested views that would otherwise start downloading
+ * only once their parent chunk has mounted. No data is requested here.
+ */
+export function preloadInitialRoute(pathname: string): void {
+  for (const { route } of matchRoutes(routes, pathname === "/" ? "/app" : pathname) ?? []) {
+    preloadView(route.handle);
+    if (isValidElement(route.element)) preloadView(route.element.type);
+  }
+}
+
+function AppRoutes(): JSX.Element | null {
+  return useRoutes(routes);
 }
 
 function App(): JSX.Element {
@@ -388,15 +383,13 @@ function App(): JSX.Element {
   return (
     <SitePresentationProvider>
       <ErrorBoundary>
-        <RunSandboxGate>
-          <UnsavedChangesProvider>
-            <AuthSessionManager />
-            <Suspense fallback={<RouteFallback />}>
-              <AppRoutes />
-              <Toaster />
-            </Suspense>
-          </UnsavedChangesProvider>
-        </RunSandboxGate>
+        <UnsavedChangesProvider>
+          <AuthSessionManager />
+          <Suspense fallback={<RouteFallback />}>
+            <AppRoutes />
+            <Toaster />
+          </Suspense>
+        </UnsavedChangesProvider>
       </ErrorBoundary>
     </SitePresentationProvider>
   );

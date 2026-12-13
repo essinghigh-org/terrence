@@ -24,7 +24,7 @@ export function SidebarContextLabel({
   return (
     <div
       className={cn(
-        "shrink-0 truncate px-3 pb-2 pt-4 text-xs font-semibold",
+        "shrink-0 truncate px-3 pb-2 pt-4 text-sm font-semibold",
         tone === "primary" ? "text-foreground" : "text-muted-foreground",
         collapsed && "lg:sr-only",
       )}
@@ -41,12 +41,7 @@ export function SidebarGroupLabel({
   collapsed,
 }: Readonly<{ children: React.ReactNode; collapsed: boolean }>): JSX.Element {
   return (
-    <div
-      className={cn(
-        "px-3 pb-1 pt-4 text-2xs font-semibold uppercase tracking-[0.12em] text-muted-foreground",
-        collapsed && "lg:sr-only",
-      )}
-    >
+    <div className={cn("px-3 pb-1.5 pt-4 text-xs font-semibold text-muted-foreground", collapsed && "lg:sr-only")}>
       {children}
     </div>
   );
@@ -80,15 +75,15 @@ export function SidebarNavLink({
       // there, so hover/focus needs to reveal where the icon goes.
       title={collapsed ? label : undefined}
       className={cn(
-        "group flex min-h-10 items-center gap-3 rounded-lg border border-transparent px-3 py-2 text-sm font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+        "group flex min-h-11 shrink-0 items-center gap-3 rounded-md px-3 py-2 lg:min-h-10 text-sm font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
         active
-          ? "border-primary/15 bg-primary/10 text-primary"
-          : "text-muted-foreground hover:bg-muted hover:text-foreground",
+          ? "bg-accent font-semibold text-accent-foreground"
+          : "text-foreground/80 hover:bg-muted hover:text-foreground",
       )}
     >
       {createElement(icon, {
         "aria-hidden": true,
-        className: cn("size-4 shrink-0", collapsed && "lg:mx-auto"),
+        className: cn("size-[1.1rem] shrink-0", !active && "text-muted-foreground", collapsed && "lg:mx-auto"),
       })}
       <span className={cn("truncate", collapsed && "lg:sr-only")}>{label}</span>
       {trailing && <ChevronRight aria-hidden="true" className={cn("ml-auto size-4", collapsed && "lg:hidden")} />}

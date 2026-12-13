@@ -1,7 +1,7 @@
 import { Terrence } from "../components/brand/Terrence";
 import {
   AlertTriangle,
-  ArrowUpRight,
+  Clock3,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -10,17 +10,16 @@ import {
   Package,
   Search,
   SearchX,
-  Tag,
   Upload,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { PageHeader, PageShell } from "../components/PageHeader";
 import { PublishModuleDialog } from "../components/PublishModuleDialog";
 import { ProviderIcon } from "../components/ProviderIcon";
 import { Button } from "../components/ui/button";
-import { Card, CardContent } from "../components/ui/card";
+import { Card } from "../components/ui/card";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../components/ui/empty";
 import { Input } from "../components/ui/input";
 import { Select, SelectItem } from "../components/ui/select";
@@ -34,9 +33,8 @@ import {
   registryModulePath,
   type RegistryModule,
 } from "../lib/registry";
-import { cn } from "../lib/utils";
-import { isRecord, isString } from "../lib/type-guards";
-import type { JsonObject } from "@/lib/json";
+import { cn, formatDateTime, formatRelativeTime } from "../lib/utils";
+import { isNumber, isRecord, isString } from "../lib/type-guards";
 
 type RegistryProvider = Readonly<{
   id: string;
@@ -66,10 +64,8 @@ type ProviderListResponse = Readonly<{
 }>;
 
 function providerFromResource(resource: unknown): RegistryProvider {
-  // SAFETY: the fixture object is read as a record; each field is typed below.
-  const raw = isRecord(resource) ? (resource as JsonObject) : {};
-  // SAFETY: the fixture object is read as a record; each field is typed below.
-  const attributes = isRecord(raw["attributes"]) ? (raw["attributes"] as JsonObject) : {};
+  const raw = isRecord(resource) ? resource : {};
+  const attributes = isRecord(raw["attributes"]) ? raw["attributes"] : {};
   return {
     id: isString(raw["id"]) ? raw["id"] : "",
     name: isString(attributes["name"]) ? attributes["name"] : "",
@@ -82,39 +78,11 @@ function providerFromResource(resource: unknown): RegistryProvider {
 function parsePage(value: string | null): number {
   if (value === null) return 1;
   const page = Number(value);
-  return Number.isInteger(page) && page > 0 ? page : 1;
+  return Number.isSafeInteger(page) && page > 0 ? page : 1;
 }
 
 function parseSort(value: string | null): RegistrySort {
   return value === "name" || value === "provider" ? value : "updated";
-}
-
-function dateLabel(value: string): string {
-  if (value === "") return "Not published";
-  const date = new Date(value);
-  return Number.isNaN(date.valueOf())
-    ? "Unknown date"
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
-}
-
-function relativeDateLabel(value: string): string {
-  const timestamp = Date.parse(value);
-  if (Number.isNaN(timestamp)) return "unknown date";
-
-  const seconds = Math.round((timestamp - Date.now()) / 1000);
-  const absoluteSeconds = Math.abs(seconds);
-  if (absoluteSeconds < 60) return "just now";
-
-  const units: readonly (readonly [Intl.RelativeTimeFormatUnit, number])[] = [
-    ["year", 31_536_000],
-    ["month", 2_592_000],
-    ["week", 604_800],
-    ["day", 86_400],
-    ["hour", 3_600],
-    ["minute", 60],
-  ];
-  const unit = units.find(([, size]): boolean => absoluteSeconds >= size) ?? ["minute", 60];
-  return new Intl.RelativeTimeFormat(undefined, { numeric: "auto" }).format(Math.round(seconds / unit[1]), unit[0]);
 }
 
 function sourceLabel(module: RegistryModule): string {
@@ -124,7 +92,7 @@ function sourceLabel(module: RegistryModule): string {
 
 function syncLabel(module: RegistryModule): string {
   if (module.lastSyncError !== null) return "Sync failed";
-  if (module.lastSuccessfulSyncAt !== null) return `Synced ${relativeDateLabel(module.lastSuccessfulSyncAt)}`;
+  if (module.lastSuccessfulSyncAt !== null) return `Synced ${formatRelativeTime(module.lastSuccessfulSyncAt)}`;
   if (module.publishingMechanism === "manual") return "Uploaded directly";
   return "Awaiting first sync";
 }
@@ -144,150 +112,110 @@ function moduleRepositoryLabel(module: RegistryModule): string {
   );
 }
 
-function ModuleCard({ orgName, module }: Readonly<{ orgName: string; module: RegistryModule }>): React.JSX.Element {
+const rowLink =
+  "group grid min-w-0 items-center gap-x-4 gap-y-2 px-4 py-4 text-sm outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-5";
+
+function ModuleRow({ orgName, module }: Readonly<{ orgName: string; module: RegistryModule }>): React.JSX.Element {
   const latest = highestUsableRegistryVersion(module.versions);
-  const repositoryLabel = moduleRepositoryLabel(module);
-  const repositoryUrl = module.vcsRepo?.repositoryUrl ?? undefined;
-  const syncIsHealthy = module.lastSyncError === null;
+  const sync = `${moduleStatusLabel(module)} · ${syncLabel(module)}`;
+  const failed = module.lastSyncError !== null;
+  const ready = !failed && module.status === "setup_complete";
+  const StatusIcon = failed ? AlertTriangle : ready ? CheckCircle2 : Clock3;
+  const SourceIcon = module.publishingMechanism === "vcs" ? GitBranch : Upload;
 
   return (
     <Link
       aria-label={`Open ${module.name} module details`}
-      className="group block h-full cursor-pointer rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+      aria-description={`${module.namespace}/${module.name}/${module.provider}, ${sync}`}
+      className={cn(
+        rowLink,
+        "grid-cols-[minmax(0,1fr)_auto] @3xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_auto]",
+      )}
       to={registryModulePath(orgName, module)}
     >
-      <Card className="h-full border-transparent transition-[border-color,background-color,box-shadow] duration-200 hover:border-primary/30 hover:bg-muted/20 hover:shadow-sm">
-        <CardContent className="flex h-full flex-col gap-6 p-5">
-          <div className="flex items-start justify-between gap-4">
-            <div className="flex min-w-0 items-start gap-3">
-              <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent text-accent-foreground ring-1 ring-primary/10">
-                <ProviderIcon
-                  alt={`${module.provider} provider logo`}
-                  fallback={<Package aria-hidden="true" />}
-                  providerName={module.providerSource}
-                  size={24}
-                />
-              </div>
-              <div className="min-w-0">
-                <p className="truncate font-mono text-base font-semibold tracking-tight text-foreground">
-                  {module.name}
-                </p>
-                <p className="mt-1 truncate text-xs text-muted-foreground">
-                  <code>
-                    {module.namespace}/{module.name}
-                  </code>
-                </p>
-              </div>
-            </div>
-            <span className="shrink-0 font-mono text-sm font-semibold text-foreground">
-              {latest === undefined ? "No release" : `v${latest.version}`}
-            </span>
-          </div>
-
-          <p className="min-h-[4.5rem] line-clamp-3 text-sm leading-6 text-muted-foreground">
-            {module.description ?? "No description provided."}
+      <div className="flex min-w-0 items-center gap-3">
+        <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
+          <ProviderIcon
+            alt={`${module.provider} provider logo`}
+            fallback={<Package aria-hidden="true" className="size-5" />}
+            providerName={module.providerSource}
+            size={22}
+          />
+        </div>
+        <div className="min-w-0">
+          <p className="truncate font-semibold group-hover:text-primary">{module.name}</p>
+          <p
+            className="text-xs text-muted-foreground [overflow-wrap:anywhere] @md:truncate"
+            title={`${module.namespace}/${module.name}/${module.provider}`}
+          >
+            {module.namespace}/{module.name}/{module.provider}
           </p>
-
-          <div className="mt-auto flex flex-col gap-4">
-            <div className="flex flex-wrap gap-x-4 gap-y-2 border-t pt-4 text-xs text-muted-foreground">
-              <span className="inline-flex min-w-0 items-center gap-1.5 [&_svg]:size-3" title={repositoryUrl}>
-                {module.publishingMechanism === "vcs" ? (
-                  <GitBranch aria-hidden="true" />
-                ) : (
-                  <Upload aria-hidden="true" />
-                )}
-                <span className="truncate">{repositoryLabel}</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5 [&_svg]:size-3">
-                <Tag aria-hidden="true" />
-                <span>{sourceLabel(module)}</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5 [&_svg]:size-3">
-                <Package aria-hidden="true" />
-                <span>{module.provider}</span>
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-4">
-              <div
-                className={cn(
-                  "flex min-w-0 items-center gap-1.5 text-xs [&_svg]:size-3.5",
-                  syncIsHealthy ? "text-success" : "text-destructive",
-                )}
-                title={
-                  module.lastSyncError ??
-                  (module.lastSuccessfulSyncAt === null ? undefined : dateLabel(module.lastSuccessfulSyncAt))
-                }
-              >
-                {syncIsHealthy ? <CheckCircle2 aria-hidden="true" /> : <AlertTriangle aria-hidden="true" />}
-                <span className="truncate">
-                  {moduleStatusLabel(module)} · {syncLabel(module)}
-                </span>
-              </div>
-              <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
-                <span>
-                  Updated <RelativeTime value={module.updatedAt} />
-                </span>
-                <ArrowUpRight aria-hidden="true" className="size-4 shrink-0" />
-              </div>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
+        </div>
+      </div>
+      <div className="col-start-2 row-start-1 max-w-28 justify-self-end text-right @3xl:col-start-4">
+        <p className="truncate font-mono text-xs font-medium" title={latest?.version}>
+          {latest === undefined ? "No release" : `v${latest.version}`}
+        </p>
+        {latest?.deprecated === true && <span className="text-xs text-warning-text">Deprecated</span>}
+      </div>
+      <div className="col-span-2 grid min-w-0 gap-1 text-xs text-muted-foreground @3xl:col-span-1 @3xl:col-start-2 @3xl:row-start-1">
+        <div className="flex min-w-0 items-center gap-1.5" title={module.vcsRepo?.repositoryUrl ?? undefined}>
+          <SourceIcon aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="truncate">{moduleRepositoryLabel(module)}</span>
+        </div>
+        <p className="pl-5">{sourceLabel(module)}</p>
+      </div>
+      <div className="col-span-2 min-w-0 text-xs text-muted-foreground @3xl:col-span-1 @3xl:col-start-3 @3xl:row-start-1">
+        <p
+          className={cn(
+            "flex items-center gap-1.5",
+            failed && "font-medium text-foreground [&_svg]:text-destructive",
+            ready && "text-success-text",
+          )}
+          title={module.lastSyncError ?? formatDateTime(module.lastSuccessfulSyncAt, "")}
+        >
+          <StatusIcon aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="truncate">{sync}</span>
+        </p>
+        <p className="mt-1 pl-5">
+          Updated <RelativeTime value={module.updatedAt} />
+        </p>
+      </div>
+      {module.description && (
+        <p className="col-span-full line-clamp-2 text-sm text-muted-foreground [overflow-wrap:anywhere] @3xl:pl-12">
+          {module.description}
+        </p>
+      )}
     </Link>
   );
 }
 
-function ProviderCard({
+function ProviderRow({
   registryPath,
   provider,
 }: Readonly<{ registryPath: string; provider: RegistryProvider }>): React.JSX.Element {
   return (
     <Link
       aria-label={`Open ${provider.name} provider details`}
-      className="group block h-full cursor-pointer rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+      aria-description={`${provider.registryName}/${provider.namespace}/${provider.name}`}
+      className={cn(rowLink, "grid-cols-[auto_minmax(0,1fr)_auto]")}
       to={`${registryPath}/providers/${encodeURIComponent(provider.namespace)}/${encodeURIComponent(provider.name)}`}
     >
-      <Card className="h-full border-transparent transition-[border-color,background-color,box-shadow] duration-200 hover:border-primary/30 hover:bg-muted/20 hover:shadow-sm">
-        <CardContent className="flex h-full flex-col gap-6 p-5">
-          <div className="flex items-start justify-between gap-4">
-            <div className="flex min-w-0 items-start gap-3">
-              <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-secondary text-secondary-foreground ring-1 ring-foreground/10">
-                <ProviderIcon
-                  alt={`${provider.name} provider logo`}
-                  fallback={<Globe2 aria-hidden="true" />}
-                  providerName={null}
-                  size={24}
-                />
-              </div>
-              <div className="min-w-0">
-                <p className="truncate font-mono text-base font-semibold tracking-tight text-foreground">
-                  {provider.name}
-                </p>
-                <p className="mt-1 truncate text-xs text-muted-foreground">
-                  <code>
-                    {provider.registryName}/{provider.namespace}/{provider.name}
-                  </code>
-                </p>
-              </div>
-            </div>
-            <ArrowUpRight
-              aria-hidden="true"
-              className="size-4 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground"
-            />
-          </div>
-
-          <div className="mt-auto flex items-center justify-between gap-4 border-t pt-4 text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5">
-              <Globe2 aria-hidden="true" className="size-3" />
-              Private provider
-            </span>
-            <span>
-              Added <RelativeTime value={provider.createdAt} />
-            </span>
-          </div>
-        </CardContent>
-      </Card>
+      <span className="grid size-9 place-items-center rounded-lg bg-muted text-muted-foreground">
+        <Globe2 aria-hidden="true" className="size-5" />
+      </span>
+      <div className="min-w-0">
+        <p className="truncate font-semibold group-hover:text-primary">{provider.name}</p>
+        <p className="truncate text-xs text-muted-foreground">
+          {provider.registryName}/{provider.namespace}/{provider.name}
+        </p>
+      </div>
+      <span className="flex items-center gap-3 text-xs text-muted-foreground">
+        <span className="hidden @md:inline">
+          Added <RelativeTime value={provider.createdAt} />
+        </span>
+        <ChevronRight className="size-4 group-hover:text-primary" aria-hidden="true" />
+      </span>
     </Link>
   );
 }
@@ -331,8 +259,8 @@ function SearchControl({
       />
       <Input
         aria-label="Search registry"
-        className="h-10 pl-10 pr-10"
-        placeholder={activeTab === "modules" ? "Search modules, providers, or namespaces" : "Search providers"}
+        className="h-10 bg-card pl-10 pr-10 [&::-webkit-search-cancel-button]:hidden"
+        placeholder={activeTab === "modules" ? "Search modules" : "Search providers"}
         type="search"
         value={draft}
         onInput={(event): void => {
@@ -361,56 +289,35 @@ function SearchControl({
 function RegistryTabs({
   activeTab,
   registryPath,
-  moduleCount,
-  providerCount,
-}: Readonly<{
-  activeTab: RegistryTab;
-  registryPath: string;
-  moduleCount: number | null;
-  providerCount: number | null;
-}>): React.JSX.Element {
+}: Readonly<{ activeTab: RegistryTab; registryPath: string }>): React.JSX.Element {
+  const tabs = [
+    { id: "modules", to: registryPath, label: "Modules", icon: <Package className="size-4" aria-hidden="true" /> },
+    {
+      id: "providers",
+      to: `${registryPath}?tab=providers`,
+      label: "Providers",
+      icon: <Globe2 className="size-4" aria-hidden="true" />,
+    },
+  ];
   return (
-    <nav aria-label="Registry sections" className="flex gap-6 border-b">
-      <Link
-        aria-current={activeTab === "modules" ? "page" : undefined}
-        aria-label="Modules"
-        className={cn(
-          "-mb-px flex cursor-pointer items-center gap-2 border-b-2 px-1 pb-3 text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          activeTab === "modules"
-            ? "border-primary text-foreground"
-            : "border-transparent text-muted-foreground hover:text-foreground",
-        )}
-        to={registryPath}
-      >
-        <Package aria-hidden="true" />
-        <span>Modules</span>
-        <span
-          aria-hidden="true"
-          className="rounded-full bg-muted px-1.5 py-0.5 font-mono text-[0.7rem] text-muted-foreground"
-        >
-          {moduleCount ?? "…"}
-        </span>
-      </Link>
-      <Link
-        aria-current={activeTab === "providers" ? "page" : undefined}
-        aria-label="Providers"
-        className={cn(
-          "-mb-px flex cursor-pointer items-center gap-2 border-b-2 px-1 pb-3 text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          activeTab === "providers"
-            ? "border-primary text-foreground"
-            : "border-transparent text-muted-foreground hover:text-foreground",
-        )}
-        to={`${registryPath}?tab=providers`}
-      >
-        <Globe2 aria-hidden="true" />
-        <span>Providers</span>
-        <span
-          aria-hidden="true"
-          className="rounded-full bg-muted px-1.5 py-0.5 font-mono text-[0.7rem] text-muted-foreground"
-        >
-          {providerCount ?? "…"}
-        </span>
-      </Link>
+    <nav aria-label="Registry sections" className="flex gap-5 border-b">
+      {tabs.map(
+        ({ id, to, label, icon }): React.JSX.Element => (
+          <Link
+            key={id}
+            aria-current={activeTab === id ? "page" : undefined}
+            className={cn(
+              "-mb-px flex min-h-11 items-center gap-2 border-b-2 px-1 text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              activeTab === id
+                ? "border-primary text-foreground"
+                : "border-transparent text-muted-foreground hover:text-foreground",
+            )}
+            to={to}
+          >
+            {icon} {label}
+          </Link>
+        ),
+      )}
     </nav>
   );
 }
@@ -428,14 +335,14 @@ function RegistryToolbar({
   search: string;
   providerFilter: string;
   publishingFilter: string;
-  providerOptions: string[];
+  providerOptions: readonly string[];
   sort: RegistrySort;
   onBrowseParam: (key: string, value: string) => void;
 }>): React.JSX.Element {
   return (
     <section
       aria-label="Registry browse controls"
-      className="flex flex-col gap-3 rounded-xl border bg-card p-3 shadow-sm xl:flex-row xl:items-center"
+      className={cn("flex flex-col gap-2", activeTab === "modules" ? "@3xl:flex-row" : "@md:flex-row")}
     >
       <SearchControl
         activeTab={activeTab}
@@ -447,12 +354,12 @@ function RegistryToolbar({
           onBrowseParam("q", "");
         }}
       />
-      <div className="grid gap-2 sm:grid-cols-2 lg:flex lg:shrink-0">
+      <div className={cn("grid gap-2", activeTab === "modules" ? "grid-cols-2 @lg:grid-cols-3 @3xl:flex" : "@md:w-44")}>
         {activeTab === "modules" && (
           <>
             <Select
               aria-label="Filter by provider"
-              className="h-10 lg:w-44"
+              className="h-10 bg-card @3xl:w-40"
               value={providerFilter}
               onValueChange={(value): void => {
                 onBrowseParam("provider", value);
@@ -469,7 +376,7 @@ function RegistryToolbar({
             </Select>
             <Select
               aria-label="Filter by publishing type"
-              className="h-10 lg:w-44"
+              className="h-10 bg-card @3xl:w-40"
               value={publishingFilter}
               onValueChange={(value): void => {
                 onBrowseParam("publishing", value);
@@ -483,44 +390,18 @@ function RegistryToolbar({
         )}
         <Select
           aria-label={activeTab === "modules" ? "Sort registry" : "Sort providers"}
-          className="h-10 lg:w-44"
+          className={cn("h-10 bg-card", activeTab === "modules" && "col-span-2 @lg:col-span-1 @3xl:w-44")}
           value={activeTab === "providers" && sort === "provider" ? "name" : sort}
           onValueChange={(value): void => {
             onBrowseParam("sort", value === "updated" ? "" : value);
           }}
         >
-          <SelectItem value="updated">Recently updated</SelectItem>
+          <SelectItem value="updated">{activeTab === "modules" ? "Recently updated" : "Recently added"}</SelectItem>
           <SelectItem value="name">Name</SelectItem>
           {activeTab === "modules" && <SelectItem value="provider">Provider</SelectItem>}
         </Select>
       </div>
     </section>
-  );
-}
-
-function RegistryResultSummary({
-  modulesLength,
-  moduleCount,
-  activeFilters,
-  onClearFilters,
-}: Readonly<{
-  modulesLength: number;
-  moduleCount: number | null;
-  activeFilters: boolean;
-  onClearFilters: () => void;
-}>): React.JSX.Element {
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
-      <p>
-        Showing {modulesLength} of {moduleCount ?? modulesLength} modules
-      </p>
-      {activeFilters && (
-        <Button size="sm" type="button" variant="ghost" onClick={onClearFilters}>
-          Clear filters
-          <X aria-hidden="true" data-icon="inline-end" />
-        </Button>
-      )}
-    </div>
   );
 }
 
@@ -592,19 +473,19 @@ function RegistryLoadError({
 function RegistryEmptyState({
   activeTab,
   activeFilters,
-  modulesLength,
+  canPublish,
   moduleCount,
   page,
   onPreviousPage,
 }: Readonly<{
   activeTab: RegistryTab;
   activeFilters: boolean;
-  modulesLength: number;
+  canPublish: boolean;
   moduleCount: number | null;
   page: number;
   onPreviousPage: () => void;
 }>): React.JSX.Element {
-  const pageHasNoResults = activeTab === "modules" && modulesLength === 0 && page > 1 && (moduleCount ?? 0) > 0;
+  const pageHasNoResults = activeTab === "modules" && page > 1 && (moduleCount ?? 0) > 0;
   return (
     <Empty className="min-h-64 border">
       <EmptyHeader>
@@ -627,9 +508,18 @@ function RegistryEmptyState({
             ? "Return to the previous page to continue browsing."
             : activeFilters
               ? "Try a different search or filter."
-              : `This organization has no published private ${activeTab}.`}
+              : activeTab === "providers"
+                ? "Providers published through the registry API will appear here with their platform builds and checksums."
+                : canPublish
+                  ? "Publish a module from a repository or upload an archive to reuse it across workspaces."
+                  : "Modules shared by your organization will appear here."}
         </EmptyDescription>
       </EmptyHeader>
+      {!pageHasNoResults && !activeFilters && (
+        <Link to="/app/docs/registry" className="text-sm font-medium text-primary underline-offset-4 hover:underline">
+          Read the registry guide
+        </Link>
+      )}
       {pageHasNoResults && (
         <EmptyContent>
           <Button type="button" variant="outline" onClick={onPreviousPage}>
@@ -642,345 +532,261 @@ function RegistryEmptyState({
   );
 }
 
-function RegistryResults({
-  loading,
-  error,
-  activeTab,
-  isEmpty,
-  modules,
-  visibleProviders,
-  orgName,
-  registryPath,
-  activeFilters,
-  moduleCount,
-  page,
-  onRetry,
-  onPreviousPage,
-}: Readonly<{
-  loading: boolean;
-  error: string | null;
-  activeTab: RegistryTab;
-  isEmpty: boolean;
-  modules: RegistryModule[];
-  visibleProviders: RegistryProvider[];
-  orgName: string;
-  registryPath: string;
-  activeFilters: boolean;
-  moduleCount: number | null;
-  page: number;
-  onRetry: () => void;
-  onPreviousPage: () => void;
-}>): React.JSX.Element {
-  if (loading) {
-    return (
-      <div className="flex min-h-64 items-center justify-center gap-2 text-sm text-muted-foreground" role="status">
-        <Spinner />
-        Loading registry…
-      </div>
-    );
+type Collection = Readonly<{
+  modules: readonly RegistryModule[];
+  providers: readonly RegistryProvider[];
+  total: number;
+  pages: number;
+  options: readonly string[];
+}>;
+
+async function loadCollection(endpoint: string, tab: RegistryTab, signal: Readonly<AbortSignal>): Promise<Collection> {
+  if (tab === "providers") {
+    const body = await fetchApi<ProviderListResponse>(endpoint, { signal });
+    const providers = Array.isArray(body.data) ? body.data.map(providerFromResource) : [];
+    const count = body.meta?.["total-count"];
+    return { modules: [], providers, total: isNumber(count) ? count : providers.length, pages: 1, options: [] };
   }
-  if (error !== null) {
-    return <RegistryLoadError activeTab={activeTab} error={error} onRetry={onRetry} />;
-  }
-  if (isEmpty) {
-    return (
-      <RegistryEmptyState
-        activeTab={activeTab}
-        activeFilters={activeFilters}
-        modulesLength={modules.length}
-        moduleCount={moduleCount}
-        page={page}
-        onPreviousPage={onPreviousPage}
-      />
-    );
-  }
-  if (activeTab === "modules") {
-    return (
-      <div className="grid gap-4 xl:grid-cols-2">
-        {modules.map(
-          (module): React.JSX.Element => (
-            <ModuleCard key={module.id} module={module} orgName={orgName} />
-          ),
-        )}
-      </div>
-    );
-  }
-  return (
-    <div className="grid gap-4 xl:grid-cols-2">
-      {visibleProviders.map(
-        (provider): React.JSX.Element => (
-          <ProviderCard key={provider.id} provider={provider} registryPath={registryPath} />
-        ),
-      )}
-    </div>
-  );
-}
 
-function renderRegistryPublishAction(
-  activeTab: RegistryTab,
-  canPublish: boolean,
-  onPublish: () => void,
-): React.JSX.Element | undefined {
-  if (activeTab !== "modules" || !canPublish) return undefined;
-  return (
-    <Button type="button" onClick={onPublish}>
-      <Upload aria-hidden="true" data-icon="inline-start" />
-      Publish module
-    </Button>
-  );
-}
-
-type RegistryVisibility = {
-  showToolbar: boolean;
-  showSummary: boolean;
-  showPagination: boolean;
-  activeFilters: boolean;
-};
-
-function resolveRegistryVisibility({
-  activeTab,
-  loading,
-  error,
-  collectionHasItems,
-  normalizedSearch,
-  providerFilter,
-  publishingFilter,
-  totalPages,
-}: Readonly<{
-  activeTab: RegistryTab;
-  loading: boolean;
-  error: string | null;
-  collectionHasItems: boolean;
-  normalizedSearch: string;
-  providerFilter: string;
-  publishingFilter: string;
-  totalPages: number;
-}>): RegistryVisibility {
-  const activeFilters = normalizedSearch !== "" || providerFilter !== "" || publishingFilter !== "";
-  const showToolbar = loading || collectionHasItems || activeFilters;
-  const showSummary = showToolbar && activeTab === "modules" && !loading && error === null;
-  const showPagination = activeTab === "modules" && !loading && error === null && totalPages > 1;
-  return { showToolbar, showSummary, showPagination, activeFilters };
-}
-
-function registryCollectionHasItems(
-  activeTab: RegistryTab,
-  moduleCount: number | null,
-  providerCount: number | null,
-  modulesLength: number,
-  providersLength: number,
-): boolean {
-  const collectionCount = activeTab === "modules" ? moduleCount : providerCount;
-  return (collectionCount ?? (activeTab === "modules" ? modulesLength : providersLength)) > 0;
-}
-
-export function Registry(): React.JSX.Element {
-  const { orgName = "" } = useParams<{ orgName?: string }>();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab: RegistryTab = searchParams.get("tab") === "providers" ? "providers" : "modules";
-  const search = searchParams.get("q") ?? "";
-  const providerFilter = searchParams.get("provider") ?? "";
-  const publishingFilter = searchParams.get("publishing") ?? "";
-  const sort = parseSort(searchParams.get("sort"));
-  const page = parsePage(searchParams.get("page"));
-  const [modules, setModules] = useState<RegistryModule[]>([]);
-  const [providers, setProviders] = useState<RegistryProvider[]>([]);
-  const [providerOptions, setProviderOptions] = useState<string[]>([]);
-  const [moduleCount, setModuleCount] = useState<number | null>(null);
-  const [providerCount, setProviderCount] = useState<number | null>(null);
-  const [totalPages, setTotalPages] = useState(1);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [reload, setReload] = useState(0);
-  const [publishOpen, setPublishOpen] = useState(false);
-  const permissions = useOrganizationPermissions(orgName);
-  const registryPath = `/app/${encodeURIComponent(orgName)}/registry`;
-  const normalizedSearch = search.trim();
-
-  useEffect((): (() => void) => {
-    const controller = new AbortController();
-    setLoading(true);
-    setError(null);
-    if (activeTab === "modules") {
-      setModuleCount(null);
-      const query = new URLSearchParams({
-        "page[number]": String(page),
-        "page[size]": "20",
-        sort,
-      });
-      if (normalizedSearch !== "") query.set("q", normalizedSearch);
-      if (providerFilter !== "") query.set("filter[provider]", providerFilter);
-      if (publishingFilter !== "") query.set("filter[publishing_mechanism]", publishingFilter);
-
-      void fetchApi(`/organizations/${encodeURIComponent(orgName)}/registry-modules?${query.toString()}`, {
-        signal: controller.signal,
-      })
-        .then((response): void => {
-          if (controller.signal.aborted) return;
-          const body = response as ModuleListResponse;
-          const loadedModules = Array.isArray(body.data) ? body.data.map(registryModuleFromResource) : [];
-          const pagination = body.meta?.pagination;
-          setModules(loadedModules);
-          setProviderOptions(
-            Array.isArray(body.meta?.providers)
-              ? body.meta.providers.filter((value): value is string => isString(value))
-              : [],
-          );
-          setModuleCount(
-            typeof pagination?.["total-count"] === "number" ? pagination["total-count"] : loadedModules.length,
-          );
-          setTotalPages(Math.max(1, pagination?.["total-pages"] ?? 1));
-        })
-        .catch((caught: unknown): void => {
-          if (!controller.signal.aborted)
-            setError(caught instanceof Error ? caught.message : "Registry could not be loaded.");
-        })
-        .finally((): void => {
-          if (!controller.signal.aborted) setLoading(false);
-        });
-    } else {
-      setProviderCount(null);
-      void fetchApi(`/organizations/${encodeURIComponent(orgName)}/registry-providers`, { signal: controller.signal })
-        .then((response): void => {
-          if (controller.signal.aborted) return;
-          const body = response as ProviderListResponse;
-          const loadedProviders = Array.isArray(body.data) ? body.data.map(providerFromResource) : [];
-          setProviders(loadedProviders);
-          setProviderCount(
-            typeof body.meta?.["total-count"] === "number" ? body.meta["total-count"] : loadedProviders.length,
-          );
-        })
-        .catch((caught: unknown): void => {
-          if (!controller.signal.aborted)
-            setError(caught instanceof Error ? caught.message : "Registry could not be loaded.");
-        })
-        .finally((): void => {
-          if (!controller.signal.aborted) setLoading(false);
-        });
-    }
-    return (): void => {
-      controller.abort();
-    };
-  }, [activeTab, normalizedSearch, orgName, page, providerFilter, publishingFilter, reload, sort]);
-
-  const updateBrowseParam = useCallback(
-    (key: string, value: string, resetPage = true): void => {
-      const next = new URLSearchParams(searchParams);
-      if (value === "") next.delete(key);
-      else next.set(key, value);
-      if (resetPage) next.delete("page");
-      setSearchParams(next, { replace: true });
-    },
-    [searchParams, setSearchParams],
-  );
-
-  const clearFilters = (): void => {
-    const next = new URLSearchParams(searchParams);
-    next.delete("q");
-    next.delete("provider");
-    next.delete("publishing");
-    next.delete("page");
-    setSearchParams(next, { replace: true });
+  const body = await fetchApi<ModuleListResponse>(endpoint, { signal });
+  const modules = Array.isArray(body.data) ? body.data.map(registryModuleFromResource) : [];
+  const count = body.meta?.pagination?.["total-count"];
+  const options = body.meta?.providers;
+  return {
+    modules,
+    providers: [],
+    total: isNumber(count) ? count : modules.length,
+    pages: Math.max(1, body.meta?.pagination?.["total-pages"] ?? 1),
+    options: Array.isArray(options) ? options.filter(isString) : [],
   };
+}
 
-  const visibleProviders = [...providers]
-    .filter((provider): boolean => {
-      const query = normalizedSearch.toLocaleLowerCase();
-      return query === "" || `${provider.namespace} ${provider.name}`.toLocaleLowerCase().includes(query);
-    })
+function visibleProviders(
+  providers: readonly RegistryProvider[],
+  search: string,
+  sort: RegistrySort,
+): RegistryProvider[] {
+  const query = search.toLocaleLowerCase();
+  return providers
+    .filter(
+      (provider): boolean =>
+        `${provider.namespace} ${provider.name}`.toLocaleLowerCase().includes(query) ||
+        `${provider.namespace}/${provider.name}`.toLocaleLowerCase().includes(query),
+    )
     .sort((left, right): number => {
       if (sort === "updated") return Date.parse(right.createdAt) - Date.parse(left.createdAt);
       return left.name.localeCompare(right.name) || left.namespace.localeCompare(right.namespace);
     });
-  const collectionHasItems = registryCollectionHasItems(
-    activeTab,
-    moduleCount,
-    providerCount,
-    modules.length,
-    providers.length,
+}
+
+function RegistryResults({
+  collection,
+  activeTab,
+  orgName,
+  search,
+  sort,
+  activeFilters,
+  canPublish,
+  page,
+  onPage,
+  onClear,
+}: Readonly<{
+  collection: Collection;
+  activeTab: RegistryTab;
+  orgName: string;
+  search: string;
+  sort: RegistrySort;
+  activeFilters: boolean;
+  canPublish: boolean;
+  page: number;
+  onPage: (page: number) => void;
+  onClear: () => void;
+}>): React.JSX.Element {
+  const { modules, total, pages } = collection;
+  const providers = visibleProviders(collection.providers, search, sort);
+  const count = activeTab === "modules" ? modules.length : providers.length;
+  return (
+    <>
+      {(total > 0 || activeFilters) && (
+        <div className="flex min-h-8 flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+          <p role="status">
+            Showing {count} of {total} {total === 1 ? activeTab.slice(0, -1) : activeTab}
+          </p>
+          {activeFilters && (
+            <Button size="sm" type="button" variant="ghost" onClick={onClear}>
+              Clear filters <X aria-hidden="true" data-icon="inline-end" />
+            </Button>
+          )}
+        </div>
+      )}
+      {count === 0 ? (
+        <RegistryEmptyState
+          activeTab={activeTab}
+          activeFilters={activeFilters}
+          canPublish={canPublish}
+          moduleCount={total}
+          page={page}
+          onPreviousPage={(): void => {
+            onPage(Math.max(1, page - 1));
+          }}
+        />
+      ) : (
+        <Card className="gap-0 divide-y py-0">
+          {activeTab === "modules"
+            ? modules.map(
+                (module): React.JSX.Element => <ModuleRow key={module.id} orgName={orgName} module={module} />,
+              )
+            : providers.map(
+                (provider): React.JSX.Element => (
+                  <ProviderRow
+                    key={provider.id}
+                    provider={provider}
+                    registryPath={`/app/${encodeURIComponent(orgName)}/registry`}
+                  />
+                ),
+              )}
+        </Card>
+      )}
+      {pages > 1 && count > 0 && <RegistryPagination page={page} totalPages={pages} onPage={onPage} />}
+    </>
   );
-  const canPublish = permissions.loaded && permissions.has("can-manage-modules");
-  const visibleItems = activeTab === "modules" ? modules : visibleProviders;
-  const { showToolbar, showSummary, showPagination, activeFilters } = resolveRegistryVisibility({
-    activeTab,
-    loading,
-    error,
-    collectionHasItems,
-    normalizedSearch,
-    providerFilter,
-    publishingFilter,
-    totalPages,
-  });
+}
+
+export function Registry(): React.JSX.Element {
+  const { orgName = "" } = useParams<{ orgName?: string }>();
+  const [params] = useSearchParams();
+  const tab = params.get("tab") === "providers" ? "providers" : "modules";
+  return <RegistryBrowser key={`${orgName}/${tab}`} orgName={orgName} activeTab={tab} />;
+}
+
+function browseQuery(orgName: string, activeTab: RegistryTab, params: Readonly<URLSearchParams>) {
+  const search = params.get("q") ?? "";
+  const providerFilter = activeTab === "modules" ? (params.get("provider") ?? "") : "";
+  const publishingFilter = activeTab === "modules" ? (params.get("publishing") ?? "") : "";
+  const sort = parseSort(params.get("sort"));
+  const page = parsePage(params.get("page"));
+  const normalizedSearch = search.trim();
+  const activeFilters = normalizedSearch !== "" || providerFilter !== "" || publishingFilter !== "";
+  const query = new URLSearchParams({ "page[number]": String(page), "page[size]": "20", sort });
+  if (normalizedSearch !== "") query.set("q", normalizedSearch);
+  if (providerFilter !== "") query.set("filter[provider]", providerFilter);
+  if (publishingFilter !== "") query.set("filter[publishing_mechanism]", publishingFilter);
+  // Providers are a complete collection. Sorting or searching them is entirely local.
+  const endpoint = `/organizations/${encodeURIComponent(orgName)}/registry-${activeTab}${activeTab === "modules" ? `?${query.toString()}` : ""}`;
+
+  return { search, normalizedSearch, providerFilter, publishingFilter, sort, page, endpoint, activeFilters };
+}
+
+function RegistryBrowser({
+  orgName,
+  activeTab,
+}: Readonly<{
+  orgName: string;
+  activeTab: RegistryTab;
+}>): React.JSX.Element {
+  const [params, setParams] = useSearchParams();
+  const { search, normalizedSearch, providerFilter, publishingFilter, sort, page, endpoint, activeFilters } =
+    browseQuery(orgName, activeTab, params);
+  const [collection, setCollection] = useState<Collection | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [reload, setReload] = useState(0);
+  const [publishOpen, setPublishOpen] = useState(false);
+  const permissions = useOrganizationPermissions(orgName);
+  const canPublish = activeTab === "modules" && permissions.loaded && permissions.has("can-manage-modules");
+
+  const [loading, setLoading] = useState(true);
+  useEffect((): (() => void) => {
+    const controller = new AbortController();
+    setError(null);
+    setLoading(true);
+    void loadCollection(endpoint, activeTab, controller.signal)
+      .then((result): void => {
+        if (!controller.signal.aborted) setCollection(result);
+      })
+      .catch((caught: unknown): void => {
+        if (!controller.signal.aborted)
+          setError(caught instanceof Error ? caught.message : "Registry could not be loaded.");
+      })
+      .finally((): void => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return (): void => {
+      controller.abort();
+    };
+  }, [activeTab, endpoint, reload]);
+
+  const update = (key: string, value: string): void => {
+    const next = new URLSearchParams(params);
+    if (value === "") next.delete(key);
+    else next.set(key, value);
+    if (key !== "page") next.delete("page");
+    setParams(next, { replace: true });
+  };
 
   return (
     <PageShell>
       <PageHeader
-        action={renderRegistryPublishAction(activeTab, canPublish, (): void => {
-          setPublishOpen(true);
-        })}
-        description="Discover and publish trusted Terraform and OpenTofu building blocks."
-        eyebrow="Private infrastructure / catalog"
         title="Private registry"
+        action={
+          canPublish && (
+            <Button
+              type="button"
+              onClick={(): void => {
+                setPublishOpen(true);
+              }}
+            >
+              <Upload aria-hidden="true" data-icon="inline-start" /> Publish module
+            </Button>
+          )
+        }
       />
       {canPublish && <PublishModuleDialog open={publishOpen} orgName={orgName} onOpenChange={setPublishOpen} />}
-
-      <RegistryTabs
-        activeTab={activeTab}
-        registryPath={registryPath}
-        moduleCount={moduleCount}
-        providerCount={providerCount}
-      />
-
-      {showToolbar && (
-        <RegistryToolbar
-          activeTab={activeTab}
-          search={search}
-          providerFilter={providerFilter}
-          publishingFilter={publishingFilter}
-          providerOptions={providerOptions}
-          sort={sort}
-          onBrowseParam={updateBrowseParam}
-        />
-      )}
-
-      {showSummary && (
-        <RegistryResultSummary
-          modulesLength={modules.length}
-          moduleCount={moduleCount}
-          activeFilters={activeFilters}
-          onClearFilters={clearFilters}
-        />
-      )}
-
-      <RegistryResults
-        loading={loading}
-        error={error}
-        activeTab={activeTab}
-        isEmpty={visibleItems.length === 0}
-        modules={modules}
-        visibleProviders={visibleProviders}
-        orgName={orgName}
-        registryPath={registryPath}
-        activeFilters={activeFilters}
-        moduleCount={moduleCount}
-        page={page}
-        onRetry={(): void => {
-          setReload((value): number => value + 1);
-        }}
-        onPreviousPage={(): void => {
-          updateBrowseParam("page", String(Math.max(1, page - 1)), false);
-        }}
-      />
-
-      {showPagination && (
-        <RegistryPagination
-          page={page}
-          totalPages={totalPages}
-          onPage={(next): void => {
-            updateBrowseParam("page", String(next), false);
-          }}
-        />
-      )}
+      <div className="@container space-y-4">
+        <RegistryTabs activeTab={activeTab} registryPath={`/app/${encodeURIComponent(orgName)}/registry`} />
+        {(collection === null || collection.total > 0 || activeFilters) && (
+          <RegistryToolbar
+            activeTab={activeTab}
+            search={search}
+            providerFilter={providerFilter}
+            publishingFilter={publishingFilter}
+            providerOptions={collection?.options ?? []}
+            sort={sort}
+            onBrowseParam={update}
+          />
+        )}
+        {error !== null ? (
+          <RegistryLoadError
+            activeTab={activeTab}
+            error={error}
+            onRetry={(): void => {
+              setReload((value): number => value + 1);
+            }}
+          />
+        ) : loading || collection === null ? (
+          <div className="flex min-h-64 items-center justify-center gap-2 text-sm text-muted-foreground" role="status">
+            <Spinner /> Loading registry…
+          </div>
+        ) : (
+          <RegistryResults
+            collection={collection}
+            activeTab={activeTab}
+            orgName={orgName}
+            search={normalizedSearch}
+            sort={sort}
+            activeFilters={activeFilters}
+            canPublish={canPublish}
+            page={page}
+            onPage={(next): void => {
+              update("page", String(next));
+            }}
+            onClear={(): void => {
+              const next = new URLSearchParams(params);
+              for (const key of ["q", "provider", "publishing", "page"]) next.delete(key);
+              setParams(next, { replace: true });
+            }}
+          />
+        )}
+      </div>
     </PageShell>
   );
 }

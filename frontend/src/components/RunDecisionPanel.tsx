@@ -1,6 +1,7 @@
-import { useState } from "react";
-import { AlertTriangle, CheckCircle2 } from "lucide-react";
+import { useRef, useState } from "react";
+import { CircleAlert, CircleCheck, CirclePause, CircleX, Clock } from "lucide-react";
 import { Button } from "./ui/button";
+import { Disclosure } from "./ui/disclosure";
 import { Textarea } from "./ui/textarea";
 import { cn } from "@/lib/utils";
 import {
@@ -10,89 +11,137 @@ import {
   type RunActionOffer,
   type RunDecision,
 } from "@/lib/run-decision";
-import { TONE_ACCENT, TONE_SURFACE, type RunTone } from "@/lib/run-status";
+import type { DecisionContext } from "@/lib/run-detail-model";
+import { resolveRunDisplay } from "@/lib/run-status";
+import { isNumber } from "@/lib/type-guards";
 
-/**
- * The one place on the run page where actions live.
- *
- * The panel it replaces was gated on "any action is available", which meant it
- * appeared during planning — headed "Please review the planned changes before
- * continuing", above the words "Resources pending", offering only "Add
- * comment". It now renders whatever the run's single resolved decision is, and
- * a run that is merely working gets a progress line rather than a request.
- *
- * Confirmation happens in place. The previous flow needed two clicks through
- * the same panel ("Review & apply" → "Confirm & apply") with the panel's
- * heading changing under the cursor; here the first click swaps the panel body
- * for the consequence and the confirm button, which is the same number of
- * clicks without the impression that something was submitted already.
- */
+type DecisionProps = Readonly<{
+  decision: RunDecision;
+  status: string;
+  canComment: boolean;
+  pending: string;
+  onConfirm: (action: RunActionKind, comment: string) => void;
+  context: DecisionContext;
+  workspaceName?: string;
+  destroy?: boolean;
+  importCount?: number | null | undefined;
+}>;
 
-function decisionTone(decision: RunDecision): RunTone {
-  if (decision.kind === "waiting") return "active";
-  if (decision.kind === "settled") return "neutral";
-  return "attention";
+function DecisionIcon({ decision, status }: Pick<DecisionProps, "decision" | "status">): React.JSX.Element {
+  if (decision.kind === "decide") return <CirclePause aria-hidden="true" className="size-5 text-warning-text" />;
+  if (decision.kind === "waiting") return <Clock aria-hidden="true" className="size-5 text-primary" />;
+  const { outcome } = resolveRunDisplay({ status });
+  if (outcome === "failed") return <CircleX aria-hidden="true" className="size-5 text-destructive" />;
+  if (outcome === "succeeded") return <CircleCheck aria-hidden="true" className="size-5 text-success" />;
+  return <CircleAlert aria-hidden="true" className="size-5 text-muted-foreground" />;
 }
 
-function ToneIcon({ decision }: Readonly<{ decision: RunDecision }>): React.JSX.Element {
-  const tone = decisionTone(decision);
-  if (decision.kind === "settled") {
-    return <CheckCircle2 className={`size-5 shrink-0 ${TONE_ACCENT[tone]}`} aria-hidden="true" />;
+function PlannedChanges({ context, importCount }: Pick<DecisionProps, "context" | "importCount">): React.JSX.Element {
+  const { additions, changes, destructions } = context;
+  if (![additions, changes, destructions, importCount].some(isNumber)) {
+    return <span className="text-sm text-muted-foreground">Resource counts unavailable</span>;
   }
-  return <AlertTriangle className={`size-5 shrink-0 ${TONE_ACCENT[tone]}`} aria-hidden="true" />;
+  return (
+    <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm font-medium tabular-nums">
+      {isNumber(importCount) && importCount > 0 && <span>{importCount} to import</span>}
+      <span className="text-success-text">{isNumber(additions) ? `+${additions}` : "—"} add</span>
+      <span className="text-primary">{isNumber(changes) ? `~${changes}` : "—"} change</span>
+      <span className="text-destructive">{isNumber(destructions) ? `−${destructions}` : "—"} destroy</span>
+    </div>
+  );
 }
 
-function offerButtonProps(emphasis: RunActionOffer["emphasis"]): Readonly<{
-  variant: "default" | "outline" | "destructive";
-}> {
-  if (emphasis === "primary") return { variant: "default" };
-  if (emphasis === "danger") return { variant: "destructive" };
-  return { variant: "outline" };
+function PlanDetails({
+  context,
+  decision,
+  importCount,
+}: Pick<DecisionProps, "context" | "decision" | "importCount">): React.JSX.Element {
+  const fields = [
+    ["Plan", context.planId],
+    ["Plan version", context.planVersion],
+    ["Run age", context.age],
+    ["Actor", context.actor],
+    ["Policy", context.policyOutcome],
+    ["Tasks", context.taskOutcome],
+    ["Waiting for", context.waitingReason === decision.headline ? null : context.waitingReason],
+    ["Next actor", decision.kind === "settled" ? null : context.responsible],
+  ] as const;
+  return (
+    <Disclosure
+      label="Plan details"
+      className="rounded-none border-0 border-t"
+      summaryClassName="px-5 text-sm"
+      bodyClassName="px-5 py-4"
+    >
+      <dl className="grid gap-2 text-xs">
+        {decision.kind !== "decide" && (
+          <div className="mb-1">
+            <dt className="mb-1 text-muted-foreground">Planned changes</dt>
+            <dd>
+              <PlannedChanges context={context} importCount={importCount} />
+            </dd>
+          </div>
+        )}
+        {fields.map(([label, value]): React.JSX.Element | null =>
+          value != null && value !== "" ? (
+            <div key={label} className="grid grid-cols-[5rem_minmax(0,1fr)] gap-2">
+              <dt className="text-muted-foreground">{label}</dt>
+              <dd className={cn("wrap-anywhere", label.startsWith("Plan") && "font-mono select-all")}>{value}</dd>
+            </div>
+          ) : null,
+        )}
+      </dl>
+    </Disclosure>
+  );
 }
 
-/**
- * The second half of a two-step action: what it will do, and the button that
- * does it. Split from the panel so each half reads as one screen of markup.
- */
+function isMissingJustification(action: RunActionKind, comment: string): boolean {
+  return action === "override-policy" && comment.trim() === "";
+}
+
 function ConfirmStep({
   action,
   status,
   canComment,
-  comment,
   pending,
-  surface,
-  onCommentChange,
+  workspaceName,
+  destroy,
+  context,
+  importCount,
   onConfirm,
   onBack,
-}: Readonly<{
-  action: RunActionKind;
-  status: string;
-  canComment: boolean;
-  comment: string;
-  pending: string;
-  surface: string;
-  onCommentChange: (value: string) => void;
-  onConfirm: () => void;
-  onBack: () => void;
-}>): React.JSX.Element {
+}: DecisionProps & Readonly<{ action: RunActionKind; onBack: () => void }>): React.JSX.Element {
+  const [comment, setComment] = useState("");
   const copy = ACTION_CONFIRMATIONS[action];
   const risk = action === "cancel" ? cancelRiskNote(status) : null;
   const busy = pending !== "";
-  // An override is an audited exception to a rule someone deliberately set.
-  // The label said "not optional" but nothing enforced it, so overrides could
-  // be recorded with no stated reason — which makes the audit trail useless
-  // at exactly the moment it matters.
-  const needsJustification = action === "override-policy" && comment.trim() === "";
+  const appliesChanges = action === "apply";
+  const needsJustification = isMissingJustification(action, comment);
   return (
-    <section aria-labelledby="run-decision-heading" className={cn("rounded-lg border p-4 sm:p-5", surface)}>
-      <h2 id="run-decision-heading" className="text-base font-semibold text-foreground">
+    <>
+      <h2 id="run-decision-heading" className="text-base font-semibold">
         {copy.title}
       </h2>
-      <p className="mt-1.5 max-w-prose text-sm text-muted-foreground">{copy.body}</p>
-      {risk !== null && <p className="mt-2 max-w-prose text-sm font-medium text-warning">{risk}</p>}
+      {workspaceName !== undefined && (
+        <p className="mt-2 wrap-anywhere text-sm font-medium">
+          {destroy === true && appliesChanges ? (
+            <span className="text-destructive">Destroy infrastructure in </span>
+          ) : (
+            "Workspace "
+          )}
+          <strong>{workspaceName}</strong>
+        </p>
+      )}
+      {appliesChanges && (
+        <div className="mt-2">
+          <PlannedChanges context={context} importCount={importCount} />
+        </div>
+      )}
+      <p className="mt-2 max-w-prose text-sm text-muted-foreground">{copy.body}</p>
+      {risk !== null && <p className="mt-2 max-w-prose text-sm font-medium text-warning-text">{risk}</p>}
       {canComment && (
         <div className="mt-4">
-          <label htmlFor="run-action-comment" className="mb-1.5 block text-sm font-medium text-foreground">
+          <label htmlFor="run-action-comment" className="mb-1.5 block text-sm font-medium">
             Comment{" "}
             <span className="font-normal text-muted-foreground">
               {action === "override-policy" ? "(required)" : "(optional)"}
@@ -105,15 +154,14 @@ function ConfirmStep({
             spellCheck={false}
             rows={2}
             autoFocus
+            disabled={busy}
+            required={action === "override-policy"}
             value={comment}
-            onChange={(event: React.ChangeEvent<HTMLTextAreaElement>): void => {
-              onCommentChange(event.target.value);
+            onChange={(event): void => {
+              setComment(event.currentTarget.value);
             }}
-            // Mirror onChange as onInput: synthetic test events reach only
-            // onInput in this renderer (see CreateWorkspaceModal); real
-            // browsers fire both, and the duplicate setState is a no-op.
-            onInput={(event: React.SyntheticEvent<HTMLTextAreaElement>): void => {
-              onCommentChange(event.currentTarget.value);
+            onInput={(event): void => {
+              setComment(event.currentTarget.value);
             }}
             placeholder={
               action === "override-policy" ? "Why is this finding acceptable?" : "Add context for this decision"
@@ -121,330 +169,132 @@ function ConfirmStep({
           />
         </div>
       )}
-      <div className="mt-4 flex flex-wrap items-center gap-2">
+      <div className="mt-4 flex flex-wrap items-center gap-2 max-[360px]:[&>button]:px-2">
         <Button
-          type="button"
-          variant={action === "apply" ? "default" : "destructive"}
+          variant={appliesChanges && destroy !== true ? "default" : "destructive"}
           disabled={busy || needsJustification}
           {...(needsJustification ? { title: "Say why this finding is acceptable before overriding it." } : {})}
-          onClick={onConfirm}
+          onClick={(): void => {
+            onConfirm(action, comment);
+          }}
         >
           {busy ? "Sending…" : copy.confirmLabel}
         </Button>
-        <Button type="button" variant="ghost" disabled={busy} onClick={onBack}>
+        <Button variant="ghost" autoFocus={!canComment} disabled={busy} onClick={onBack}>
           Never mind
         </Button>
       </div>
-    </section>
-  );
-}
-
-/** Stable run facts shown beside a long plan so the decision stays anchored. */
-type DecisionContext = Readonly<{
-  planId?: string;
-  planVersion?: string | null;
-  additions?: number | null | undefined;
-  changes?: number | null | undefined;
-  destructions?: number | null | undefined;
-  age?: string | null;
-  actor?: string | null;
-  policyOutcome?: string | null;
-  taskOutcome?: string | null;
-  waitingReason?: string | null;
-  responsible?: string | null;
-  staleWarning?: string | null | undefined;
-}>;
-
-function isSilentDecision(decision: RunDecision): boolean {
-  return decision.detail === "" && decision.offers.length === 0;
-}
-
-function resolveConfirming(requested: RunActionKind | null, offers: readonly RunActionOffer[]): RunActionKind | null {
-  return requested !== null && offers.some((item: RunActionOffer): boolean => item.kind === requested)
-    ? requested
-    : null;
-}
-
-function DecisionHeading({
-  decision,
-  rail,
-}: Readonly<{
-  decision: RunDecision;
-  rail: boolean;
-}>): React.JSX.Element {
-  return (
-    <>
-      {rail && (
-        <p className="mb-1 text-xs font-semibold uppercase tracking-[0.12em] text-muted-foreground col-span-full">
-          Decision
-        </p>
-      )}
-      <h2
-        id="run-decision-heading"
-        className={decision.kind === "waiting" && !rail ? "sr-only" : "text-sm font-semibold text-foreground"}
-      >
-        {decision.headline}
-      </h2>
-      {decision.detail !== "" && (
-        <p className="mt-1 max-w-prose text-sm text-muted-foreground sm:col-start-1">{decision.detail}</p>
-      )}
     </>
   );
 }
 
-function DecisionOffers({
-  decision,
-  pending,
-  rail,
-  onRequest,
-}: Readonly<{
-  decision: RunDecision;
-  pending: string;
-  rail: boolean;
-  onRequest: (kind: RunActionKind) => void;
-}>): React.JSX.Element {
+function offerVariant({ emphasis }: RunActionOffer): "default" | "outline" | "destructive" {
+  if (emphasis === "primary") return "default";
+  return emphasis === "danger" ? "destructive" : "outline";
+}
+
+function DecisionBody(props: DecisionProps): React.JSX.Element {
+  const { decision, context, pending, status, importCount } = props;
+  const [requested, setRequested] = useState<RunActionKind | null>(null);
+  const restoreFocus = useRef<RunActionKind | null>(null);
+  const showCounts = decision.kind === "decide";
+  if (requested !== null) {
+    return (
+      <ConfirmStep
+        {...props}
+        action={requested}
+        onBack={(): void => {
+          restoreFocus.current = requested;
+          setRequested(null);
+        }}
+      />
+    );
+  }
   return (
     <>
+      <h2 id="run-decision-heading" className="flex items-start gap-2 text-base leading-5 font-semibold">
+        <span className="shrink-0">
+          <DecisionIcon decision={decision} status={status} />
+        </span>
+        {decision.headline}
+      </h2>
+      {decision.detail !== "" && <p className="mt-2 max-w-prose text-sm text-muted-foreground">{decision.detail}</p>}
+      {showCounts && (
+        <div className="mt-3">
+          <p className="sr-only">Planned changes</p>
+          <PlannedChanges context={context} importCount={importCount} />
+        </div>
+      )}
       {decision.offers.length > 0 && (
-        <div
-          className={cn(
-            "mt-3 flex flex-wrap items-center gap-2",
-            !rail && "sm:col-start-2 sm:row-span-2 sm:row-start-1 sm:mt-0",
-          )}
-        >
+        <div className="mt-4 flex flex-wrap items-center gap-2 max-[360px]:[&>button]:px-2">
           {decision.offers.map(
-            (item: RunActionOffer): React.JSX.Element => (
+            (offer): React.JSX.Element => (
               <Button
-                key={item.kind}
-                type="button"
-                {...offerButtonProps(item.emphasis)}
+                key={offer.kind}
+                ref={(element: HTMLButtonElement | null): void => {
+                  if (element !== null && restoreFocus.current === offer.kind) {
+                    restoreFocus.current = null;
+                    element.focus();
+                  }
+                }}
+                variant={offerVariant(offer)}
                 size={decision.kind === "waiting" ? "sm" : "default"}
-                disabled={item.blockedReason !== null || pending !== ""}
-                // The blocker rides on the button it blocks; the list below
-                // repeats it as text so the reason stays reachable by
-                // keyboard and screen readers (title alone is not).
-                title={item.blockedReason ?? undefined}
+                disabled={offer.blockedReason !== null || pending !== ""}
+                title={offer.blockedReason ?? undefined}
+                aria-describedby={offer.blockedReason === null ? undefined : `blocked-${offer.kind}`}
                 onClick={(): void => {
-                  onRequest(item.kind);
+                  setRequested(offer.kind);
                 }}
               >
-                {item.label}
+                {offer.label}
               </Button>
             ),
           )}
         </div>
       )}
-      {decision.offers.some((item: RunActionOffer): boolean => item.blockedReason !== null) && (
-        <ul className="mt-3 space-y-1 text-xs text-muted-foreground">
-          {decision.offers
-            .filter((item: RunActionOffer): boolean => item.blockedReason !== null)
-            .map(
-              (item: RunActionOffer): React.JSX.Element => (
-                <li key={item.kind}>{item.blockedReason}</li>
-              ),
-            )}
-        </ul>
+      {decision.offers.map(
+        (offer): React.JSX.Element | false =>
+          offer.blockedReason !== null && (
+            <p key={offer.kind} id={`blocked-${offer.kind}`} className="mt-2 text-xs text-muted-foreground">
+              {offer.blockedReason}
+            </p>
+          ),
       )}
     </>
   );
 }
 
-function StaleWarningNote({
-  rail,
-  context,
-}: Readonly<{
-  rail: boolean;
-  context: DecisionContext | undefined;
-}>): React.JSX.Element | null {
-  if (!(rail && context?.staleWarning !== undefined && context.staleWarning !== null && context.staleWarning !== ""))
-    return null;
-  return (
-    <p
-      role="status"
-      className="mt-4 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning col-span-full"
-    >
-      {context.staleWarning}
-    </p>
-  );
-}
-
-function PlannedChangesRow({
-  additions,
-  changes,
-  destructions,
-}: Readonly<{
-  additions?: number | null | undefined;
-  changes?: number | null | undefined;
-  destructions?: number | null | undefined;
-}>): React.JSX.Element | null {
-  if (additions === undefined && changes === undefined && destructions === undefined) return null;
-  return (
-    <div className="col-span-2">
-      <dt className="text-muted-foreground">Planned changes</dt>
-      <dd className="mt-0.5 flex flex-wrap gap-x-3 font-medium">
-        <span className="text-success">+{additions ?? 0}</span>
-        <span className="text-primary">~{changes ?? 0}</span>
-        <span className="text-destructive">−{destructions ?? 0}</span>
-      </dd>
-    </div>
-  );
-}
-
-function ContextTextRow({
-  label,
-  value,
-  wide,
-  mono,
-  truncate,
-  title,
-  prefix,
-  allowEmpty,
-}: Readonly<{
-  label: string;
-  value: string | null | undefined;
-  wide?: boolean;
-  mono?: boolean;
-  truncate?: boolean;
-  title?: string | null | undefined;
-  prefix?: string | undefined;
-  allowEmpty?: boolean;
-}>): React.JSX.Element | null {
-  if (value === undefined || value === null || (value === "" && allowEmpty !== true)) return null;
-  return (
-    <div className={wide === true ? "col-span-2 min-w-0" : undefined}>
-      <dt className="text-muted-foreground">{label}</dt>
-      <dd
-        className={
-          mono === true
-            ? "mt-0.5 truncate font-mono text-foreground"
-            : truncate === true
-              ? "mt-0.5 truncate text-foreground"
-              : "mt-0.5 text-foreground"
-        }
-        title={title ?? undefined}
-      >
-        {prefix}
-        {value}
-      </dd>
-    </div>
-  );
-}
-
-function DecisionContextList({
-  rail,
-  context,
-}: Readonly<{
-  rail: boolean;
-  context: DecisionContext | undefined;
-}>): React.JSX.Element | null {
-  if (!rail || context === undefined) return null;
-  return (
-    <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 border-t border-current/10 pt-4 text-xs col-span-full">
-      <ContextTextRow label="Plan" value={context.planId} wide mono title={context.planId} allowEmpty />
-      <ContextTextRow label="Plan version" value={context.planVersion} wide mono title={context.planVersion} />
-      <PlannedChangesRow additions={context.additions} changes={context.changes} destructions={context.destructions} />
-      <ContextTextRow label="Run age" value={context.age} prefix="Created " allowEmpty />
-      <ContextTextRow label="Actor" value={context.actor} truncate title={context.actor} />
-      <ContextTextRow label="Policy" value={context.policyOutcome} />
-      <ContextTextRow label="Tasks" value={context.taskOutcome} />
-      <ContextTextRow label="Waiting for" value={context.waitingReason} wide />
-      <ContextTextRow label="Next actor" value={context.responsible} wide />
-    </dl>
-  );
-}
-
-export function RunDecisionPanel({
-  decision,
-  status,
-  canComment,
-  pending,
-  onConfirm,
-  context,
-  rail = false,
-}: Readonly<{
-  decision: RunDecision;
-  status: string;
-  canComment: boolean;
-  /** The action currently being sent, or "" when idle. */
-  pending: string;
-  onConfirm: (action: RunActionKind, comment: string) => void;
-  /** Stable run facts shown beside a long plan so the decision stays anchored. */
-  context?: DecisionContext;
-  /** Use the decision rail layout on the run page. */
-  rail?: boolean;
-}>): React.JSX.Element | null {
-  const [requested, setRequested] = useState<RunActionKind | null>(null);
-  const [comment, setComment] = useState("");
-
-  /**
-   * Show the confirmation step only while the decision still actually offers
-   * that action.
-   *
-   * Deriving this rather than trusting the state variable is what keeps the
-   * step honest. `requested` is set by a click and cleared by "Never mind",
-   * but the accepted action itself does not clear it — and once the POST
-   * succeeds the decision becomes "Apply confirmed — waiting…" with no offers.
-   * A confirmation step rendered from raw state would sit there with a live
-   * "Yes, apply changes" button behind a success toast, and a second click
-   * would apply the run twice. It also closes itself if the offer vanishes for
-   * any other reason, such as someone applying the run in another tab.
-   */
-  const confirming = resolveConfirming(requested, decision.offers);
-
-  // A settled run with nothing to say and nothing to offer adds only noise;
-  // the header badge and the phase sections already report the outcome.
-  const silent = isSilentDecision(decision);
-  if (!rail && decision.kind === "settled" && silent) return null;
-  if (!rail && decision.kind === "waiting" && silent) return null;
-
-  const surface = TONE_SURFACE[decisionTone(decision)];
-
-  if (confirming !== null) {
-    return (
-      <ConfirmStep
-        action={confirming}
-        status={status}
-        canComment={canComment}
-        comment={comment}
-        pending={pending}
-        surface={surface}
-        onCommentChange={setComment}
-        onConfirm={(): void => {
-          onConfirm(confirming, comment);
-        }}
-        onBack={(): void => {
-          setRequested(null);
-          setComment("");
-        }}
-      />
-    );
-  }
-
+/** A confirmation belongs to this exact run, plan version and set of permitted actions.
+ * A lost permission or a refresh that briefly invalidates the action must discard
+ * the confirmation even if the very next poll restores that action.
+ */
+export function RunDecisionPanel(props: DecisionProps): React.JSX.Element {
+  const { context, decision, status, canComment } = props;
+  const enabled = decision.offers
+    .filter((offer): boolean => offer.blockedReason === null)
+    .map((offer): RunActionKind => offer.kind);
+  const scope = JSON.stringify([context.planId, context.planVersion, status, canComment, props.destroy, enabled]);
   return (
     <section
-      data-decision-rail={rail ? "true" : undefined}
+      data-decision-rail="true"
       aria-labelledby="run-decision-heading"
-      className={
-        decision.kind === "waiting" && !rail ? "flex justify-end" : cn("rounded-lg border p-4 sm:p-5", surface)
-      }
+      className={cn(
+        "min-w-0 overflow-hidden rounded-lg border bg-card",
+        decision.kind === "decide" && "border-warning/50",
+      )}
     >
-      <div className="flex items-start gap-3">
-        {decision.kind !== "waiting" && <ToneIcon decision={decision} />}
-        <div className={cn("grid min-w-0 flex-1 items-center gap-x-6", !rail && "sm:grid-cols-[minmax(0,1fr)_auto]")}>
-          <DecisionHeading decision={decision} rail={rail} />
-          <DecisionOffers
-            decision={decision}
-            pending={pending}
-            rail={rail}
-            onRequest={(kind: RunActionKind): void => {
-              setRequested(kind);
-              setComment("");
-            }}
-          />
-          <StaleWarningNote rail={rail} context={context} />
-          <DecisionContextList rail={rail} context={context} />
-        </div>
+      <div className="p-4 sm:p-5">
+        {context.staleWarning != null && context.staleWarning !== "" && (
+          <p
+            role="status"
+            className="mb-3 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning-text"
+          >
+            {context.staleWarning}
+          </p>
+        )}
+        <DecisionBody key={scope} {...props} />
       </div>
+      <PlanDetails context={context} decision={decision} importCount={props.importCount} />
     </section>
   );
 }

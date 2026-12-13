@@ -80,10 +80,6 @@ function toDisplayDate(value: Readonly<Date> | string | number | null | undefine
 }
 
 /**
- * Format a date for display. Invalid or unparseable input renders as the
- * fallback (default "—") so callers never show "Invalid Date".
- */
-/**
  * Compact human time for list cells, e.g. "5 minutes ago" or "in 3 hours".
  * Older than a week falls back to formatDate; pass the exact value to the
  * element's title attribute for precision (review item 14.23).
@@ -115,15 +111,39 @@ export function formatRelativeTime(
   return past ? `${text} ago` : `in ${text}`;
 }
 
+// ICU formatter construction dominates list rendering. Reuse one formatter per
+// mode and zone for a synchronous render, then release it so the next render
+// picks up changes to the host timezone and retains no user-supplied values.
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+function displayFormatter(timeZone: string | undefined, mode: "date" | "12" | "24"): Intl.DateTimeFormat {
+  const key = timeZone === undefined ? mode : mode + ":" + timeZone;
+  const cached = formatters.get(key);
+  if (cached !== undefined) return cached;
+  const options: Intl.DateTimeFormatOptions = { year: "numeric", month: "numeric", day: "numeric" };
+  if (timeZone !== undefined) options.timeZone = timeZone;
+  if (mode !== "date") {
+    options.hour = options.minute = options.second = "numeric";
+    options.hour12 = mode === "12";
+  }
+  const formatter = new Intl.DateTimeFormat("en-US", options);
+  if (formatters.size === 0) {
+    queueMicrotask((): void => {
+      formatters.clear();
+    });
+  }
+  formatters.set(key, formatter);
+  return formatter;
+}
+
+/** Format a date or use the fallback for invalid input. */
 export function formatDate(
   value: Readonly<Date> | string | number | null | undefined,
   fallback = "—",
   timeZone = resolveDisplayTimeZone(),
 ): string {
   const date = toDisplayDate(value, timeZone);
-  return Number.isNaN(date.valueOf())
-    ? fallback
-    : date.toLocaleDateString("en-US", timeZone !== undefined ? { timeZone } : undefined);
+  return Number.isNaN(date.valueOf()) ? fallback : displayFormatter(timeZone, "date").format(date);
 }
 
 /**
@@ -140,13 +160,7 @@ export function formatDateTime(
   timeFormat: "12" | "24" = resolveDisplayTimeFormat(),
 ): string {
   const date = toDisplayDate(value, timeZone);
-  if (Number.isNaN(date.valueOf())) return fallback;
-  const options: Intl.DateTimeFormatOptions = { hour12: timeFormat === "12" };
-  if (timeZone !== undefined) options.timeZone = timeZone;
-  // Fixed locale: the product UI is English and the AM/PM suffix for the
-  // 12-hour cycle must render identically on every host (a locale like
-  // de-DE or ja-JP omits the day period even with hour12: true).
-  return date.toLocaleString("en-US", options);
+  return Number.isNaN(date.valueOf()) ? fallback : displayFormatter(timeZone, timeFormat).format(date);
 }
 
 /**

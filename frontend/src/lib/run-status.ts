@@ -101,18 +101,22 @@ const STAGE_STATUS_GROUPS: readonly Readonly<{ stage: RunStageId; statuses: Read
       "applied",
     ]),
   },
+  { stage: "queue", statuses: new Set(["pending", "queuing", "plan_queued", "fetching", "fetching_completed"]) },
   { stage: "plan", statuses: new Set(["pre_plan_running", "pre_plan_completed", "planning"]) },
 ];
 
 function stageForTimestamps(input: RunDisplayInput): RunStageId {
   // Terminal states do not carry a stage of their own. Timestamps preserve the
   // useful answer about where an interrupted run stopped.
-  const timestamps = input["status-timestamps"] ?? {};
-  if (timestampValue(input, "applied-at") !== null || timestampValue(input, "applying-at") !== null) return "apply";
-  if (timestampValue(input, "policy-checking-at") !== null || timestampValue(input, "cost-estimating-at") !== null)
-    return "checks";
-  if (timestampValue(input, "planning-at") !== null || timestampValue(input, "planned-at") !== null) return "plan";
-  if (Object.keys(timestamps).length > 0) return "plan";
+  const reached = (key: string): boolean => timestampValue(input, key) !== null;
+  if (["confirmed-at", "apply-queued-at", "applying-at", "applied-at"].some(reached)) return "apply";
+  if (["policy-checking-at", "cost-estimating-at", "post-plan-running-at"].some(reached)) return "checks";
+  if (
+    ["pre-plan-running-at", "planning-at", "planned-at", "planned-and-finished-at", "planned-and-saved-at"].some(
+      reached,
+    )
+  )
+    return "plan";
   return "queue";
 }
 
@@ -244,20 +248,6 @@ export function resolveRunDisplay(input: RunDisplayInput): RunDisplay {
 /** Shared visual-tone vocabulary for run and phase status. */
 export type RunTone = "neutral" | "active" | "success" | "attention" | "danger";
 
-/**
- * Tailwind classes for a tinted surface in each tone. Kept as whole recipes
- * rather than composed at call sites, because the app previously grew three
- * separate hand-written spellings of the amber warning panel that had drifted
- * apart.
- */
-export const TONE_SURFACE: Readonly<Record<RunTone, string>> = {
-  neutral: "border-border bg-muted/40 text-foreground",
-  active: "border-primary/30 bg-primary/10 text-foreground",
-  success: "border-success/30 bg-success/10 text-foreground",
-  attention: "border-warning/40 bg-warning/10 text-foreground",
-  danger: "border-destructive/30 bg-destructive/10 text-foreground",
-};
-
 /** Foreground colour for icons and emphasis text in each tone. */
 export const TONE_ACCENT: Readonly<Record<RunTone, string>> = {
   neutral: "text-muted-foreground",
@@ -313,6 +303,10 @@ function applyPhaseStatus(
   if (["applied", "post_apply_completed"].includes(status)) return "finished";
   if (["applying", "post_apply_running"].includes(status)) return "running";
   if (["confirmed", "apply_queued", "pre_apply_running", "pre_apply_completed"].includes(status)) return "queued";
+  // An older apply snapshot can outlive the status that produced it. Do not
+  // report completion or collapse the plan while approval is still required.
+  if (HUMAN_WAIT_STATUSES.has(status) || POLICY_WAIT_STATUSES.has(status) || status === "policy_hard_failed")
+    return "pending";
   if (artifactStatus === "finished" || isString(timestamps["applied-at"])) return "finished";
   if (["errored", "failed", "unreachable"].includes(status))
     return applyStarted ? "errored" : (artifactStatus ?? "pending");

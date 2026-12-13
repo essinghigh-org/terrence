@@ -1,7 +1,8 @@
+import { OpenTofuMark, TerraformMark } from "../components/brand/EngineMarks";
 import { Terrence } from "../components/brand/Terrence";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowRight, Building2, Plus, Search } from "lucide-react";
-import { Link, useLocation, useNavigate } from "react-router-dom";
+import { ArrowRight, BookOpen, Box, Building2, ListChecks, Plus, Search } from "lucide-react";
+import { Link, useLocation, useNavigate, useOutletContext } from "react-router-dom";
 
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
@@ -18,179 +19,235 @@ import { Select } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { toast } from "@/components/ui/toast";
-import { fetchAllApiPages, fetchApi } from "@/lib/api";
+import { fetchApi } from "@/lib/api";
+import { fetchOrganizationDirectory, type Organization } from "@/lib/navigation-data";
+import type { LayoutOutletContext } from "../components/Layout";
 import { getLastOrganization } from "@/lib/lastOrganization";
 import { TableSkeleton } from "@/components/ui/table-skeleton";
 import { PageHeader, PageShell } from "@/components/PageHeader";
 import { isString } from "../lib/type-guards";
 
-type Organization = Readonly<{
-  id: string;
-  attributes: Readonly<{
-    name: string;
-    "default-iac-binary"?: string;
-  }>;
-}>;
-
-type MetadataDocument = Readonly<{ version?: unknown }>;
+type ServerCapabilities = Readonly<{ data?: { meta?: { version?: unknown } } }>;
 
 const RESERVED_ORGANIZATION_NAMES = new Set(["account", "admin", "docs"]);
 
-function WelcomeSection({
-  onCreate,
-}: Readonly<{
-  onCreate: () => void;
-}>): React.JSX.Element {
+function WelcomeSection({ onCreate }: Readonly<{ onCreate: () => void }>): React.JSX.Element {
   return (
-    <section
-      aria-labelledby="getting-started-heading"
-      className="grid items-center gap-8 rounded-xl border bg-card p-6 sm:p-10 md:grid-cols-[1fr_auto]"
-    >
-      <div className="max-w-xl space-y-6">
+    <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
+      <div className="flex flex-col-reverse items-center justify-between gap-4 bg-accent/65 px-6 py-8 sm:flex-row sm:gap-8 sm:p-12">
+        <div className="max-w-md">
+          <h1 className="text-balance text-3xl font-bold sm:text-4xl">Welcome to Terrence</h1>
+          <p className="mt-3 max-w-[44ch] text-pretty leading-relaxed text-foreground/85">
+            Start with an organization to hold your workspaces. One is usually enough for a homelab.
+          </p>
+          <Button className="mt-6 w-full sm:w-auto" onClick={onCreate}>
+            Create your organization
+            <ArrowRight data-icon="inline-end" />
+          </Button>
+        </div>
+        <Terrence pose="guide" className="w-36 sm:w-48" />
+      </div>
+      <div className="grid gap-6 border-t p-6 sm:grid-cols-2 sm:px-12 sm:py-8">
         <div>
-          <h2 id="getting-started-heading" className="text-xl font-semibold tracking-tight">
-            Start small. Make room as you grow.
+          <h2 className="flex items-center gap-2 font-semibold">
+            <Box className="size-4 text-primary" />
+            Create a workspace
           </h2>
           <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-            An organization is simply a home for your workspaces. One is enough for most homelabs and small teams.
+            Keep each part of your lab in a separate workspace so you can change your network without touching your
+            servers.
           </p>
         </div>
-        <ol className="space-y-4 text-sm">
-          <li>
-            <span className="font-medium">1. Name your organization</span>
-            <p className="mt-1 text-muted-foreground">Use your lab or business name, such as homelab.</p>
-          </li>
-          <li>
-            <span className="font-medium">2. Create a workspace</span>
-            <p className="mt-1 text-muted-foreground">
-              Keep one set of infrastructure together: your network, servers, or an application.
-            </p>
-          </li>
-          <li>
-            <span className="font-medium">3. Review your first plan</span>
-            <p className="mt-1 text-muted-foreground">
-              Connect your code, check the proposed changes, and choose when to apply them.
-            </p>
-          </li>
-        </ol>
-        <Button onClick={onCreate}>
-          Create your organization
-          <ArrowRight data-icon="inline-end" />
-        </Button>
+        <div>
+          <h2 className="flex items-center gap-2 font-semibold">
+            <ListChecks className="size-4 text-primary" />
+            Review your first plan
+          </h2>
+          <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+            Connect a repository or use the CLI. Check what Terraform or OpenTofu would change before you apply.
+          </p>
+        </div>
       </div>
-      <Terrence pose="guide" className="hidden w-48 md:block" />
     </section>
   );
 }
 
-function OrganizationTableBody({
+function OrganizationTable({
   loading,
   loadError,
   organizations,
-  visibleOrganizations,
   onRetry,
 }: Readonly<{
   loading: boolean;
   loadError: string;
-  organizations: Organization[];
-  visibleOrganizations: Organization[];
+  organizations: readonly Organization[];
   onRetry: () => void;
 }>): React.JSX.Element {
+  const [search, setSearch] = useState("");
+  const visible = useMemo((): readonly Organization[] => {
+    const needle = search.trim().toLowerCase();
+    return needle === ""
+      ? organizations
+      : organizations.filter((org): boolean => org.attributes.name.toLowerCase().includes(needle));
+  }, [organizations, search]);
+  if (loading) return <TableSkeleton rows={3} cols={3} label="Loading organizations" />;
+  if (loadError !== "" && organizations.length === 0) {
+    return (
+      <div className="rounded-xl border bg-card px-5 py-10 text-center">
+        <p role="alert" className="font-semibold text-destructive">
+          Could not load organizations
+        </p>
+        <p className="mt-1 text-sm text-muted-foreground">{loadError}</p>
+        <Button className="mt-4" variant="outline" onClick={onRetry}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
   return (
-    <TableBody>
-      {loading ? (
-        <TableRow>
-          <TableCell colSpan={3} className="p-0">
-            <TableSkeleton rows={3} cols={3} label="Loading organizations" />
-          </TableCell>
-        </TableRow>
-      ) : loadError !== "" && organizations.length === 0 ? (
-        <TableRow>
-          <TableCell colSpan={3} className="h-28 text-center">
-            <p role="alert" className="font-medium text-destructive">
-              Could not load organizations
-            </p>
-            <p className="mt-1 text-sm text-muted-foreground">{loadError}</p>
-            <Button className="mt-3" size="sm" variant="outline" onClick={onRetry}>
-              Try again
-            </Button>
-          </TableCell>
-        </TableRow>
-      ) : visibleOrganizations.length === 0 ? (
-        <TableRow>
-          <TableCell colSpan={3} className="h-28 text-center text-muted-foreground">
-            {organizations.length === 0 ? (
-              <Terrence pose="empty" animated className="mx-auto mb-2 w-40" />
-            ) : (
-              <Building2 aria-hidden="true" className="mx-auto mb-2 size-5" />
-            )}
-            <p className="font-medium text-foreground">
-              {organizations.length === 0 ? "No organizations yet" : "No organizations found"}
-            </p>
-            <p className="mt-1 text-sm">
-              {organizations.length === 0 ? "Create one to get started." : "Try a different search."}
-            </p>
-          </TableCell>
-        </TableRow>
-      ) : (
-        visibleOrganizations.map(
-          (organization): React.JSX.Element => (
-            <TableRow key={organization.id}>
-              <TableCell>
-                <Link
-                  to={`/app/${encodeURIComponent(organization.attributes.name)}`}
-                  className="font-semibold text-primary hover:underline"
-                >
-                  {organization.attributes.name}
-                </Link>
-              </TableCell>
-              <TableCell className="capitalize text-muted-foreground">
-                {organization.attributes["default-iac-binary"] === "tofu" ? "OpenTofu" : "Terraform"}
-              </TableCell>
-              <TableCell className="text-right">
-                <Link
-                  to={`/app/${encodeURIComponent(organization.attributes.name)}`}
-                  className={buttonVariants({ variant: "ghost", size: "sm" })}
-                >
-                  Open
-                  <ArrowRight data-icon="inline-end" />
-                </Link>
-              </TableCell>
-            </TableRow>
-          ),
-        )
+    <div className="overflow-hidden rounded-xl border bg-card shadow-xs">
+      <div className="flex items-center justify-between gap-3 p-4">
+        <div className="relative w-full max-w-sm">
+          <Search
+            aria-hidden="true"
+            className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+          />
+          <Input
+            id="organization-search"
+            name="organization-search"
+            type="search"
+            autoComplete="off"
+            aria-label="Search organizations"
+            className="pl-9"
+            placeholder="Search organizations…"
+            value={search}
+            onInput={(event: React.SyntheticEvent<HTMLInputElement>): void => {
+              setSearch(event.currentTarget.value);
+            }}
+          />
+        </div>
+        <span role="status" className="sr-only text-sm tabular-nums text-muted-foreground sm:not-sr-only">
+          {visible.length} {visible.length === 1 ? "organization" : "organizations"}
+        </span>
+      </div>
+      {loadError !== "" && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 border-t bg-warning/10 px-4 py-2 text-sm text-warning-text"
+        >
+          <span>Organizations could not be refreshed. Showing the last loaded results.</span>
+          <Button size="sm" variant="outline" onClick={onRetry}>
+            Try again
+          </Button>
+        </div>
       )}
-    </TableBody>
+      {visible.length === 0 ? (
+        <div className="border-t px-4 py-10 text-center">
+          <p className="font-semibold">No organizations found</p>
+          <Button
+            variant="link"
+            onClick={(): void => {
+              setSearch("");
+            }}
+          >
+            Clear search
+          </Button>
+        </div>
+      ) : (
+        <Table className="table-fixed border-t">
+          <TableHeader>
+            <TableRow>
+              <TableHead>Organization</TableHead>
+              <TableHead className="hidden sm:table-cell sm:w-48">Default engine</TableHead>
+              <TableHead className="w-24">
+                <span className="sr-only">Action</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {visible.map(({ id, attributes }): React.JSX.Element => {
+              const to = `/app/${encodeURIComponent(attributes.name)}`;
+              const tofu = attributes["default-iac-binary"] === "tofu";
+              const engine = tofu ? "OpenTofu" : "Terraform";
+              return (
+                <TableRow key={id} className="group">
+                  <TableCell>
+                    <div className="flex items-center gap-3">
+                      <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground">
+                        <Building2 className="size-[1.125rem]" />
+                      </span>
+                      <div className="min-w-0">
+                        <Link
+                          to={to}
+                          className="block truncate font-semibold group-hover:text-primary hover:underline"
+                          title={attributes.name}
+                        >
+                          {attributes.name}
+                        </Link>
+                        <span className="text-xs text-muted-foreground sm:hidden">{engine}</span>
+                      </div>
+                    </div>
+                  </TableCell>
+                  <TableCell className="hidden sm:table-cell">
+                    <span className="flex items-center gap-2 text-sm text-muted-foreground">
+                      <span aria-hidden="true" className="size-4">
+                        {tofu ? <OpenTofuMark /> : <TerraformMark />}
+                      </span>
+                      {engine}
+                    </span>
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <Link
+                      to={to}
+                      className={buttonVariants({ variant: "ghost", size: "sm", className: "text-primary" })}
+                    >
+                      Open
+                      <ArrowRight data-icon="inline-end" />
+                    </Link>
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      )}
+    </div>
   );
 }
 
 export function Dashboard(): React.JSX.Element {
   const navigate = useNavigate();
   const location = useLocation();
+  const { accountLoaded = true, onDirectory } = useOutletContext<LayoutOutletContext | null>() ?? {};
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
-  const [search, setSearch] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState("");
   const [iacBinary, setIacBinary] = useState("terraform");
   const [saving, setSaving] = useState(false);
   const [createError, setCreateError] = useState("");
 
-  const loadOrganizations = useCallback(async (signal?: Readonly<AbortSignal>): Promise<void> => {
-    setLoading(true);
-    setLoadError("");
-    try {
-      const data = await fetchAllApiPages<Organization>("/organizations?page[size]=100", signal);
-      if (signal?.aborted !== true) setOrganizations(data);
-    } catch (error: unknown) {
-      if (signal?.aborted !== true) {
-        setLoadError(error instanceof Error ? error.message : "Could not load organizations");
+  const loadOrganizations = useCallback(
+    async (signal?: Readonly<AbortSignal>): Promise<void> => {
+      setLoading(true);
+      setLoadError("");
+      try {
+        const data = await fetchOrganizationDirectory(signal);
+        if (signal?.aborted !== true) {
+          onDirectory?.(data);
+          setOrganizations(data);
+        }
+      } catch (error: unknown) {
+        if (signal?.aborted !== true) {
+          setLoadError(error instanceof Error ? error.message : "Could not load organizations");
+        }
+      } finally {
+        if (signal?.aborted !== true) setLoading(false);
       }
-    } finally {
-      if (signal?.aborted !== true) setLoading(false);
-    }
-  }, []);
+    },
+    [onDirectory],
+  );
 
   useEffect((): (() => void) => {
     const controller = new AbortController();
@@ -205,7 +262,7 @@ export function Dashboard(): React.JSX.Element {
   // picker via the sidebar "Organizations" link or the home logo. The stored
   // org is only honored if it still exists.
   useEffect((): void => {
-    if (loading || loadError !== "" || location.key !== "default") return;
+    if (!accountLoaded || loading || loadError !== "" || location.key !== "default") return;
     const lastOrg = getLastOrganization();
     if (lastOrg === "") {
       const onlyOrganization = organizations.length === 1 ? organizations[0] : undefined;
@@ -217,14 +274,7 @@ export function Dashboard(): React.JSX.Element {
     if (organizations.some((organization): boolean => organization.attributes.name === lastOrg)) {
       void navigate(`/app/${encodeURIComponent(lastOrg)}`, { replace: true });
     }
-  }, [loading, loadError, location.key, organizations, navigate]);
-
-  const visibleOrganizations = useMemo((): Organization[] => {
-    const needle = search.trim().toLowerCase();
-    return needle === ""
-      ? organizations
-      : organizations.filter((organization): boolean => organization.attributes.name.toLowerCase().includes(needle));
-  }, [organizations, search]);
+  }, [accountLoaded, loading, loadError, location.key, organizations, navigate]);
 
   const openOrganization = (organizationName: string): void => {
     void navigate(`/app/${encodeURIComponent(organizationName)}`);
@@ -268,10 +318,9 @@ export function Dashboard(): React.JSX.Element {
   const [appVersion, setAppVersion] = useState("");
   useEffect((): (() => void) | undefined => {
     const controller = new AbortController();
-    fetchApi("/api/v1/metadata", { signal: controller.signal })
+    fetchApi<ServerCapabilities>("/capabilities", { signal: controller.signal })
       .then((response): void => {
-        // SAFETY: /api/v2/metadata returns the MetadataDocument per contract.
-        const version = (response as MetadataDocument).version;
+        const version = response.data?.meta?.version;
         if (isString(version)) {
           const safe = version.replace(/[^A-Za-z0-9._-]/g, "");
           if (safe !== "") setAppVersion(safe);
@@ -287,103 +336,45 @@ export function Dashboard(): React.JSX.Element {
 
   const firstRun = !loading && loadError === "" && organizations.length === 0;
 
-  return (
-    <PageShell>
-      <PageHeader
-        eyebrow="Terrence"
-        title={firstRun ? "Welcome to Terrence" : "Organizations"}
-        description={
-          firstRun
-            ? "A home for your infrastructure, from the first plan to the next change."
-            : "Open your infrastructure or create a separate space for another team."
-        }
-        action={
-          !firstRun && (
-            <Button
-              onClick={(): void => {
-                setCreateError("");
-                setCreateOpen(true);
-              }}
-            >
-              <Plus data-icon="inline-start" />
-              New organization
-            </Button>
-          )
-        }
-      />
+  const startOrganization = (): void => {
+    setCreateError("");
+    setCreateOpen(true);
+  };
 
+  return (
+    <PageShell className="max-w-4xl md:pt-8">
       {firstRun ? (
-        <WelcomeSection
-          onCreate={(): void => {
-            setCreateError("");
-            setCreateOpen(true);
-          }}
-        />
+        <WelcomeSection onCreate={startOrganization} />
       ) : (
         <>
-          <div className="relative max-w-md">
-            <Search
-              aria-hidden="true"
-              className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
-            />
-            <Input
-              id="organization-search"
-              name="organization-search"
-              type="search"
-              autoComplete="off"
-              aria-label="Search organizations"
-              className="pl-9"
-              placeholder="Search organizations…"
-              value={search}
-              onChange={(event: React.ChangeEvent<HTMLInputElement>): void => {
-                setSearch(event.target.value);
-              }}
-            />
-          </div>
-
-          {loadError !== "" && organizations.length > 0 && (
-            <div
-              role="status"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning"
-            >
-              <span>Organizations could not be refreshed. Showing the last loaded results.</span>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={(): void => {
-                  void loadOrganizations();
-                }}
-              >
-                Try again
+          <PageHeader
+            title="Organizations"
+            description="Choose an organization to open its workspaces."
+            action={
+              <Button onClick={startOrganization}>
+                <Plus data-icon="inline-start" />
+                New organization
               </Button>
-            </div>
-          )}
-
-          <div className="overflow-hidden rounded-md border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Organization</TableHead>
-                  <TableHead>Default engine</TableHead>
-                  <TableHead className="w-28 text-right">Action</TableHead>
-                </TableRow>
-              </TableHeader>
-              <OrganizationTableBody
-                loading={loading}
-                loadError={loadError}
-                organizations={organizations}
-                visibleOrganizations={visibleOrganizations}
-                onRetry={(): void => {
-                  void loadOrganizations();
-                }}
-              />
-            </Table>
-          </div>
+            }
+          />
+          <OrganizationTable
+            loading={loading}
+            loadError={loadError}
+            organizations={organizations}
+            onRetry={(): void => {
+              void loadOrganizations();
+            }}
+          />
         </>
       )}
 
-      <p className="mt-auto text-xs text-muted-foreground">Terrence{appVersion === "" ? "" : ` v${appVersion}`}</p>
-
+      <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
+        <Link to="/app/docs/quickstart" className="inline-flex items-center gap-2 hover:text-primary hover:underline">
+          <BookOpen className="size-4" />
+          Quick start guide
+        </Link>
+        {appVersion !== "" && <span className="text-xs">Terrence v{appVersion}</span>}
+      </div>
       <Dialog
         open={createOpen}
         onOpenChange={(open): void => {
@@ -394,7 +385,7 @@ export function Dashboard(): React.JSX.Element {
           <DialogHeader>
             <DialogTitle>Create an organization</DialogTitle>
             <DialogDescription>
-              Give your infrastructure a home. You can add projects and invite people later.
+              Choose a name for the URL and a default engine for new workspaces. You can change the engine later.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={createOrganization}>
@@ -406,7 +397,7 @@ export function Dashboard(): React.JSX.Element {
                   name="organization-name"
                   autoFocus
                   autoComplete="off"
-                  placeholder="homelab…"
+                  placeholder="homelab"
                   spellCheck={false}
                   value={name}
                   onInput={(event: React.SyntheticEvent<HTMLInputElement>): void => {

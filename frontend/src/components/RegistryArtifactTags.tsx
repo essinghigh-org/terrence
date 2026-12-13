@@ -3,7 +3,7 @@ import { fetchApi } from "../lib/api";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Badge } from "./ui/badge";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
 
 type Tag = Readonly<{ id: string; key: string; value: string }>;
 type Props = Readonly<{
@@ -20,6 +20,41 @@ function validTags(tags: readonly Tag[]): boolean {
   );
 }
 
+function TagHeader({
+  kind,
+  canManage,
+  editing,
+  loading,
+  error,
+  onEdit,
+}: Readonly<{
+  kind: Props["kind"];
+  canManage: boolean;
+  editing: boolean;
+  loading: boolean;
+  error: string | null;
+  onEdit: () => void;
+}>): React.JSX.Element {
+  return (
+    <CardHeader className="items-center">
+      <CardTitle>Artifact tags</CardTitle>
+      {canManage && error === null && !editing && !loading && (
+        <CardAction>
+          <Button type="button" variant="ghost" size="sm" onClick={onEdit}>
+            Edit tags
+          </Button>
+        </CardAction>
+      )}
+
+      {editing && (
+        <CardDescription>
+          Use tags to describe this {kind === "modules" ? "module" : "provider"}. Git release tags stay separate.
+        </CardDescription>
+      )}
+    </CardHeader>
+  );
+}
+
 export function RegistryArtifactTags({ kind, artifactId, updatePath, canManage }: Props): React.JSX.Element {
   const [tags, setTags] = useState<readonly Tag[]>([]);
   const [draft, setDraft] = useState<readonly Tag[]>([]);
@@ -33,12 +68,13 @@ export function RegistryArtifactTags({ kind, artifactId, updatePath, canManage }
     const controller = new AbortController();
     setLoading(true);
     setError(null);
-    void fetchApi(`/registry-${kind}/${encodeURIComponent(artifactId)}/tag-bindings`, { signal: controller.signal })
+    void fetchApi<{ data: { id: string; attributes: { key: string; value: string } }[] }>(
+      `/registry-${kind}/${encodeURIComponent(artifactId)}/tag-bindings`,
+      { signal: controller.signal },
+    )
       .then((response): void => {
         if (controller.signal.aborted) return;
-        // SAFETY: the registry tag-bindings endpoint returns this JSON:API resource shape.
-        const result = response as { data: { id: string; attributes: { key: string; value: string } }[] };
-        setTags(result.data.map((tag): Tag => ({ id: tag.id, ...tag.attributes })));
+        setTags(response.data.map((tag): Tag => ({ id: tag.id, ...tag.attributes })));
       })
       .catch((caught: unknown): void => {
         if (!controller.signal.aborted) setError(caught instanceof Error ? caught.message : "Unable to load tags.");
@@ -89,12 +125,18 @@ export function RegistryArtifactTags({ kind, artifactId, updatePath, canManage }
   };
   return (
     <Card>
-      <CardHeader>
-        <CardTitle>Artifact tags</CardTitle>
-        <CardDescription>
-          Key/value metadata for this registry artifact. These are separate from Git release tags.
-        </CardDescription>
-      </CardHeader>
+      <TagHeader
+        kind={kind}
+        canManage={canManage}
+        editing={editing}
+        loading={loading}
+        error={error}
+        onEdit={(): void => {
+          setDraft(tags);
+          setEditing(true);
+          setSaved(false);
+        }}
+      />
       <CardContent className="space-y-3">
         {loading ? (
           <p role="status">Loading artifact tags…</p>
@@ -108,9 +150,9 @@ export function RegistryArtifactTags({ kind, artifactId, updatePath, canManage }
           >
             {draft.map(
               (tag, index): React.JSX.Element => (
-                <div key={tag.id} className="flex flex-wrap items-center gap-2">
+                <div key={tag.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 border-b pb-3">
                   <Input
-                    className="w-48"
+                    className="col-start-1 w-full"
                     aria-label={`Tag ${index + 1} key`}
                     placeholder="Key"
                     value={tag.key}
@@ -120,7 +162,7 @@ export function RegistryArtifactTags({ kind, artifactId, updatePath, canManage }
                     }}
                   />
                   <Input
-                    className="w-48"
+                    className="col-start-1 w-full"
                     aria-label={`Tag ${index + 1} value`}
                     placeholder="Value (optional)"
                     value={tag.value}
@@ -131,7 +173,9 @@ export function RegistryArtifactTags({ kind, artifactId, updatePath, canManage }
                   />
                   <Button
                     type="button"
-                    variant="outline"
+                    className="col-start-2 row-start-1"
+                    size="sm"
+                    variant="ghost"
                     disabled={saving}
                     aria-label={`Remove tag ${index + 1}`}
                     onClick={(): void => {
@@ -174,36 +218,19 @@ export function RegistryArtifactTags({ kind, artifactId, updatePath, canManage }
               </Button>
             </div>
           </form>
+        ) : error !== null ? null : tags.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No artifact tags.</p>
         ) : (
-          <>
-            {error !== null ? null : tags.length === 0 ? (
-              <p className="text-sm text-muted-foreground">No artifact tags.</p>
-            ) : (
-              <div className="flex flex-wrap gap-2">
-                {tags.map(
-                  (tag): React.JSX.Element => (
-                    <Badge key={tag.id} variant="secondary" className="max-w-full whitespace-normal break-all">
-                      {tag.key}
-                      {tag.value === "" ? "" : `: ${tag.value}`}
-                    </Badge>
-                  ),
-                )}
-              </div>
+          <div className="flex flex-wrap gap-2">
+            {tags.map(
+              (tag): React.JSX.Element => (
+                <Badge key={tag.id} variant="secondary" className="max-w-full whitespace-normal break-all">
+                  {tag.key}
+                  {tag.value === "" ? "" : `: ${tag.value}`}
+                </Badge>
+              ),
             )}
-            {canManage && error === null && (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={(): void => {
-                  setDraft(tags);
-                  setEditing(true);
-                  setSaved(false);
-                }}
-              >
-                Edit tags
-              </Button>
-            )}
-          </>
+          </div>
         )}
         {error !== null && (
           <div role="alert">

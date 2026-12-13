@@ -76,7 +76,11 @@ export function resolveRerunModel(
     "post_plan_completed",
     "confirmed",
     "apply_queued",
+    "pre_apply_running",
+    "pre_apply_completed",
     "applying",
+    "post_apply_running",
+    "post_apply_completed",
   ].includes(status);
   const canRerun =
     workspaceId !== "" && !runInFlight && attributes["is-destroy"] !== true && attributes["workspace-locked"] !== true;
@@ -366,62 +370,49 @@ export type PolicyModel = Readonly<{
   showPolicyChecks: boolean;
 }>;
 
+function policySummaryForChecks(
+  checks: readonly PolicyCheck[],
+  status: string,
+  advisoryIssues: readonly PolicyCheck[],
+): string {
+  if (status === "policy_checking") return "checking";
+  if (checks.length === 0) return status === "policy_checked" ? "passed" : "not required";
+  if (checks.some((check): boolean => ["pending", "queued", "running"].includes(check.attributes.status)))
+    return "checking";
+  if (checks.every((check): boolean => check.attributes.status === "overridden")) return "overridden";
+  if (advisoryIssues.length === 0) return "passed";
+  const label = advisoryIssues.every((check): boolean => check.attributes.status === "failed")
+    ? "failed"
+    : advisoryIssues.length === 1
+      ? "issue"
+      : "issues";
+  return `passed · ${advisoryIssues.length} advisory ${label}`;
+}
+
 export function resolvePolicyModel(policyChecks: readonly PolicyCheck[], status: string): PolicyModel {
-  // A hard policy failure can land with no check records (e.g. evaluation
-  // failed before producing any). The run still failed policy: show the
-  // section with a failed summary instead of "not required".
-  if (policyChecks.length === 0 && status === "policy_hard_failed") {
-    return {
-      hasSoftFailedPolicy: false,
-      hasHardFailedPolicy: true,
-      hasFailedPolicy: true,
-      advisoryIssues: [],
-      policySummary: "failed",
-      showPolicyChecks: true,
-    };
-  }
+  // The run may transition before its check records arrive. A failed
+  // policy gate still needs attention if the last response was empty or
+  // contained only passing checks.
   const hasSoftFailedPolicy =
     status === "policy_soft_failed" ||
+    status === "policy_override" ||
     policyChecks.some((check: PolicyCheck): boolean => check.attributes.status === "soft_failed");
-  const hasHardFailedPolicy = policyChecks.some(
-    (check: PolicyCheck): boolean =>
-      ["failed", "hard_failed", "errored", "unreachable"].includes(check.attributes.status) &&
-      !isAdvisoryPolicyIssue(check),
-  );
-  const hasFailedPolicy = policyChecks.some(
-    (check: PolicyCheck): boolean =>
-      ["failed", "soft_failed", "hard_failed", "errored", "unreachable"].includes(check.attributes.status) &&
-      !isAdvisoryPolicyIssue(check),
-  );
+  const hasHardFailedPolicy =
+    status === "policy_hard_failed" ||
+    policyChecks.some(
+      (check: PolicyCheck): boolean =>
+        ["failed", "hard_failed", "errored", "unreachable"].includes(check.attributes.status) &&
+        !isAdvisoryPolicyIssue(check),
+    );
+  const hasFailedPolicy = hasHardFailedPolicy || hasSoftFailedPolicy;
   const advisoryIssues = policyChecks.filter(isAdvisoryPolicyIssue);
-  const policySummary =
-    policyChecks.length === 0
-      ? status === "policy_checking"
-        ? "checking"
-        : "not required"
-      : hasHardFailedPolicy
-        ? "failed"
-        : hasSoftFailedPolicy
-          ? "soft failed"
-          : status === "policy_checking" ||
-              policyChecks.some((check: PolicyCheck): boolean =>
-                ["pending", "queued", "running"].includes(check.attributes.status),
-              )
-            ? "checking"
-            : policyChecks.every((check: PolicyCheck): boolean => check.attributes.status === "overridden")
-              ? "overridden"
-              : advisoryIssues.length > 0
-                ? `passed · ${advisoryIssues.length} advisory ${
-                    advisoryIssues.every((check): boolean => check.attributes.status === "failed")
-                      ? "failed"
-                      : advisoryIssues.length === 1
-                        ? "issue"
-                        : "issues"
-                  }`
-                : "passed";
+  const policySummary = hasHardFailedPolicy
+    ? "failed"
+    : hasSoftFailedPolicy
+      ? "soft failed"
+      : policySummaryForChecks(policyChecks, status, advisoryIssues);
   const showPolicyChecks =
-    policyChecks.length > 0 ||
-    ["policy_checking", "policy_override", "policy_checked", "policy_soft_failed"].includes(status);
+    policyChecks.length > 0 || hasFailedPolicy || ["policy_checking", "policy_checked"].includes(status);
   return {
     hasSoftFailedPolicy,
     hasHardFailedPolicy,
@@ -452,8 +443,9 @@ export function resolveApplyModel(
     isString(args.timestamps[key]),
   );
   const terminatedBeforeApply =
-    ["canceled", "discarded", "errored", "failed", "force_canceled", "unreachable"].includes(args.status) &&
-    !applyStarted;
+    ["canceled", "discarded", "errored", "failed", "force_canceled", "unreachable", "policy_hard_failed"].includes(
+      args.status,
+    ) && !applyStarted;
   const showApply = !args.planOnly && args.status !== "planned_and_finished" && !terminatedBeforeApply;
   // Why the apply has not started, said once, in the apply section. The
   // reasons the *user* can act on live in the decision panel; this is the

@@ -2,9 +2,10 @@ import { AuthLayout } from "@/components/brand/AuthLayout";
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
-import { Button, buttonVariants } from "@/components/ui/button";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader } from "@/components/ui/card";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { PasswordInput } from "@/components/ui/password-input";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
@@ -77,7 +78,10 @@ function LoginFields({
   return (
     <>
       {!localAuthEnabled && !ldapEnabled && (
-        <div role="status" className="mb-3 rounded-md border border-warning/30 bg-warning/10 p-3 text-sm text-warning">
+        <div
+          role="status"
+          className="mb-3 rounded-md border border-warning/30 bg-warning/10 p-3 text-sm text-warning-text"
+        >
           {!samlEnabled && !oidcEnabled
             ? "No authentication methods are configured. Contact an administrator."
             : "Local password sign-in is disabled. Use single sign-on below."}
@@ -102,10 +106,9 @@ function LoginFields({
           </Field>
           <Field data-invalid={error !== ""}>
             <FieldLabel htmlFor="login-password">Password</FieldLabel>
-            <Input
+            <PasswordInput
               id="login-password"
               name="password"
-              type="password"
               value={password}
               autoComplete="current-password"
               required
@@ -134,12 +137,15 @@ function SignupLink({
 }>): React.JSX.Element | null {
   if (!mfaNull || !localAuthEnabled || !signupEnabled) return null;
   return (
-    <Link
-      to={returnTo === null ? "/register" : `/register?returnTo=${encodeURIComponent(returnTo)}`}
-      className={buttonVariants({ variant: "link" })}
-    >
-      Create account
-    </Link>
+    <p className="mt-3 text-sm text-muted-foreground">
+      New here?{" "}
+      <Link
+        to={returnTo === null ? "/register" : `/register?returnTo=${encodeURIComponent(returnTo)}`}
+        className="font-semibold text-primary hover:underline"
+      >
+        Create account
+      </Link>
+    </p>
   );
 }
 
@@ -368,15 +374,14 @@ export function Login(): React.JSX.Element {
     <AuthLayout>
       <Card className="login-card w-full max-w-sm">
         <CardHeader>
-          <p className="mb-3 text-xs font-medium tracking-widest text-muted-foreground uppercase">
-            {mfaChallengeToken === null ? "Welcome back" : "One more step"}
-          </p>
           <h1 className="font-heading text-3xl font-bold tracking-tight">
             {mfaChallengeToken === null ? "Sign in to Terrence" : "Verify your sign-in"}
           </h1>
           <CardDescription>
             {mfaChallengeToken === null
-              ? "Continue to your organizations and workspaces."
+              ? showLocalForm
+                ? "Enter your details to open your workspaces."
+                : "Continue with your configured sign-in method."
               : "Enter the 6-digit code from your authenticator app."}
           </CardDescription>
         </CardHeader>
@@ -408,15 +413,6 @@ export function Login(): React.JSX.Element {
             </FieldGroup>
           </CardContent>
           <CardFooter className="flex flex-col gap-2">
-            {mfaChallengeToken === null && (
-              <SsoButtons
-                ssoEnabled={ssoEnabled}
-                showLocalForm={showLocalForm}
-                samlEnabled={samlEnabled}
-                oidcEnabled={oidcEnabled}
-                continuationQuery={continuationQuery}
-              />
-            )}
             {(showLocalForm || mfaChallengeToken !== null) && (
               <Button
                 type="submit"
@@ -426,6 +422,15 @@ export function Login(): React.JSX.Element {
                 {submitting && <Spinner data-icon="inline-start" />}
                 {mfaChallengeToken === null ? "Sign in" : "Verify code"}
               </Button>
+            )}
+            {mfaChallengeToken === null && (
+              <SsoButtons
+                ssoEnabled={ssoEnabled}
+                showLocalForm={showLocalForm}
+                samlEnabled={samlEnabled}
+                oidcEnabled={oidcEnabled}
+                continuationQuery={continuationQuery}
+              />
             )}
             {mfaChallengeToken !== null && (
               <Button

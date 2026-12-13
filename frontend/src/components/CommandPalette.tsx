@@ -1,10 +1,11 @@
-import { useEffect, useId, useRef, useState, type JSX } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type JSX } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Box,
   BookOpen,
   Building2,
   Clipboard,
+  CornerDownLeft,
   FolderGit2,
   History,
   LayoutDashboard,
@@ -16,649 +17,550 @@ import {
   Settings,
   UserRound,
   Variable,
+  X,
+  type LucideIcon,
 } from "lucide-react";
 
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog";
+import { Dialog, DialogClose, DialogContent, DialogTitle } from "./ui/dialog";
 import { Input } from "./ui/input";
+import { toast } from "./ui/toast";
 import { fetchApi } from "../lib/api";
+import { useDocsIndex, type DocSummary } from "../lib/docs-index";
 import { copyTextToClipboard } from "../lib/utils";
 import { isRecord, isString } from "../lib/type-guards";
-import { getRecentWorkspaces, subscribeWorkspaceShortcuts } from "../lib/workspace-shortcuts";
+import { getRecentWorkspaces, subscribeWorkspaceShortcuts, type WorkspaceVisit } from "../lib/workspace-shortcuts";
 
-type CommandItemType = {
-  id: string;
-  category: "Navigation" | "Organizations" | "Workspaces" | "Actions" | "Recent" | "Documentation";
-  icon: typeof Box;
-  title: string;
-  subtitle?: string | undefined;
-  perform: () => void;
-};
-
-type NamedResource = Readonly<{ name: string }>;
-
-function isNonEmptyString(value: string | undefined): value is string {
-  return value !== undefined && value !== "";
-}
-
-function namedResources(value: unknown): NamedResource[] {
-  if (!isRecord(value) || !Array.isArray(value["data"])) return [];
-  return value["data"].flatMap((resource: unknown): NamedResource[] => {
-    if (!isRecord(resource) || !isRecord(resource["attributes"])) return [];
-    const name = resource["attributes"]["name"];
-    return isString(name) && name !== "" ? [{ name }] : [];
-  });
-}
-
-function docsFromResponse(value: unknown): { slug: string; title: string; category: string }[] {
-  if (!isRecord(value) || !Array.isArray(value["data"])) return [];
-  return value["data"].flatMap((record: unknown): { slug: string; title: string; category: string }[] => {
-    if (!isRecord(record) || !isRecord(record["attributes"])) return [];
-    const attributes = record["attributes"];
-    const slug = attributes["slug"];
-    const title = attributes["title"];
-    const category = attributes["category"];
-    return isString(slug) && isString(title) && isString(category) ? [{ slug, title, category }] : [];
-  });
-}
-
-export function CommandPalette({
-  open,
-  onOpenChange,
-  currentOrgName,
-  currentWorkspaceName,
-  canManageWorkspaces,
-}: Readonly<{
+type PaletteProps = Readonly<{
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  organizationNames?: readonly string[] | undefined;
   currentOrgName?: string | undefined;
   currentWorkspaceName?: string | undefined;
+  workspace?:
+    | Readonly<{
+        id: string;
+        attributes: Readonly<{ locked?: boolean; permissions?: Readonly<Record<string, boolean>> }>;
+      }>
+    | undefined;
   canManageWorkspaces: boolean;
-}>): JSX.Element {
-  const navigate = useNavigate();
-  const [search, setSearch] = useState("");
-  // Highlighted row of the flattened result list (visual order). Keyboard
-  // selection and aria-activedescendant both key off this single index so
-  // what screen readers announce always matches what is visually highlighted.
-  const [highlightedIndex, setHighlightedIndex] = useState(0);
-  const listboxId = useId();
-  const optionId = (index: number): string => `${listboxId}-option-${index}`;
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const [orgs, setOrgs] = useState<{ name: string }[]>([]);
-  const [workspaces, setWorkspaces] = useState<{ name: string }[]>([]);
-  const [docs, setDocs] = useState<{ slug: string; title: string; category: string }[]>([]);
-  const [remoteSearchLoading, setRemoteSearchLoading] = useState(false);
-  const [remoteSearchError, setRemoteSearchError] = useState(false);
-  const [, setRecentRevision] = useState(0);
-  // 14.18: keep the Recent list live while the palette is open (a visit made
-  // elsewhere in the sidebar bumps the revision through the shortcut bus).
-  useEffect((): (() => void) | undefined => {
-    if (!open) return undefined;
-    return subscribeWorkspaceShortcuts((): void => {
-      setRecentRevision((r) => r + 1);
-    });
-  }, [open]);
+  canReadProjects?: boolean;
+}>;
 
-  useEffect(() => {
-    if (!open) return;
-    setSearch("");
-    setHighlightedIndex(0);
-    setOrgs([]);
-    setWorkspaces([]);
-    setRemoteSearchError(false);
-    const controller = new AbortController();
+type Command = Readonly<{
+  category: "Navigation" | "Organizations" | "Workspaces" | "Actions" | "Recent" | "Documentation";
+  icon: LucideIcon;
+  title: string;
+  subtitle?: string;
+  destination: string;
+  keywords?: string;
+}>;
 
-    // Keep the empty palette cheap. Remote results are queried below once the
-    // operator has typed a meaningful search term; this bounded preview is
-    // only for the initial organization context and recent-result filtering.
-    void fetchApi("/organizations?page[size]=20", { signal: controller.signal })
-      .then((result) => {
-        if (!controller.signal.aborted) {
-          setOrgs(namedResources(result));
-        }
-      })
-      .catch(() => undefined);
+type Results = Readonly<{ names: readonly string[]; failed: boolean }>;
+const PREVIEW_LIMIT = 14;
+const EMPTY: Results = { names: [], failed: false };
 
-    if (isNonEmptyString(currentOrgName)) {
-      void fetchApi(`/organizations/${encodeURIComponent(currentOrgName)}/workspaces?page[size]=20`, {
-        signal: controller.signal,
-      })
-        .then((result) => {
-          if (!controller.signal.aborted) {
-            setWorkspaces(namedResources(result));
-          }
-        })
-        .catch(() => undefined);
-    }
+function hasName(name: string | undefined): name is string {
+  return name !== undefined && name !== "";
+}
 
-    // Bundled documentation index: every doc page is reachable from the
-    // palette so cmd+k works as the product-wide search surface.
-    void fetchApi("/docs", { signal: controller.signal })
-      .then((result) => {
-        if (!controller.signal.aborted) setDocs(docsFromResponse(result));
-      })
-      .catch(() => undefined);
+// Different groups can link to the same URL (e.g. Workspaces and the
+// current organization). Selection identity must still distinguish them.
+function commandKey(command: Command): string {
+  return `${command.category}:${command.destination}`;
+}
 
-    return () => {
-      controller.abort();
-    };
-  }, [open, currentOrgName]);
+function resourcePage(value: unknown): Results & { complete: boolean } {
+  if (!isRecord(value) || !Array.isArray(value["data"])) return { names: [], failed: true, complete: false };
+  const names = value["data"].flatMap((resource): string[] => {
+    if (!isRecord(resource) || !isRecord(resource["attributes"])) return [];
+    const name = resource["attributes"]["name"];
+    return isString(name) && name !== "" ? [name] : [];
+  });
+  const meta = value["meta"];
+  const page = isRecord(meta) ? meta["pagination"] : undefined;
+  // Most homelabs fit into one preview. Only trust an explicit total,
+  // never a short page by itself, as proof that local filtering is enough.
+  const complete = isRecord(page) && page["total-count"] === names.length;
+  return { names, failed: false, complete };
+}
+
+/** Keep the unfiltered preview separate. Late previews cannot overwrite a typed search. */
+function useNames(endpoint: string | undefined, query: string): Results & { loading: boolean } {
+  const [preview, setPreview] = useState<ReturnType<typeof resourcePage>>();
+  const [result, setResult] = useState<Results & { query: string }>();
+  const term = query.length >= 2 && preview?.complete !== true ? query : "";
 
   useEffect((): (() => void) | undefined => {
-    if (!open) return undefined;
-    const query = search.trim();
-    if (query.length < 2) {
-      setRemoteSearchLoading(false);
-      setRemoteSearchError(false);
-      return undefined;
-    }
-
+    if (endpoint === undefined) return undefined;
     const controller = new AbortController();
-    const params = new URLSearchParams({ "page[size]": "20" });
-    params.set("q", query);
-    const requests: Promise<unknown>[] = [
-      fetchApi(`/organizations?${params.toString()}`, { signal: controller.signal }),
-    ];
-    if (isNonEmptyString(currentOrgName)) {
-      const workspaceParams = new URLSearchParams({ "page[size]": "20", "search[name]": query });
-      requests.push(
-        fetchApi(`/organizations/${encodeURIComponent(currentOrgName)}/workspaces?${workspaceParams.toString()}`, {
-          signal: controller.signal,
-        }),
-      );
-    }
-    setRemoteSearchLoading(true);
-    setRemoteSearchError(false);
-    void Promise.allSettled(requests).then((results): void => {
-      if (controller.signal.aborted) return;
-      const orgResult = results[0];
-      const workspaceResult = results[1];
-      const failed = results.some((result): boolean => result.status === "rejected");
-      if (orgResult?.status === "fulfilled") setOrgs(namedResources(orgResult.value));
-      if (workspaceResult?.status === "fulfilled") setWorkspaces(namedResources(workspaceResult.value));
-      setRemoteSearchError(failed);
-      setRemoteSearchLoading(false);
-    });
+    void fetchApi(endpoint, { signal: controller.signal }).then(
+      (data): void => {
+        if (!controller.signal.aborted) setPreview(resourcePage(data));
+      },
+      (): void => {
+        if (!controller.signal.aborted) setPreview({ names: [], failed: true, complete: false });
+      },
+    );
     return (): void => {
       controller.abort();
     };
-  }, [currentOrgName, open, search]);
+  }, [endpoint]);
 
-  const items: CommandItemType[] = [
+  useEffect((): (() => void) | undefined => {
+    if (endpoint === undefined || term === "") return undefined;
+    const controller = new AbortController();
+    const field = endpoint.startsWith("/organizations?") ? "q" : "search[name]";
+    const timer = window.setTimeout((): void => {
+      const params = new URLSearchParams({ [field]: term });
+      void fetchApi(`${endpoint}&${params}`, { signal: controller.signal }).then(
+        (data): void => {
+          if (!controller.signal.aborted) setResult({ query: term, ...resourcePage(data) });
+        },
+        (): void => {
+          if (!controller.signal.aborted) setResult({ query: term, names: [], failed: true });
+        },
+      );
+    }, 180);
+    return (): void => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [endpoint, term]);
+
+  if (endpoint === undefined) return { ...EMPTY, loading: false };
+  const current = term === "" ? preview : result?.query === term ? result : undefined;
+  return {
+    names: current !== undefined && !current.failed ? current.names : (preview?.names ?? EMPTY.names),
+    loading: current === undefined,
+    failed: current?.failed === true,
+  };
+}
+
+function workspaceActions(props: PaletteProps, path: string): Command[] {
+  const { workspace, currentWorkspaceName: subtitle } = props;
+  if (!hasName(workspace?.id) || !hasName(subtitle)) return [];
+  const { locked, permissions } = workspace.attributes;
+  const actions: Command[] = [];
+  if (permissions?.["can-queue-run"] === true && locked !== true) {
+    actions.push({
+      category: "Actions",
+      icon: PlayCircle,
+      title: "New run",
+      keywords: "queue plan",
+      subtitle,
+      destination: `${path}/runs?new-run=true`,
+    });
+  }
+  actions.push(
+    { category: "Actions", icon: Clipboard, title: "Copy workspace ID", subtitle, destination: "copy" },
+    { category: "Actions", icon: History, title: "Open latest run", subtitle, destination: "latest" },
+  );
+  if (
+    locked === true
+      ? permissions?.["can-unlock"] === true || permissions?.["can-force-unlock"] === true
+      : permissions?.["can-lock"] === true
+  ) {
+    actions.push({
+      category: "Actions",
+      icon: Lock,
+      title: "Workspace locking",
+      subtitle,
+      destination: `${path}/settings/lock`,
+    });
+  }
+  return actions;
+}
+
+function navigation(props: PaletteProps, path: string): Command[] {
+  const entries: Command[] = [
     {
-      id: "nav-dash",
       category: "Navigation",
       icon: LayoutDashboard,
-      title: "All Organizations Dashboard",
-      perform: () => {
-        navigate("/app");
-        onOpenChange(false);
-      },
+      title: "All organizations",
+      keywords: "dashboard",
+      destination: "/app",
     },
     {
-      id: "nav-account",
       category: "Navigation",
       icon: UserRound,
-      title: "Account Settings",
-      subtitle: "Profile, Sessions, Security & API Tokens",
-      perform: () => {
-        navigate("/app/account");
-        onOpenChange(false);
-      },
+      title: "Account settings",
+      subtitle: "Profile, sessions, security and API tokens",
+      destination: "/app/account",
     },
-    ...(isNonEmptyString(currentOrgName)
-      ? [
-          {
-            id: "nav-workspaces",
-            category: "Navigation" as const,
-            icon: Box,
-            title: `${currentOrgName} / Workspaces`,
-            perform: () => {
-              navigate(`/app/${encodeURIComponent(currentOrgName)}/workspaces`);
-              onOpenChange(false);
-            },
-          },
-          {
-            id: "nav-projects",
-            category: "Navigation" as const,
-            icon: FolderGit2,
-            title: `${currentOrgName} / Projects`,
-            perform: () => {
-              navigate(`/app/${encodeURIComponent(currentOrgName)}/projects`);
-              onOpenChange(false);
-            },
-          },
-          {
-            id: "nav-registry",
-            category: "Navigation" as const,
-            icon: Package,
-            title: `${currentOrgName} / Registry`,
-            perform: () => {
-              navigate(`/app/${encodeURIComponent(currentOrgName)}/registry`);
-              onOpenChange(false);
-            },
-          },
-          {
-            id: "nav-var-sets",
-            category: "Navigation" as const,
-            icon: Variable,
-            title: `${currentOrgName} / Variable Sets`,
-            perform: () => {
-              navigate(`/app/${encodeURIComponent(currentOrgName)}/variable-sets`);
-              onOpenChange(false);
-            },
-          },
-          {
-            id: "nav-org-settings",
-            category: "Navigation" as const,
-            icon: Settings,
-            title: `${currentOrgName} / Organization Settings`,
-            perform: () => {
-              navigate(`/app/${encodeURIComponent(currentOrgName)}/settings`);
-              onOpenChange(false);
-            },
-          },
-        ]
-      : []),
-    ...orgs.map((org) => ({
-      id: `org-${org.name}`,
-      category: "Organizations" as const,
-      icon: Building2,
-      title: org.name,
-      subtitle: "Switch organization",
-      perform: () => {
-        navigate(`/app/${encodeURIComponent(org.name)}/workspaces`);
-        onOpenChange(false);
-      },
-    })),
-    ...(isNonEmptyString(currentOrgName)
-      ? workspaces.map((ws) => ({
-          id: `ws-${ws.name}`,
-          category: "Workspaces" as const,
-          icon: Box,
-          title: ws.name,
-          subtitle: `Workspace in ${currentOrgName}`,
-          perform: () => {
-            navigate(`/app/${encodeURIComponent(currentOrgName)}/workspaces/${encodeURIComponent(ws.name)}`);
-            onOpenChange(false);
-          },
-        }))
-      : []),
-    ...docs.map((doc) => ({
-      id: `doc-${doc.slug}`,
-      category: "Documentation" as const,
+  ];
+  const subtitle = props.currentOrgName;
+  if (!hasName(subtitle)) return entries;
+  entries.push({ category: "Navigation", icon: Box, title: "Workspaces", subtitle, destination: `${path}/workspaces` });
+  if (props.canReadProjects === true) {
+    entries.push({
+      category: "Navigation",
+      icon: FolderGit2,
+      title: "Projects",
+      subtitle,
+      destination: `${path}/projects`,
+    });
+  }
+  entries.push({ category: "Navigation", icon: Package, title: "Registry", subtitle, destination: `${path}/registry` });
+  if (props.canManageWorkspaces) {
+    entries.push({
+      category: "Navigation",
+      icon: Variable,
+      title: "Variable sets",
+      subtitle,
+      destination: `${path}/variable-sets`,
+    });
+  }
+  entries.push({
+    category: "Navigation",
+    icon: Settings,
+    title: "Organization settings",
+    subtitle,
+    destination: `${path}/settings`,
+  });
+  return entries;
+}
+
+function workspacesPath(org: string): string {
+  return `/app/${encodeURIComponent(org)}/workspaces`;
+}
+
+type Directory = Readonly<{
+  recent: readonly WorkspaceVisit[];
+  organizations: readonly string[];
+  workspaces: readonly string[];
+  docs: readonly DocSummary[] | null;
+}>;
+
+// The shell can already know thousands of organizations. Match the server's
+// 20-name search bound, but keep an exact hit even beyond the first page.
+function matchingOrganizations(names: readonly string[], query: string): readonly string[] {
+  if (query === "") return names.slice(0, PREVIEW_LIMIT);
+  const matches: string[] = [];
+  const all = "organizations".includes(query);
+  for (const name of names) {
+    const lower = name.toLowerCase();
+    if (lower === query) matches.unshift(name);
+    else if (matches.length < 20 && (all || lower.includes(query))) matches.push(name);
+  }
+  return matches.slice(0, 20);
+}
+
+function directoryCommands(directory: Directory, query: string): Command[] {
+  const entries: Command[] = [];
+  for (const title of matchingOrganizations(directory.organizations, query)) {
+    entries.push({ category: "Organizations", icon: Building2, title, destination: workspacesPath(title) });
+  }
+  for (const doc of directory.docs ?? []) {
+    if (query === "" && entries.length >= PREVIEW_LIMIT) break;
+    entries.push({
+      category: "Documentation",
       icon: BookOpen,
       title: doc.title,
       subtitle: doc.category,
-      perform: () => {
-        navigate(`/app/docs/${encodeURIComponent(doc.slug)}`);
-        onOpenChange(false);
-      },
-    })),
-    // 14.17: permission-aware actions. Workspace-scoped actions are only shown
-    // when a workspace is on screen; the "New workspace" action is gated on the
-    // can-manage-workspaces permission.
-    ...(isNonEmptyString(currentOrgName)
-      ? [
-          ...(canManageWorkspaces
-            ? [
-                {
-                  id: "act-new-workspace",
-                  category: "Actions" as const,
-                  icon: Plus,
-                  title: "New workspace",
-                  subtitle: `Create a workspace in ${currentOrgName}`,
-                  perform: () => {
-                    navigate(`/app/${encodeURIComponent(currentOrgName)}/workspaces/new`);
-                    onOpenChange(false);
-                  },
-                },
-              ]
-            : []),
-          ...(isNonEmptyString(currentWorkspaceName)
-            ? [
-                {
-                  id: "act-queue-plan",
-                  category: "Actions" as const,
-                  icon: PlayCircle,
-                  title: "Queue plan",
-                  subtitle: `Run a plan on ${currentWorkspaceName}`,
-                  perform: () => {
-                    navigate(
-                      `/app/${encodeURIComponent(currentOrgName)}/workspaces/${encodeURIComponent(currentWorkspaceName)}/runs/new`,
-                    );
-                    onOpenChange(false);
-                  },
-                },
-                {
-                  id: "act-copy-workspace-id",
-                  category: "Actions" as const,
-                  icon: Clipboard,
-                  title: "Copy workspace ID",
-                  subtitle: currentWorkspaceName,
-                  perform: () => {
-                    void (async (): Promise<void> => {
-                      try {
-                        // SAFETY: the endpoint contract returns the JSON:API envelope with this data shape.
-                        const response = (await fetchApi(
-                          `/organizations/${encodeURIComponent(currentOrgName)}/workspaces/${encodeURIComponent(currentWorkspaceName)}`,
-                        )) as { data?: { id?: string } };
-                        const wsId = response.data?.id;
-                        if (wsId !== undefined) {
-                          await copyTextToClipboard(wsId);
-                        }
-                      } catch {
-                        // clipboard copy is best-effort; ignore non-fatal failures
-                      }
-                      onOpenChange(false);
-                    })();
-                  },
-                },
-                {
-                  id: "act-open-latest-run",
-                  category: "Actions" as const,
-                  icon: History,
-                  title: "Open latest run",
-                  subtitle: currentWorkspaceName,
-                  perform: () => {
-                    void (async (): Promise<void> => {
-                      try {
-                        // Runs are API-keyed by workspace ID (GET
-                        // /api/v2/workspaces/:workspace_id/runs), so resolve the
-                        // workspace ID from its org/name path first, then fetch
-                        // the newest run (sort=-created-at, page[size]=1).
-                        // SAFETY: the endpoint contract returns the JSON:API envelope with this data shape.
-                        const wsResponse = (await fetchApi(
-                          `/organizations/${encodeURIComponent(currentOrgName)}/workspaces/${encodeURIComponent(currentWorkspaceName)}`,
-                        )) as { data?: { id?: string } };
-                        const wsId = wsResponse.data?.id;
-                        if (wsId === undefined) return;
-                        // SAFETY: the endpoint contract returns the JSON:API envelope with this data shape.
-                        const runsResponse = (await fetchApi(
-                          `/workspaces/${encodeURIComponent(wsId)}/runs?page[size]=1&sort=-created-at`,
-                        )) as { data?: { id?: string }[] };
-                        const runId = runsResponse.data?.[0]?.id;
-                        if (runId !== undefined) {
-                          navigate(
-                            `/app/${encodeURIComponent(currentOrgName)}/workspaces/${encodeURIComponent(currentWorkspaceName)}/runs/${encodeURIComponent(runId)}`,
-                          );
-                        }
-                      } catch {
-                        // no-op: if we cannot resolve the latest run, stay put
-                      }
-                      onOpenChange(false);
-                    })();
-                  },
-                },
-                {
-                  // Lock/unlock the current workspace (drive-by toggle).
-                  id: "act-toggle-lock",
-                  category: "Actions" as const,
-                  icon: Lock,
-                  title: "Toggle workspace lock",
-                  subtitle: currentWorkspaceName,
-                  perform: () => {
-                    navigate(
-                      `/app/${encodeURIComponent(currentOrgName)}/workspaces/${encodeURIComponent(currentWorkspaceName)}/settings#lock`,
-                    );
-                    onOpenChange(false);
-                  },
-                },
-              ]
-            : []),
-        ]
-      : []),
-  ];
+      destination: `/app/docs/${encodeURIComponent(doc.slug)}`,
+    });
+  }
+  return entries;
+}
 
-  const query = search.trim().toLowerCase();
-  const authorizedOrgSet = new Set(orgs.map((o) => o.name));
-  const recentItems: CommandItemType[] = getRecentWorkspaces()
-    .filter((visit): boolean => orgs.length === 0 || authorizedOrgSet.has(visit.orgName))
-    .map(
-      (visit): CommandItemType => ({
-        id: `recent-${visit.orgName}-${visit.workspaceName}`,
+// Build once in display order. Filtering, truncation, ARIA and Enter all
+// address the same array, including when a late response adds a group.
+function commands(props: PaletteProps, directory: Directory, query: string, workspacePath: string): Command[] {
+  const { currentOrgName: org } = props;
+  const path = `/app/${encodeURIComponent(org ?? "")}`;
+  const entries: Command[] = [];
+  const recentPaths = new Set<string>();
+  if (query === "") {
+    for (const visit of directory.recent) {
+      if (!directory.organizations.includes(visit.orgName)) continue;
+      const destination = `${workspacesPath(visit.orgName)}/${encodeURIComponent(visit.workspaceName)}`;
+      recentPaths.add(destination);
+      entries.push({
         category: "Recent",
         icon: History,
         title: visit.workspaceName,
-        subtitle: `Workspace in ${visit.orgName}`,
-        perform: () => {
-          navigate(`/app/${encodeURIComponent(visit.orgName)}/workspaces/${encodeURIComponent(visit.workspaceName)}`);
-          onOpenChange(false);
-        },
-      }),
-    );
-  // 14.18: when the query is empty, surface recently-visited workspaces (most
-  // recent first) ahead of the generic navigation items. When the user types,
-  // search runs over the full item list as usual.
-  const filtered =
-    query === ""
-      ? [...recentItems, ...items].slice(0, 14)
-      : items.filter(
-          (item) =>
-            item.title.toLowerCase().includes(query) ||
-            (item.subtitle?.toLowerCase().includes(query) ?? false) ||
-            item.category.toLowerCase().includes(query),
+        subtitle: visit.orgName,
+        destination,
+      });
+    }
+  }
+  if (hasName(org) && props.canManageWorkspaces) {
+    entries.push({
+      category: "Actions",
+      icon: Plus,
+      title: "New workspace",
+      subtitle: org,
+      destination: `${path}/workspaces?new-workspace=true`,
+    });
+  }
+  if (hasName(org)) entries.push(...workspaceActions(props, workspacePath));
+  entries.push(...navigation(props, path));
+  if (hasName(org)) {
+    for (const title of directory.workspaces) {
+      const destination = `${path}/workspaces/${encodeURIComponent(title)}`;
+      if (!recentPaths.has(destination))
+        entries.push({ category: "Workspaces", icon: Box, title, subtitle: org, destination });
+    }
+  }
+  if (query !== "" || entries.length < PREVIEW_LIMIT) entries.push(...directoryCommands(directory, query));
+  return query === ""
+    ? entries.slice(0, PREVIEW_LIMIT)
+    : entries.filter(
+        (item): boolean =>
+          item.title.toLowerCase().includes(query) ||
+          item.keywords?.includes(query) === true ||
+          item.subtitle?.toLowerCase().includes(query) === true ||
+          item.category.toLowerCase().includes(query),
+      );
+}
+
+function useSelection(props: PaletteProps, workspacePath: string): (destination: string) => void {
+  const navigate = useNavigate();
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => (): void => pending.current?.abort(), [props.open, workspacePath]);
+  const go = (path: string): void => {
+    void navigate(path);
+    props.onOpenChange(false);
+  };
+  return (destination: string): void => {
+    pending.current?.abort();
+    if (destination.startsWith("/")) {
+      go(destination);
+      return;
+    }
+    const id = props.workspace?.id;
+    if (!hasName(id)) return;
+    if (destination === "copy") {
+      void copyTextToClipboard(id).then((copied): void => {
+        toast.add(
+          copied
+            ? { title: "Workspace ID copied", type: "success" }
+            : { title: "Could not copy workspace ID", type: "error" },
         );
+      });
+      props.onOpenChange(false);
+      return;
+    }
+    const controller = new AbortController();
+    pending.current = controller;
+    void fetchApi<{ data?: { id: string }[] }>(
+      `/workspaces/${encodeURIComponent(id)}/runs?page[size]=1&sort=-created-at`,
+      { signal: controller.signal },
+    ).then(
+      ({ data }): void => {
+        if (controller.signal.aborted) return;
+        const runId = data?.[0]?.id;
+        if (hasName(runId)) go(`${workspacePath}/runs/${encodeURIComponent(runId)}`);
+        else {
+          props.onOpenChange(false);
+          toast.add({ title: "This workspace has no runs yet", type: "info" });
+        }
+      },
+      (): void => {
+        if (controller.signal.aborted) return;
+        props.onOpenChange(false);
+        toast.add({ title: "Could not load the latest run", type: "error" });
+      },
+    );
+  };
+}
 
-  // Keep the highlight pinned to a real row as the result set shrinks or grows.
-  const clampedIndex = filtered.length === 0 ? 0 : Math.min(highlightedIndex, filtered.length - 1);
+function PaletteBody(props: PaletteProps): JSX.Element {
+  const { currentOrgName: org, currentWorkspaceName: workspace } = props;
+  const path = `${workspacesPath(org ?? "")}/${encodeURIComponent(workspace ?? "")}`;
+  const select = useSelection(props, path);
+  const [search, setSearch] = useState("");
+  const query = search.trim().toLowerCase();
+  const [highlight, setHighlight] = useState<string>();
+  const listboxId = useId();
+  const optionId = (index: number): string => `${listboxId}-option-${index}`;
+  const [recent, setRecent] = useState(getRecentWorkspaces);
+  useEffect(
+    () =>
+      subscribeWorkspaceShortcuts((): void => {
+        setRecent(getRecentWorkspaces());
+      }),
+    [],
+  );
+  const { index: docs, requestIndex, error: docsFailed } = useDocsIndex();
+  useEffect(requestIndex, [requestIndex]);
 
-  const moveHighlight = (delta: number): void => {
-    if (filtered.length === 0) return;
-    // Base the move on the clamped index: the raw state can be stale when the
-    // result set shrinks while the palette is open (late fetch resolving).
-    const next = clampedIndex + delta;
-    // Wrap around so ↓ at the bottom returns to the top and vice versa.
-    if (next < 0) setHighlightedIndex(filtered.length - 1);
-    else if (next >= filtered.length) setHighlightedIndex(0);
-    else setHighlightedIndex(next);
+  const organizations = useNames(
+    props.organizationNames === undefined ? "/organizations?page[size]=20" : undefined,
+    query,
+  );
+  const workspaces = useNames(
+    hasName(org)
+      ? `/organizations/${encodeURIComponent(org)}/workspaces?page[size]=20&fields[workspaces]=name`
+      : undefined,
+    query,
+  );
+  const names = props.organizationNames ?? organizations.names;
+  const loading = organizations.loading || workspaces.loading;
+  const failed = organizations.failed || workspaces.failed || docsFailed;
+  const rows = useMemo(
+    () => commands(props, { recent, organizations: names, workspaces: workspaces.names, docs }, query, path),
+    [props, recent, names, workspaces.names, docs, query, path],
+  );
+  const active = Math.max(
+    0,
+    rows.findIndex((row): boolean => commandKey(row) === highlight),
+  );
+  const activeId = rows.length > 0 ? optionId(active) : undefined;
+  useEffect((): void => {
+    if (activeId !== undefined) document.getElementById(activeId)?.scrollIntoView({ block: "nearest" });
+  }, [activeId, query]);
+
+  const highlightRow = (index: number): void => {
+    const row = rows[index];
+    if (row !== undefined) setHighlight(commandKey(row));
   };
 
-  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
-    switch (e.key) {
+  const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>): void => {
+    if (event.nativeEvent.isComposing || rows.length === 0) return;
+    const last = rows.length - 1;
+    switch (event.key) {
       case "ArrowDown":
-        e.preventDefault();
-        moveHighlight(1);
+        highlightRow(active === last ? 0 : active + 1);
         break;
       case "ArrowUp":
-        e.preventDefault();
-        moveHighlight(-1);
+        highlightRow(active === 0 ? last : active - 1);
         break;
       case "Home":
-        e.preventDefault();
-        setHighlightedIndex(0);
+        highlightRow(0);
         break;
       case "End":
-        e.preventDefault();
-        setHighlightedIndex(Math.max(0, filtered.length - 1));
+        highlightRow(last);
         break;
       case "Enter": {
-        e.preventDefault();
-        const selected = filtered[clampedIndex];
-        if (selected !== undefined) selected.perform();
+        const row = rows[active];
+        if (row !== undefined) select(row.destination);
         break;
       }
       default:
-        break;
+        return;
     }
+    event.preventDefault();
   };
 
-  // Follow the highlight with the scroll position. The highlight only moves
-  // via keyboard or result-set changes, so this never fights mouse users;
-  // block:nearest keeps jumps minimal.
-  useEffect((): void => {
-    if (!open) return;
-    const row = listRef.current?.querySelector(`[id="${listboxId}-option-${clampedIndex}"]`);
-    row?.scrollIntoView({ block: "nearest" });
-  }, [clampedIndex, open, listboxId]);
-
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent align="top" hideClose className="max-w-xl p-0 gap-0 overflow-hidden shadow-2xl">
-        <DialogHeader className="sr-only">
-          <DialogTitle>Quick Command Palette</DialogTitle>
-        </DialogHeader>
-        <div className="flex items-center border-b px-3.5 py-2.5">
-          <Search className="mr-2.5 size-4 text-muted-foreground shrink-0" />
-          <Input
-            id="command-palette-search"
-            name="command-palette-search"
-            type="search"
-            autoComplete="off"
-            role="combobox"
-            aria-expanded
-            aria-controls={listboxId}
-            aria-activedescendant={filtered.length > 0 ? optionId(clampedIndex) : undefined}
-            aria-label="Search commands and resources"
-            ref={inputRef}
-            autoFocus
-            className="border-0 shadow-none focus-visible:ring-0 focus-visible:ring-offset-0 text-base"
-            placeholder="Type a command or search organizations & workspaces…"
-            value={search}
-            // onInput rather than onChange mirrors the rest of the codebase
-            // (Login, forms): per-keystroke semantics, and it stays drivable
-            // from tests where Base UI portals swallow the change event.
-            onInput={(e: React.SyntheticEvent<HTMLInputElement>) => {
-              setSearch(e.currentTarget.value);
-              setHighlightedIndex(0);
-            }}
-            onKeyDown={handleInputKeyDown}
-          />
-          <kbd className="pointer-events-none hidden select-none items-center gap-1 rounded border bg-muted px-1.5 font-mono text-2xs font-medium text-muted-foreground opacity-100 sm:flex">
-            ESC
-          </kbd>
-        </div>
-
-        <div
-          ref={listRef}
-          id={listboxId}
-          role="listbox"
-          aria-label="Command results"
-          className="max-h-[350px] overflow-y-auto p-2"
+    <>
+      <DialogTitle className="sr-only">Search and commands</DialogTitle>
+      <div className="flex items-center gap-2 border-b px-3 py-2 focus-within:border-primary/60 sm:px-4">
+        <Search className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <Input
+          id="command-palette-search"
+          name="command-palette-search"
+          type="search"
+          autoComplete="off"
+          role="combobox"
+          aria-expanded
+          aria-autocomplete="list"
+          aria-controls={listboxId}
+          aria-activedescendant={activeId}
+          aria-label="Search commands and resources"
+          autoFocus
+          className="min-w-0 flex-1 border-0 px-1 shadow-none focus-visible:ring-0 sm:text-base"
+          placeholder="Type a command…"
+          value={search}
+          onInput={(event: React.SyntheticEvent<HTMLInputElement>): void => {
+            setSearch(event.currentTarget.value);
+            setHighlight(undefined);
+          }}
+          onKeyDown={onKeyDown}
+        />
+        <DialogClose
+          className="grid size-10 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+          aria-label="Close search"
         >
-          {remoteSearchLoading && (
-            <div role="status" aria-live="polite" className="px-3 py-2 text-xs text-muted-foreground">
-              Searching authorized organizations and workspaces…
-            </div>
-          )}
-          {remoteSearchError && (
-            <div
-              role="alert"
-              className="mx-1 mb-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning"
-            >
-              Remote search is unavailable. Local navigation commands remain available.
-            </div>
-          )}
-          {filtered.length === 0 ? (
-            <div className="py-8 text-center text-sm text-muted-foreground">
-              No matching commands or resources found.
-            </div>
-          ) : (
-            <div className="space-y-1">
-              {(() => {
-                const grouped = new Map<string, CommandItemType[]>();
-                for (const item of filtered) {
-                  const list = grouped.get(item.category) ?? [];
-                  list.push(item);
-                  grouped.set(item.category, list);
-                }
-                const categoryOrder = [
-                  "Recent",
-                  "Actions",
-                  "Navigation",
-                  "Workspaces",
-                  "Organizations",
-                  "Documentation",
-                ];
-                const rows: React.JSX.Element[] = [];
-                let flatIndex = 0;
-                for (const category of categoryOrder) {
-                  const list = grouped.get(category);
-                  if (list === undefined) continue;
-                  const groupStart = flatIndex;
-                  flatIndex += list.length;
-                  rows.push(
-                    <div key={category} className="pt-1 first:pt-0">
-                      {query === "" && (
-                        <p className="px-3 py-1 text-2xs uppercase font-semibold tracking-wide text-muted-foreground/60">
-                          {category}
-                        </p>
-                      )}
-                      {list.map((item, indexInGroup): JSX.Element => {
-                        const IconComponent = item.icon;
-                        const index = groupStart + indexInGroup;
-                        const highlighted = index === clampedIndex;
-                        return (
-                          <button
-                            key={item.id}
-                            id={optionId(index)}
-                            type="button"
-                            role="option"
-                            aria-selected={highlighted}
-                            data-highlighted={highlighted || undefined}
-                            className="w-full flex items-center justify-between gap-3 rounded-md px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none data-highlighted:bg-accent data-highlighted:text-accent-foreground"
-                            onMouseMove={(): void => {
-                              if (!highlighted) setHighlightedIndex(index);
-                            }}
-                            onClick={item.perform}
-                          >
-                            <div className="flex items-center gap-3 min-w-0">
-                              <IconComponent className="size-4 shrink-0 text-muted-foreground" />
-                              <div className="truncate">
-                                <p className="font-medium truncate">{item.title}</p>
-                                {item.subtitle !== undefined && item.subtitle !== "" && (
-                                  <p className="text-xs text-muted-foreground truncate">{item.subtitle}</p>
-                                )}
-                              </div>
-                            </div>
-                            <span className="text-2xs uppercase font-semibold text-muted-foreground/70 shrink-0">
-                              {item.category}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>,
-                  );
-                }
-                // Any category not in the fixed order (e.g. a future one).
-                for (const [category, list] of grouped) {
-                  if (categoryOrder.includes(category)) continue;
-                  for (const item of list) {
-                    const index = flatIndex;
-                    flatIndex += 1;
-                    const highlighted = index === clampedIndex;
-                    rows.push(
-                      <button
-                        key={item.id}
-                        id={optionId(index)}
-                        type="button"
-                        role="option"
-                        aria-selected={highlighted}
-                        data-highlighted={highlighted || undefined}
-                        className="w-full flex items-center justify-between gap-3 rounded-md px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none data-highlighted:bg-accent data-highlighted:text-accent-foreground"
-                        onMouseMove={(): void => {
-                          if (!highlighted) setHighlightedIndex(index);
-                        }}
-                        onClick={item.perform}
-                      >
-                        <span>{item.title}</span>
-                        <span className="text-2xs uppercase font-semibold text-muted-foreground/70">
-                          {item.category}
-                        </span>
-                      </button>,
-                    );
-                  }
-                }
-                return rows;
-              })()}
-            </div>
-          )}
-        </div>
+          <X className="size-5" aria-hidden="true" />
+        </DialogClose>
+      </div>
+      <div
+        id={listboxId}
+        role="listbox"
+        aria-label="Command results"
+        aria-busy={loading}
+        className="min-h-0 max-h-[min(55dvh,28rem)] overflow-y-auto overscroll-contain p-2"
+      >
+        {rows.map(
+          ({ category, title, subtitle, icon: Icon, destination }, index): JSX.Element => (
+            <Fragment key={`${category}:${destination}`}>
+              {rows[index - 1]?.category !== category && (
+                <div
+                  aria-hidden="true"
+                  className="px-3 pb-1 pt-3 text-xs font-semibold text-muted-foreground first:pt-1"
+                >
+                  {category}
+                </div>
+              )}
+              <button
+                id={optionId(index)}
+                type="button"
+                role="option"
+                tabIndex={-1}
+                aria-description={category}
+                aria-selected={index === active}
+                data-highlighted={index === active || undefined}
+                className="group flex min-h-11 w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm hover:bg-muted data-highlighted:bg-accent data-highlighted:text-accent-foreground"
+                onMouseDown={(event): void => {
+                  event.preventDefault();
+                }}
+                onMouseMove={(): void => {
+                  if (active !== index) highlightRow(index);
+                }}
+                onClick={(): void => {
+                  select(destination);
+                }}
+              >
+                <Icon aria-hidden="true" className="size-4 shrink-0" />
+                <span className="flex min-w-0 flex-1 flex-col sm:flex-row sm:items-center sm:gap-2">
+                  <span className="min-w-0 flex-1 wrap-anywhere font-medium">{title}</span>
+                  {subtitle !== undefined &&
+                    (category !== "Actions" ||
+                      rows[index - 1]?.category !== category ||
+                      rows[index - 1]?.subtitle !== subtitle) && (
+                      <span className="wrap-anywhere text-xs text-muted-foreground sm:max-w-[48%]">{subtitle}</span>
+                    )}
+                </span>
+                <CornerDownLeft
+                  aria-hidden="true"
+                  className="invisible hidden size-4 shrink-0 group-aria-selected:visible sm:block"
+                />
+              </button>
+            </Fragment>
+          ),
+        )}
+      </div>
+      <div role="status" className="empty:hidden px-4 pb-3 text-sm text-muted-foreground">
+        {failed
+          ? "Some results are unavailable. Try again in a moment."
+          : loading
+            ? "Searching…"
+            : rows.length === 0
+              ? "No results. Try a workspace name or a command."
+              : null}
+      </div>
+      <div className="hidden items-center gap-4 border-t bg-muted/40 px-4 py-2.5 text-xs text-muted-foreground sm:flex [&_kbd]:mr-1 [&_kbd]:rounded [&_kbd]:border [&_kbd]:bg-card [&_kbd]:px-1.5 [&_kbd]:py-0.5 [&_kbd]:font-sans">
+        <span>
+          <kbd>↑ ↓</kbd> Navigate
+        </span>
+        <span>
+          <kbd>Enter</kbd> Open
+        </span>
+        <span className="ml-auto">
+          <kbd>Esc</kbd> Close
+        </span>
+      </div>
+    </>
+  );
+}
 
-        <div className="border-t bg-muted/30 px-3.5 py-2 text-xs text-muted-foreground flex items-center justify-between">
-          <span>Use search to quickly jump to any destination</span>
-          <span className="font-mono text-2xs">⌘K / Ctrl+K</span>
-        </div>
+export function CommandPalette(props: PaletteProps): JSX.Element {
+  return (
+    <Dialog open={props.open} onOpenChange={props.onOpenChange}>
+      <DialogContent align="top" hideClose className="max-w-xl gap-0 overflow-hidden p-0 sm:p-0">
+        <PaletteBody key={JSON.stringify([props.currentOrgName, props.currentWorkspaceName])} {...props} />
       </DialogContent>
     </Dialog>
   );

@@ -1,6 +1,7 @@
 import { SiteBanner, SiteFooter, useSitePresentation } from "./SitePresentation";
+import { RunSandboxGate } from "./RunSandboxGate";
 import { TerrenceLogo } from "./brand/Terrence";
-import { useCallback, useEffect, useRef, useState, type JSX, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, type JSX, type ReactNode } from "react";
 import { Link, matchPath, type NavigateFunction, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
@@ -31,6 +32,7 @@ import {
   Fingerprint,
   PanelLeftClose,
   PanelLeftOpen,
+  Pin,
   Palette,
   FileCode,
   PlayCircle,
@@ -63,11 +65,16 @@ import {
 } from "./ui/dropdown-menu";
 import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
 import { Button, buttonVariants } from "./ui/button";
-import { CommandPalette } from "./CommandPalette";
+import { lazyView, preloadView } from "../lib/lazy-view";
 import { DocsSidebarNav } from "./DocsSidebarNav";
-import { ShortcutsHelpModal } from "./ShortcutsHelpModal";
 import { SidebarContextLabel, SidebarGroupLabel, SidebarNavLink } from "./SidebarNavLink";
-import { fetchAllApiPages, fetchApi, logoutAuthSession } from "../lib/api";
+import { logoutAuthSession } from "../lib/api";
+import {
+  fetchNavigationData,
+  fetchOrganizationDirectory,
+  useNavigationSession,
+  type Organization,
+} from "../lib/navigation-data";
 import { applyTheme, applyThemeIfUnchanged, getThemeRevision } from "../lib/theme";
 import { usePageTitle } from "../lib/usePageTitle";
 import { setLastOrganization } from "../lib/lastOrganization";
@@ -80,29 +87,21 @@ import {
   subscribeWorkspaceShortcuts,
 } from "../lib/workspace-shortcuts";
 import { cn } from "../lib/utils";
-import { CapabilitiesProvider, DEFAULT_CAPABILITIES, type Capabilities } from "../lib/capabilities";
+import { CapabilitiesProvider } from "../lib/capabilities";
 import { useDocsIndex } from "../lib/docs-index";
 import { isString } from "../lib/type-guards";
-import { ORG_CACHE_TTL_MS, orgPermissionsCache } from "../hooks/useOrganizationPermissions";
+import { useOrganizationPermissions } from "../hooks/useOrganizationPermissions";
+
+const CommandPalette = lazyView(async () => import("./CommandPalette"), "CommandPalette");
+const ShortcutsHelpModal = lazyView(async () => import("./ShortcutsHelpModal"), "ShortcutsHelpModal");
 
 const SIDEBAR_STORAGE_KEY = "terrence-sidebar-collapsed";
 
 export type LayoutOutletContext = Readonly<{
   accountLoaded: boolean;
+  onDirectory: (organizations: readonly Organization[]) => void;
   setMustChangePassword: (required: boolean) => void;
   siteAdmin: boolean;
-}>;
-
-type OrganizationPermissions = Readonly<{
-  "can-update"?: boolean;
-  "can-manage-agent-pools"?: boolean;
-  "can-manage-projects"?: boolean;
-  "can-manage-vcs-settings"?: boolean;
-  "can-manage-workspaces"?: boolean;
-  "can-read-projects"?: boolean;
-  "can-manage-policies"?: boolean;
-  "can-read-policies"?: boolean;
-  "can-manage-modules"?: boolean;
 }>;
 
 function readSidebarCollapsed(): boolean {
@@ -293,35 +292,6 @@ function resolvePageTitle(
   if (input.inSiteAdministration) return "Site Administration";
   if (input.pathname === "/app/docs" || input.pathname.startsWith("/app/docs/")) return "Documentation";
   return "Organizations";
-}
-
-type OrgCapabilities = {
-  canUpdateOrganization: boolean;
-  canManageWorkspaces: boolean;
-  canManageVcsSettings: boolean;
-  canManageAgentPools: boolean;
-  canManagePolicies: boolean;
-  canReadProjects: boolean;
-};
-
-function resolveOrgCapabilities(
-  hasCurrentOrganizationPermissions: boolean,
-  organizationPermissions: OrganizationPermissions | null,
-): OrgCapabilities {
-  return {
-    canUpdateOrganization: hasCurrentOrganizationPermissions && organizationPermissions?.["can-update"] === true,
-    canManageWorkspaces:
-      hasCurrentOrganizationPermissions && organizationPermissions?.["can-manage-workspaces"] === true,
-    canManageVcsSettings:
-      hasCurrentOrganizationPermissions && organizationPermissions?.["can-manage-vcs-settings"] === true,
-    canManageAgentPools:
-      hasCurrentOrganizationPermissions && organizationPermissions?.["can-manage-agent-pools"] === true,
-    canManagePolicies:
-      hasCurrentOrganizationPermissions &&
-      (organizationPermissions?.["can-manage-policies"] === true ||
-        organizationPermissions?.["can-read-policies"] === true),
-    canReadProjects: hasCurrentOrganizationPermissions && organizationPermissions?.["can-read-projects"] === true,
-  };
 }
 
 function clearPendingSequence(pendingGRef: { current: number | null }): void {
@@ -750,10 +720,10 @@ function OrgSwitcher({
         to="/app"
         className={cn(
           buttonVariants({ variant: "ghost" }),
-          "min-w-0 max-w-32 shrink text-topbar-foreground hover:bg-topbar-foreground/10 hover:text-topbar-foreground sm:max-w-56",
+          "min-w-0 max-w-36 shrink px-1.5 font-semibold sm:max-w-64 sm:px-3",
         )}
       >
-        <Building2 data-icon="inline-start" />
+        <Building2 className="hidden text-muted-foreground sm:block" data-icon="inline-start" />
         <span className="truncate">{currentOrgName}</span>
       </Link>
     );
@@ -764,12 +734,12 @@ function OrgSwitcher({
         render={
           <Button
             variant="ghost"
-            className="min-w-0 max-w-32 shrink text-topbar-foreground hover:bg-topbar-foreground/10 hover:text-topbar-foreground sm:max-w-56"
+            className="min-w-0 max-w-36 shrink px-1.5 font-semibold sm:max-w-64 sm:px-3"
             aria-label={`Organization menu for ${currentOrgName}`}
           />
         }
       >
-        <Building2 data-icon="inline-start" />
+        <Building2 className="hidden text-muted-foreground sm:block" data-icon="inline-start" />
         <span className="truncate">{currentOrgName}</span>
         <ChevronDown data-icon="inline-end" />
       </DropdownMenuTrigger>
@@ -923,104 +893,65 @@ function OrgNav({
   orgPath,
   pathname,
   orgName,
-  hasOrg,
-  currentOrgName,
   canReadProjects,
 }: Readonly<{
   collapsed: boolean;
   onNavigate: () => void;
   orgPath: string;
   pathname: string;
-  orgName: string | undefined;
-  hasOrg: boolean;
-  currentOrgName: string;
+  orgName: string;
   canReadProjects: boolean;
-  visitsRevision: number;
 }>): JSX.Element {
-  const links = (
-    [
-      { label: "Workspaces", to: `${orgPath}/workspaces`, icon: Box },
-      { label: "Projects", to: `${orgPath}/projects`, icon: FolderGit2 },
-      { label: "Registry", to: `${orgPath}/registry`, icon: Package },
-      { label: "Settings", to: `${orgPath}/settings`, icon: Settings, trailing: true },
-    ] as const
-  ).filter((link): boolean => link.label !== "Projects" || canReadProjects);
-
-  // hasOrg implies a defined orgName (resolveRouteScope invariant); the Link
-  // fallback covers the unreachable else exactly like the dropdown's absence.
-  if (!hasOrg || orgName === undefined) {
-    return (
-      <Link
-        to="/app"
-        className={cn(
-          buttonVariants({ variant: "ghost" }),
-          "min-w-0 max-w-32 shrink text-topbar-foreground hover:bg-topbar-foreground/10 hover:text-topbar-foreground sm:max-w-56",
-        )}
-      >
-        <Building2 data-icon="inline-start" />
-        <span className="truncate">{currentOrgName}</span>
-      </Link>
-    );
-  }
-
-  // Sidebar shortcuts are re-read on every navigation (visitsRevision
-  // bumps when a workspace is visited, so the list stays current).
+  const links = [
+    { label: "Workspaces", to: `${orgPath}/workspaces`, icon: Box },
+    ...(canReadProjects ? [{ label: "Projects", to: `${orgPath}/projects`, icon: FolderGit2 }] : []),
+    { label: "Registry", to: `${orgPath}/registry`, icon: Package },
+    { label: "Settings", to: `${orgPath}/settings`, icon: Settings, trailing: true },
+  ];
   const pinned = getPinnedWorkspaces().filter((entry): boolean => entry.orgName === orgName);
+  const pinnedNames = new Set(pinned.map((entry) => entry.workspaceName));
   const recent = getRecentWorkspaces()
-    .filter((entry): boolean => entry.orgName === orgName)
-    .filter(
-      (entry): boolean => !pinned.some((pinnedEntry): boolean => pinnedEntry.workspaceName === entry.workspaceName),
-    )
+    .filter((entry): boolean => entry.orgName === orgName && !pinnedNames.has(entry.workspaceName))
     .slice(0, 4);
-
-  const shortcutLinks = [...pinned, ...recent].map((entry) => ({
-    label: entry.workspaceName,
-    to: `/app/${encodeURIComponent(orgName)}/workspaces/${encodeURIComponent(entry.workspaceName)}`,
-    icon: Box,
-  }));
 
   return (
     <>
-      {shortcutLinks.length > 0 && (
-        <>
-          <div className={cn("px-3 pb-2 pt-3 text-xs font-semibold text-muted-foreground", collapsed && "lg:sr-only")}>
-            {pinned.length > 0 ? "Pinned & recent" : "Recent"}
-          </div>
-          {shortcutLinks.map(
-            (link): JSX.Element => (
-              <SidebarNavLink
-                key={link.to}
-                active={false}
-                collapsed={collapsed}
-                icon={link.icon}
-                label={link.label}
-                onNavigate={onNavigate}
-                to={link.to}
-              />
-            ),
-          )}
-        </>
-      )}
-      <div className={cn("px-3 pb-2 pt-3 text-xs font-semibold text-muted-foreground", collapsed && "lg:sr-only")}>
-        Manage
-      </div>
-      {links.map(
-        (link): JSX.Element => (
-          <SidebarNavLink
-            key={link.to}
-            active={
-              link.label === "Workspaces"
-                ? pathname === orgPath || pathname === link.to
-                : isActivePath(pathname, link.to)
-            }
-            collapsed={collapsed}
-            icon={link.icon}
-            label={link.label}
-            onNavigate={onNavigate}
-            to={link.to}
-            trailing={"trailing" in link && link.trailing}
-          />
-        ),
+      <SidebarGroupLabel collapsed={collapsed}>Organization</SidebarGroupLabel>
+      {links.map((link) => (
+        <SidebarNavLink
+          key={link.to}
+          active={
+            link.label === "Workspaces" ? pathname === orgPath || pathname === link.to : isActivePath(pathname, link.to)
+          }
+          collapsed={collapsed}
+          icon={link.icon}
+          label={link.label}
+          onNavigate={onNavigate}
+          to={link.to}
+          trailing={link.trailing === true}
+        />
+      ))}
+      {[
+        { label: "Pinned", entries: pinned, icon: Pin },
+        { label: "Recent", entries: recent, icon: HistoryIcon },
+      ].map(
+        ({ label, entries, icon }) =>
+          entries.length > 0 && (
+            <div key={label} className="mt-3 flex flex-col gap-0.5 border-t">
+              <SidebarGroupLabel collapsed={collapsed}>{label}</SidebarGroupLabel>
+              {entries.map(({ workspaceName }) => (
+                <SidebarNavLink
+                  key={workspaceName}
+                  active={false}
+                  collapsed={collapsed}
+                  icon={icon}
+                  label={workspaceName}
+                  onNavigate={onNavigate}
+                  to={`${orgPath}/workspaces/${encodeURIComponent(workspaceName)}`}
+                />
+              ))}
+            </div>
+          ),
       )}
     </>
   );
@@ -1381,29 +1312,280 @@ function OrganizationSettingsNav({
   );
 }
 
-export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>): JSX.Element {
+type WorkspaceAccess = Readonly<{
+  path: string;
+  id: string;
+  attributes: Readonly<{ locked?: boolean; permissions?: Readonly<Record<string, boolean>> }>;
+}>;
+
+type LayoutProps = Readonly<{ children?: ReactNode }>;
+
+export function Layout(props: LayoutProps): JSX.Element {
+  // A replacement login must drop the previous account's route state, even
+  // if the new user is visiting the exact same URL.
+  return <SessionLayout key={useNavigationSession()} {...props} />;
+}
+
+function BrandNavigation({
+  directory,
+  sidebarCollapsed,
+  toggleSidebar,
+}: Readonly<{
+  directory: boolean;
+  sidebarCollapsed: boolean;
+  toggleSidebar: () => void;
+}>): JSX.Element {
+  return (
+    <div
+      className={cn(
+        "flex shrink-0 items-center justify-between gap-2 transition-[width] sm:pr-3 lg:h-16 lg:border-r",
+        directory
+          ? "pl-3 lg:border-0 lg:pl-6"
+          : sidebarCollapsed
+            ? "lg:w-16 lg:justify-center lg:px-0"
+            : "lg:w-60 lg:pl-5",
+      )}
+    >
+      <Link
+        to="/app"
+        aria-label={directory ? "Organizations" : "Home"}
+        className={cn(
+          "rounded-lg",
+          sidebarCollapsed &&
+            !directory &&
+            "lg:sr-only lg:focus:not-sr-only lg:focus:absolute lg:focus:left-1 lg:focus:z-10 lg:focus:bg-card",
+        )}
+      >
+        <TerrenceLogo wordmark className={directory ? "" : "max-sm:[&>span]:hidden"} />
+      </Link>
+      {!directory && (
+        <Button
+          variant="ghost"
+          size="icon"
+          className="hidden text-muted-foreground lg:inline-flex"
+          aria-controls="app-sidebar"
+          aria-expanded={!sidebarCollapsed}
+          aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          onClick={toggleSidebar}
+        >
+          {sidebarCollapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function HeaderActions({
+  accountName,
+  avatarUrl,
+  siteAdmin,
+  onSearch,
+  onShortcuts,
+}: Readonly<{
+  accountName: string;
+  avatarUrl: string;
+  siteAdmin: boolean;
+  onSearch: () => void;
+  onShortcuts: () => void;
+}>): JSX.Element {
+  const navigate = useNavigate();
+  const presentation = useSitePresentation();
+  const handleLogout = (): void => {
+    void logoutAuthSession().finally((): void => {
+      void navigate("/login");
+    });
+  };
+  return (
+    <div className="flex shrink-0 items-center gap-0.5 sm:gap-2">
+      <Button
+        variant="ghost"
+        aria-label="Search commands and resources"
+        aria-keyshortcuts="Meta+k Control+k"
+        className="size-10 gap-2 px-0 font-normal text-muted-foreground sm:h-9 sm:w-52 sm:justify-start sm:border-border sm:bg-background sm:px-3 lg:w-72"
+        onPointerEnter={(): void => {
+          preloadView(CommandPalette);
+        }}
+        onFocus={(): void => {
+          preloadView(CommandPalette);
+        }}
+        onClick={onSearch}
+      >
+        <Search />
+        <span className="hidden sm:inline">Search or jump to…</span>
+        <kbd className="ml-auto hidden rounded border bg-card px-1.5 py-0.5 text-2xs font-medium sm:block">
+          {navigator.userAgent.includes("Macintosh") ? "⌘ K" : "Ctrl K"}
+        </kbd>
+      </Button>
+
+      {/* Help & Support */}
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={
+            <Button
+              variant="ghost"
+              size="icon"
+              className="size-10 text-muted-foreground"
+              aria-label="Help and support"
+            />
+          }
+        >
+          <HelpCircle className="size-[1.2rem]" />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-56">
+          <DropdownMenuGroup>
+            <DropdownMenuLabel>Help and support</DropdownMenuLabel>
+            <DropdownMenuItem
+              onClick={() => {
+                onShortcuts();
+              }}
+            >
+              <Keyboard className="mr-2 size-4 text-muted-foreground" />
+              Keyboard shortcuts (?)
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              onClick={() => {
+                navigate("/app/docs");
+              }}
+            >
+              <BookOpen className="mr-2 size-4 text-muted-foreground" />
+              Documentation
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              render={<a href="https://github.com/essinghigh-org/terrence/issues" target="_blank" rel="noreferrer" />}
+            >
+              <LifeBuoy className="mr-2 size-4 text-muted-foreground" />
+              Support
+            </DropdownMenuItem>
+          </DropdownMenuGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
+
+      {/* User Account Menu */}
+      <DropdownMenu>
+        <DropdownMenuTrigger render={<Button variant="ghost" className="gap-1.5 px-1" aria-label="Account menu" />}>
+          <Avatar>
+            {avatarUrl !== "" && presentation["gravatar-enabled"] !== false ? (
+              <AvatarImage src={avatarUrl} alt={accountName} className="rounded-full object-cover" />
+            ) : (
+              <AvatarFallback className="rounded-full bg-accent text-accent-foreground text-xs font-semibold">
+                {accountName === "" ? <UserRound aria-hidden="true" /> : accountName.slice(0, 2).toUpperCase()}
+              </AvatarFallback>
+            )}
+          </Avatar>
+          <ChevronDown className="hidden size-3.5 text-muted-foreground sm:block" data-icon="inline-end" />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-56">
+          <DropdownMenuGroup>
+            <DropdownMenuLabel>{accountName === "" ? "My account" : accountName}</DropdownMenuLabel>
+            <DropdownMenuItem
+              onClick={(): void => {
+                void navigate("/app/account");
+              }}
+            >
+              Account settings
+            </DropdownMenuItem>
+            {siteAdmin && (
+              <DropdownMenuItem
+                onClick={(): void => {
+                  void navigate("/app/admin");
+                }}
+              >
+                Site administration
+              </DropdownMenuItem>
+            )}
+          </DropdownMenuGroup>
+          <DropdownMenuSeparator />
+          <DropdownMenuGroup>
+            <DropdownMenuItem variant="destructive" onClick={handleLogout}>
+              <LogOut />
+              Log out
+            </DropdownMenuItem>
+          </DropdownMenuGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  );
+}
+
+function DesktopSidebar({
+  sidebarCollapsed,
+  inDocs,
+  singleKeyShortcutsEnabled,
+  onShortcuts,
+  onNavigate,
+  children,
+}: Readonly<{
+  sidebarCollapsed: boolean;
+  inDocs: boolean;
+  singleKeyShortcutsEnabled: boolean;
+  onShortcuts: () => void;
+  onNavigate: () => void;
+  children: ReactNode;
+}>): JSX.Element {
+  return (
+    <aside
+      id="app-sidebar"
+      aria-label="Application navigation"
+      className={cn(
+        "hidden shrink-0 flex-col border-r bg-card transition-[width] lg:flex",
+        sidebarCollapsed ? "lg:w-16" : "lg:w-60",
+      )}
+    >
+      <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain p-3 pt-2">{children}</nav>
+      <div className="shrink-0 border-t p-3">
+        {!inDocs && (
+          <SidebarNavLink
+            active={false}
+            collapsed={sidebarCollapsed}
+            icon={BookOpen}
+            label="Documentation"
+            to="/app/docs"
+            onNavigate={onNavigate}
+          />
+        )}
+        <Button
+          className={cn(
+            "w-full justify-start gap-3 px-3 font-medium text-muted-foreground",
+            sidebarCollapsed && "lg:justify-center lg:px-0",
+          )}
+          aria-label="Keyboard shortcuts"
+          title={sidebarCollapsed ? "Keyboard shortcuts" : undefined}
+          variant="ghost"
+          onClick={(): void => {
+            onShortcuts();
+          }}
+        >
+          <Keyboard className="size-[1.1rem]" />
+          <span className={sidebarCollapsed ? "lg:sr-only" : undefined}>Keyboard shortcuts</span>
+          {singleKeyShortcutsEnabled && !sidebarCollapsed && (
+            <kbd className="ml-auto rounded border px-1.5 text-xs">?</kbd>
+          )}
+        </Button>
+      </div>
+    </aside>
+  );
+}
+
+function SessionLayout({ children }: LayoutProps): JSX.Element {
   const location = useLocation();
   const navigate = useNavigate();
-  const organizationRouteKey = location.pathname.split("/").slice(0, 3).join("/");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
   const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
   const [accountLoaded, setAccountLoaded] = useState(false);
   const [mustChangePassword, setMustChangePassword] = useState<boolean | null>(null);
   const [siteAdmin, setSiteAdmin] = useState(false);
   const [accountName, setAccountName] = useState("");
-  const presentation = useSitePresentation();
   const [avatarUrl, setAvatarUrl] = useState("");
-  const [organizationNames, setOrganizationNames] = useState<string[]>([]);
-  const [organizationPermissions, setOrganizationPermissions] = useState<OrganizationPermissions | null>(null);
-  const [organizationPermissionPath, setOrganizationPermissionPath] = useState("");
+  const [organizationNames, setOrganizationNames] = useState<string[]>();
   const [projectName, setProjectName] = useState<string | null>(null);
-  const [canReadStateVersions, setCanReadStateVersions] = useState(false);
-  const [canReadVariable, setCanReadVariable] = useState(false);
-  const [workspacePermissionPath, setWorkspacePermissionPath] = useState("");
-  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
+  const [workspaceAccess, setWorkspaceAccess] = useState<WorkspaceAccess>();
+  // Null until first use. Keep mounted on close for focus restoration and exit motion.
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean | null>(null);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState<boolean | null>(null);
   const [singleKeyShortcutsEnabled, setSingleKeyShortcutsEnabled] = useState(getSingleKeyShortcutsEnabled);
-  const [visitsRevision, setVisitsRevision] = useState(0);
+  const [, setVisitsRevision] = useState(0);
   // Tracks the pending "g" of a g-then-key sequence (gg / gh / gw). Cleared
   // after 1500ms, on a non-matching key, or when an overlay is open.
   const pendingGRef = useRef<number | null>(null);
@@ -1430,7 +1612,7 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
   }, [accountLoaded, mustChangePassword, location.pathname, navigate]);
 
   useEffect((): void => {
-    if (!commandPaletteOpen && !shortcutsModalOpen && !mobileNavigationOpen) {
+    if (commandPaletteOpen !== true && shortcutsModalOpen !== true && !mobileNavigationOpen) {
       return;
     }
     // Any open overlay owns the keyboard; drop any half-typed sequence.
@@ -1440,56 +1622,62 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
     }
   }, [commandPaletteOpen, shortcutsModalOpen, mobileNavigationOpen]);
 
-  useEffect((): (() => void) => {
-    const controller = new AbortController();
-    const themeRevision = getThemeRevision();
-    void Promise.allSettled([
-      fetchApi("/api/v2/account/details", { signal: controller.signal }),
-      fetchAllApiPages<{ id: string; attributes: { name: string } }>(
-        "/organizations?page[size]=100",
-        controller.signal,
-      ),
-    ])
-      .then(([accountResult, organizationsResult]): void => {
-        if (controller.signal.aborted) return;
-        if (accountResult.status === "fulfilled") {
-          const bootstrap = parseAccountDetails(accountResult.value);
-          if (bootstrap.userId !== undefined) {
-            setActiveUserId(bootstrap.userId);
-          }
-          setSiteAdmin(bootstrap.siteAdmin);
-          setMustChangePassword(bootstrap.mustChangePassword);
-          setAccountName(bootstrap.accountName);
-          setAvatarUrl(bootstrap.avatarUrl);
-          if (bootstrap.theme !== undefined) applyThemeIfUnchanged(bootstrap.theme, themeRevision);
-        }
-        if (organizationsResult.status === "fulfilled") {
-          for (const organization of organizationsResult.value) {
-            if (
-              organization.id !== "" &&
-              organization.attributes?.name !== undefined &&
-              organization.attributes.name !== ""
-            ) {
-              registerOrganizationScope(organization.id, organization.attributes.name);
-            }
-          }
-          setOrganizationNames(organizationsResult.value.map((organization): string => organization.attributes.name));
-        }
-      })
-      .finally((): void => {
-        if (!controller.signal.aborted) {
-          setAccountLoaded(true);
-        }
-      });
-    return (): void => {
-      controller.abort();
-    };
-  }, [organizationRouteKey]);
-
   const { orgName, workspaceName, projectId, hasOrg, hasWorkspace, hasProject } = resolveRouteScope(location.pathname);
   const { inAccountSettings, inSiteAdministration, inDocs } = resolveRouteFlags(location.pathname);
   const selectedDocsSlug = resolveSelectedDocsSlug(location.pathname, inDocs, docsIndex);
   const { orgPath, currentOrgName } = resolveOrgPath(orgName, hasOrg);
+
+  // Navigation permissions must not wait for every page of organizations.
+  // Recheck on account/admin transitions without refetching on each org switch.
+  useEffect((): (() => void) => {
+    const controller = new AbortController();
+    const themeRevision = getThemeRevision();
+    void fetchNavigationData("/account/details", { signal: controller.signal })
+      .then((result): void => {
+        if (controller.signal.aborted) return;
+        const bootstrap = parseAccountDetails(result);
+        setActiveUserId(bootstrap.userId);
+        setSiteAdmin(bootstrap.siteAdmin);
+        setMustChangePassword(bootstrap.mustChangePassword);
+        setAccountName(bootstrap.accountName);
+        setAvatarUrl(bootstrap.avatarUrl);
+        if (bootstrap.theme !== undefined) applyThemeIfUnchanged(bootstrap.theme, themeRevision);
+      })
+      .catch((): void => {
+        if (!controller.signal.aborted) setSiteAdmin(false);
+      })
+      .finally((): void => {
+        if (!controller.signal.aborted) setAccountLoaded(true);
+      });
+    return (): void => {
+      controller.abort();
+    };
+  }, [inAccountSettings, inSiteAdministration]);
+
+  // Reuse the picker response after joining an organization. Retain only
+  // the names needed to switch, not every organization's settings.
+  const onDirectory = useCallback((organizations: readonly Organization[]): void => {
+    const names = organizations.map(({ id, attributes }): string => {
+      registerOrganizationScope(id, attributes.name);
+      return attributes.name;
+    });
+    setOrganizationNames(names);
+  }, []);
+  const knownOrg = orgName !== undefined && organizationNames?.includes(orgName) === true;
+  useEffect((): (() => void) | undefined => {
+    if (!hasOrg || knownOrg) return undefined;
+    const controller = new AbortController();
+    void fetchOrganizationDirectory(controller.signal)
+      .then((organizations): void => {
+        if (!controller.signal.aborted) onDirectory(organizations);
+      })
+      .catch((): void => {
+        if (!controller.signal.aborted) setOrganizationNames(undefined);
+      });
+    return (): void => {
+      controller.abort();
+    };
+  }, [hasOrg, knownOrg, onDirectory, orgName]);
 
   const toggleSidebar = useCallback((): void => {
     setSidebarCollapsed((collapsed: boolean): boolean => {
@@ -1508,15 +1696,15 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
 
       if (isPaletteShortcut(e)) {
         e.preventDefault();
-        setCommandPaletteOpen((prev) => !prev);
+        setCommandPaletteOpen((prev) => prev !== true);
         return;
       }
       if (e.key === "?" && !inTextField && singleKeyShortcutsEnabled) {
         e.preventDefault();
-        setShortcutsModalOpen((prev) => !prev);
+        setShortcutsModalOpen((prev) => prev !== true);
         return;
       }
-      const overlayOpen = commandPaletteOpen || shortcutsModalOpen || mobileNavigationOpen;
+      const overlayOpen = commandPaletteOpen === true || shortcutsModalOpen === true || mobileNavigationOpen;
       if (consumeOverlayKey(e, pendingGRef, overlayOpen, inTextField)) return;
       if (!singleKeyShortcutsEnabled) return;
       if (consumeGSequenceKey(e, pendingGRef, navigate, hasOrg, orgPath)) return;
@@ -1564,10 +1752,10 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
   // Remember the last organization the operator worked in so a fresh page
   // load (or the next visit) can resume there instead of the org picker.
   useEffect((): void => {
-    if (hasOrg && orgName !== undefined && orgName !== "") {
+    if (accountLoaded && hasOrg && orgName !== undefined && orgName !== "") {
       setLastOrganization(orgName);
     }
-  }, [hasOrg, orgName]);
+  }, [accountLoaded, hasOrg, orgName]);
 
   // Pin toggles happen on the Workspaces page (a different component), so the
   // sidebar refreshes when shortcut storage changes anywhere (26.12). This
@@ -1587,6 +1775,7 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
   // shortcut notification, so no direct state set is needed here.
   useEffect((): void => {
     if (
+      accountLoaded &&
       hasWorkspace &&
       orgName !== undefined &&
       orgName !== "" &&
@@ -1595,7 +1784,7 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
     ) {
       recordWorkspaceVisit(orgName, workspaceName);
     }
-  }, [hasWorkspace, orgName, workspaceName]);
+  }, [accountLoaded, hasWorkspace, orgName, workspaceName]);
   const {
     workspacePath,
     projectPath,
@@ -1628,76 +1817,35 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
 
   usePageTitle(computedTitle);
 
-  const hasCurrentOrganizationPermissions = organizationPermissionPath === orgPath;
-  const {
-    canUpdateOrganization,
-    canManageWorkspaces,
-    canManageVcsSettings,
-    canManageAgentPools,
-    canManagePolicies,
-    canReadProjects,
-  } = resolveOrgCapabilities(hasCurrentOrganizationPermissions, organizationPermissions);
-  const hasCurrentWorkspacePermissions = workspacePermissionPath === workspacePath;
-  const [capabilities, setCapabilities] = useState<Capabilities>(DEFAULT_CAPABILITIES);
+  const { capabilities, has } = useOrganizationPermissions(orgName);
+  const canUpdateOrganization = has("can-update");
+  const canManageWorkspaces = has("can-manage-workspaces");
+  const canManageVcsSettings = has("can-manage-vcs-settings");
+  const canManageAgentPools = has("can-manage-agent-pools");
+  const canManagePolicies = has("can-manage-policies") || has("can-read-policies");
+  const canReadProjects = has("can-read-projects");
+  const currentWorkspace = workspaceAccess?.path === workspacePath ? workspaceAccess : undefined;
 
   useEffect((): (() => void) | undefined => {
-    const cached = hasOrg && orgName !== undefined ? orgPermissionsCache.get(orgName) : undefined;
-    if (cached !== undefined && cached.expires > Date.now()) {
-      setOrganizationPermissions(cached.permissions ?? null);
-      setOrganizationPermissionPath(orgPath);
-      return undefined;
-    }
-    setOrganizationPermissions(null);
-    setOrganizationPermissionPath("");
-    setCapabilities(DEFAULT_CAPABILITIES);
-    if (!hasOrg || orgName === undefined) return undefined;
-    const controller = new AbortController();
-    void fetchApi<{ data?: { attributes?: { permissions?: OrganizationPermissions; capabilities?: Capabilities } } }>(
-      `/organizations/${encodeURIComponent(orgName)}`,
-      {
-        signal: controller.signal,
-      },
-    )
-      .then((response): void => {
-        if (controller.signal.aborted) return;
-        const attributes = response.data?.attributes;
-        const perms = attributes?.permissions ?? null;
-        if (hasOrg && orgName !== undefined)
-          orgPermissionsCache.set(orgName, {
-            permissions: perms as Readonly<Record<string, boolean>> | undefined,
-            expires: Date.now() + ORG_CACHE_TTL_MS,
-          });
-        setOrganizationPermissions(perms);
-        setCapabilities(attributes?.capabilities ?? DEFAULT_CAPABILITIES);
-        setOrganizationPermissionPath(orgPath);
-      })
-      .catch((): void => {
-        // Management nav hidden when permissions fail
-      });
-
-    return (): void => {
-      controller.abort();
-    };
-  }, [hasOrg, orgName, orgPath]);
-
-  useEffect((): (() => void) | undefined => {
-    setCanReadStateVersions(false);
-    setCanReadVariable(false);
-    setWorkspacePermissionPath("");
+    setWorkspaceAccess(undefined);
     if (!hasWorkspace || orgName === undefined || workspaceName === undefined) return undefined;
 
     const controller = new AbortController();
-    void fetchApi<{
-      data?: { attributes?: { permissions?: { "can-read-state-versions"?: boolean; "can-read-variable"?: boolean } } };
-    }>(`/organizations/${encodeURIComponent(orgName)}/workspaces/${encodeURIComponent(workspaceName)}`, {
-      signal: controller.signal,
-    })
-      .then((response): void => {
-        if (controller.signal.aborted) return;
-        const permissions = response.data?.attributes?.permissions;
-        setCanReadStateVersions(permissions?.["can-read-state-versions"] === true);
-        setCanReadVariable(permissions?.["can-read-variable"] === true);
-        setWorkspacePermissionPath(workspacePath);
+    void fetchNavigationData<{ data?: Omit<WorkspaceAccess, "path"> }>(
+      `/organizations/${encodeURIComponent(orgName)}/workspaces/${encodeURIComponent(workspaceName)}`,
+      { signal: controller.signal },
+    )
+      .then(({ data }): void => {
+        if (controller.signal.aborted || data?.attributes === undefined) return;
+        const { locked, permissions } = data.attributes;
+        setWorkspaceAccess({
+          path: workspacePath,
+          id: data.id,
+          attributes: {
+            ...(locked === undefined ? {} : { locked }),
+            ...(permissions === undefined ? {} : { permissions }),
+          },
+        });
       })
       .catch((): void => {
         // Permission-based navigation hidden on error
@@ -1713,16 +1861,19 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
     if (!hasProject || projectId === undefined) return undefined;
 
     const controller = new AbortController();
-    void fetchApi<{ data?: { attributes?: { name?: unknown } } }>(`/projects/${encodeURIComponent(projectId)}`, {
-      signal: controller.signal,
-    })
+    void fetchNavigationData<{ data?: { attributes?: { name?: unknown } } }>(
+      `/projects/${encodeURIComponent(projectId)}`,
+      {
+        signal: controller.signal,
+      },
+    )
       .then((response): void => {
         if (controller.signal.aborted) return;
         const name = response.data?.attributes?.name;
         setProjectName(isString(name) && name !== "" ? name : (projectId ?? ""));
       })
       .catch((): void => {
-        setProjectName(projectId ?? "");
+        if (!controller.signal.aborted) setProjectName(projectId ?? "");
       });
 
     return (): void => {
@@ -1734,12 +1885,11 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
     setMobileNavigationOpen(false);
   };
 
-  const handleLogout = (): void => {
-    void logoutAuthSession().finally((): void => {
-      void navigate("/login");
-    });
+  const openShortcuts = (): void => {
+    setShortcutsModalOpen(true);
   };
-
+  const directory = location.pathname === "/app" || location.pathname === "/app/";
+  const workspacePermissions = currentWorkspace?.attributes.permissions;
   const renderNavigation = (): JSX.Element => {
     if (inSiteAdministration && siteAdmin) {
       return <AdminNav collapsed={sidebarCollapsed} onNavigate={closeMobileNavigation} pathname={location.pathname} />;
@@ -1779,9 +1929,9 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
           workspaceName={workspaceName}
           workspacePath={workspacePath}
           settingsPath={settingsPath}
-          hasCurrentWorkspacePermissions={hasCurrentWorkspacePermissions}
-          canReadStateVersions={canReadStateVersions}
-          canReadVariable={canReadVariable}
+          hasCurrentWorkspacePermissions={currentWorkspace !== undefined}
+          canReadStateVersions={workspacePermissions?.["can-read-state-versions"] === true}
+          canReadVariable={workspacePermissions?.["can-read-variable"] === true}
         />
       );
     }
@@ -1821,7 +1971,7 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
       );
     }
 
-    if (hasOrg) {
+    if (hasOrg && orgName !== undefined) {
       return (
         <OrgNav
           collapsed={sidebarCollapsed}
@@ -1829,10 +1979,7 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
           orgPath={orgPath}
           pathname={location.pathname}
           orgName={orgName}
-          hasOrg={hasOrg}
-          currentOrgName={currentOrgName}
           canReadProjects={canReadProjects}
-          visitsRevision={visitsRevision}
         />
       );
     }
@@ -1872,224 +2019,88 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
       </a>
 
       <SiteBanner />
-      <header className="flex h-[52px] shrink-0 items-center justify-between bg-topbar px-2 text-topbar-foreground sm:px-4">
-        <div className="flex min-w-0 items-center gap-2 sm:gap-4">
-          <Dialog open={mobileNavigationOpen} onOpenChange={setMobileNavigationOpen}>
-            <DialogTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="text-topbar-foreground hover:bg-topbar-foreground/10 hover:text-topbar-foreground lg:hidden"
-                  aria-label="Open navigation"
-                  aria-controls="mobile-app-sidebar"
-                >
-                  <Menu data-icon="inline-start" />
-                </Button>
-              }
-            />
-            <DrawerContent
-              id="mobile-app-sidebar"
-              aria-describedby={undefined}
-              className="top-[52px] bottom-0 h-[calc(100dvh-52px)] max-w-none rounded-none border-y-0 p-0 gap-0 lg:hidden"
-            >
-              <DialogTitle className="sr-only">Application navigation</DialogTitle>
-              <nav
-                aria-label="Application navigation"
-                className="flex flex-1 flex-col gap-0.5 overflow-y-auto p-3 pt-12"
-              >
-                {renderNavigation()}
-              </nav>
-            </DrawerContent>
-          </Dialog>
-
-          <Link
-            to="/app"
-            aria-label="Home"
-            className="flex shrink-0 items-center justify-center rounded outline-none transition-opacity hover:opacity-80 focus-visible:ring-2 focus-visible:ring-topbar-foreground"
-          >
-            <TerrenceLogo />
-          </Link>
-
-          <div aria-hidden="true" className="hidden h-5 w-px bg-topbar-foreground/20 sm:block" />
-
-          <OrgSwitcher
-            hasOrg={hasOrg}
-            currentOrgName={currentOrgName}
-            orgPath={orgPath}
-            organizationNames={organizationNames}
-            orgName={orgName}
-          />
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-          {/* Command Palette Trigger */}
-          <Button
-            variant="ghost"
-            size="sm"
-            className="hidden sm:inline-flex items-center gap-2 text-topbar-foreground/80 hover:bg-topbar-foreground/10 hover:text-topbar-foreground border border-topbar-foreground/20 h-8 px-2.5"
-            onClick={() => {
-              setCommandPaletteOpen(true);
-            }}
-          >
-            <Search className="size-3.5" />
-            <span className="text-xs">Search…</span>
-            <kbd className="pointer-events-none rounded bg-topbar-foreground/20 px-1.5 py-0.5 text-2xs font-mono font-medium text-topbar-foreground">
-              ⌘K / Ctrl+K
-            </kbd>
-          </Button>
-
-          {/* Help & Support */}
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  className="text-topbar-foreground hover:bg-topbar-foreground/10 hover:text-topbar-foreground h-8 px-2"
-                  aria-label="Help and support"
-                />
-              }
-            >
-              <HelpCircle data-icon="inline-start" />
-              <ChevronDown className="size-3.5" data-icon="inline-end" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-56">
-              <DropdownMenuGroup>
-                <DropdownMenuLabel>Help and support</DropdownMenuLabel>
-                <DropdownMenuItem
-                  onClick={() => {
-                    setShortcutsModalOpen(true);
-                  }}
-                >
-                  <Keyboard className="mr-2 size-4 text-muted-foreground" />
-                  Keyboard shortcuts (?)
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  onClick={() => {
-                    navigate("/app/docs");
-                  }}
-                >
-                  <BookOpen className="mr-2 size-4 text-muted-foreground" />
-                  Documentation
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  render={
-                    <a href="https://github.com/essinghigh-org/terrence/issues" target="_blank" rel="noreferrer" />
-                  }
-                >
-                  <LifeBuoy className="mr-2 size-4 text-muted-foreground" />
-                  Support
-                </DropdownMenuItem>
-              </DropdownMenuGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
-
-          {/* User Account Menu */}
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  className="text-topbar-foreground hover:bg-topbar-foreground/10 hover:text-topbar-foreground h-8 px-2"
-                  aria-label="Account menu"
-                />
-              }
-            >
-              <Avatar className="size-6 rounded-full">
-                {avatarUrl !== "" && presentation["gravatar-enabled"] !== false ? (
-                  <AvatarImage src={avatarUrl} alt={accountName} className="rounded-full object-cover" />
-                ) : (
-                  <AvatarFallback className="rounded-full bg-topbar-foreground/15 text-topbar-foreground text-xs">
-                    {accountName === "" ? <UserRound aria-hidden="true" /> : accountName.slice(0, 2).toUpperCase()}
-                  </AvatarFallback>
-                )}
-              </Avatar>
-              <ChevronDown className="size-3.5" data-icon="inline-end" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-56">
-              <DropdownMenuGroup>
-                <DropdownMenuLabel>{accountName === "" ? "My account" : accountName}</DropdownMenuLabel>
-                <DropdownMenuItem
-                  onClick={(): void => {
-                    void navigate("/app/account");
-                  }}
-                >
-                  Account settings
-                </DropdownMenuItem>
-                {siteAdmin && (
-                  <DropdownMenuItem
-                    onClick={(): void => {
-                      void navigate("/app/admin");
-                    }}
+      <RunSandboxGate />
+      <header className="flex h-16 shrink-0 items-center justify-between gap-1 border-b bg-topbar px-2 text-topbar-foreground sm:pr-5 lg:pl-0">
+        <div className="flex min-w-0 items-center gap-1 sm:gap-3">
+          {!directory && (
+            <Dialog open={mobileNavigationOpen} onOpenChange={setMobileNavigationOpen}>
+              <DialogTrigger
+                render={
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="size-10 lg:hidden"
+                    aria-label="Open navigation"
+                    aria-controls="mobile-app-sidebar"
                   >
-                    Site administration
-                  </DropdownMenuItem>
-                )}
-              </DropdownMenuGroup>
-              <DropdownMenuSeparator />
-              <DropdownMenuGroup>
-                <DropdownMenuItem variant="destructive" onClick={handleLogout}>
-                  <LogOut />
-                  Log out
-                </DropdownMenuItem>
-              </DropdownMenuGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
+                    <Menu data-icon="inline-start" />
+                  </Button>
+                }
+              />
+              <DrawerContent
+                id="mobile-app-sidebar"
+                aria-describedby={undefined}
+                className="inset-y-0 h-dvh gap-0 bg-card p-0 lg:hidden"
+              >
+                <DialogTitle className="flex h-14 shrink-0 items-center border-b px-5">
+                  <TerrenceLogo wordmark />
+                  <span className="sr-only">Application navigation</span>
+                </DialogTitle>
+                <nav aria-label="Application navigation" className="flex flex-1 flex-col gap-0.5 overflow-y-auto p-3">
+                  {renderNavigation()}
+                </nav>
+              </DrawerContent>
+            </Dialog>
+          )}
+
+          <BrandNavigation directory={directory} sidebarCollapsed={sidebarCollapsed} toggleSidebar={toggleSidebar} />
+          {!directory && (
+            <OrgSwitcher
+              hasOrg={hasOrg}
+              currentOrgName={currentOrgName}
+              orgPath={orgPath}
+              organizationNames={organizationNames ?? []}
+              orgName={orgName}
+            />
+          )}
         </div>
+
+        <HeaderActions
+          accountName={accountName}
+          avatarUrl={avatarUrl}
+          siteAdmin={siteAdmin}
+          onSearch={(): void => {
+            setCommandPaletteOpen(true);
+          }}
+          onShortcuts={openShortcuts}
+        />
       </header>
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        <aside
-          id="app-sidebar"
-          aria-label="Application navigation"
-          className={cn(
-            "hidden shrink-0 flex-col border-r bg-card transition-[width] duration-200 lg:flex",
-            sidebarCollapsed ? "lg:w-16" : "lg:w-[280px]",
-          )}
-        >
-          {/* Width transitions on the aside would stretch the nav content
-              mid-animation; a fixed overlay decouples the button from the
-              animating box so it stays put and clickable throughout. */}
-          <div
-            className="pointer-events-none fixed bottom-0 z-10 hidden lg:block"
-            style={{ width: sidebarCollapsed ? "4rem" : "17.5rem" }}
+        {!directory && (
+          <DesktopSidebar
+            sidebarCollapsed={sidebarCollapsed}
+            inDocs={inDocs}
+            singleKeyShortcutsEnabled={singleKeyShortcutsEnabled}
+            onShortcuts={openShortcuts}
+            onNavigate={closeMobileNavigation}
           >
-            <div className="border-t bg-card p-3 pointer-events-auto">
-              <Button
-                variant="ghost"
-                size={sidebarCollapsed ? "icon" : "default"}
-                className={cn("w-full", !sidebarCollapsed && "justify-start")}
-                aria-controls="app-sidebar"
-                aria-expanded={!sidebarCollapsed}
-                aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-                title={sidebarCollapsed ? undefined : "["}
-                onClick={toggleSidebar}
-              >
-                {sidebarCollapsed ? (
-                  <PanelLeftOpen data-icon="inline-start" />
-                ) : (
-                  <PanelLeftClose data-icon="inline-start" />
-                )}
-                {!sidebarCollapsed && <span>Collapse sidebar</span>}
-              </Button>
-            </div>
-          </div>
-          <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto p-3 pb-16">{renderNavigation()}</nav>
-        </aside>
-
+            {renderNavigation()}
+          </DesktopSidebar>
+        )}
         <main
           id="main-content"
           tabIndex={-1}
           className="relative flex min-w-0 flex-1 flex-col overflow-auto bg-background outline-none"
         >
-          <div className="w-full flex-1 px-4 py-6 sm:px-6 lg:px-8">
+          <div className="w-full min-w-0 flex-1 px-4 py-5 sm:p-6 lg:p-8 xl:px-10">
             <CapabilitiesProvider capabilities={capabilities}>
               {children ?? (
                 <Outlet
                   context={
                     {
                       accountLoaded,
+                      onDirectory,
                       setMustChangePassword,
                       siteAdmin,
                     } satisfies LayoutOutletContext
@@ -2102,15 +2113,23 @@ export function Layout({ children }: Readonly<{ readonly children?: ReactNode }>
         </main>
       </div>
 
-      <CommandPalette
-        open={commandPaletteOpen}
-        onOpenChange={setCommandPaletteOpen}
-        currentOrgName={orgName}
-        currentWorkspaceName={workspaceName}
-        canManageWorkspaces={canManageWorkspaces}
-      />
-
-      <ShortcutsHelpModal open={shortcutsModalOpen} onOpenChange={setShortcutsModalOpen} />
+      <Suspense fallback={null}>
+        {commandPaletteOpen !== null && (
+          <CommandPalette
+            open={commandPaletteOpen}
+            onOpenChange={setCommandPaletteOpen}
+            currentOrgName={orgName}
+            currentWorkspaceName={workspaceName}
+            workspace={currentWorkspace}
+            organizationNames={organizationNames}
+            canReadProjects={canReadProjects}
+            canManageWorkspaces={canManageWorkspaces}
+          />
+        )}
+        {shortcutsModalOpen !== null && (
+          <ShortcutsHelpModal open={shortcutsModalOpen} onOpenChange={setShortcutsModalOpen} />
+        )}
+      </Suspense>
     </div>
   );
 }

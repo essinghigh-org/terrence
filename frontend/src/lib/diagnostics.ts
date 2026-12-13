@@ -74,6 +74,9 @@ function parseBoxedDiagnostic(
   const content: string[] = [];
   while (index < lines.length && (lines[index]?.trim() ?? "") !== BLOCK_CLOSE) {
     const inner = lines[index] ?? "";
+    // A second opener belongs to a new block. Stop here so repeated
+    // incomplete blocks cannot rescan the entire remaining log.
+    if (inner.trim() === BLOCK_OPEN) return null;
     content.push(inner.startsWith(LINE_MARK) ? inner.slice(LINE_MARK.length).replace(/^ /, "") : inner);
     index += 1;
   }
@@ -110,7 +113,11 @@ function consumeBodyParagraph(
   skippedBlanks: number,
 ): Readonly<{ text: string; nextIndex: number; leadingBlank: boolean }> {
   const paragraphStart = index;
-  while (index < lines.length && (lines[index]?.trim() ?? "") !== "") index += 1;
+  while (index < lines.length) {
+    const line = lines[index] ?? "";
+    if (line.trim() === "" || isDiagnosticBoundary(line)) break;
+    index += 1;
+  }
   return {
     text: lines.slice(paragraphStart, index).join("\n"),
     nextIndex: index,
@@ -187,7 +194,18 @@ function parsePlainDiagnostic(
  * Returns diagnostics in log order with ANSI codes removed.
  */
 export function extractDiagnostics(logText: string): TerraformDiagnostic[] {
-  const lines = logText.replace(ANSI_ESCAPE_RE, "").split(/\r?\n/);
+  // A severity label is mandatory for both formats. Locate the first
+  // possible diagnostic before allocating an array for every refresh line.
+  // Keep the complete first line (indentation matters) and any earlier
+  // box opener. Strip ANSI first because an escape may split a label.
+  const log = logText.includes("\u001b") ? logText.replace(ANSI_ESCAPE_RE, "") : logText;
+  const error = log.indexOf("Error:");
+  const warning = log.indexOf("Warning:");
+  if (error < 0 && warning < 0) return [];
+  const firstLabel = Math.min(error < 0 ? log.length : error, warning < 0 ? log.length : warning);
+  const box = log.indexOf(BLOCK_OPEN);
+  const start = log.lastIndexOf("\n", box < 0 ? firstLabel : Math.min(firstLabel, box)) + 1;
+  const lines = log.slice(start).split(/\r?\n/);
   const diagnostics: TerraformDiagnostic[] = [];
   let index = 0;
   while (index < lines.length) {

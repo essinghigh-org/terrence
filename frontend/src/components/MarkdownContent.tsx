@@ -37,6 +37,19 @@ function markdownBlockIdentity(block: MarkdownBlock): string {
   return JSON.stringify(block);
 }
 
+// Parse against a fixed base so relative doc links work during server renders.
+// Let the browser's scheme parser handle embedded whitespace and mixed case.
+const DOC_BASE = "https://terrence.invalid";
+
+function markdownUrl(href: string): URL | undefined {
+  try {
+    const url = new URL(href, DOC_BASE);
+    return ["http:", "https:", "mailto:"].includes(url.protocol) ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function inlineMarkdown(text: string): ReactNode {
   const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|~~[^~]+~~|\[[^\]]+\]\([^\)]+\))/g);
   const partKeys = semanticKeys(parts, (part): string => `inline:${part}`);
@@ -54,26 +67,20 @@ export function inlineMarkdown(text: string): ReactNode {
     if (part.startsWith("~~") && part.endsWith("~~")) return <del key={key}>{part.slice(2, -2)}</del>;
     const link = /^\[([^\]]+)\]\(([^\)]+)\)$/.exec(part);
     if (link !== null) {
-      const href = link[2] ?? "";
-      // Safe links: no scheme (relative paths, fragments), or http(s)/mailto.
-      // Anything with another scheme (javascript:, data:, file:) renders as
-      // plain text so markdown can never inject navigation.
-      // Trim leading whitespace/control chars so " javascript:" cannot bypass the scheme check (issue #364).
-      const trimmed = href.trimStart();
-      const scheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.exec(trimmed);
-      const safe = scheme === null || /^(https?:|mailto:)/i.test(trimmed);
-      return safe ? (
+      const href = (link[2] ?? "").trim();
+      const url = markdownUrl(href);
+      if (url === undefined) return link[1];
+      const external = url.protocol !== "mailto:" && url.origin !== DOC_BASE;
+      return (
         <a
           key={key}
           href={href}
           className="text-primary underline underline-offset-2"
-          target={trimmed.startsWith("http") ? "_blank" : undefined}
-          rel={trimmed.startsWith("http") ? "noreferrer" : undefined}
+          target={external ? "_blank" : undefined}
+          rel={external ? "noreferrer" : undefined}
         >
           {link[1]}
         </a>
-      ) : (
-        link[1]
       );
     }
     return part;

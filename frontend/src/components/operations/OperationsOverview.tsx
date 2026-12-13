@@ -1,5 +1,6 @@
 import type { InsightRecord } from "../../lib/insights-api";
 import type { InsightTableRow } from "../insights/InsightUI";
+import { RefreshCw } from "lucide-react";
 import { Link } from "react-router-dom";
 import { Button } from "../ui/button";
 import {
@@ -26,6 +27,10 @@ function enabledLabel(value: unknown): string {
   return value === true ? "Enabled" : value === false ? "Disabled" : "Unknown";
 }
 
+function countLabel(value: unknown): string {
+  return numberValue(value)?.toLocaleString() ?? "Unknown";
+}
+
 function sandboxLabel(sandbox: InsightRecord): string {
   if (sandbox["enabled"] === false) return "disabled";
   if (sandbox["enabled"] !== true) return "unknown";
@@ -38,6 +43,22 @@ function leaseStateLabel(value: unknown): string {
   return "Unknown";
 }
 
+function Refresh({ label, reload }: Readonly<{ label: string; reload: () => void }>): React.JSX.Element {
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      aria-label={label}
+      title={label}
+      className="max-sm:size-11 max-sm:p-0"
+      onClick={reload}
+    >
+      <RefreshCw aria-hidden="true" className="size-4" />
+      <span className="max-sm:sr-only">Refresh</span>
+    </Button>
+  );
+}
+
 function RuntimeSummary(): React.JSX.Element {
   const load = useInsightResource("/admin/system-info", objectDocument);
   const worker = record(load.data?.["worker"]);
@@ -47,33 +68,32 @@ function RuntimeSummary(): React.JSX.Element {
   return (
     <InsightSection
       title="Runtime and execution"
-      description="Current control-plane observations; unknown values are never shown as healthy."
+      action={load.data !== null && <Refresh label="Refresh runtime" reload={load.reload} />}
     >
       <InsightError error={load.error} retry={load.reload} />
       {load.loading && <InsightLoading />}
       {load.data !== null && (
         <>
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-5 @3xl/overview:grid-cols-4">
             <Metric label="Worker" value={enabledLabel(worker["enabled"])} />
-            <Metric label="Queued runs" value={numberValue(worker["runs-queued"])?.toLocaleString() ?? "Unknown"} />
+            <Metric label="Queued runs" value={countLabel(worker["runs-queued"])} />
             <Metric
               label="Executing / capacity"
               value={`${numberValue(worker["local-runs-executing"]) ?? "?"} / ${numberValue(worker["run-concurrency-limit"]) ?? "?"}`}
             />
             <Metric label="Free storage" value={free === null ? "Unknown" : `${(free / 1024 ** 3).toFixed(1)} GiB`} />
+          </dl>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3 text-sm">
+            <p className="text-muted-foreground">
+              Version {text(load.data["version"])} · Sandbox {sandboxLabel(sandbox)}
+            </p>
+            <Link className="font-medium text-primary hover:underline" to="/app/admin/runs">
+              Inspect the run queue
+            </Link>
           </div>
-          <p className="text-sm text-muted-foreground">
-            Version {text(load.data["version"])} · Sandbox {sandboxLabel(sandbox)}
-          </p>
           {sandbox["enabled"] === true && sandbox["available"] !== true && (
             <InsightNotice>{text(sandbox["reason"], "Sandbox readiness could not be confirmed.")}</InsightNotice>
           )}
-          <Link className="text-sm text-primary hover:underline" to="/app/admin/runs">
-            Inspect the run queue
-          </Link>
-          <Button size="sm" variant="outline" onClick={load.reload}>
-            Refresh runtime
-          </Button>
         </>
       )}
     </InsightSection>
@@ -82,9 +102,9 @@ function RuntimeSummary(): React.JSX.Element {
 
 function Metric({ label, value }: Readonly<{ label: string; value: string }>): React.JSX.Element {
   return (
-    <div className="rounded-lg border border-border p-4">
-      <p className="text-xs text-muted-foreground">{label}</p>
-      <p className="mt-2 text-xl font-semibold">{value}</p>
+    <div className="flex min-w-0 flex-col justify-between gap-1">
+      <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
+      <dd className="wrap-anywhere text-lg font-semibold tracking-tight tabular-nums">{value}</dd>
     </div>
   );
 }
@@ -98,39 +118,23 @@ function NodeSummary(): React.JSX.Element {
   return (
     <InsightSection
       title="Control plane and recovery"
-      description="Control-plane membership, coordinator ownership and recovery evidence."
+      action={attrs !== undefined && <Refresh label="Refresh recovery and nodes" reload={load.reload} />}
     >
       <InsightError error={load.error} retry={load.reload} />
       {load.loading && <InsightLoading />}
       {attrs !== undefined && (
         <>
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-6">
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-5 @xl/overview:grid-cols-3 @5xl/overview:grid-cols-6">
             <Metric label="HA mode" value={enabledLabel(attrs["ha-enabled"])} />
-            <Metric label="Coordinator" value={text(coordinator["owner-node-id"], "None")} />
             <Metric
-              label="Coordinator epoch"
-              value={numberValue(coordinator["epoch"])?.toLocaleString() ?? "Unknown"}
+              label="Coordinator"
+              value={attrs["coordinator"] === null ? "None" : text(coordinator["owner-node-id"], "Unknown")}
             />
+            <Metric label="Coordinator epoch" value={countLabel(coordinator["epoch"])} />
             <Metric label="Lease" value={leaseStateLabel(coordinator["active"])} />
-            <Metric
-              label="Active executions"
-              value={numberValue(executionLeases["active"])?.toLocaleString() ?? "Unknown"}
-            />
-            <Metric
-              label="Expired execution leases"
-              value={numberValue(executionLeases["expired"])?.toLocaleString() ?? "Unknown"}
-            />
-          </div>
-          <div className="flex flex-wrap items-center gap-3 text-sm">
-            <span>Restore rehearsal:</span>
-            <InsightStatus value={backup["status"]} />
-            <span>
-              Last verified: <InsightDate value={backup["last-verified-restore-at"]} />
-            </span>
-            <Link className="text-primary hover:underline" to="?tab=backups">
-              Review backup evidence
-            </Link>
-          </div>
+            <Metric label="Active executions" value={countLabel(executionLeases["active"])} />
+            <Metric label="Expired execution leases" value={countLabel(executionLeases["expired"])} />
+          </dl>
           <InsightTable
             headings={["Node", "Role", "Epoch", "Version", "Recorded status", "Heartbeat"]}
             empty="No node heartbeats recorded. Readiness is unknown."
@@ -148,7 +152,7 @@ function NodeSummary(): React.JSX.Element {
               }),
             )}
           />
-          <p className="text-xs text-muted-foreground">
+          <p className="wrap-anywhere text-xs leading-relaxed text-muted-foreground">
             Snapshot: <InsightDate value={attrs["checked-at"]} /> · Local node: {text(attrs["local-node-id"])} ·
             Topology: {text(attrs["supported-topology"])}
             {coordinator["expires-at"] !== undefined && (
@@ -158,12 +162,40 @@ function NodeSummary(): React.JSX.Element {
               </>
             )}
           </p>
-          <Button size="sm" variant="outline" onClick={load.reload}>
-            Refresh recovery and nodes
-          </Button>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t pt-4 text-sm">
+            <span className="font-medium">Restore rehearsal</span>
+            <InsightStatus value={backup["status"]} />
+            <span className="text-muted-foreground">
+              Last verified <InsightDate value={backup["last-verified-restore-at"]} />
+            </span>
+            <Link className="font-medium text-primary hover:underline @xl/overview:ml-auto" to="?tab=backups">
+              Review backup evidence
+            </Link>
+          </div>
         </>
       )}
     </InsightSection>
+  );
+}
+
+function ApplyWindow({ schedule }: Readonly<{ schedule: InsightRecord }>): React.JSX.Element {
+  const windows = schedule["windows"];
+  if (schedule["enabled"] === false || (schedule["enabled"] === true && Array.isArray(windows) && windows.length === 0))
+    return <p>No time restrictions on applies.</p>;
+  if (schedule["enabled"] !== true || !Array.isArray(windows)) return <p>Apply window unknown.</p>;
+  if (schedule["active"] === true) return <p>An apply window is open.</p>;
+  if (schedule["active"] !== false) return <p>Apply window unknown.</p>;
+  return (
+    <p>
+      The apply window is closed.{" "}
+      {typeof schedule["nextEligibleAt"] === "string" ? (
+        <>
+          Next window opens <InsightDate value={schedule["nextEligibleAt"]} />.
+        </>
+      ) : (
+        <span className="font-medium text-warning-text">Check the schedule. No upcoming window was found.</span>
+      )}
+    </p>
   );
 }
 
@@ -172,30 +204,24 @@ function MaintenanceSummary(): React.JSX.Element {
   return (
     <InsightSection
       title="Maintenance schedule"
-      description="Configured windows block applies, not plans. This preview does not change the schedule."
+      action={load.data !== null && <Refresh label="Refresh schedule" reload={load.reload} />}
     >
       <InsightError error={load.error} retry={load.reload} />
       {load.loading && <InsightLoading />}
       {load.data !== null && (
         <>
-          <p className="text-sm">
-            Scheduled windows: {load.data.attributes["enabled"] === true ? "Enabled" : "Disabled"}
-          </p>
-          <JsonDetails value={load.data.attributes} label="View schedule preview" />
+          <div className="space-y-1">
+            <p className="text-xs font-medium text-muted-foreground">
+              Apply windows · {enabledLabel(load.data.attributes["enabled"])}
+            </p>
+            <ApplyWindow schedule={load.data.attributes} />
+          </div>
         </>
       )}
-      <div className="flex flex-wrap gap-4 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t pt-3 text-sm font-medium">
+        {load.data !== null && <JsonDetails value={load.data.attributes} label="Schedule preview" />}
         <Link to="/app/admin/maintenance" className="text-primary hover:underline">
           Edit maintenance windows
-        </Link>
-        <Link to="/app/docs/operations" className="text-primary hover:underline">
-          Operations guide
-        </Link>
-        <Link to="/app/admin/database" className="text-primary hover:underline">
-          Database migration
-        </Link>
-        <Link to="/app/admin/audit" className="text-primary hover:underline">
-          Audit logs
         </Link>
       </div>
     </InsightSection>
@@ -204,10 +230,20 @@ function MaintenanceSummary(): React.JSX.Element {
 
 export function OperationsOverview(): React.JSX.Element {
   return (
-    <div className="space-y-6">
-      <RuntimeSummary />
+    <div className="@container/overview space-y-6">
+      <div className="grid gap-6 @5xl/overview:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
+        <RuntimeSummary />
+        <MaintenanceSummary />
+      </div>
       <NodeSummary />
-      <MaintenanceSummary />
+      <nav aria-label="Related administration" className="flex flex-wrap gap-5 text-sm font-medium text-primary">
+        <Link to="/app/admin/audit" className="hover:underline">
+          Audit logs
+        </Link>
+        <Link to="/app/admin/database" className="hover:underline">
+          Database migration
+        </Link>
+      </nav>
     </div>
   );
 }

@@ -1,6 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import type * as WorkspaceConnectionsModule from "../components/WorkspaceConnections";
+import type * as WorkspaceNotificationsModule from "../components/WorkspaceNotifications";
+import type * as WorkspaceSettingsModule from "../components/WorkspaceSettings";
+import type * as WorkspaceTeamAccessModule from "../components/WorkspaceTeamAccess";
+import type * as WorkspaceVariablesModule from "../components/WorkspaceVariables";
+import type * as WorkspacePolicySetsModule from "../components/WorkspacePolicySets";
+import type * as WorkspaceConfigurationVersionsModule from "../components/WorkspaceConfigurationVersions";
+import type * as WorkspaceVcsModule from "../components/WorkspaceVcs";
+import type * as WorkspaceRunTasksModule from "../components/WorkspaceRunTasks";
+import type * as WorkspaceRetentionModule from "../components/WorkspaceRetention";
+import type * as WorkspaceDestructionModule from "../components/WorkspaceDestruction";
+import type * as StateHistoryModule from "./StateHistory";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useParams, Link, useLocation, useNavigate } from "react-router-dom";
+import { lazyView } from "../lib/lazy-view";
+import { RunDetail, RunList } from "../lib/workspace-views";
+import { Spinner } from "../components/ui/spinner";
 import { fetchApi, ApiError } from "../lib/api";
+import { fetchNavigationData } from "../lib/navigation-data";
 import { removeWorkspaceVisit } from "../lib/workspace-shortcuts";
 import { Button, buttonVariants } from "../components/ui/button";
 import { Textarea } from "../components/ui/textarea";
@@ -16,34 +32,76 @@ import {
   DialogTitle,
 } from "../components/ui/dialog";
 import { toast } from "../components/ui/toast";
-import { WorkspaceHealth, WorkspaceRunTriggers, WorkspaceSshKey } from "../components/WorkspaceConnections";
-import { WorkspaceNotifications } from "../components/WorkspaceNotifications";
-import { WorkspaceSettings } from "../components/WorkspaceSettings";
-import { WorkspaceTeamAccess } from "../components/WorkspaceTeamAccess";
-import { WorkspaceVariables } from "../components/WorkspaceVariables";
-import { WorkspacePolicySets } from "../components/WorkspacePolicySets";
 import { WorkspaceResources } from "../components/WorkspaceResources";
-import { WorkspaceConfigurationVersions } from "../components/WorkspaceConfigurationVersions";
-import { WorkspaceVcs } from "../components/WorkspaceVcs";
-import { WorkspaceRunTasks } from "../components/WorkspaceRunTasks";
-import { WorkspaceRetention } from "../components/WorkspaceRetention";
-import { WorkspaceDestruction } from "../components/WorkspaceDestruction";
-import { Breadcrumbs, type BreadcrumbItem } from "../components/Breadcrumbs";
-import { PageShell, SettingsSection, type PageShellVariant } from "../components/PageHeader";
+import type { BreadcrumbItem } from "../components/Breadcrumbs";
+import { PageHeader, PageShell, SettingsSection, type PageShellVariant } from "../components/PageHeader";
 import { LegacyUrlNotice } from "../components/LegacyUrlNotice";
-import { RunDetail } from "./RunDetail";
-import { RunList } from "./RunList";
-import { StateHistory } from "./StateHistory";
-import { Play, Lock, LockOpen, ShieldAlert, Info, CheckCircle2, Copy } from "lucide-react";
+import { Play, Lock, LockOpen, ShieldAlert, ArrowRight, Copy, Timer } from "lucide-react";
 import { HelpTooltip } from "@/components/ui/help-tooltip";
 import { copyTextToClipboard } from "../lib/utils";
 import { formatDate, formatDateTime, formatRelativeTime } from "../lib/utils";
+import { resolveRunDisplay } from "../lib/run-status";
 import { formatRunSource } from "../lib/run-labels";
 import { StatusBadge } from "../components/ui/status-badge";
 import { useTerrenceEvent } from "../lib/event-provider";
 import { WorkspaceRepositoryLink } from "../components/WorkspaceRepositoryLink";
 import { isNumber, isString } from "../lib/type-guards";
 import type { JsonValue } from "@/lib/json";
+
+const WorkspaceHealth = lazyView(
+  async (): Promise<typeof WorkspaceConnectionsModule> => import("../components/WorkspaceConnections"),
+  "WorkspaceHealth",
+);
+const WorkspaceRunTriggers = lazyView(
+  async (): Promise<typeof WorkspaceConnectionsModule> => import("../components/WorkspaceConnections"),
+  "WorkspaceRunTriggers",
+);
+const WorkspaceSshKey = lazyView(
+  async (): Promise<typeof WorkspaceConnectionsModule> => import("../components/WorkspaceConnections"),
+  "WorkspaceSshKey",
+);
+const WorkspaceNotifications = lazyView(
+  async (): Promise<typeof WorkspaceNotificationsModule> => import("../components/WorkspaceNotifications"),
+  "WorkspaceNotifications",
+);
+const WorkspaceSettings = lazyView(
+  async (): Promise<typeof WorkspaceSettingsModule> => import("../components/WorkspaceSettings"),
+  "WorkspaceSettings",
+);
+const WorkspaceTeamAccess = lazyView(
+  async (): Promise<typeof WorkspaceTeamAccessModule> => import("../components/WorkspaceTeamAccess"),
+  "WorkspaceTeamAccess",
+);
+const WorkspaceVariables = lazyView(
+  async (): Promise<typeof WorkspaceVariablesModule> => import("../components/WorkspaceVariables"),
+  "WorkspaceVariables",
+);
+const WorkspacePolicySets = lazyView(
+  async (): Promise<typeof WorkspacePolicySetsModule> => import("../components/WorkspacePolicySets"),
+  "WorkspacePolicySets",
+);
+const WorkspaceConfigurationVersions = lazyView(
+  async (): Promise<typeof WorkspaceConfigurationVersionsModule> =>
+    import("../components/WorkspaceConfigurationVersions"),
+  "WorkspaceConfigurationVersions",
+);
+const WorkspaceVcs = lazyView(
+  async (): Promise<typeof WorkspaceVcsModule> => import("../components/WorkspaceVcs"),
+  "WorkspaceVcs",
+);
+const WorkspaceRunTasks = lazyView(
+  async (): Promise<typeof WorkspaceRunTasksModule> => import("../components/WorkspaceRunTasks"),
+  "WorkspaceRunTasks",
+);
+const WorkspaceRetention = lazyView(
+  async (): Promise<typeof WorkspaceRetentionModule> => import("../components/WorkspaceRetention"),
+  "WorkspaceRetention",
+);
+const WorkspaceDestruction = lazyView(
+  async (): Promise<typeof WorkspaceDestructionModule> => import("../components/WorkspaceDestruction"),
+  "WorkspaceDestruction",
+);
+const StateHistory = lazyView(async (): Promise<typeof StateHistoryModule> => import("./StateHistory"), "StateHistory");
 
 export type WorkspaceSection =
   | "overview"
@@ -225,6 +283,8 @@ type RunSummary = {
     "trigger-reason"?: string;
     "execution-mode"?: string | null;
     "position-in-queue"?: number | null;
+    "plan-only"?: boolean | null;
+    "waiting-reason"?: string | null;
     "scheduled-at"?: string | null;
     "status-timestamps"?: Readonly<Record<string, string>> | null;
     status: string;
@@ -243,7 +303,6 @@ function lockFailureTitle(action: string, err: unknown): string {
 }
 
 type WorkspacePermissions = Readonly<{
-  canQueueRun: boolean;
   canStartRun: boolean;
   canUpdate: boolean;
   canReadStateVersions: boolean;
@@ -262,7 +321,6 @@ function workspacePermissions(workspace: Workspace): WorkspacePermissions {
   const permissions = workspace.attributes.permissions;
   const canQueueRun = permissions?.["can-queue-run"] === true;
   return {
-    canQueueRun,
     canStartRun: canQueueRun && workspace.attributes.locked !== true,
     canUpdate: permissions?.["can-update"] === true,
     canReadStateVersions: permissions?.["can-read-state-versions"] === true,
@@ -422,6 +480,20 @@ function LockToggleButtons({
   );
 }
 
+function WorkspaceOwner({ workspace }: Readonly<{ workspace: Workspace }>): React.JSX.Element | null {
+  const owner = workspace.attributes["owned-by-type"];
+  const contact = workspace.attributes["contact-email"];
+  if (owner == null && contact == null) return null;
+  return (
+    <span className="text-xs">
+      <span className="font-medium text-foreground">Owner </span>
+      {owner != null && `${owner} ${workspace.attributes["owned-by-id"] ?? ""}`}
+      {owner != null && contact != null && " · "}
+      {contact}
+    </span>
+  );
+}
+
 function WorkspaceHeader({
   workspace,
   workspacePath,
@@ -449,126 +521,88 @@ function WorkspaceHeader({
   onForceUnlock: () => void;
   onCopyWorkspaceId: (identifier: string) => void;
 }>): React.JSX.Element {
+  const createRun = canStartRun && activeSection === "overview";
   return (
-    <header className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-6">
-      <div className="min-w-0">
-        <Breadcrumbs items={crumbs} />
-        <div className="flex items-center gap-3">
-          <h1 className="truncate text-3xl font-bold tracking-tight text-foreground">
-            {isSettingsSection ? settingsSection?.title : workspace.attributes.name}
-          </h1>
+    <PageHeader
+      breadcrumbs={crumbs}
+      title={
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            {settingsSection?.title ?? workspace.attributes.name}
+          </span>
           {workspace.attributes.locked === true && (
-            <span className="flex items-center gap-1 rounded bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
+            <span className="inline-flex items-center gap-1 rounded-md bg-warning/10 px-2 py-1 text-xs font-medium tracking-normal text-warning-text">
               <Lock aria-hidden="true" className="size-3" /> Locked
             </span>
           )}
-        </div>
-        <p className="mt-1 max-w-3xl text-pretty text-sm text-muted-foreground">
-          {isSettingsSection
-            ? settingsSection?.description
-            : (workspace.attributes.description ?? "No description provided.")}
-        </p>
-        {!isSettingsSection && (
-          <>
-            <div className="mt-2 flex items-center gap-1 text-xs text-muted-foreground">
-              <span>Workspace ID:</span>
-              <code className="select-all font-mono">{workspace.id}</code>
+        </span>
+      }
+      description={
+        settingsSection?.description ?? (
+          <span className="flex flex-wrap items-center gap-x-4 gap-y-1 [overflow-wrap:anywhere]">
+            {workspace.attributes.description}
+            <span className="inline-flex min-w-0 items-center gap-1 text-xs">
+              <span className="sr-only">Workspace ID</span>
+              <code className="select-all">{workspace.id}</code>
               <Button
-                type="button"
                 variant="ghost"
                 size="icon-xs"
+                type="button"
                 aria-label="Copy workspace ID"
+                title="Copy workspace ID"
                 onClick={(): void => {
                   onCopyWorkspaceId(workspace.id);
                 }}
               >
                 <Copy aria-hidden="true" />
               </Button>
-            </div>
-            {((): React.JSX.Element | null => {
-              const ownedByType = workspace.attributes["owned-by-type"];
-              const ownedById = workspace.attributes["owned-by-id"];
-              const contactEmail = workspace.attributes["contact-email"];
-              if (ownedByType === null && ownedById === null && contactEmail === null) return null;
-              const ownerParts: string[] = [];
-              if (ownedByType !== null && ownedByType !== undefined) {
-                ownerParts.push(`${ownedByType} ${ownedById ?? ""}`.trim());
-              }
-              if (contactEmail !== null && contactEmail !== undefined) ownerParts.push(contactEmail);
-              if (ownerParts.length === 0) return null;
-              return (
-                <div className="mt-1 text-xs text-muted-foreground">
-                  <span className="font-medium text-foreground">Owner:</span> {ownerParts.join(" · ")}
-                </div>
-              );
-            })()}
-          </>
-        )}
-      </div>
-
-      <div className="flex shrink-0 flex-wrap items-center gap-2">
-        <LockToggleButtons
-          workspace={workspace}
-          canToggleLock={canToggleLock}
-          togglingLock={togglingLock}
-          onLock={onLock}
-          onForceUnlock={onForceUnlock}
-        />
-        {activeSection !== "runs" && (
-          <Link
-            to={
-              canStartRun && activeSection === "overview"
-                ? `${workspacePath}/runs?new-run=true`
-                : `${workspacePath}/runs`
-            }
-            className={buttonVariants({
-              variant: isSettingsSection ? "outline" : "default",
-            })}
-          >
-            <Play data-icon="inline-start" />
-            {canStartRun && activeSection === "overview" ? "New run" : "View runs"}
-          </Link>
-        )}
-      </div>
-    </header>
+            </span>
+            <WorkspaceOwner workspace={workspace} />
+          </span>
+        )
+      }
+      action={
+        <div className="flex flex-wrap items-center gap-2">
+          <LockToggleButtons
+            workspace={workspace}
+            canToggleLock={canToggleLock}
+            togglingLock={togglingLock}
+            onLock={onLock}
+            onForceUnlock={onForceUnlock}
+          />
+          {activeSection !== "runs" && (
+            <Link
+              to={`${workspacePath}/runs${createRun ? "?new-run=true" : ""}`}
+              className={buttonVariants({ variant: isSettingsSection ? "outline" : "default" })}
+            >
+              <Play data-icon="inline-start" />
+              {createRun ? "New run" : "View runs"}
+            </Link>
+          )}
+        </div>
+      }
+    />
   );
 }
 
 function LockBanner({
-  workspace,
   activeSection,
   lockSummaryLine,
-  togglingLock,
-  onForceUnlock,
 }: Readonly<{
-  workspace: Workspace;
   activeSection: WorkspaceSection;
   lockSummaryLine: string | null;
-  togglingLock: boolean;
-  onForceUnlock: () => void;
 }>): React.JSX.Element | null {
-  if (workspace.attributes.locked !== true) return null;
   if (activeSection !== "overview" && activeSection !== "runs") return null;
   if (lockSummaryLine === null) return null;
   return (
     <div
       role="status"
-      className="mt-4 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning"
+      className="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning-text"
     >
-      <Lock aria-hidden="true" className="size-4" />
-      <span>{lockSummaryLine}</span>
-      {workspace.attributes.permissions?.["can-force-unlock"] === true && (
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={togglingLock}
-          className="ml-auto"
-          onClick={onForceUnlock}
-        >
-          {togglingLock ? "Unlocking…" : "Force unlock"}
-        </Button>
-      )}
+      <Lock aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+      <span className="min-w-0 [overflow-wrap:anywhere]">
+        {lockSummaryLine === "Locked" ? "Unlock this workspace to queue new runs." : lockSummaryLine}
+      </span>
     </div>
   );
 }
@@ -588,10 +622,14 @@ function LatestRunMeta({
   const source = latestRun.attributes.source;
   const triggerReason = latestRun.attributes["trigger-reason"];
   const counts = latestRun.attributes;
+  const display = resolveRunDisplay(counts);
   return (
     <>
       <div aria-live="polite" aria-atomic="true" className="flex flex-wrap items-center justify-between gap-3">
-        <Link to={latestRunPath ?? `${workspacePath}/runs`} className="font-semibold text-primary hover:underline">
+        <Link
+          to={latestRunPath ?? `${workspacePath}/runs`}
+          className="min-w-0 text-base font-semibold text-primary hover:underline [overflow-wrap:anywhere]"
+        >
           {latestRunTitle(latestRun)}
         </Link>
         <StatusBadge status={latestRun.attributes.status} />
@@ -606,16 +644,33 @@ function LatestRunMeta({
         {isNumber(counts["resource-additions"]) &&
           isNumber(counts["resource-changes"]) &&
           isNumber(counts["resource-destructions"]) && (
-            <span className="flex items-center gap-3 font-medium">
-              <span className="text-success">+{counts["resource-additions"]}</span>
-              <span className="text-primary">~{counts["resource-changes"]}</span>
-              <span className="text-destructive">−{counts["resource-destructions"]}</span>
+            <span className="flex items-center gap-3 font-mono font-medium tabular-nums">
+              <span className="text-success-text">
+                +{counts["resource-additions"]}
+                <span className="sr-only"> to add</span>
+              </span>
+              <span className="text-primary">
+                ~{counts["resource-changes"]}
+                <span className="sr-only"> to change</span>
+              </span>
+              <span className="text-destructive">
+                −{counts["resource-destructions"]}
+                <span className="sr-only"> to destroy</span>
+              </span>
             </span>
           )}
-        <code className="font-mono">{latestRun.id}</code>
+        {latestRun.id !== latestRunTitle(latestRun) && (
+          <code className="select-all [overflow-wrap:anywhere]">{latestRun.id}</code>
+        )}
       </div>
+      {display.outcome === "waiting" && display.waitingLabel !== null && (
+        <p className="mt-3 flex items-center gap-2 text-sm text-muted-foreground">
+          <Timer className="size-4" aria-hidden="true" />
+          {display.waitingLabel}
+        </p>
+      )}
       {latestRunError && (
-        <p role="status" className="mt-2 text-xs text-warning">
+        <p role="status" className="mt-2 text-xs text-warning-text">
           Run status may be out of date.
         </p>
       )}
@@ -630,7 +685,6 @@ function LatestRunPanel({
   latestRun,
   latestRunLoading,
   latestRunError,
-  canStartRun,
   canUpdate,
   canReadVariable,
 }: Readonly<{
@@ -640,38 +694,31 @@ function LatestRunPanel({
   latestRun: RunSummary | null;
   latestRunLoading: boolean;
   latestRunError: boolean;
-  canStartRun: boolean;
   canUpdate: boolean;
   canReadVariable: boolean;
 }>): React.JSX.Element {
-  const statusValue = latestRun?.attributes.status;
-  const succeeded = statusValue === "applied" || statusValue === "planned_and_finished";
   const runPath = latestRun?.id === undefined ? null : `${workspacePath}/runs/${encodeURIComponent(latestRun.id)}`;
+  const firstRun = !latestRunLoading && !latestRunError && latestRun === null;
   return (
-    <section
-      aria-labelledby="latest-run-heading"
-      className="overflow-hidden rounded-md border border-border bg-card shadow-sm"
-    >
-      <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3">
-        <div className="flex items-center gap-2">
-          {succeeded ? (
-            <CheckCircle2 className="size-5 text-success" aria-hidden="true" />
-          ) : (
-            <Info className="size-5 text-primary" aria-hidden="true" />
-          )}
-          <h2 id="latest-run-heading" className="text-sm font-semibold text-foreground">
-            Latest run
-          </h2>
-        </div>
-        <Link to={`${workspacePath}/runs`} className="text-xs font-medium text-primary hover:underline">
-          View all runs
-        </Link>
+    <Card role="region" aria-labelledby="latest-run-heading" className="min-w-0 gap-3 px-4 sm:px-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 id="latest-run-heading" className="text-base font-semibold">
+          {firstRun ? "Plan your first change" : "Latest run"}
+        </h2>
+        {!firstRun && (
+          <Link
+            to={`${workspacePath}/runs`}
+            className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline"
+          >
+            View all runs <ArrowRight aria-hidden="true" className="size-3.5" />
+          </Link>
+        )}
       </div>
-      <div className="px-5 py-4">
+      <div className="min-w-0">
         {latestRunLoading ? (
           <p className="text-sm text-muted-foreground">Loading run history…</p>
         ) : latestRun === null ? (
-          <div className="py-4">
+          <>
             {latestRunError ? (
               <>
                 <p className="font-medium text-foreground">Run history unavailable</p>
@@ -692,13 +739,13 @@ function LatestRunPanel({
                 }
                 hasRepository={Boolean(workspace.attributes["vcs-repo"]?.identifier)}
                 localExecution={workspace.attributes["execution-mode"] === "local"}
-                canQueueRun={canStartRun}
+                canQueueRun={workspace.attributes.permissions?.["can-queue-run"] === true}
                 canUpdate={canUpdate}
                 canReadVariable={canReadVariable}
                 locked={workspace.attributes.locked === true}
               />
             )}
-          </div>
+          </>
         ) : (
           <LatestRunMeta
             latestRun={latestRun}
@@ -708,7 +755,23 @@ function LatestRunPanel({
           />
         )}
       </div>
-    </section>
+    </Card>
+  );
+}
+
+function WorkspaceFact({
+  label,
+  help,
+  children,
+}: Readonly<{ label: string; help?: string; children: React.ReactNode }>): React.JSX.Element {
+  return (
+    <div className="min-w-0">
+      <dt className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+        {label}
+        {help !== undefined && <HelpTooltip title={label} icon="info" content={help} />}
+      </dt>
+      <dd className="mt-1 min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{children}</dd>
+    </div>
   );
 }
 
@@ -728,87 +791,52 @@ function WorkspaceDetailsCard({
     isString(workingDirectory) && workingDirectory.trim() !== "" ? workingDirectory.trim() : "Repository root";
   const executionMode = workspace.attributes["execution-mode"] ?? "remote";
   const iacBinary = workspace.attributes["iac-binary"] ?? "terraform";
-  const iacBinaryLabel = iacBinary === "tofu" ? "OpenTofu" : iacBinary;
+  const iacBinaryLabel = iacBinary === "tofu" ? "OpenTofu" : iacBinary === "terraform" ? "Terraform" : iacBinary;
   const engineVersion = workspace.attributes["terraform-version"] ?? "latest";
   const createdAt = workspace.attributes["created-at"];
   return (
-    <div className="bg-card border border-border rounded-md shadow-sm">
-      <div className="px-4 py-3 border-b border-border">
-        <h2 className="text-sm font-semibold text-foreground">Workspace details</h2>
-      </div>
-      <div className="p-4 space-y-4">
-        <div>
-          <div className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-1">Project</div>
-          <div className="text-sm text-foreground font-medium">
-            {projectId === undefined ? (
-              "No project"
-            ) : projectName === null ? (
-              "Loading project…"
-            ) : projectName === "" ? (
-              "Project unavailable"
-            ) : (
-              <Link
-                to={`${orgPath}/projects/${encodeURIComponent(projectId)}`}
-                className="text-primary hover:underline"
-              >
-                {projectName}
-              </Link>
-            )}
-          </div>
-        </div>
-        <div>
-          <div className="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">Repository</div>
-          <div className="flex min-w-0 items-center gap-1.5 text-sm font-medium text-foreground">
-            <WorkspaceRepositoryLink repo={workspace.attributes["vcs-repo"]} />
-          </div>
-        </div>
-        <div>
-          <div className="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            Working directory
-          </div>
-          <div className="break-all font-mono text-sm text-foreground">{displayedWorkingDirectory}</div>
-        </div>
-        <div>
-          <div className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-1 flex items-center gap-1">
-            Execution mode
-            <HelpTooltip
-              icon="info"
-              content="Remote runs execute on the built-in Terrence server worker, agent runs execute in an agent pool, and local runs execute on your CLI."
-            />
-          </div>
-          <div className="text-sm text-foreground flex items-center gap-1.5">
-            <span className="capitalize">{executionMode}</span>
-          </div>
-        </div>
-        <div>
-          <div className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-1 flex items-center gap-1">
-            Execution engine
-            <HelpTooltip
-              icon="info"
-              content="The Infrastructure-as-Code tool (Terraform or OpenTofu) and version constraint configured for this workspace."
-            />
-          </div>
-          <div className="text-sm text-foreground flex items-center gap-1.5">
-            <span>{iacBinaryLabel}</span> {engineVersion}
-            {engineVersion === "latest" && (
-              <span className="text-xs bg-muted text-foreground px-1.5 py-0.5 rounded border border-border">
-                Latest
-              </span>
-            )}
-          </div>
-        </div>
-        <div>
-          <div className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-1">Auto-apply</div>
-          <div className="text-sm text-foreground">
-            {workspace.attributes["auto-apply"] === true ? "Enabled" : "Disabled"}
-          </div>
-        </div>
-        <div>
-          <div className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-1">Created</div>
-          <div className="text-sm text-foreground">{formatDate(createdAt)}</div>
-        </div>
-      </div>
-    </div>
+    <Card className="min-w-0 gap-4 overflow-visible px-4 sm:px-5 @4xl/overview:col-start-2 @4xl/overview:row-span-2 @4xl/overview:row-start-1">
+      <h2 className="text-base font-semibold">Workspace details</h2>
+      <dl className="grid min-w-0 grid-cols-1 gap-4 @[17rem]/overview:grid-cols-2 @2xl/overview:grid-cols-3 @4xl/overview:grid-cols-1">
+        <WorkspaceFact label="Project">
+          {projectId === undefined ? (
+            "No project"
+          ) : projectName === null ? (
+            "Loading project…"
+          ) : projectName === "" ? (
+            "Project unavailable"
+          ) : (
+            <Link to={`${orgPath}/projects/${encodeURIComponent(projectId)}`} className="text-primary hover:underline">
+              {projectName}
+            </Link>
+          )}
+        </WorkspaceFact>
+        <WorkspaceFact label="Repository">
+          <WorkspaceRepositoryLink repo={workspace.attributes["vcs-repo"]} />
+        </WorkspaceFact>
+        <WorkspaceFact label="Working directory">
+          <code className="text-xs">{displayedWorkingDirectory}</code>
+        </WorkspaceFact>
+        <WorkspaceFact
+          label="Execution engine"
+          help="The tool and version this workspace uses to run plans and applies."
+        >
+          <span>{iacBinaryLabel}</span> <code className="text-xs">{engineVersion}</code>
+        </WorkspaceFact>
+        <WorkspaceFact
+          label="Execution mode"
+          help="Remote runs use the Terrence worker. Agent runs use an agent pool. Local runs use your CLI."
+        >
+          <span className="capitalize">{executionMode}</span>
+        </WorkspaceFact>
+        <WorkspaceFact label="Auto-apply">
+          {workspace.attributes["auto-apply"] === true ? "Enabled" : "Disabled"}
+        </WorkspaceFact>
+        <WorkspaceFact label="Created">
+          <time dateTime={createdAt}>{formatDate(createdAt)}</time>
+        </WorkspaceFact>
+      </dl>
+    </Card>
   );
 }
 
@@ -821,7 +849,6 @@ function OverviewSection({
   latestRun,
   latestRunLoading,
   latestRunError,
-  canStartRun,
   canUpdate,
   canReadVariable,
   canReadStateVersions,
@@ -836,7 +863,6 @@ function OverviewSection({
   latestRun: RunSummary | null;
   latestRunLoading: boolean;
   latestRunError: boolean;
-  canStartRun: boolean;
   canUpdate: boolean;
   canReadVariable: boolean;
   canReadStateVersions: boolean;
@@ -845,8 +871,8 @@ function OverviewSection({
 }>): React.JSX.Element | null {
   if (activeSection !== "overview") return null;
   return (
-    <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
-      <div className="flex flex-col gap-6 xl:col-span-2">
+    <div className="@container/overview">
+      <div className="grid min-w-0 grid-cols-1 items-start gap-5 @4xl/overview:grid-cols-[minmax(0,1fr)_18rem] @6xl/overview:grid-cols-[minmax(0,1fr)_21rem]">
         <LatestRunPanel
           workspace={workspace}
           orgName={orgName}
@@ -854,197 +880,141 @@ function OverviewSection({
           latestRun={latestRun}
           latestRunLoading={latestRunLoading}
           latestRunError={latestRunError}
-          canStartRun={canStartRun}
           canUpdate={canUpdate}
           canReadVariable={canReadVariable}
         />
-        {canReadStateVersions && <WorkspaceResources workspaceId={workspace.id} />}
-      </div>
-
-      <div className="flex flex-col gap-6 xl:col-span-1">
-        {/* Details Card */}
         <WorkspaceDetailsCard workspace={workspace} orgPath={orgPath} projectId={projectId} projectName={projectName} />
+        {canReadStateVersions && <WorkspaceResources workspaceId={workspace.id} />}
       </div>
     </div>
   );
 }
 
-function AccessSections({
-  activeSection,
-  workspace,
-  orgName,
-  canReadStateVersions,
-  canWriteStateVersions,
-  canReadVariable,
-}: Readonly<{
-  activeSection: WorkspaceSection;
-  workspace: Workspace;
-  orgName: string;
-  canReadStateVersions: boolean;
-  canWriteStateVersions: boolean;
-  canReadVariable: boolean;
-}>): React.JSX.Element {
-  const inaccessibleDataSection =
-    (activeSection === "states" && !canReadStateVersions) || (activeSection === "variables" && !canReadVariable);
-  return (
-    <>
-      {inaccessibleDataSection && (
-        <Card>
-          <CardHeader>
-            <CardTitle>Workspace data access required</CardTitle>
-            <CardDescription>You do not have permission to view this workspace data.</CardDescription>
-          </CardHeader>
-        </Card>
-      )}
-      {activeSection === "states" && canReadStateVersions && (
-        <StateHistory
-          workspaceId={workspace.id}
-          orgName={orgName}
-          workspaceName={workspace.attributes.name}
-          canUpload={canWriteStateVersions}
-          canRollback={canWriteStateVersions}
-        />
-      )}
-      {activeSection === "variables" && canReadVariable && (
-        <WorkspaceVariables
-          workspaceId={workspace.id}
-          orgName={orgName}
-          canUpdate={workspace.attributes.permissions?.["can-update-variable"] === true}
-        />
-      )}
-    </>
-  );
+const EDITOR_SECTIONS = [
+  "team-access",
+  "notifications",
+  "webhooks",
+  "run-triggers",
+  "configuration-versions",
+  "ssh-key",
+  "retention",
+] as const;
+type EditorSection = (typeof EDITOR_SECTIONS)[number];
+function isEditorSection(section: WorkspaceSection): section is EditorSection {
+  return EDITOR_SECTIONS.some((candidate): boolean => candidate === section);
 }
 
-function CollabSections({
-  activeSection,
-  updateOnlySection,
-  canUpdate,
+function EditorContent({
+  section,
   workspace,
   orgName,
-}: Readonly<{
-  activeSection: WorkspaceSection;
-  updateOnlySection: boolean;
-  canUpdate: boolean;
-  workspace: Workspace;
-  orgName: string;
-}>): React.JSX.Element {
-  return (
-    <>
-      {updateOnlySection && !canUpdate && (
-        <Card>
-          <CardHeader>
-            <CardTitle>Workspace administrator access required</CardTitle>
-            <CardDescription>You do not have permission to manage this workspace setting.</CardDescription>
-          </CardHeader>
-        </Card>
-      )}
-      {activeSection === "team-access" && canUpdate && (
-        <WorkspaceTeamAccess orgName={orgName} workspaceId={workspace.id} />
-      )}
-      {activeSection === "notifications" && canUpdate && <WorkspaceNotifications workspaceId={workspace.id} />}
-      {activeSection === "webhooks" && canUpdate && (
-        <WorkspaceNotifications mode="webhooks" workspaceId={workspace.id} />
-      )}
-      {activeSection === "policy-sets" && <WorkspacePolicySets workspaceId={workspace.id} />}
-      {activeSection === "run-tasks" && (
-        <WorkspaceRunTasks
-          orgName={orgName}
-          workspaceId={workspace.id}
-          canManage={workspace.attributes.permissions?.["can-manage-run-tasks"] === true}
-        />
-      )}
-    </>
-  );
-}
-
-function OpsSections({
-  activeSection,
   canUpdate,
-  workspace,
-  orgName,
-  onWorkspaceSaved,
-}: Readonly<{
-  activeSection: WorkspaceSection;
-  canUpdate: boolean;
-  workspace: Workspace;
-  orgName: string;
-  onWorkspaceSaved: (saved: Workspace) => void;
-}>): React.JSX.Element {
-  return (
-    <>
-      {activeSection === "run-triggers" && canUpdate && (
-        <WorkspaceRunTriggers orgName={orgName} workspaceId={workspace.id} />
-      )}
-      {activeSection === "configuration-versions" && canUpdate && (
-        <WorkspaceConfigurationVersions workspaceId={workspace.id} />
-      )}
-      {activeSection === "ssh-key" && canUpdate && (
+}: Readonly<{ section: EditorSection; workspace: Workspace; orgName: string; canUpdate: boolean }>): React.JSX.Element {
+  if (!canUpdate) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>Workspace administrator access required</CardTitle>
+          <CardDescription>You do not have permission to manage this workspace setting.</CardDescription>
+        </CardHeader>
+      </Card>
+    );
+  }
+  const workspaceId = workspace.id;
+  switch (section) {
+    case "team-access":
+      return <WorkspaceTeamAccess orgName={orgName} workspaceId={workspaceId} />;
+    case "notifications":
+      return <WorkspaceNotifications workspaceId={workspaceId} />;
+    case "webhooks":
+      return <WorkspaceNotifications mode="webhooks" workspaceId={workspaceId} />;
+    case "run-triggers":
+      return <WorkspaceRunTriggers orgName={orgName} workspaceId={workspaceId} />;
+    case "configuration-versions":
+      return <WorkspaceConfigurationVersions workspaceId={workspaceId} />;
+    case "ssh-key":
+      return (
         <WorkspaceSshKey
-          key={workspace.id}
           orgName={orgName}
-          workspaceId={workspace.id}
+          workspaceId={workspaceId}
           initialSshKeyId={workspace.relationships?.["ssh-key"]?.data?.id ?? null}
         />
-      )}
-      {activeSection === "health" && (
-        <WorkspaceHealth
-          key={workspace.id}
-          workspace={workspace}
-          onSaved={(saved: Workspace): void => {
-            onWorkspaceSaved(saved);
-          }}
-        />
-      )}
-      {activeSection === "retention" && canUpdate && <WorkspaceRetention workspaceId={workspace.id} />}
-    </>
-  );
+      );
+    case "retention":
+      return <WorkspaceRetention workspaceId={workspaceId} />;
+  }
 }
 
-function SystemSections({
-  activeSection,
+function WorkspaceContent({
+  section,
+  permissions,
   workspace,
   orgName,
   onWorkspaceSaved,
   onDeleted,
 }: Readonly<{
-  activeSection: WorkspaceSection;
+  section: Exclude<WorkspaceSection, "run-detail">;
+  permissions: WorkspacePermissions;
   workspace: Workspace;
   orgName: string;
   onWorkspaceSaved: (saved: Workspace) => void;
   onDeleted: () => void;
-}>): React.JSX.Element {
-  return (
-    <>
-      {activeSection === "runs" && (
-        <RunList
-          key={workspace.id}
-          workspaceId={workspace.id}
-          canStartRun={workspace.attributes.permissions?.["can-queue-run"] === true}
-        />
-      )}
-      {activeSection === "vcs" && (
-        <WorkspaceVcs
-          key={workspace.id}
-          workspace={workspace}
-          onSaved={(saved: Workspace): void => {
-            onWorkspaceSaved(saved);
-          }}
-        />
-      )}
-      {activeSection === "settings" && (
-        <WorkspaceSettings
-          key={workspace.id}
+}>): React.JSX.Element | null {
+  const workspaceId = workspace.id;
+  if (isEditorSection(section))
+    return (
+      <EditorContent section={section} workspace={workspace} orgName={orgName} canUpdate={permissions.canUpdate} />
+    );
+  switch (section) {
+    case "overview":
+    case "locking":
+      return null;
+    case "runs":
+      return <RunList workspaceId={workspaceId} canStartRun={permissions.canStartRun} />;
+    case "variables":
+    case "states": {
+      const canRead = { variables: permissions.canReadVariable, states: permissions.canReadStateVersions }[section];
+      if (!canRead)
+        return (
+          <Card>
+            <CardHeader>
+              <CardTitle>Workspace data access required</CardTitle>
+              <CardDescription>You do not have permission to view this workspace data.</CardDescription>
+            </CardHeader>
+          </Card>
+        );
+      return section === "variables" ? (
+        <WorkspaceVariables
+          workspaceId={workspaceId}
+          projectId={projectIdFor(workspace)}
           orgName={orgName}
-          workspace={workspace}
-          onSaved={(saved: Workspace): void => {
-            onWorkspaceSaved(saved);
-          }}
+          canUpdate={permissions.canUpdateVariable}
         />
-      )}
-      {activeSection === "destruction" && <WorkspaceDestruction workspace={workspace} onDeleted={onDeleted} />}
-    </>
-  );
+      ) : (
+        <StateHistory
+          workspaceId={workspaceId}
+          orgName={orgName}
+          workspaceName={workspace.attributes.name}
+          canUpload={permissions.canWriteStateVersions}
+          canRollback={permissions.canWriteStateVersions}
+        />
+      );
+    }
+    case "policy-sets":
+      return <WorkspacePolicySets workspaceId={workspaceId} />;
+    case "run-tasks":
+      return (
+        <WorkspaceRunTasks orgName={orgName} workspaceId={workspaceId} canManage={permissions.canManageRunTasks} />
+      );
+    case "health":
+      return <WorkspaceHealth workspace={workspace} onSaved={onWorkspaceSaved} />;
+    case "vcs":
+      return <WorkspaceVcs workspace={workspace} onSaved={onWorkspaceSaved} />;
+    case "settings":
+      return <WorkspaceSettings orgName={orgName} workspace={workspace} onSaved={onWorkspaceSaved} />;
+    case "destruction":
+      return <WorkspaceDestruction workspace={workspace} onDeleted={onDeleted} />;
+  }
 }
 
 function LockingSection({
@@ -1112,6 +1082,42 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
     orgName: string;
     workspaceName: string;
   }>();
+  // A run page is a page in its own right: RunDetail already renders its own
+  // breadcrumb, heading and actions, so wrapping it in the workspace header
+  // just stacked two headers on top of each other. It also loads its own run
+  // data, so it must not wait for an unrelated workspace request.
+  if (section === "run-detail") {
+    return (
+      <PageShell variant="wide">
+        <LegacyUrlNotice />
+        <Suspense fallback={<Spinner aria-label="Loading run" />}>
+          <RunDetail />
+        </Suspense>
+      </PageShell>
+    );
+  }
+
+  // A confirmation dialog or a partly edited form belongs to one workspace.
+  // Reset it synchronously on navigation, before any new network request.
+  return (
+    <WorkspacePage
+      key={JSON.stringify([orgName, workspaceName])}
+      orgName={orgName ?? ""}
+      workspaceName={workspaceName ?? ""}
+      activeSection={section ?? "overview"}
+    />
+  );
+}
+
+function WorkspacePage({
+  orgName,
+  workspaceName,
+  activeSection,
+}: Readonly<{
+  orgName: string;
+  workspaceName: string;
+  activeSection: Exclude<WorkspaceSection, "run-detail">;
+}>): React.JSX.Element {
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -1127,8 +1133,6 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
   const [unlockDialogOpen, setUnlockDialogOpen] = useState(false);
   const [forceUnlockDialogOpen, setForceUnlockDialogOpen] = useState(false);
   const [lockReason, setLockReason] = useState("");
-  const activeSection = section ?? "overview";
-  const isRunDetail = activeSection === "run-detail";
   const activeWorkspaceId = useRef<string | null>(null);
   const workspaceRequest = useRef<AbortController | null>(null);
   const latestRunRequest = useRef<AbortController | null>(null);
@@ -1139,18 +1143,19 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
   const loadLatestRun = useCallback(
     async (workspaceId: string, signal: AbortSignal, requestGeneration: number): Promise<RunSummary | null> => {
       try {
-        // SAFETY: the endpoint contract returns the JSON:API envelope with this data shape.
-        const runs = (await fetchApi(`/api/v2/workspaces/${workspaceId}/runs?page[size]=1`, { signal })) as {
-          data: JsonValue;
-        };
+        const runs = await fetchApi<{ data: RunSummary[] }>(
+          `/api/v2/workspaces/${encodeURIComponent(workspaceId)}/runs?page[size]=1`,
+          { signal },
+        );
         if (
           signal.aborted ||
           activeWorkspaceId.current !== workspaceId ||
           latestRunRequestGeneration.current !== requestGeneration
         )
           return null;
-        // SAFETY: the runs list carries RunSummary resources per the endpoint contract.
-        const latest = Array.isArray(runs.data) ? ((runs.data[0] as RunSummary | undefined) ?? null) : null;
+        if (!Array.isArray(runs.data)) throw new Error("Invalid run history");
+        const latest = runs.data[0] ?? null;
+        if (runs.data.length > 0 && !isString(latest?.attributes.status)) throw new Error("Invalid run status");
         setLatestRun(latest);
         setLatestRunLoading(false);
         setLatestRunError(false);
@@ -1178,11 +1183,10 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
     setLoading(true);
     setLoadError("");
     try {
-      // SAFETY: the endpoint contract returns the JSON:API envelope with this data shape.
-      const data = (await fetchApi(
-        `/organizations/${encodeURIComponent(orgName ?? "")}/workspaces/${encodeURIComponent(workspaceName ?? "")}`,
+      const data = await fetchNavigationData<{ data: Workspace }>(
+        `/organizations/${encodeURIComponent(orgName)}/workspaces/${encodeURIComponent(workspaceName)}`,
         { signal: controller.signal },
-      )) as { data: Workspace };
+      );
       if (controller.signal.aborted || workspaceRequest.current !== controller) return;
       if (activeWorkspaceId.current !== data.data.id) {
         activeWorkspaceId.current = data.data.id;
@@ -1204,14 +1208,13 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
     }
   }, [orgName, workspaceName]);
 
-  useEffect((): (() => void) | undefined => {
-    if (isRunDetail) return undefined;
+  useEffect((): (() => void) => {
     void loadWorkspace();
     return (): void => {
       workspaceRequest.current?.abort();
       latestRunRequest.current?.abort();
     };
-  }, [isRunDetail, loadWorkspace]);
+  }, [loadWorkspace]);
 
   useEffect((): (() => void) | undefined => {
     if (workspace === null || activeSection !== "overview") {
@@ -1219,6 +1222,7 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
       return undefined;
     }
     let timer: number | undefined;
+    let idleDelay = 5000;
     let stopped = false;
     const controller = new AbortController();
     latestRunRequest.current?.abort();
@@ -1238,12 +1242,17 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
       if (requestGeneration !== latestRunRequestGeneration.current) return;
       if (latest !== null && TERMINAL_RUN_STATUSES.has(latest.attributes.status)) return;
       if (shouldStop()) return;
+      // Empty histories and failed reads still get an occasional fallback.
+      // Stream events and tab visibility changes bypass this delay.
+      const delay = latest === null ? idleDelay : 5000;
+      idleDelay = latest === null ? Math.min(idleDelay * 2, 60_000) : 5000;
       timer = window.setTimeout((): void => {
         void refresh();
-      }, 5000);
+      }, delay);
     };
     const requestRefresh = (): void => {
       clearTimer();
+      idleDelay = 5000;
       void refresh();
     };
     const onVisibilityChange = (): void => {
@@ -1319,7 +1328,7 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
       });
       setLockDialogOpen(false);
       setLockReason("");
-      void loadWorkspace();
+      if (workspaceRequest.current?.signal.aborted !== true) void loadWorkspace();
       toast.add({ title: "Workspace locked", type: "success" });
     } catch (err) {
       toast.add({ title: lockFailureTitle("Failed to lock workspace", err), type: "error" });
@@ -1337,7 +1346,7 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
       await fetchApi(`/workspaces/${workspace.id}/actions/${action}`, { method: "POST" });
       setUnlockDialogOpen(false);
       setForceUnlockDialogOpen(false);
-      void loadWorkspace();
+      if (workspaceRequest.current?.signal.aborted !== true) void loadWorkspace();
       toast.add({ title: force ? "Workspace force-unlocked" : "Workspace unlocked", type: "success" });
     } catch (err) {
       toast.add({
@@ -1369,19 +1378,6 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
     void navigate({ pathname, search: location.search, hash: location.hash }, { replace: true });
   }
 
-  // A run page is a page in its own right: RunDetail already renders its own
-  // breadcrumb, heading and actions, so wrapping it in the workspace header
-  // just stacked two headers on top of each other. It also loads its own run
-  // data, so it must not wait for an unrelated workspace request.
-  if (isRunDetail) {
-    return (
-      <PageShell variant="wide">
-        <LegacyUrlNotice />
-        <RunDetail />
-      </PageShell>
-    );
-  }
-
   if (loading)
     return (
       <div role="status" aria-label="Loading workspace" className="flex flex-col gap-6">
@@ -1407,18 +1403,10 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
     );
   }
 
-  const safeOrgName = orgName ?? "";
   const permissions = workspacePermissions(workspace);
   const lockSummaryLine = buildLockSummary(workspace);
-  const orgPath = `/app/${encodeURIComponent(orgName ?? "")}`;
-  const workspacePath = `${orgPath}/workspaces/${encodeURIComponent(workspaceName ?? "")}`;
-  const updateOnlySection = [
-    "notifications",
-    "run-triggers",
-    "configuration-versions",
-    "ssh-key",
-    "team-access",
-  ].includes(activeSection);
+  const orgPath = `/app/${encodeURIComponent(orgName)}`;
+  const workspacePath = `${orgPath}/workspaces/${encodeURIComponent(workspaceName)}`;
   const settingsSection = SETTINGS_SECTIONS[activeSection];
   const isSettingsSection = settingsSection !== undefined;
 
@@ -1455,15 +1443,7 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
         }}
       />
 
-      <LockBanner
-        workspace={workspace}
-        activeSection={activeSection}
-        lockSummaryLine={lockSummaryLine}
-        togglingLock={togglingLock}
-        onForceUnlock={(): void => {
-          setForceUnlockDialogOpen(true);
-        }}
-      />
+      <LockBanner activeSection={activeSection} lockSummaryLine={lockSummaryLine} />
 
       <Dialog
         open={lockDialogOpen}
@@ -1560,13 +1540,12 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
         <OverviewSection
           activeSection={activeSection}
           workspace={workspace}
-          orgName={safeOrgName}
+          orgName={orgName}
           orgPath={orgPath}
           workspacePath={workspacePath}
           latestRun={latestRun}
           latestRunLoading={latestRunLoading}
           latestRunError={latestRunError}
-          canStartRun={permissions.canStartRun}
           canUpdate={permissions.canUpdate}
           canReadVariable={permissions.canReadVariable}
           canReadStateVersions={permissions.canReadStateVersions}
@@ -1574,37 +1553,19 @@ export function WorkspaceDetail({ section }: Readonly<{ readonly section?: Works
           projectName={projectName}
         />
 
-        <AccessSections
-          activeSection={activeSection}
-          workspace={workspace}
-          orgName={safeOrgName}
-          canReadStateVersions={permissions.canReadStateVersions}
-          canWriteStateVersions={permissions.canWriteStateVersions}
-          canReadVariable={permissions.canReadVariable}
-        />
-        <CollabSections
-          activeSection={activeSection}
-          updateOnlySection={updateOnlySection}
-          canUpdate={permissions.canUpdate}
-          workspace={workspace}
-          orgName={safeOrgName}
-        />
-        <OpsSections
-          activeSection={activeSection}
-          canUpdate={permissions.canUpdate}
-          workspace={workspace}
-          orgName={safeOrgName}
-          onWorkspaceSaved={handleWorkspaceSaved}
-        />
-        <SystemSections
-          activeSection={activeSection}
-          workspace={workspace}
-          orgName={safeOrgName}
-          onWorkspaceSaved={handleWorkspaceSaved}
-          onDeleted={(): void => {
-            void navigate(`${orgPath}/workspaces`, { replace: true });
-          }}
-        />
+        <Suspense fallback={<Spinner aria-label="Loading workspace section" />}>
+          <WorkspaceContent
+            key={workspace.id}
+            section={activeSection}
+            permissions={permissions}
+            workspace={workspace}
+            orgName={orgName}
+            onWorkspaceSaved={handleWorkspaceSaved}
+            onDeleted={(): void => {
+              void navigate(`${orgPath}/workspaces`, { replace: true });
+            }}
+          />
+        </Suspense>
         <LockingSection
           activeSection={activeSection}
           workspace={workspace}

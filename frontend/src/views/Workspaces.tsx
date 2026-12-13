@@ -1,6 +1,25 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
-import { Bookmark, Columns3, Pencil, Plus, Rows3, Star, Tags, Trash2, X } from "lucide-react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import {
+  Activity,
+  Bookmark,
+  Boxes,
+  CircleAlert,
+  Columns3,
+  Download,
+  Folder,
+  GitBranch,
+  LockKeyhole,
+  Pencil,
+  Plus,
+  Rows3,
+  Search,
+  SlidersHorizontal,
+  Star,
+  Tags,
+  Trash2,
+  X,
+} from "lucide-react";
 
 import { useSyncedSearchParam } from "@/hooks/useSyncedSearchParam";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -34,9 +53,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import type { TableDensity } from "@/components/ui/table";
 import { TableSkeleton } from "@/components/ui/table-skeleton";
 import { toast } from "@/components/ui/toast";
+import { fetchNavigationData } from "@/lib/navigation-data";
 import { fetchAllApiPages, fetchApi } from "@/lib/api";
 import { getTablePreferences, setTablePreferences } from "@/lib/table-preferences";
-import { getPinnedWorkspaces, isWorkspacePinned, setWorkspacePinned } from "@/lib/workspace-shortcuts";
+import { getPinnedWorkspaces, setWorkspacePinned, subscribeWorkspaceShortcuts } from "@/lib/workspace-shortcuts";
 import { deleteView, getSavedViews, saveView, type SavedView } from "@/lib/saved-views";
 import { cn, formatDateTime, formatRelativeTime } from "@/lib/utils";
 import { PageHeader, PageShell } from "@/components/PageHeader";
@@ -45,12 +65,12 @@ import { WorkspaceRepositoryLink } from "@/components/WorkspaceRepositoryLink";
 type Project = Readonly<{ id: string; attributes: Readonly<{ name: string }> }>;
 
 /** Toggleable table columns. "workspace" is always shown. */
-const WORKSPACE_TABLE_COLUMNS: readonly { id: string; label: string }[] = [
-  { id: "repository", label: "Repository" },
-  { id: "tags", label: "Tags" },
-  { id: "project", label: "Project" },
-  { id: "latest-change", label: "Latest change" },
-  { id: "status", label: "Status" },
+const WORKSPACE_TABLE_COLUMNS: readonly { id: string; label: string; width: string }[] = [
+  { id: "status", label: "Status", width: "w-[16%]" },
+  { id: "latest-change", label: "Latest change", width: "w-[20%]" },
+  { id: "project", label: "Project", width: "w-[12%]" },
+  { id: "repository", label: "Repository", width: "w-[16%]" },
+  { id: "tags", label: "Tags", width: "w-[12%]" },
 ];
 
 function defaultVisibleColumns(): string[] {
@@ -99,16 +119,20 @@ type RunSummary = Readonly<{
     message?: string | null;
     status: string;
   }>;
-  relationships: Readonly<{ workspace: Readonly<{ data: Readonly<{ id: string }> }> }>;
 }>;
 
 const WORKSPACE_PAGE_SIZE = 50;
+const workspaceFields = new URLSearchParams({
+  "fields[workspaces]": "name,locked,permissions,tag-names,vcs-repo,project,current-run",
+  "fields[runs]": "created-at,message,status",
+}).toString();
+type WorkspaceSummary = Readonly<{ total: number; locked: number; "run-statuses": Readonly<Record<string, number>> }>;
 type WorkspacePage = Readonly<{
   data: Workspace[];
   included?: RunSummary[];
   meta?: Readonly<{
     pagination?: Readonly<{ "total-count"?: number; "total-pages"?: number }>;
-    "workspace-summary"?: Readonly<{ total: number; locked: number; "run-statuses": Readonly<Record<string, number>> }>;
+    "workspace-summary"?: WorkspaceSummary;
   }>;
 }>;
 
@@ -164,275 +188,319 @@ function runsByWorkspace(
   return byWorkspace;
 }
 
-type ResolvedWorkspacePage = Readonly<
-  | { kind: "redirect"; page: number }
-  | {
-      kind: "ready";
-      workspaces: Workspace[];
-      latestRuns: ReadonlyMap<string, RunSummary>;
-      matchingCount: number;
-      pageCount: number;
-      totalsUnavailable: boolean;
-      totalWorkspaceCount: number;
-      lockedWorkspaceCount: number;
-      runStatusCounts: Readonly<Record<string, number>>;
-    }
->;
+type ReadyPage = Readonly<{
+  workspaces: Workspace[];
+  latestRuns: ReadonlyMap<string, RunSummary>;
+  matchingCount: number;
+  pageCount: number;
+  summary: WorkspaceSummary | undefined;
+}>;
 
-function readyWorkspacePage(result: WorkspacePage, pages: number): Extract<ResolvedWorkspacePage, { kind: "ready" }> {
-  const summary = result.meta?.["workspace-summary"];
+function resolveWorkspacePage(result: WorkspacePage): ReadyPage {
+  if (!Array.isArray(result.data)) throw new Error("The server returned an invalid workspace page.");
   return {
-    kind: "ready",
     workspaces: result.data,
     latestRuns: runsByWorkspace({ workspaces: result.data, runs: result.included ?? [] }),
     matchingCount: result.meta?.pagination?.["total-count"] ?? result.data.length,
-    pageCount: pages,
-    totalsUnavailable: summary === undefined,
-    totalWorkspaceCount: summary?.total ?? 0,
-    lockedWorkspaceCount: summary?.locked ?? 0,
-    runStatusCounts: summary?.["run-statuses"] ?? {},
+    pageCount: Math.max(1, result.meta?.pagination?.["total-pages"] ?? 1),
+    summary: result.meta?.["workspace-summary"],
   };
 }
 
-function resolveWorkspacePage(result: WorkspacePage, page: number): ResolvedWorkspacePage {
-  const pages = result.meta?.pagination?.["total-pages"] ?? 1;
-  if (page > pages && pages > 0) return { kind: "redirect", page: pages };
-  if (!Array.isArray(result.data)) throw new Error("The server returned an invalid workspace page.");
-  return readyWorkspacePage(result, pages);
-}
-
-function WorkspaceNameCell({
-  workspace,
-  orgName,
-  pinned,
-  onTogglePin,
+function WorkspaceRunCells({
+  run,
+  workspacePath,
+  showStatus,
+  showChange,
 }: Readonly<{
-  workspace: Workspace;
-  orgName: string;
-  pinned: boolean;
-  onTogglePin: () => void;
+  run: RunSummary | undefined;
+  workspacePath: string;
+  showStatus: boolean;
+  showChange: boolean;
 }>): React.JSX.Element {
+  if (run === undefined)
+    return (
+      <>
+        {showStatus && (
+          <TableCell className="col-span-full text-muted-foreground @xl:@max-4xl:col-start-1 @xl:@max-4xl:col-end-2">
+            No runs
+          </TableCell>
+        )}
+        {showChange && <TableCell className="text-muted-foreground @max-4xl:hidden">—</TableCell>}
+      </>
+    );
+  const runPath = `${workspacePath}/runs/${encodeURIComponent(run.id)}`;
+  const message = run.attributes.message?.trim() ?? "";
+  const created = run.attributes["created-at"];
+  const badge = <StatusBadge status={run.attributes.status} className="whitespace-normal [overflow-wrap:anywhere]" />;
   return (
-    <TableCell className="sticky left-0 z-10 bg-card">
-      <div className="flex items-center gap-2">
-        <Link
-          to={`/app/${encodeURIComponent(orgName)}/workspaces/${encodeURIComponent(workspace.attributes.name)}`}
-          className="font-semibold text-primary hover:underline"
-        >
-          {workspace.attributes.name}
-        </Link>
-        {workspace.attributes.locked === true && <Badge variant="outline">Locked</Badge>}
-        <Button
-          variant="ghost"
-          size="sm"
-          className="h-6 w-6 p-0"
-          aria-label={pinned ? `Unpin ${workspace.attributes.name}` : `Pin ${workspace.attributes.name}`}
-          title={pinned ? "Unpin from sidebar shortcuts" : "Pin to sidebar shortcuts"}
-          onClick={onTogglePin}
-        >
-          <Star
-            className={cn("size-3.5", pinned ? "fill-warning text-warning" : "text-muted-foreground")}
-            aria-hidden="true"
-          />
-        </Button>
-      </div>
-    </TableCell>
+    <>
+      {showStatus && (
+        <TableCell className="col-span-full @max-4xl:mb-1 @xl:@max-4xl:col-start-1 @xl:@max-4xl:col-end-2">
+          {showChange ? (
+            badge
+          ) : (
+            <Link to={runPath} title={message}>
+              {badge}
+            </Link>
+          )}
+        </TableCell>
+      )}
+      {showChange && (
+        <TableCell className="col-span-full @max-4xl:mb-1 @xl:@max-4xl:col-start-1 @xl:@max-4xl:col-end-2">
+          <Link to={runPath} title={message} className="group/change block">
+            <span className="block truncate group-hover/change:text-primary group-hover/change:underline underline-offset-4">
+              {message === "" ? "Manual run" : message}
+            </span>
+            {created !== undefined && created !== "" && (
+              <time
+                className="block text-xs text-muted-foreground"
+                dateTime={created}
+                title={formatDateTime(created, "")}
+              >
+                {formatRelativeTime(created)}
+              </time>
+            )}
+          </Link>
+        </TableCell>
+      )}
+    </>
   );
 }
 
 function WorkspaceTagsCell({ tags }: Readonly<{ tags: readonly string[] }>): React.JSX.Element {
   return (
-    <TableCell>
-      <div className="flex max-w-56 flex-wrap gap-1">
+    <TableCell
+      className={cn(
+        "col-span-full @max-4xl:mt-1 @xl:@max-4xl:col-start-2 @xl:@max-4xl:col-end-3 @xl:@max-4xl:row-start-3",
+        tags.length === 0 && "@max-4xl:hidden",
+      )}
+    >
+      <div className="flex flex-wrap gap-1">
         {tags.map(
           (tag): React.JSX.Element => (
-            <Badge key={tag} variant="secondary" className="max-w-48 truncate">
-              {tag}
+            <Badge key={tag} variant="secondary" title={tag}>
+              <span className="truncate">{tag}</span>
             </Badge>
           ),
         )}
-        {tags.length === 0 && <span className="text-muted-foreground">None</span>}
+        {tags.length === 0 && <span className="text-muted-foreground">—</span>}
       </div>
     </TableCell>
   );
 }
 
-function WorkspaceProjectCell({
-  projectId,
-  projectName,
+function getProjectId(workspace: Workspace): string | undefined {
+  return workspace.relationships?.project?.data?.id;
+}
+
+function WorkspaceMetadataCells({
+  workspace,
   orgName,
+  projectNames,
+  visibleColumns,
 }: Readonly<{
-  projectId: string | undefined;
-  projectName: string;
+  workspace: Workspace;
   orgName: string;
+  projectNames: ReadonlyMap<string, string>;
+  visibleColumns: readonly string[];
 }>): React.JSX.Element {
+  const { "vcs-repo": repo, "tag-names": tags = [] } = workspace.attributes;
+  const hasRepository = (repo?.identifier ?? "") !== "";
+  const projectId = getProjectId(workspace);
+  const projectName = projectId === undefined ? undefined : (projectNames.get(projectId) ?? projectId);
   return (
-    <TableCell>
-      {projectId === undefined ? (
-        projectName
-      ) : (
-        <Link
-          to={`/app/${encodeURIComponent(orgName)}/projects/${encodeURIComponent(projectId)}`}
-          className="text-primary hover:underline"
+    <>
+      {visibleColumns.includes("project") && (
+        <TableCell
+          className={cn(
+            "col-span-full @max-4xl:text-sm @xl:@max-4xl:col-start-2 @xl:@max-4xl:col-end-3 @xl:@max-4xl:row-start-1",
+            projectId === undefined && "@max-4xl:hidden",
+          )}
         >
-          {projectName}
-        </Link>
+          {projectId === undefined ? (
+            <span className="text-muted-foreground">—</span>
+          ) : (
+            <>
+              <Folder aria-label="Project" className="mr-2 inline-block size-3.5 text-muted-foreground @4xl:hidden" />
+              <Link
+                to={`/app/${encodeURIComponent(orgName)}/projects/${encodeURIComponent(projectId)}`}
+                className="inline-block max-w-[calc(100%-4rem)] truncate align-bottom text-muted-foreground hover:text-primary hover:underline underline-offset-4 @4xl:max-w-full"
+                title={projectName}
+              >
+                {projectName}
+              </Link>
+            </>
+          )}
+        </TableCell>
       )}
-    </TableCell>
+      {visibleColumns.includes("repository") && (
+        <TableCell
+          className={cn(
+            "col-span-full @max-4xl:text-sm @xl:@max-4xl:col-start-2 @xl:@max-4xl:col-end-3 @xl:@max-4xl:row-start-2",
+            !hasRepository && "@max-4xl:hidden",
+          )}
+        >
+          <div className="flex items-center gap-2">
+            <GitBranch aria-label="Repository" className="size-3.5 shrink-0 text-muted-foreground @4xl:hidden" />
+            {hasRepository ? <WorkspaceRepositoryLink repo={repo} /> : <span className="text-muted-foreground">—</span>}
+          </div>
+        </TableCell>
+      )}
+      {visibleColumns.includes("tags") && <WorkspaceTagsCell tags={tags} />}
+    </>
   );
 }
 
-function RunCreatedAt({ created }: Readonly<{ created: string | undefined }>): React.JSX.Element | null {
-  if (created === undefined || created === "") return null;
-  return (
-    <p className="text-xs text-muted-foreground" title={formatDateTime(created, "")}>
-      {formatRelativeTime(created)}
-    </p>
-  );
-}
-
-function WorkspaceLatestChangeCell({ run }: Readonly<{ run: RunSummary | undefined }>): React.JSX.Element {
-  if (run === undefined) {
-    return (
-      <TableCell>
-        <span className="text-muted-foreground">—</span>
-      </TableCell>
-    );
-  }
-  return (
-    <TableCell>
-      <div className="max-w-64">
-        <p className="truncate text-sm">{run.attributes.message ?? "Manual run"}</p>
-        <RunCreatedAt created={run.attributes["created-at"]} />
-      </div>
-    </TableCell>
-  );
-}
-
-function WorkspaceStatusCell({ run }: Readonly<{ run: RunSummary | undefined }>): React.JSX.Element {
-  if (run === undefined) {
-    return (
-      <TableCell>
-        <span className="text-muted-foreground">No runs</span>
-      </TableCell>
-    );
-  }
-  return (
-    <TableCell>
-      <StatusBadge status={run.attributes.status} />
-    </TableCell>
-  );
-}
-
-function WorkspaceManageCell({
-  workspaceName,
-  canTag,
+const WorkspaceRow = memo(function WorkspaceRow({
+  workspace,
+  orgName,
+  projectNames,
+  run,
+  visibleColumns,
+  pinned,
   onTags,
 }: Readonly<{
-  workspaceName: string;
-  canTag: boolean;
-  onTags: () => void;
+  workspace: Workspace;
+  orgName: string;
+  projectNames: ReadonlyMap<string, string>;
+  run: RunSummary | undefined;
+  visibleColumns: readonly string[];
+  pinned: boolean;
+  onTags: (workspace: Workspace) => void;
 }>): React.JSX.Element {
+  const { name, locked, permissions } = workspace.attributes;
+  const workspacePath = `/app/${encodeURIComponent(orgName)}/workspaces/${encodeURIComponent(name)}`;
+  const canTag = permissions?.["can-update"] === true;
+
   return (
-    <TableCell className="text-right">
-      {canTag ? (
-        <Button variant="ghost" size="sm" aria-label={`Manage tags for ${workspaceName}`} onClick={onTags}>
-          <Tags data-icon="inline-start" />
-          Tags
-        </Button>
-      ) : (
-        <span className="text-muted-foreground">—</span>
-      )}
-    </TableCell>
+    <TableRow className="group/row gap-x-5 @max-4xl:grid @max-4xl:grid-cols-[minmax(0,1fr)_auto] @xl:@max-4xl:grid-cols-[minmax(0,1fr)_minmax(0,.85fr)_auto] @max-4xl:items-center @max-4xl:px-4 @max-4xl:[&>td]:min-w-0 @max-4xl:[&>td]:px-0 @max-4xl:[&>td]:py-0.5">
+      <TableCell className="row-start-1 col-start-1 @4xl:sticky @4xl:left-0 @4xl:z-10 @4xl:bg-card @4xl:group-hover/row:bg-muted">
+        <div className="flex items-center gap-2">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            className="-ml-2 @max-4xl:size-10"
+            aria-label={pinned ? `Unpin ${name}` : `Pin ${name}`}
+            title={pinned ? "Unpin from sidebar shortcuts" : "Pin to sidebar shortcuts"}
+            onClick={(): void => {
+              setWorkspacePinned(orgName, name, !pinned);
+            }}
+          >
+            <Star
+              className={cn("size-4", pinned ? "fill-warning text-warning-text" : "text-muted-foreground")}
+              aria-hidden="true"
+            />
+          </Button>
+          <Link
+            to={workspacePath}
+            title={name}
+            className="min-w-0 font-semibold text-foreground hover:text-primary hover:underline underline-offset-4 @max-4xl:whitespace-normal @max-4xl:[overflow-wrap:anywhere] @4xl:truncate"
+          >
+            {name}
+          </Link>
+          {locked === true && (
+            <span title="Locked" className="text-warning-text">
+              <LockKeyhole className="size-4" aria-hidden="true" />
+              <span className="sr-only">Locked</span>
+            </span>
+          )}
+        </div>
+      </TableCell>
+
+      <WorkspaceRunCells
+        run={run}
+        workspacePath={workspacePath}
+        showStatus={visibleColumns.includes("status")}
+        showChange={visibleColumns.includes("latest-change")}
+      />
+      <WorkspaceMetadataCells
+        workspace={workspace}
+        orgName={orgName}
+        projectNames={projectNames}
+        visibleColumns={visibleColumns}
+      />
+      <TableCell className="col-start-2 row-start-1 text-right @xl:@max-4xl:col-start-3">
+        {canTag && (
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            className="text-muted-foreground @max-4xl:size-10"
+            title="Manage tags"
+            aria-label={`Manage tags for ${name}`}
+            onClick={(): void => {
+              onTags(workspace);
+            }}
+          >
+            <Tags aria-hidden="true" />
+          </Button>
+        )}
+      </TableCell>
+    </TableRow>
   );
-}
+});
 
 function WorkspaceTotalsBar({
   hasFilters,
-  totalsUnavailable,
-  totalWorkspaceCount,
-  activeRunsCount,
-  attentionNeededCount,
-  lockedWorkspaceCount,
+  summary,
   statusFilter,
   onClearFilters,
   onToggleStatus,
 }: Readonly<{
   hasFilters: boolean;
-  totalsUnavailable: boolean;
-  totalWorkspaceCount: number;
-  activeRunsCount: number;
-  attentionNeededCount: number;
-  lockedWorkspaceCount: number;
+  summary: WorkspaceSummary | undefined;
   statusFilter: string;
   onClearFilters: () => void;
   onToggleStatus: (status: string) => void;
 }>): React.JSX.Element {
+  const sum = (statuses: readonly string[]): number =>
+    statuses.reduce((count, status): number => count + (summary?.["run-statuses"][status] ?? 0), 0);
   return (
-    <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-      <button
-        type="button"
-        aria-pressed={!hasFilters}
-        onClick={onClearFilters}
-        className={cn(
-          "text-left rounded-xl border bg-card p-4 text-card-foreground shadow-2xs transition-colors hover:border-primary/40 hover:bg-muted/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer",
-          !hasFilters && "border-primary/50 bg-primary/5 ring-1 ring-primary/30",
-        )}
-      >
-        <div className="text-xs font-medium text-muted-foreground">Total Workspaces</div>
-        <div className="mt-1 tabular-nums text-2xl font-bold">{totalsUnavailable ? "—" : totalWorkspaceCount}</div>
-      </button>
-      <button
-        type="button"
-        aria-pressed={statusFilter === "running"}
-        onClick={(): void => {
-          onToggleStatus("running");
-        }}
-        className={cn(
-          "text-left rounded-xl border bg-card p-4 text-card-foreground shadow-2xs transition-colors hover:border-primary/40 hover:bg-muted/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer",
-          statusFilter === "running" && "border-primary/50 bg-primary/5 ring-1 ring-primary/30",
-        )}
-      >
-        <div className="text-xs font-medium text-muted-foreground">Active Runs</div>
-        <div className="mt-1 tabular-nums text-2xl font-bold text-primary">
-          {totalsUnavailable ? "—" : activeRunsCount}
-        </div>
-      </button>
-      <button
-        type="button"
-        aria-pressed={statusFilter === "attention"}
-        onClick={(): void => {
-          onToggleStatus("attention");
-        }}
-        className={cn(
-          "text-left rounded-xl border bg-card p-4 text-card-foreground shadow-2xs transition-colors hover:border-destructive/40 hover:bg-muted/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer",
-          statusFilter === "attention" && "border-destructive/50 bg-destructive/5 ring-1 ring-destructive/30",
-        )}
-      >
-        <div className="text-xs font-medium text-muted-foreground">Attention Needed</div>
-        <div
-          className={cn(
-            "mt-1 tabular-nums text-2xl font-bold",
-            !totalsUnavailable && attentionNeededCount > 0 ? "text-destructive" : "",
-          )}
-        >
-          {totalsUnavailable ? "—" : attentionNeededCount}
-        </div>
-      </button>
-      <button
-        type="button"
-        aria-pressed={statusFilter === "locked"}
-        onClick={(): void => {
-          onToggleStatus("locked");
-        }}
-        className={cn(
-          "text-left rounded-xl border bg-card p-4 text-card-foreground shadow-2xs transition-colors hover:border-warning/40 hover:bg-muted/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer",
-          statusFilter === "locked" && "border-warning/50 bg-warning/5 ring-1 ring-warning/30",
-        )}
-      >
-        <div className="text-xs font-medium text-muted-foreground">Locked Workspaces</div>
-        <div className="mt-1 tabular-nums text-2xl font-bold">{totalsUnavailable ? "—" : lockedWorkspaceCount}</div>
-      </button>
+    <div
+      role="group"
+      aria-label="Organization totals and quick filters"
+      className="grid grid-cols-2 gap-1 border-b p-2 @4xl:flex @4xl:gap-2 @4xl:px-4"
+    >
+      {[
+        { label: "Total Workspaces", status: "", count: summary?.total ?? 0, icon: Boxes },
+        { label: "Active Runs", status: "running", count: sum(runStatusFilters.running), icon: Activity },
+        { label: "Attention Needed", status: "attention", count: sum(runStatusFilters.attention), icon: CircleAlert },
+        { label: "Locked Workspaces", status: "locked", count: summary?.locked ?? 0, icon: LockKeyhole },
+      ].map(({ label, status, count, icon }): React.JSX.Element => {
+        const Icon = icon;
+        const alert = status === "attention" && count > 0;
+        const selected = status === "" ? !hasFilters : statusFilter === status;
+        return (
+          <Button
+            key={status}
+            variant="ghost"
+            aria-pressed={selected}
+            onClick={
+              status === ""
+                ? onClearFilters
+                : (): void => {
+                    onToggleStatus(status);
+                  }
+            }
+            className={cn(
+              "h-auto min-h-10 min-w-0 shrink justify-start gap-2 whitespace-normal px-2 py-2 text-left text-xs text-muted-foreground @5xl:px-3 @5xl:text-sm",
+              selected && "bg-accent text-accent-foreground hover:bg-accent hover:text-accent-foreground",
+            )}
+          >
+            <Icon aria-hidden="true" className={cn("@max-lg:hidden", alert && "text-destructive")} />
+            <span>{label}</span>
+            <span
+              className={cn(
+                "ml-auto min-w-5 rounded-md bg-muted px-1.5 py-0.5 text-center text-xs tabular-nums font-semibold text-foreground",
+                selected && "bg-card text-accent-foreground",
+                alert && "bg-destructive/10 text-destructive",
+              )}
+            >
+              {summary === undefined ? "—" : count}
+            </span>
+          </Button>
+        );
+      })}
     </div>
   );
 }
@@ -451,9 +519,6 @@ function WorkspaceFilterBar({
   projects,
   sort,
   onSortChange,
-  exportProgress,
-  onExport,
-  onCancelExport,
   hasFilters,
   onClearFilters,
   onOpenSaveView,
@@ -475,9 +540,6 @@ function WorkspaceFilterBar({
   projects: Project[];
   sort: string;
   onSortChange: (value: string) => void;
-  exportProgress: number | null;
-  onExport: () => void;
-  onCancelExport: () => void;
   hasFilters: boolean;
   onClearFilters: () => void;
   onOpenSaveView: () => void;
@@ -486,29 +548,33 @@ function WorkspaceFilterBar({
   visibleColumns: readonly string[];
   onToggleColumn: (columnId: string, checked: boolean) => void;
 }>): React.JSX.Element {
+  const [expanded, setExpanded] = useState(false);
+  const hasSecondaryFilter = statusFilter !== "" || projectFilter !== "" || sort !== "name";
   return (
-    <section aria-label="Workspace filters" className="flex flex-wrap items-center gap-3">
+    <section aria-label="Workspace filters" className="flex flex-wrap items-center gap-2 border-b p-3 @4xl:px-4">
       {savedViews.length > 0 && (
         <div className="flex w-full flex-wrap items-center gap-2">
-          <span className="text-sm font-medium">Saved views:</span>
+          <span className="text-sm font-medium">Saved views</span>
           {savedViews.map(
             (view): React.JSX.Element => (
-              <span key={view.name} className="inline-flex items-center gap-1">
+              <span key={view.name} className="inline-flex min-w-0 max-w-full items-center gap-1">
                 <Button
                   variant={activeViewName === view.name ? "secondary" : "outline"}
                   size="sm"
-                  className="h-7 px-2 text-xs"
+                  className="min-w-0 shrink px-2 text-xs"
                   onClick={(): void => {
                     onApplySavedView(view);
                   }}
                   aria-pressed={activeViewName === view.name}
                 >
-                  {view.name}
+                  <span className="truncate" title={view.name}>
+                    {view.name}
+                  </span>
                 </Button>
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="h-7 w-6 p-0 text-muted-foreground hover:text-destructive"
+                  className="size-8 p-0 text-muted-foreground hover:text-destructive"
                   aria-label={`Delete saved view ${view.name}`}
                   onClick={(): void => {
                     onDeleteSavedView(view.name);
@@ -521,291 +587,255 @@ function WorkspaceFilterBar({
           )}
         </div>
       )}
-      <Input
-        id="workspace-search"
-        name="workspace-search"
-        type="search"
-        autoComplete="off"
-        aria-label="Search workspaces"
-        placeholder="Search by workspace name or tag…"
-        className="min-w-[9rem] max-w-md flex-1"
-        value={search}
-        onInput={(event: React.SyntheticEvent<HTMLInputElement>): void => {
-          onSearchChange(event.currentTarget.value);
-        }}
-      />
-      <div className="w-36 shrink-0">
-        <Select
-          id="workspace-status-filter"
-          name="status"
-          aria-label="Status filter"
-          value={statusFilter}
-          onValueChange={(value: string): void => {
-            onStatusFilterChange(value);
-          }}
-        >
-          <option value="">All statuses</option>
-          <option value="attention">Needs attention</option>
-          <option value="errored">Errored</option>
-          <option value="running">Running</option>
-          <option value="locked">Locked</option>
-          <option value="on-hold">On hold</option>
-          <option value="completed">Completed</option>
-        </Select>
-      </div>
-      <div className="w-36 shrink-0">
-        <Select
-          id="workspace-project-filter"
-          name="project"
-          aria-label="Project filter"
-          value={projectFilter}
-          onValueChange={(value: string): void => {
-            onProjectFilterChange(value);
-          }}
-        >
-          <option value="">All projects</option>
-          {projects.map(
-            (project): React.JSX.Element => (
-              <option key={project.id} value={project.id}>
-                {project.attributes.name}
-              </option>
-            ),
-          )}
-        </Select>
-      </div>
-      <Select aria-label="Workspace sort order" value={sort} onValueChange={onSortChange} className="w-36">
-        <option value="name">Name A–Z</option>
-        <option value="-name">Name Z–A</option>
-      </Select>
-      <div className="ml-auto flex shrink-0 items-center gap-1.5">
-        <Button size="sm" variant="outline" disabled={exportProgress !== null} onClick={onExport}>
-          Export matching workspaces
-        </Button>
-        {exportProgress !== null && (
-          <>
-            <span role="status" className="text-xs">
-              Exported {exportProgress} workspaces…
-            </span>
-            <Button size="sm" variant="ghost" onClick={onCancelExport}>
-              Cancel export
-            </Button>
-          </>
-        )}
-        <Button size="sm" variant="ghost" disabled={!hasFilters} onClick={onClearFilters}>
-          <X data-icon="inline-start" />
-          Clear
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          aria-label="Save current filters as a view"
-          title="Save current filters as a named view"
-          onClick={onOpenSaveView}
-        >
-          <Bookmark data-icon="inline-start" />
-          Save view
-        </Button>
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            render={
-              <Button
-                size="sm"
-                variant="outline"
-                aria-label="Choose visible columns"
-                title="Choose which columns are visible"
-              >
-                <Columns3 data-icon="inline-start" />
-                Columns
-              </Button>
-            }
-          />
-          <DropdownMenuContent align="end" className="w-52">
-            <DropdownMenuGroup>
-              <DropdownMenuLabel>Visible columns</DropdownMenuLabel>
-              <DropdownMenuSeparator />
-              {WORKSPACE_TABLE_COLUMNS.map(
-                (column): React.JSX.Element => (
-                  <DropdownMenuCheckboxItem
-                    key={column.id}
-                    checked={visibleColumns.includes(column.id)}
-                    onCheckedChange={(checked: boolean): void => {
-                      onToggleColumn(column.id, checked);
-                    }}
-                  >
-                    {column.label}
-                  </DropdownMenuCheckboxItem>
-                ),
-              )}
-            </DropdownMenuGroup>
-          </DropdownMenuContent>
-        </DropdownMenu>
-        <Button
-          size="sm"
-          variant="outline"
-          aria-label={density === "dense" ? "Switch to comfortable table density" : "Switch to dense table density"}
-          title={density === "dense" ? "Dense rows (click for comfortable)" : "Comfortable rows (click for dense)"}
-          onClick={onToggleDensity}
-        >
-          <Rows3 data-icon="inline-start" />
-          {density === "dense" ? "Dense" : "Comfortable"}
-        </Button>
-      </div>
-    </section>
-  );
-}
-
-function WorkspaceTableEmptyState({
-  tableColumnCount,
-  hasFilters,
-  canManageWorkspaces,
-  onClearFilters,
-  onCreate,
-}: Readonly<{
-  tableColumnCount: number;
-  hasFilters: boolean;
-  canManageWorkspaces: boolean;
-  onClearFilters: () => void;
-  onCreate: () => void;
-}>): React.JSX.Element {
-  return (
-    <TableRow>
-      <TableCell colSpan={tableColumnCount} className="py-4 text-center text-muted-foreground">
-        <EmptyState
-          compact
-          illustration={hasFilters ? undefined : "empty"}
-          title={hasFilters ? "No workspaces match the current filters" : "No workspaces yet"}
-          description={
-            hasFilters
-              ? "Clear or adjust the filters to see more workspaces."
-              : canManageWorkspaces
-                ? "Create your first workspace to get started."
-                : "No workspaces are available in this organization."
-          }
-          {...(hasFilters
-            ? { actionLabel: "Clear filters", onAction: onClearFilters }
-            : canManageWorkspaces
-              ? // The CTA was missing in exactly the case that needed
-                // it most: an organization with no workspaces at all.
-                {
-                  actionLabel: "New workspace",
-                  onAction: onCreate,
-                  docsHref: "/app/docs/workspaces",
-                }
-              : { docsHref: "/app/docs/workspaces" })}
+      <div className="relative min-w-0 flex-1">
+        <Search
+          aria-hidden="true"
+          className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
         />
-      </TableCell>
-    </TableRow>
+        <Input
+          id="workspace-search"
+          name="workspace-search"
+          type="search"
+          autoComplete="off"
+          aria-label="Search workspaces"
+          placeholder="Find a name or tag"
+          className="pl-9"
+          value={search}
+          onInput={(event: React.SyntheticEvent<HTMLInputElement>): void => {
+            onSearchChange(event.currentTarget.value);
+          }}
+        />
+      </div>
+      <Button
+        variant="outline"
+        className={cn("@4xl:hidden px-3", hasSecondaryFilter && "bg-accent text-accent-foreground border-primary/30")}
+        aria-expanded={expanded}
+        aria-controls="workspace-options"
+        aria-label="Filters and display options"
+        onClick={(): void => {
+          setExpanded(!expanded);
+        }}
+      >
+        <SlidersHorizontal aria-hidden="true" />
+        <span className="@max-xs:sr-only">Filters</span>
+      </Button>
+      <div
+        id="workspace-options"
+        className={cn(
+          "grid w-full grid-cols-2 items-center gap-2 @4xl:flex @4xl:w-auto",
+          !expanded && "@max-4xl:hidden",
+        )}
+      >
+        <div className="@max-sm:col-span-full @4xl:w-40">
+          <Select
+            id="workspace-status-filter"
+            name="status"
+            aria-label="Status filter"
+            value={statusFilter}
+            onValueChange={onStatusFilterChange}
+          >
+            <option value="">All statuses</option>
+            <option value="attention">Needs attention</option>
+            <option value="errored">Errored</option>
+            <option value="running">Running</option>
+            <option value="locked">Locked</option>
+            <option value="on-hold">On hold</option>
+            <option value="completed">Completed</option>
+          </Select>
+        </div>
+        <div className="@max-sm:col-span-full @4xl:w-36">
+          <Select
+            id="workspace-project-filter"
+            name="project"
+            aria-label="Project filter"
+            value={projectFilter}
+            onValueChange={onProjectFilterChange}
+          >
+            <option value="">All projects</option>
+            {projects.map(
+              (project): React.JSX.Element => (
+                <option key={project.id} value={project.id}>
+                  {project.attributes.name}
+                </option>
+              ),
+            )}
+          </Select>
+        </div>
+        <Select aria-label="Workspace sort order" value={sort} onValueChange={onSortChange} className="@4xl:w-28">
+          <option value="name">Name A–Z</option>
+          <option value="-name">Name Z–A</option>
+        </Select>
+        <div className="flex justify-end items-center gap-1 @4xl:border-l @4xl:pl-2">
+          <Button
+            size="icon"
+            variant="ghost"
+            aria-label="Save current filters as a view"
+            title="Save current filters as a named view"
+            onClick={onOpenSaveView}
+          >
+            <Bookmark aria-hidden="true" />
+          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  aria-label="Choose visible columns"
+                  title="Choose which columns are visible"
+                >
+                  <Columns3 aria-hidden="true" />
+                </Button>
+              }
+            />
+            <DropdownMenuContent align="end" className="w-52">
+              <DropdownMenuGroup>
+                <DropdownMenuLabel>Visible columns</DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                {WORKSPACE_TABLE_COLUMNS.map(
+                  (column): React.JSX.Element => (
+                    <DropdownMenuCheckboxItem
+                      key={column.id}
+                      checked={visibleColumns.includes(column.id)}
+                      onCheckedChange={(checked: boolean): void => {
+                        onToggleColumn(column.id, checked);
+                      }}
+                    >
+                      {column.label}
+                    </DropdownMenuCheckboxItem>
+                  ),
+                )}
+              </DropdownMenuGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <Button
+            size="icon"
+            variant="ghost"
+            aria-label={density === "dense" ? "Switch to comfortable table density" : "Switch to dense table density"}
+            aria-pressed={density === "dense"}
+            title={density === "dense" ? "Dense rows (click for comfortable)" : "Comfortable rows (click for dense)"}
+            onClick={onToggleDensity}
+          >
+            <Rows3 aria-hidden="true" />
+          </Button>
+        </div>
+      </div>
+      {hasFilters && (
+        <Button size="sm" variant="ghost" onClick={onClearFilters} className="@max-4xl:order-last @max-4xl:basis-full">
+          <X data-icon="inline-start" /> Clear
+        </Button>
+      )}
+    </section>
   );
 }
 
 function WorkspaceTable({
   visibleColumns,
-  tableColumnCount,
-  loading,
-  loadError,
-  hasFilters,
-  canManageWorkspaces,
+  pages,
   visibleWorkspaces,
   renderRow,
-  matchingCount,
-  totalOnPage,
-  page,
-  pageCount,
-  onPrevPage,
-  onNextPage,
-  pageBusy,
-  onRetry,
   density,
   onClearFilters,
-  onCreate,
 }: Readonly<{
   visibleColumns: readonly string[];
-  tableColumnCount: number;
-  loading: boolean;
-  loadError: string;
-  hasFilters: boolean;
-  canManageWorkspaces: boolean;
+  pages: ReturnType<typeof useWorkspacePage>;
   visibleWorkspaces: readonly Workspace[];
   renderRow: (workspace: Workspace) => React.JSX.Element;
-  matchingCount: number;
-  totalOnPage: number;
-  page: number;
-  pageCount: number;
-  onPrevPage: () => void;
-  onNextPage: () => void;
-  pageBusy: boolean;
-  onRetry: () => void;
   density: TableDensity;
   onClearFilters: () => void;
-  onCreate: () => void;
 }>): React.JSX.Element {
+  const {
+    loading,
+    loadError,
+    page,
+    setPage,
+    refresh,
+    results: { pageCount, matchingCount },
+  } = pages;
+  const columns = WORKSPACE_TABLE_COLUMNS.filter(({ id }): boolean => visibleColumns.includes(id));
+  if (loading) return <TableSkeleton label="Loading workspaces" rows={4} cols={columns.length + 2} />;
+  if (loadError !== "")
+    return (
+      <div role="alert" className="[overflow-wrap:anywhere]">
+        <EmptyState
+          illustration="interrupted"
+          title="Workspace data is unavailable"
+          description={loadError}
+          actionLabel="Try again"
+          onAction={refresh}
+        />
+      </div>
+    );
+  if (visibleWorkspaces.length === 0)
+    return (
+      <EmptyState
+        title="No workspaces match the current filters"
+        description="Try a different name or tag, or clear all filters."
+        actionLabel="Clear filters"
+        onAction={onClearFilters}
+      />
+    );
   return (
     <>
-      <div className="overflow-x-auto rounded-lg border bg-card shadow-sm">
-        <Table className="w-full" density={density}>
-          <TableHeader>
-            <TableRow>
-              <TableHead className="sticky left-0 z-10 bg-card">Workspace</TableHead>
-              {visibleColumns.includes("repository") && <TableHead>Repository</TableHead>}
-              {visibleColumns.includes("tags") && <TableHead>Tags</TableHead>}
-              {visibleColumns.includes("project") && <TableHead>Project</TableHead>}
-              {visibleColumns.includes("latest-change") && <TableHead>Latest change</TableHead>}
-              {visibleColumns.includes("status") && <TableHead>Status</TableHead>}
-              <TableHead className="text-right">Manage</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {loading ? (
-              <TableRow>
-                <TableCell colSpan={tableColumnCount} className="p-0">
-                  <TableSkeleton rows={4} cols={tableColumnCount} />
-                </TableCell>
-              </TableRow>
-            ) : loadError !== "" && visibleWorkspaces.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={tableColumnCount}>
-                  {/* Pointed at a "Try again" control further up the page that
-                      the user may have scrolled past; offer one here. */}
-                  <EmptyState
-                    compact
-                    illustration="interrupted"
-                    headingLevel="h3"
-                    title="Workspace data is unavailable"
-                    description="The list could not be loaded because the connection was interrupted. Try again when the service is reachable."
-                    actionLabel="Try again"
-                    onAction={onRetry}
-                  />
-                </TableCell>
-              </TableRow>
-            ) : visibleWorkspaces.length === 0 ? (
-              <WorkspaceTableEmptyState
-                tableColumnCount={tableColumnCount}
-                hasFilters={hasFilters}
-                canManageWorkspaces={canManageWorkspaces}
-                onClearFilters={onClearFilters}
-                onCreate={onCreate}
-              />
-            ) : (
-              visibleWorkspaces.map(renderRow)
+      <Table
+        density={density}
+        aria-label="Workspaces"
+        className="@max-4xl:block @4xl:table-fixed @4xl:[&_:is(td,th)]:px-3"
+      >
+        <TableHeader className="bg-muted @max-4xl:sr-only">
+          <TableRow>
+            <TableHead className="sticky left-0 z-10 bg-muted">Workspace</TableHead>
+            {columns.map(
+              ({ id, label, width }): React.JSX.Element => (
+                <TableHead key={id} className={width}>
+                  {label}
+                </TableHead>
+              ),
             )}
-          </TableBody>
-        </Table>
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t px-4 py-3 text-xs text-muted-foreground">
-          <span>
-            {matchingCount} matching workspaces · {totalOnPage} on this page
-          </span>
+            <TableHead className="w-14 text-right">
+              <span className="sr-only">Manage</span>
+            </TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody
+          className={cn("@max-4xl:block", density === "dense" ? "@max-4xl:[&>tr]:py-1" : "@max-4xl:[&>tr]:py-3")}
+        >
+          {visibleWorkspaces.map(renderRow)}
+        </TableBody>
+      </Table>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3 text-xs text-muted-foreground">
+        <span role="status">
+          {pageCount > 1 &&
+            `${(page - 1) * WORKSPACE_PAGE_SIZE + 1}–${(page - 1) * WORKSPACE_PAGE_SIZE + visibleWorkspaces.length} of `}
+          {matchingCount} {matchingCount === 1 ? "workspace" : "workspaces"}
+        </span>
+        {pageCount > 1 && (
           <nav aria-label="Workspace pagination" className="flex items-center gap-2">
-            <Button variant="ghost" size="sm" disabled={pageBusy || page <= 1} onClick={onPrevPage}>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={page <= 1}
+              onClick={(): void => {
+                setPage(page - 1);
+              }}
+            >
               Previous
             </Button>
             <span aria-current="page">
               Page {page} of {pageCount}
             </span>
-            <Button variant="ghost" size="sm" disabled={pageBusy || page >= pageCount} onClick={onNextPage}>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={page >= pageCount}
+              onClick={(): void => {
+                setPage(page + 1);
+              }}
+            >
               Next
             </Button>
           </nav>
-        </div>
+        )}
       </div>
     </>
   );
@@ -813,165 +843,269 @@ function WorkspaceTable({
 
 function TagManagerDialog({
   tagWorkspace,
-  tagKey,
-  onTagKeyChange,
-  tagValue,
-  onTagValueChange,
-  editingTagKey,
-  tagBindings,
-  savingTag,
-  onSubmit,
-  onCancelEdit,
-  onEditTag,
-  onDeleteTag,
   onClose,
-}: Readonly<{
-  tagWorkspace: Workspace | null;
-  tagKey: string;
-  onTagKeyChange: (value: string) => void;
-  tagValue: string;
-  onTagValueChange: (value: string) => void;
-  editingTagKey: string | null;
-  tagBindings: readonly TagBinding[];
-  savingTag: boolean;
-  onSubmit: (event: React.SyntheticEvent) => void;
-  onCancelEdit: () => void;
-  onEditTag: (tag: TagBinding) => void;
-  onDeleteTag: (tag: TagBinding) => void;
-  onClose: () => void;
-}>): React.JSX.Element {
+  onUpdated,
+}: Readonly<{ tagWorkspace: Workspace; onClose: () => void; onUpdated: () => void }>): React.JSX.Element {
+  const [tagBindings, setTagBindings] = useState<TagBinding[] | null>(null);
+  const [tagKey, setTagKey] = useState("");
+  const [tagValue, setTagValue] = useState("");
+  const [editingTagKey, setEditingTagKey] = useState<string | null>(null);
+  const [savingTag, setSavingTag] = useState(false);
+  // Pending tag removal, confirmed through a dialog (issue #588).
+  const [pendingTagDelete, setPendingTagDelete] = useState<TagBinding | null>(null);
+
+  const [tagError, setTagError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const refresh = (): void => {
+    setRevision((previous): number => previous + 1);
+  };
+
+  useEffect((): (() => void) => {
+    const controller = new AbortController();
+    setTagError("");
+    setTagBindings(null);
+    void fetchApi<{ data: TagBinding[] }>(`/workspaces/${encodeURIComponent(tagWorkspace.id)}/tag-bindings`, {
+      signal: controller.signal,
+    })
+      .then(({ data }): void => {
+        if (!Array.isArray(data)) throw new Error("The server returned an invalid list of tags.");
+        if (!controller.signal.aborted) setTagBindings(data);
+      })
+      .catch((error: unknown): void => {
+        if (!controller.signal.aborted) setTagError(error instanceof Error ? error.message : "Check your connection.");
+      });
+    return (): void => {
+      controller.abort();
+    };
+  }, [tagWorkspace.id, revision]);
+  const startEditTag = (tag: TagBinding): void => {
+    setEditingTagKey(tag.attributes.key);
+    setTagKey(tag.attributes.key);
+    setTagValue(tag.attributes.value ?? "");
+  };
+
+  const cancelEditTag = (): void => {
+    setEditingTagKey(null);
+    setTagKey("");
+    setTagValue("");
+  };
+
+  const handleTagDeleteOpenChange = (open: boolean): void => {
+    if (!open) setPendingTagDelete(null);
+  };
+
+  const handleConfirmTagDelete = (): void => {
+    if (pendingTagDelete !== null) void deleteTag(pendingTagDelete);
+  };
+
+  const saveTag = async (event: React.SyntheticEvent): Promise<void> => {
+    event.preventDefault();
+    if (savingTag || tagKey.trim() === "") return;
+    setSavingTag(true);
+    try {
+      await fetchApi(`/workspaces/${encodeURIComponent(tagWorkspace.id)}/tag-bindings`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          data: [
+            {
+              type: "tag-bindings",
+              attributes: { key: tagKey.trim(), value: tagValue.trim() },
+            },
+          ],
+        }),
+      });
+      cancelEditTag();
+      refresh();
+      onUpdated();
+      toast.add({ title: editingTagKey === null ? "Tag added" : "Tag updated", type: "success" });
+    } catch (error: unknown) {
+      toast.add({
+        title: "Could not save tag",
+        description: error instanceof Error ? error.message : "Unknown error",
+        type: "error",
+      });
+    } finally {
+      setSavingTag(false);
+    }
+  };
+
+  const deleteTag = async (tag: TagBinding): Promise<void> => {
+    if (savingTag) return;
+    setSavingTag(true);
+    try {
+      await fetchApi(`/workspaces/${encodeURIComponent(tagWorkspace.id)}/relationships/tags`, {
+        method: "DELETE",
+        body: JSON.stringify({ data: [{ id: tag.attributes.key, type: "tags" }] }),
+      });
+      refresh();
+      onUpdated();
+      if (editingTagKey === tag.attributes.key) cancelEditTag();
+      toast.add({ title: "Tag removed", type: "success" });
+    } catch (error: unknown) {
+      toast.add({
+        title: "Could not remove tag",
+        description: error instanceof Error ? error.message : "Unknown error",
+        type: "error",
+      });
+    } finally {
+      setPendingTagDelete(null);
+      setSavingTag(false);
+    }
+  };
+
+  return (
+    <>
+      <Dialog
+        open
+        onOpenChange={(open: boolean): void => {
+          if (!open) onClose();
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Tags for {tagWorkspace.attributes.name}</DialogTitle>
+            <DialogDescription>Add, update, or remove direct workspace tags.</DialogDescription>
+          </DialogHeader>
+          <form onSubmit={saveTag}>
+            <FieldGroup>
+              <Field>
+                <FieldLabel htmlFor="workspace-tag-key">Key</FieldLabel>
+                <Input
+                  id="workspace-tag-key"
+                  name="tag-key"
+                  autoComplete="off"
+                  value={tagKey}
+                  disabled={savingTag || editingTagKey !== null}
+                  onInput={(event: React.SyntheticEvent<HTMLInputElement>): void => {
+                    setTagKey(event.currentTarget.value);
+                  }}
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="workspace-tag-value">Value</FieldLabel>
+                <Input
+                  id="workspace-tag-value"
+                  name="tag-value"
+                  disabled={savingTag}
+                  autoComplete="off"
+                  value={tagValue}
+                  onInput={(event: React.SyntheticEvent<HTMLInputElement>): void => {
+                    setTagValue(event.currentTarget.value);
+                  }}
+                />
+              </Field>
+            </FieldGroup>
+            <DialogFooter className="mt-4">
+              {editingTagKey !== null && (
+                <Button type="button" variant="ghost" onClick={cancelEditTag}>
+                  Cancel edit
+                </Button>
+              )}
+              <Button type="submit" disabled={tagKey.trim() === "" || savingTag}>
+                {savingTag && <Spinner data-icon="inline-start" />}
+                {editingTagKey === null ? "Add tag" : "Update tag"}
+              </Button>
+            </DialogFooter>
+          </form>
+          {tagError !== "" ? (
+            <div role="alert" className="text-sm text-destructive">
+              <p>Could not load tags. {tagError}</p>
+              <Button variant="outline" size="sm" onClick={refresh}>
+                Try again
+              </Button>
+            </div>
+          ) : tagBindings === null ? (
+            <TableSkeleton label="Loading tags" rows={2} cols={3} />
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Key</TableHead>
+                  <TableHead>Value</TableHead>
+                  <TableHead className="text-right">Actions</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {tagBindings.map(
+                  (tag): React.JSX.Element => (
+                    <TableRow key={tag.id}>
+                      <TableCell className="font-medium">{tag.attributes.key}</TableCell>
+                      <TableCell>{tag.attributes.value ?? ""}</TableCell>
+                      <TableCell>
+                        <div className="flex justify-end gap-1">
+                          <Button
+                            disabled={savingTag}
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={`Edit tag ${tag.attributes.key}`}
+                            onClick={(): void => {
+                              startEditTag(tag);
+                            }}
+                          >
+                            <Pencil />
+                          </Button>
+                          <Button
+                            disabled={savingTag}
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={`Delete tag ${tag.attributes.key}`}
+                            onClick={(): void => {
+                              setPendingTagDelete(tag);
+                            }}
+                          >
+                            <Trash2 />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ),
+                )}
+                {tagBindings.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={3} className="py-6 text-center text-sm text-muted-foreground">
+                      {/* "No direct tags" assumed the reader knew that tags can
+                      also be inherited from a project. Say it instead. */}
+                      No tags set on this workspace itself. Tags from its project, if any, still apply.
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+            </Table>
+          )}
+        </DialogContent>
+      </Dialog>
+      <DeleteTagDialog
+        pendingTagDelete={pendingTagDelete}
+        onOpenChange={handleTagDeleteOpenChange}
+        onConfirm={handleConfirmTagDelete}
+      />
+    </>
+  );
+}
+
+function SaveViewDialog({
+  onClose,
+  onSave,
+}: Readonly<{ onClose: () => void; onSave: (name: string) => void }>): React.JSX.Element {
+  const [viewName, setViewName] = useState("");
+  const submit = (event: React.SyntheticEvent): void => {
+    event.preventDefault();
+    const name = viewName.trim();
+    if (name !== "") onSave(name);
+  };
   return (
     <Dialog
-      open={tagWorkspace !== null}
+      open
       onOpenChange={(open: boolean): void => {
         if (!open) onClose();
       }}
     >
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Tags for {tagWorkspace?.attributes.name}</DialogTitle>
-          <DialogDescription>Add, update, or remove direct workspace tags.</DialogDescription>
-        </DialogHeader>
-        <form onSubmit={onSubmit}>
-          <FieldGroup>
-            <Field>
-              <FieldLabel htmlFor="workspace-tag-key">Key</FieldLabel>
-              <Input
-                id="workspace-tag-key"
-                name="tag-key"
-                autoComplete="off"
-                value={tagKey}
-                disabled={editingTagKey !== null}
-                onInput={(event: React.SyntheticEvent<HTMLInputElement>): void => {
-                  onTagKeyChange(event.currentTarget.value);
-                }}
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="workspace-tag-value">Value</FieldLabel>
-              <Input
-                id="workspace-tag-value"
-                name="tag-value"
-                autoComplete="off"
-                value={tagValue}
-                onInput={(event: React.SyntheticEvent<HTMLInputElement>): void => {
-                  onTagValueChange(event.currentTarget.value);
-                }}
-              />
-            </Field>
-          </FieldGroup>
-          <DialogFooter className="mt-4">
-            {editingTagKey !== null && (
-              <Button type="button" variant="ghost" onClick={onCancelEdit}>
-                Cancel edit
-              </Button>
-            )}
-            <Button type="submit" disabled={tagKey.trim() === "" || savingTag}>
-              {savingTag && <Spinner data-icon="inline-start" />}
-              {editingTagKey === null ? "Add tag" : "Update tag"}
-            </Button>
-          </DialogFooter>
-        </form>
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Key</TableHead>
-              <TableHead>Value</TableHead>
-              <TableHead className="text-right">Actions</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {tagBindings.map(
-              (tag): React.JSX.Element => (
-                <TableRow key={tag.id}>
-                  <TableCell className="font-medium">{tag.attributes.key}</TableCell>
-                  <TableCell>{tag.attributes.value ?? ""}</TableCell>
-                  <TableCell>
-                    <div className="flex justify-end gap-1">
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        aria-label={`Edit tag ${tag.attributes.key}`}
-                        onClick={(): void => {
-                          onEditTag(tag);
-                        }}
-                      >
-                        <Pencil />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        aria-label={`Delete tag ${tag.attributes.key}`}
-                        onClick={(): void => {
-                          onDeleteTag(tag);
-                        }}
-                      >
-                        <Trash2 />
-                      </Button>
-                    </div>
-                  </TableCell>
-                </TableRow>
-              ),
-            )}
-            {tagBindings.length === 0 && (
-              <TableRow>
-                <TableCell colSpan={3} className="py-6 text-center text-sm text-muted-foreground">
-                  {/* "No direct tags" assumed the reader knew that tags can
-                      also be inherited from a project. Say it instead. */}
-                  No tags set on this workspace itself. Tags from its project, if any, still apply.
-                </TableCell>
-              </TableRow>
-            )}
-          </TableBody>
-        </Table>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-function SaveViewDialog({
-  viewDialogOpen,
-  onViewDialogOpenChange,
-  viewName,
-  onViewNameChange,
-  onSubmit,
-  onCancel,
-}: Readonly<{
-  viewDialogOpen: boolean;
-  onViewDialogOpenChange: (open: boolean) => void;
-  viewName: string;
-  onViewNameChange: (value: string) => void;
-  onSubmit: (event: React.SyntheticEvent) => void;
-  onCancel: () => void;
-}>): React.JSX.Element {
-  return (
-    <Dialog open={viewDialogOpen} onOpenChange={onViewDialogOpenChange}>
-      <DialogContent>
-        <DialogHeader>
           <DialogTitle>Save view</DialogTitle>
           <DialogDescription>Save the current search, status, and project filters as a named view.</DialogDescription>
         </DialogHeader>
-        <form onSubmit={onSubmit}>
+        <form onSubmit={submit}>
           <FieldGroup>
             <Field>
               <FieldLabel htmlFor="saved-view-name">View name</FieldLabel>
@@ -982,14 +1116,14 @@ function SaveViewDialog({
                 value={viewName}
                 autoFocus
                 onInput={(event: React.SyntheticEvent<HTMLInputElement>): void => {
-                  onViewNameChange(event.currentTarget.value);
+                  setViewName(event.currentTarget.value);
                 }}
-                placeholder="e.g. Production attention…"
+                placeholder="Production errors"
               />
             </Field>
           </FieldGroup>
           <DialogFooter className="mt-4">
-            <Button type="button" variant="outline" onClick={onCancel}>
+            <Button type="button" variant="outline" onClick={onClose}>
               Cancel
             </Button>
             <Button type="submit" disabled={viewName.trim() === ""}>
@@ -1045,15 +1179,17 @@ function FirstWorkspaceSection({
         title={canManageWorkspaces ? "Create your first workspace" : "No workspaces yet"}
         description={
           canManageWorkspaces
-            ? "A workspace holds the code, state, and history for one part of your infrastructure. Start with your network, a server, or an application. You can organize workspaces into projects later."
+            ? "Keep the state and run history for one part of your setup together. Start with a network, a server, or an app."
             : "Ask an organization owner to create a workspace or give you access to one."
         }
         {...(canManageWorkspaces ? { actionLabel: "New workspace", onAction: onCreate } : {})}
         docsHref="/app/docs/workspaces"
       />
-      <p className="border-t px-6 py-4 text-center text-sm text-muted-foreground">
-        Bring a Git repository or use your existing Terraform or OpenTofu CLI. Plans require your approval by default.
-      </p>
+      {canManageWorkspaces && (
+        <p className="border-t px-6 py-4 text-center text-sm text-muted-foreground">
+          Connect a Git repository or run plans from the Terraform or OpenTofu CLI.
+        </p>
+      )}
     </section>
   );
 }
@@ -1068,35 +1204,107 @@ function hasActiveFilters(
 }
 
 export function Workspaces(): React.JSX.Element {
-  const { orgName: rawOrgName } = useParams<{ orgName: string }>();
-  const orgName = rawOrgName ?? "";
+  const { orgName = "" } = useParams<{ orgName: string }>();
+  // A route change must discard the previous organization's filters, dialogs,
+  // pending requests and permissions together.
+  return <WorkspaceExplorer key={orgName} orgName={orgName} />;
+}
+
+function isFirstWorkspace(
+  loading: boolean,
+  loadError: string,
+  workspaces: readonly Workspace[],
+  hasFilters: boolean,
+): boolean {
+  return !loading && loadError === "" && workspaces.length === 0 && !hasFilters;
+}
+
+function canExport(loading: boolean, loadError: string, count: number, progress: number | null): boolean {
+  return !loading && loadError === "" && count > 0 && progress === null;
+}
+
+const emptyPage = resolveWorkspacePage({ data: [] });
+
+function useWorkspacePage(
+  query: string,
+  typing: boolean,
+  setTyping: (typing: boolean) => void,
+): Readonly<{
+  results: ReadyPage;
+  loading: boolean;
+  loadError: string;
+  page: number;
+  setPage: (page: number) => void;
+  refresh: () => void;
+}> {
+  const [pageState, setPageState] = useState({ query, number: 1 });
+  if (pageState.query !== query) setPageState({ query, number: 1 });
+  const page = pageState.query === query ? pageState.number : 1;
+  const url = `${query}&page[number]=${page}&include=current_run,workspace_summary&${workspaceFields}`;
+  const [response, setResponse] = useState({ url: "", results: emptyPage, error: "" });
+  const [revision, setRevision] = useState(0);
+
+  useEffect((): (() => void) => {
+    if (typing) {
+      // Cancel the old page immediately but only scan names and tags once per burst of typing.
+      const timer = window.setTimeout((): void => {
+        setTyping(false);
+      }, 180);
+      return (): void => {
+        window.clearTimeout(timer);
+      };
+    }
+    const controller = new AbortController();
+    void fetchApi<WorkspacePage>(url, { signal: controller.signal })
+      .then((result): void => {
+        if (controller.signal.aborted) return;
+        const resolved = resolveWorkspacePage(result);
+        if (page > resolved.pageCount) setPageState({ query, number: resolved.pageCount });
+        else setResponse({ url, results: resolved, error: "" });
+      })
+      .catch((error: unknown): void => {
+        if (!controller.signal.aborted)
+          setResponse({
+            url,
+            results: emptyPage,
+            error: error instanceof Error ? error.message : "Could not load workspaces",
+          });
+      });
+    return (): void => {
+      controller.abort();
+    };
+  }, [url, query, page, revision, typing, setTyping]);
+
+  // Keep organization totals stable, but never present an older page as a
+  // match or show the onboarding panel when clearing an empty search.
+  const loading = typing || response.url !== url;
+  return {
+    results: response.results,
+    loading,
+    loadError: loading ? "" : response.error,
+    page,
+    setPage: (number): void => {
+      setPageState({ query, number });
+    },
+    refresh: (): void => {
+      if (response.error !== "") setResponse({ url: "", results: emptyPage, error: "" });
+      setRevision((value): number => value + 1);
+    },
+  };
+}
+
+function WorkspaceExplorer({ orgName }: Readonly<{ orgName: string }>): React.JSX.Element {
   const navigate = useNavigate();
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
-  // Org-wide totals are independent of the status filter; the workspace list
-  // itself is server-filtered when one is active (review item 1.9).
-  const [totalWorkspaceCount, setTotalWorkspaceCount] = useState(0);
-  const [lockedWorkspaceCount, setLockedWorkspaceCount] = useState(0);
-  const [totalsUnavailable, setTotalsUnavailable] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectDataError, setProjectDataError] = useState(false);
-  const [latestRuns, setLatestRuns] = useState<ReadonlyMap<string, RunSummary>>(new Map());
-  const [runStatusCounts, setRunStatusCounts] = useState<Readonly<Record<string, number>>>({});
   const [canManageWorkspaces, setCanManageWorkspaces] = useState(false);
   const [defaultIacBinary, setDefaultIacBinary] = useState("terraform");
   const [defaultTerraformVersion, setDefaultTerraformVersion] = useState("latest");
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState("");
   const [search, setSearch] = useState("");
+  const [typing, setTyping] = useState(false);
   const [statusFilter, setStatusFilter] = useSyncedSearchParam("status", "");
   const [projectFilter, setProjectFilter] = useState("");
   const [sort, setSort] = useState("name");
-  const filterKey = JSON.stringify([orgName, search, statusFilter, projectFilter, sort]);
-  const [pageState, setPageState] = useState({ key: "", number: 1 });
-  if (pageState.key !== filterKey) setPageState({ key: filterKey, number: 1 });
-  const page = pageState.key === filterKey ? pageState.number : 1;
-  const [pageCount, setPageCount] = useState(1);
-  const [matchingCount, setMatchingCount] = useState(0);
-  const loadController = useRef<AbortController | null>(null);
   const exportController = useRef<AbortController | null>(null);
   const [exportProgress, setExportProgress] = useState<number | null>(null);
   const [density, setDensity] = useState<TableDensity>((): TableDensity => {
@@ -1108,17 +1316,18 @@ export function Workspaces(): React.JSX.Element {
   const [visibleColumns, setVisibleColumns] = useState<string[]>(defaultVisibleColumns);
   const [activeViewName, setActiveViewName] = useState("");
   const [viewDialogOpen, setViewDialogOpen] = useState(false);
-  const [viewName, setViewName] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
+  const [params, setParams] = useSearchParams();
+  useEffect((): void => {
+    // Consume the command palette action once, retaining any existing filters.
+    // The dialog only mounts after the organization grants creation rights.
+    if (params.get("new-workspace") !== "true") return;
+    const next = new URLSearchParams(params);
+    next.delete("new-workspace");
+    setParams(next, { replace: true });
+    setCreateOpen(true);
+  }, [params, setParams]);
   const [tagWorkspace, setTagWorkspace] = useState<Workspace | null>(null);
-  const [tagBindings, setTagBindings] = useState<TagBinding[]>([]);
-  const [tagKey, setTagKey] = useState("");
-  const [tagValue, setTagValue] = useState("");
-  const [editingTagKey, setEditingTagKey] = useState<string | null>(null);
-  const [savingTag, setSavingTag] = useState(false);
-  // Pending tag removal, confirmed through a dialog (issue #588).
-  const [pendingTagDelete, setPendingTagDelete] = useState<TagBinding | null>(null);
-
   const workspaceQuery = useMemo((): string => {
     const query = new URLSearchParams({ "page[size]": String(WORKSPACE_PAGE_SIZE), sort });
     if (search.trim() !== "") query.set("search[query]", search.trim());
@@ -1129,59 +1338,18 @@ export function Workspaces(): React.JSX.Element {
     return `/organizations/${encodeURIComponent(orgName)}/workspaces?${query}`;
   }, [orgName, projectFilter, search, sort, statusFilter]);
 
-  const loadData = useCallback(
-    async (quiet = false): Promise<void> => {
-      loadController.current?.abort();
-      const controller = new AbortController();
-      loadController.current = controller;
-      if (!quiet) {
-        setLoading(true);
-        setWorkspaces([]);
-      }
-      setLoadError("");
-      try {
-        const result = await fetchApi<WorkspacePage>(
-          `${workspaceQuery}&page[number]=${page}&include=current_run,workspace_summary`,
-          { signal: controller.signal },
-        );
-        if (controller.signal.aborted) return;
-        const resolved = resolveWorkspacePage(result, page);
-        if (resolved.kind === "redirect") {
-          setPageState({ key: filterKey, number: resolved.page });
-          return;
-        }
-        setWorkspaces(resolved.workspaces);
-        setLatestRuns(resolved.latestRuns);
-        setMatchingCount(resolved.matchingCount);
-        setPageCount(resolved.pageCount);
-        setTotalsUnavailable(resolved.totalsUnavailable);
-        setTotalWorkspaceCount(resolved.totalWorkspaceCount);
-        setLockedWorkspaceCount(resolved.lockedWorkspaceCount);
-        setRunStatusCounts(resolved.runStatusCounts);
-      } catch (error: unknown) {
-        if (controller.signal.aborted) return;
-        setLoadError(error instanceof Error ? error.message : "Could not load workspaces");
-        setTotalsUnavailable(true);
-      } finally {
-        if (!controller.signal.aborted && !quiet) setLoading(false);
-      }
-    },
-    [filterKey, page, workspaceQuery],
-  );
-
-  useEffect((): (() => void) => {
-    if (orgName !== "") void loadData();
-    return (): void => {
-      loadController.current?.abort();
-    };
-  }, [loadData, orgName]);
+  const pages = useWorkspacePage(workspaceQuery, typing, setTyping);
+  const {
+    loading,
+    loadError,
+    refresh,
+    results: { workspaces, latestRuns, matchingCount, summary },
+  } = pages;
 
   // Auxiliary metadata must not hold up the first useful workspace page.
   useEffect((): (() => void) => {
     const controller = new AbortController();
-    setProjects([]);
-    setCanManageWorkspaces(false);
-    setProjectDataError(false);
+
     void fetchAllApiPages<Project>(
       `/organizations/${encodeURIComponent(orgName)}/projects?page%5Bsize%5D=100`,
       controller.signal,
@@ -1192,14 +1360,14 @@ export function Workspaces(): React.JSX.Element {
       .catch((): void => {
         if (!controller.signal.aborted) setProjectDataError(true);
       });
-    void fetchApi<{ data?: Organization }>(`/organizations/${encodeURIComponent(orgName)}`, {
+    void fetchNavigationData<{ data?: Organization }>(`/organizations/${encodeURIComponent(orgName)}`, {
       signal: controller.signal,
     })
       .then((response): void => {
         if (controller.signal.aborted) return;
         const attributes = response.data?.attributes;
         setCanManageWorkspaces(attributes?.permissions?.["can-manage-workspaces"] === true);
-        setDefaultIacBinary(attributes?.["default-iac-binary"] === "terraform" ? "terraform" : "tofu");
+        setDefaultIacBinary(attributes?.["default-iac-binary"] === "tofu" ? "tofu" : "terraform");
         const version = attributes?.["default-terraform-version"];
         setDefaultTerraformVersion(typeof version === "string" && version !== "" ? version : "latest");
       })
@@ -1226,6 +1394,7 @@ export function Workspaces(): React.JSX.Element {
     try {
       const query = new URL(workspaceQuery, "http://terrence.local");
       query.searchParams.set("page[size]", "100");
+      query.searchParams.set("fields[workspaces]", "name,locked,tag-names,project");
       const result = await fetchAllApiPages<Workspace>(`${query.pathname}${query.search}`, controller.signal, {
         onProgress: (records): void => {
           if (!controller.signal.aborted) setExportProgress(records);
@@ -1243,7 +1412,7 @@ export function Workspaces(): React.JSX.Element {
                   id: workspace.id,
                   name: workspace.attributes.name,
                   locked: workspace.attributes.locked === true,
-                  projectId: workspace.relationships?.project?.data?.id ?? null,
+                  projectId: getProjectId(workspace) ?? null,
                   tags: workspace.attributes["tag-names"] ?? [],
                 }),
               ),
@@ -1284,32 +1453,26 @@ export function Workspaces(): React.JSX.Element {
     setTablePreferences("workspaces", { density, visibleColumns });
   }, [density, visibleColumns]);
 
-  // Saved views are org-scoped, so refresh them when the org changes.
-  useEffect((): void => {
-    setSavedViews(getSavedViews(orgName));
-    setActiveViewName("");
-  }, [orgName]);
+  useEffect(
+    (): (() => void) =>
+      subscribeWorkspaceShortcuts((): void => {
+        setPinsRevision((value: number): number => value + 1);
+      }),
+    [],
+  );
 
   const applySavedView = (view: SavedView): void => {
+    setTyping(false);
     setSearch(view.search);
     setStatusFilter(view.statusFilter);
     setProjectFilter(view.projectFilter);
     setActiveViewName(view.name);
   };
 
-  const handleSaveView = (): void => {
-    const name = viewName.trim();
-    if (name === "") return;
-    const updated = saveView(orgName, {
-      name,
-      search,
-      statusFilter,
-      projectFilter,
-    });
-    setSavedViews(updated);
+  const handleSaveView = (name: string): void => {
+    setSavedViews(saveView(orgName, { name, search, statusFilter, projectFilter }));
     setActiveViewName(name);
     setViewDialogOpen(false);
-    setViewName("");
   };
 
   const handleDeleteView = (name: string): void => {
@@ -1318,12 +1481,17 @@ export function Workspaces(): React.JSX.Element {
     if (activeViewName === name) setActiveViewName("");
   };
 
+  const pinnedNames = useMemo(
+    (): ReadonlySet<string> =>
+      new Set(
+        getPinnedWorkspaces()
+          .filter((entry): boolean => entry.orgName === orgName)
+          .map((entry): string => entry.workspaceName),
+      ),
+    [orgName, pinsRevision],
+  );
   const visibleWorkspaces = useMemo((): Workspace[] => {
-    const pinnedNames = new Set(
-      getPinnedWorkspaces()
-        .filter((entry): boolean => entry.orgName === orgName)
-        .map((entry): string => entry.workspaceName),
-    );
+    if (pinnedNames.size === 0) return workspaces;
     const matches = [...workspaces];
     // Pinned shortcuts float to the top of this page; all other rows retain API order.
     return matches.sort((a, b): number => {
@@ -1332,138 +1500,22 @@ export function Workspaces(): React.JSX.Element {
       if (aPinned === bPinned) return 0;
       return aPinned ? -1 : 1;
     });
-  }, [orgName, pinsRevision, workspaces]);
+  }, [pinnedNames, workspaces]);
 
-  const activeRunsCount = runStatusFilters.running.reduce(
-    (total, status): number => total + (runStatusCounts[status] ?? 0),
-    0,
+  const projectNames = useMemo(
+    (): ReadonlyMap<string, string> =>
+      new Map(projects.map(({ id, attributes }): [string, string] => [id, attributes.name])),
+    [projects],
   );
-  const attentionNeededCount = runStatusFilters.attention.reduce(
-    (total, status): number => total + (runStatusCounts[status] ?? 0),
-    0,
-  );
-
-  const loadTags = async (workspace: Workspace): Promise<void> => {
-    try {
-      // SAFETY: the fixture matches the JSON:API envelope the component consumes.
-      const response = (await fetchApi(`/workspaces/${workspace.id}/tag-bindings`)) as { data?: TagBinding[] };
-      setTagBindings(Array.isArray(response.data) ? response.data : []);
-    } catch (error: unknown) {
-      toast.add({
-        title: "Could not load tags",
-        description: error instanceof Error ? error.message : "Unknown error",
-        type: "error",
-      });
-    }
-  };
-
-  const openTags = (workspace: Workspace): void => {
-    setTagWorkspace(workspace);
-    setTagKey("");
-    setTagValue("");
-    setEditingTagKey(null);
-    setTagBindings([]);
-    void loadTags(workspace);
-  };
-
-  const startEditTag = (tag: TagBinding): void => {
-    setEditingTagKey(tag.attributes.key);
-    setTagKey(tag.attributes.key);
-    setTagValue(tag.attributes.value ?? "");
-  };
-
-  const cancelEditTag = (): void => {
-    setEditingTagKey(null);
-    setTagKey("");
-    setTagValue("");
-  };
-
-  const handleTagDeleteOpenChange = (open: boolean): void => {
-    if (!open) setPendingTagDelete(null);
-  };
-
-  const handleConfirmTagDelete = (): void => {
-    if (pendingTagDelete !== null) void deleteTag(pendingTagDelete);
-  };
-
-  const handleViewDialogOpenChange = (open: boolean): void => {
-    setViewDialogOpen(open);
-    if (!open) setViewName("");
-  };
-
-  const handleSaveViewSubmit = (event: React.SyntheticEvent): void => {
-    event.preventDefault();
-    handleSaveView();
-  };
-
-  const saveTag = async (event: React.SyntheticEvent): Promise<void> => {
-    event.preventDefault();
-    if (tagWorkspace === null || tagKey.trim() === "") return;
-    setSavingTag(true);
-    try {
-      await fetchApi(`/workspaces/${tagWorkspace.id}/tag-bindings`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          data: [
-            {
-              type: "tag-bindings",
-              attributes: { key: tagKey.trim(), value: tagValue.trim() },
-            },
-          ],
-        }),
-      });
-      setTagKey("");
-      setTagValue("");
-      setEditingTagKey(null);
-      await Promise.all([loadTags(tagWorkspace), loadData(true)]);
-      toast.add({ title: editingTagKey === null ? "Tag added" : "Tag updated", type: "success" });
-    } catch (error: unknown) {
-      toast.add({
-        title: "Could not save tag",
-        description: error instanceof Error ? error.message : "Unknown error",
-        type: "error",
-      });
-    } finally {
-      setSavingTag(false);
-    }
-  };
-
-  const deleteTag = async (tag: TagBinding): Promise<void> => {
-    if (tagWorkspace === null) return;
-    try {
-      await fetchApi(`/workspaces/${tagWorkspace.id}/relationships/tags`, {
-        method: "DELETE",
-        body: JSON.stringify({ data: [{ id: tag.attributes.key, type: "tags" }] }),
-      });
-      await Promise.all([loadTags(tagWorkspace), loadData(true)]);
-      toast.add({ title: "Tag removed", type: "success" });
-    } catch (error: unknown) {
-      toast.add({
-        title: "Could not remove tag",
-        description: error instanceof Error ? error.message : "Unknown error",
-        type: "error",
-      });
-    } finally {
-      setPendingTagDelete(null);
-    }
-  };
-
-  const projectName = (workspace: Workspace): string => {
-    const projectId = workspace.relationships?.project?.data?.id;
-    return projects.find((project): boolean => project.id === projectId)?.attributes.name ?? "Unknown project";
-  };
-
   const hasFilters = hasActiveFilters(search, statusFilter, projectFilter, activeViewName);
-  const firstWorkspace = !loading && loadError === "" && workspaces.length === 0 && !hasFilters;
+  const firstWorkspace = isFirstWorkspace(loading, loadError, workspaces, hasFilters);
   const clearFilters = (): void => {
+    setTyping(false);
     setSearch("");
     setStatusFilter("");
     setProjectFilter("");
     setActiveViewName("");
   };
-  const tableColumnCount =
-    WORKSPACE_TABLE_COLUMNS.filter((column): boolean => visibleColumns.includes(column.id)).length + 2;
-
   const toggleStatusFilter = (status: string): void => {
     setStatusFilter(statusFilter === status ? "" : status);
     setActiveViewName("");
@@ -1480,40 +1532,16 @@ export function Workspaces(): React.JSX.Element {
   };
 
   const renderWorkspaceRow = (workspace: Workspace): React.JSX.Element => (
-    <TableRow key={workspace.id}>
-      <WorkspaceNameCell
-        workspace={workspace}
-        orgName={orgName}
-        pinned={isWorkspacePinned(orgName, workspace.attributes.name)}
-        onTogglePin={(): void => {
-          const pinned = isWorkspacePinned(orgName, workspace.attributes.name);
-          setWorkspacePinned(orgName, workspace.attributes.name, !pinned);
-          setPinsRevision((value: number): number => value + 1);
-        }}
-      />
-      {visibleColumns.includes("repository") && (
-        <TableCell className="max-w-64">
-          <WorkspaceRepositoryLink repo={workspace.attributes["vcs-repo"]} />
-        </TableCell>
-      )}
-      {visibleColumns.includes("tags") && <WorkspaceTagsCell tags={workspace.attributes["tag-names"] ?? []} />}
-      {visibleColumns.includes("project") && (
-        <WorkspaceProjectCell
-          projectId={workspace.relationships?.project?.data?.id}
-          projectName={projectName(workspace)}
-          orgName={orgName}
-        />
-      )}
-      {visibleColumns.includes("latest-change") && <WorkspaceLatestChangeCell run={latestRuns.get(workspace.id)} />}
-      {visibleColumns.includes("status") && <WorkspaceStatusCell run={latestRuns.get(workspace.id)} />}
-      <WorkspaceManageCell
-        workspaceName={workspace.attributes.name}
-        canTag={workspace.attributes.permissions?.["can-update"] === true}
-        onTags={(): void => {
-          openTags(workspace);
-        }}
-      />
-    </TableRow>
+    <WorkspaceRow
+      key={workspace.id}
+      workspace={workspace}
+      orgName={orgName}
+      projectNames={projectNames}
+      visibleColumns={visibleColumns}
+      run={latestRuns.get(workspace.id)}
+      pinned={pinnedNames.has(workspace.attributes.name)}
+      onTags={setTagWorkspace}
+    />
   );
 
   return (
@@ -1521,20 +1549,51 @@ export function Workspaces(): React.JSX.Element {
       <PageHeader
         eyebrow={orgName}
         title="Workspaces"
-        description="Review workspace health, current runs, and configuration at a glance."
         action={
-          canManageWorkspaces && !firstWorkspace ? (
-            <Button
-              onClick={(): void => {
-                setCreateOpen(true);
-              }}
-            >
-              <Plus data-icon="inline-start" />
-              New workspace
-            </Button>
+          !firstWorkspace ? (
+            <>
+              <Button
+                variant="outline"
+                aria-label="Export matching workspaces"
+                title="Download matching workspaces as JSON"
+                disabled={!canExport(loading, loadError, matchingCount, exportProgress)}
+                onClick={exportWorkspaces}
+              >
+                <Download aria-hidden="true" />
+                <span className="max-sm:sr-only">Export</span>
+              </Button>
+              {canManageWorkspaces && (
+                <Button
+                  onClick={(): void => {
+                    setCreateOpen(true);
+                  }}
+                >
+                  <Plus data-icon="inline-start" />
+                  New workspace
+                </Button>
+              )}
+            </>
           ) : undefined
         }
       />
+
+      {exportProgress !== null && (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <span role="status" className="text-sm">
+            Exported {exportProgress} workspaces…
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={(): void => {
+              exportController.current?.abort();
+              setExportProgress(null);
+            }}
+          >
+            Cancel export
+          </Button>
+        </div>
+      )}
 
       {firstWorkspace ? (
         <FirstWorkspaceSection
@@ -1544,25 +1603,18 @@ export function Workspaces(): React.JSX.Element {
           }}
         />
       ) : (
-        <>
+        <div className="@container overflow-hidden rounded-xl border bg-card shadow-2xs">
           {/* Organization totals remain visible while filtering. */}
           <WorkspaceTotalsBar
             hasFilters={hasFilters}
-            totalsUnavailable={totalsUnavailable}
-            totalWorkspaceCount={totalWorkspaceCount}
-            activeRunsCount={activeRunsCount}
-            attentionNeededCount={attentionNeededCount}
-            lockedWorkspaceCount={lockedWorkspaceCount}
+            summary={summary}
             statusFilter={statusFilter}
             onClearFilters={clearFilters}
             onToggleStatus={toggleStatusFilter}
           />
 
-          {totalsUnavailable && (
-            <p
-              role="status"
-              className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning"
-            >
+          {summary === undefined && !loading && loadError === "" && (
+            <p role="status" className="border-y border-warning/30 bg-warning/10 px-4 py-2 text-sm text-warning-text">
               Organization-wide workspace totals are unavailable. Try refreshing the list.
             </p>
           )}
@@ -1574,6 +1626,7 @@ export function Workspaces(): React.JSX.Element {
             onDeleteSavedView={handleDeleteView}
             search={search}
             onSearchChange={(value: string): void => {
+              setTyping(value.trim() !== "");
               setSearch(value);
               setActiveViewName("");
             }}
@@ -1590,12 +1643,6 @@ export function Workspaces(): React.JSX.Element {
             projects={projects}
             sort={sort}
             onSortChange={setSort}
-            exportProgress={exportProgress}
-            onExport={exportWorkspaces}
-            onCancelExport={(): void => {
-              exportController.current?.abort();
-              setExportProgress(null);
-            }}
             hasFilters={hasFilters}
             onClearFilters={clearFilters}
             onOpenSaveView={(): void => {
@@ -1608,61 +1655,19 @@ export function Workspaces(): React.JSX.Element {
           />
 
           {projectDataError && (
-            <p
-              role="status"
-              className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning"
-            >
+            <p role="status" className="border-y border-warning/30 bg-warning/10 px-4 py-2 text-sm text-warning-text">
               Projects could not be refreshed. Workspace results are still available.
             </p>
           )}
-          {loadError !== "" && (
-            <div
-              role="alert"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive"
-            >
-              <span>Could not refresh workspaces. {loadError}</span>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={(): void => {
-                  void loadData();
-                }}
-              >
-                Try again
-              </Button>
-            </div>
-          )}
-
           <WorkspaceTable
             visibleColumns={visibleColumns}
-            tableColumnCount={tableColumnCount}
-            loading={loading}
-            loadError={loadError}
-            hasFilters={hasFilters}
-            canManageWorkspaces={canManageWorkspaces}
+            pages={pages}
             visibleWorkspaces={visibleWorkspaces}
             renderRow={renderWorkspaceRow}
-            matchingCount={matchingCount}
-            totalOnPage={workspaces.length}
-            page={page}
-            pageCount={pageCount}
-            onPrevPage={(): void => {
-              setPageState({ key: filterKey, number: page - 1 });
-            }}
-            onNextPage={(): void => {
-              setPageState({ key: filterKey, number: page + 1 });
-            }}
-            pageBusy={loading}
-            onRetry={(): void => {
-              void loadData();
-            }}
             density={density}
             onClearFilters={clearFilters}
-            onCreate={(): void => {
-              setCreateOpen(true);
-            }}
           />
-        </>
+        </div>
       )}
 
       {canManageWorkspaces && (
@@ -1674,45 +1679,30 @@ export function Workspaces(): React.JSX.Element {
           open={createOpen}
           onOpenChange={setCreateOpen}
           onCreated={(created): void => {
-            void loadData();
             void navigate(`/app/${encodeURIComponent(orgName)}/workspaces/${encodeURIComponent(created.name)}`);
           }}
         />
       )}
 
-      <TagManagerDialog
-        tagWorkspace={tagWorkspace}
-        tagKey={tagKey}
-        onTagKeyChange={setTagKey}
-        tagValue={tagValue}
-        onTagValueChange={setTagValue}
-        editingTagKey={editingTagKey}
-        tagBindings={tagBindings}
-        savingTag={savingTag}
-        onSubmit={saveTag}
-        onCancelEdit={cancelEditTag}
-        onEditTag={startEditTag}
-        onDeleteTag={setPendingTagDelete}
-        onClose={(): void => {
-          setTagWorkspace(null);
-        }}
-      />
+      {tagWorkspace !== null && (
+        <TagManagerDialog
+          key={tagWorkspace.id}
+          tagWorkspace={tagWorkspace}
+          onClose={(): void => {
+            setTagWorkspace(null);
+          }}
+          onUpdated={refresh}
+        />
+      )}
 
-      <SaveViewDialog
-        viewDialogOpen={viewDialogOpen}
-        onViewDialogOpenChange={handleViewDialogOpenChange}
-        viewName={viewName}
-        onViewNameChange={setViewName}
-        onSubmit={handleSaveViewSubmit}
-        onCancel={(): void => {
-          setViewDialogOpen(false);
-        }}
-      />
-      <DeleteTagDialog
-        pendingTagDelete={pendingTagDelete}
-        onOpenChange={handleTagDeleteOpenChange}
-        onConfirm={handleConfirmTagDelete}
-      />
+      {viewDialogOpen && (
+        <SaveViewDialog
+          onClose={(): void => {
+            setViewDialogOpen(false);
+          }}
+          onSave={handleSaveView}
+        />
+      )}
     </PageShell>
   );
 }

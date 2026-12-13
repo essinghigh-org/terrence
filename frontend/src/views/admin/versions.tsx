@@ -7,6 +7,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from ".
 import { type DataItem } from "./types";
 export function VersionsAdmin(
   props: Readonly<{
+    saving: boolean;
     handleAddVersion: (event: React.SyntheticEvent) => Promise<void>;
     newVersion: string;
     setNewVersion: React.Dispatch<React.SetStateAction<string>>;
@@ -31,19 +32,21 @@ export function VersionsAdmin(
   } = props;
   return (
     <div className="space-y-6">
-      <TfpolicyVersionsAdmin />
       <Card>
         <CardHeader variant="section">
-          <CardTitle className="text-lg">Register a Terraform version</CardTitle>
+          <CardTitle className="text-base">Register a Terraform version</CardTitle>
           <CardDescription>
             Register a pinned Terraform or OpenTofu binary for workspace execution. A SHA256 checksum is strongly
             recommended when using a custom download URL.
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <form onSubmit={handleAddVersion} className="flex gap-4 items-end">
+          <form
+            onSubmit={handleAddVersion}
+            className="grid items-end gap-4 lg:grid-cols-2 xl:grid-cols-[minmax(7rem,1fr)_minmax(0,2fr)_minmax(0,2fr)_auto]"
+          >
             <div className="space-y-1 flex-1">
-              <label className="text-xs font-medium text-foreground/85" htmlFor="admin-version">
+              <label className="text-sm font-medium" htmlFor="admin-version">
                 Version
               </label>
               <Input
@@ -58,7 +61,7 @@ export function VersionsAdmin(
               />
             </div>
             <div className="space-y-1 flex-1">
-              <label className="text-xs font-medium text-foreground/85" htmlFor="admin-version-url">
+              <label className="text-sm font-medium" htmlFor="admin-version-url">
                 Download URL (optional)
               </label>
               <Input
@@ -73,7 +76,7 @@ export function VersionsAdmin(
               />
             </div>
             <div className="space-y-1 flex-1">
-              <label className="text-xs font-medium text-foreground/85" htmlFor="admin-version-sha">
+              <label className="text-sm font-medium" htmlFor="admin-version-sha">
                 SHA256 (optional)
               </label>
               <Input
@@ -87,15 +90,15 @@ export function VersionsAdmin(
                 }}
               />
             </div>
-            <Button type="submit" className="gap-2">
+            <Button type="submit" disabled={props.saving} className="gap-2">
               <Plus className="h-4 w-4" /> Add version
             </Button>
           </form>
         </CardContent>
       </Card>
-      <Card>
+      <Card className="@container">
         <CardHeader variant="section">
-          <CardTitle className="text-lg">Available Terraform and OpenTofu versions</CardTitle>
+          <CardTitle className="text-base">Available Terraform and OpenTofu versions</CardTitle>
           <CardDescription>
             Workspace settings choose which engine and version constraint to run. Custom binaries are downloaded and
             verified when a URL and checksum are provided.
@@ -103,8 +106,8 @@ export function VersionsAdmin(
         </CardHeader>
         <CardContent>
           <div className="rounded-md border overflow-x-auto">
-            <Table className="w-full text-left text-sm">
-              <TableHeader className="bg-muted border-b text-muted-foreground font-medium">
+            <Table className="@max-3xl:block" scrollLabel="Available versions">
+              <TableHeader className="@max-3xl:sr-only">
                 <TableRow>
                   <TableHead className="px-4 py-3">Version</TableHead>
                   <TableHead className="px-4 py-3">URL</TableHead>
@@ -112,32 +115,36 @@ export function VersionsAdmin(
                   <TableHead className="px-4 py-3">Actions</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody className="divide-y">
+              <TableBody className="@max-3xl:block">
                 {tfVersions.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={4} className="px-4 py-6 text-center text-muted-foreground">
+                    <TableCell colSpan={4} className="px-4 py-6 text-center whitespace-normal text-muted-foreground">
                       No custom versions registered. Defaulting to the latest releases.
                     </TableCell>
                   </TableRow>
                 ) : (
                   tfVersions.map(
                     (v): React.JSX.Element => (
-                      <TableRow key={v.id} className="hover:bg-muted/50">
+                      <TableRow
+                        key={v.id}
+                        className="@max-3xl:grid @max-3xl:grid-cols-[minmax(0,1fr)_auto] @max-3xl:gap-2 @max-3xl:p-3 @max-3xl:*:p-0"
+                      >
                         <TableCell className="px-4 py-3 font-semibold text-foreground">
                           {v.attributes.version}
                         </TableCell>
-                        <TableCell className="px-4 py-3 text-xs text-muted-foreground truncate max-w-xs">
+                        <TableCell className="@3xl:min-w-44 @max-3xl:col-span-2 max-w-xs text-xs text-muted-foreground whitespace-normal break-all">
                           {v.attributes.url ?? "Default download"}
                         </TableCell>
-                        <TableCell className="px-4 py-3 text-xs font-mono text-muted-foreground/70">
-                          {v.attributes.sha != null ? v.attributes.sha.slice(0, 12) + "…" : "—"}
+                        <TableCell className="@3xl:min-w-40 @max-3xl:col-span-2 max-w-56 text-xs font-mono text-muted-foreground whitespace-normal break-all">
+                          {v.attributes.sha ?? "—"}
                         </TableCell>
-                        <TableCell className="px-4 py-3">
+                        <TableCell className="px-4 py-3 @max-3xl:row-start-1 @max-3xl:col-start-2">
                           <Button
                             size="sm"
                             variant="ghost"
                             className="text-destructive hover:text-destructive"
                             aria-label="Delete version"
+                            disabled={props.saving}
                             onClick={(): void => {
                               setVersionToDelete({ id: v.id, label: v.attributes.version ?? v.id });
                             }}
@@ -154,6 +161,7 @@ export function VersionsAdmin(
           </div>
         </CardContent>
       </Card>
+      <TfpolicyVersionsAdmin />
     </div>
   );
 }

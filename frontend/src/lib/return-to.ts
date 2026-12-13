@@ -12,10 +12,11 @@
  * The helper below preserves that state without exposing the PKCE request.
  */
 export function resolveReturnTarget(returnTo: unknown): string {
-  if (typeof returnTo !== "string" || (returnTo !== "/app" && !returnTo.startsWith("/app/"))) return "/app";
-  if (returnTo.startsWith("//")) return "/app";
-  if (/[\r\n]/.test(returnTo) || returnTo.includes("/../")) return "/app";
-  return returnTo;
+  if (typeof returnTo !== "string" || !/^\/app(?:[/?#]|$)/.test(returnTo) || /[\r\n\t]/.test(returnTo)) return "/app";
+  // Match the SSO contract in backend/src/lib/return-target.ts. A browser
+  // location already has a canonical pathname, including escaped characters.
+  const path = returnTo.split(/[?#]/, 1)[0];
+  return new URL(returnTo, "https://terrence.invalid").pathname === path ? returnTo : "/app";
 }
 
 /** Query suffix carried from the login page into SAML/OIDC. OAuth state wins
@@ -45,11 +46,13 @@ export function loginPathWithReturnTo(
   extraParams?: Readonly<Record<string, string>>,
 ): string {
   const target = `${pathname}${search}${hash}`;
-  if (pathname === "/app" || pathname.startsWith("/app/")) {
+  if (resolveReturnTarget(target) === target) {
     const params = new URLSearchParams();
     params.set("returnTo", target);
     if (extraParams !== undefined) {
-      for (const [key, value] of Object.entries(extraParams)) params.set(key, value);
+      for (const [key, value] of Object.entries(extraParams)) {
+        if (key !== "returnTo") params.set(key, value);
+      }
     }
     return `/login?${params.toString()}`;
   }
