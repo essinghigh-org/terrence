@@ -383,17 +383,30 @@ const ProjectField = memo(function ProjectField({
   );
 });
 
+const missingVersion = "Enter a version or constraint, or choose Latest available.";
+
+function engineDefaults(binary?: string, version?: string) {
+  const defaultEngine = binary === "tofu" ? "tofu" : "terraform";
+  const configured = version?.trim() ?? "";
+  // The other engine may not publish the same releases.
+  const versionFor = (engine: string): string =>
+    engine === defaultEngine && configured !== "" ? configured : "latest";
+  return { defaultEngine, versionFor };
+}
+
 const EngineVersionFields = memo(function EngineVersionFields({
   terraformVersion,
+  defaultVersion,
   onTerraformVersionChange,
   catalog,
 }: Readonly<{
   terraformVersion: string;
+  defaultVersion: string;
   onTerraformVersionChange: (value: string) => void;
   catalog: Choices<string>;
 }>): React.JSX.Element {
   return (
-    <div className="flex flex-col gap-1.5">
+    <div className="flex min-w-0 flex-col gap-1.5">
       <label htmlFor="tf-version" className="text-sm font-medium">
         Engine version
       </label>
@@ -404,9 +417,10 @@ const EngineVersionFields = memo(function EngineVersionFields({
         onValueChange={onTerraformVersionChange}
       >
         <SelectItem value="latest">Latest available</SelectItem>
-        {terraformVersion !== "latest" && !catalog.items.includes(terraformVersion) && (
-          <SelectItem value={terraformVersion}>{terraformVersion} (organization default)</SelectItem>
+        {defaultVersion !== "latest" && !catalog.items.includes(defaultVersion) && (
+          <SelectItem value={defaultVersion}>{defaultVersion} (organization default)</SelectItem>
         )}
+        <SelectItem value="custom">Custom…</SelectItem>
         {catalog.items.map(
           (version): React.JSX.Element => (
             <SelectItem key={version} value={version}>
@@ -415,10 +429,11 @@ const EngineVersionFields = memo(function EngineVersionFields({
           ),
         )}
       </Select>
-      {catalog.status === "loading" && <p className="text-xs text-muted-foreground">Loading versions…</p>}
-      {catalog.status !== "loading" && catalog.items.length === 0 && (
+      {terraformVersion !== "custom" && catalog.items.length === 0 && (
         <p role="status" className="text-xs text-muted-foreground">
-          Version list unavailable. You can still create the workspace and pin a version later.
+          {catalog.status === "loading"
+            ? "Loading versions…"
+            : "Version list unavailable. Choose Custom to pin a version."}
         </p>
       )}
     </div>
@@ -461,24 +476,22 @@ function buildCreatePayload(
     vcsRepo: { identifier: string; "github-app-installation-id"?: string; "oauth-token-id"?: string } | undefined;
     projectId: string;
   }>,
-): Record<string, unknown> {
-  const data: Record<string, unknown> = {
+) {
+  return {
+    type: "workspaces",
     attributes: {
       name: input.workspaceName,
       "auto-apply": input.autoApply,
-      ...(input.executionMode === "inherit" ? {} : { "execution-mode": input.executionMode }),
-      ...(input.executionMode === "agent" ? { "agent-pool-id": input.agentPoolId } : {}),
+      "execution-mode": input.executionMode === "inherit" ? undefined : input.executionMode,
+      "agent-pool-id": input.executionMode === "agent" ? input.agentPoolId : undefined,
       "iac-binary": input.iacBinary,
       "terraform-version": input.normalizedVersion,
       source: input.sourceType === "vcs" ? "tfe-api" : input.sourceType,
       "vcs-repo": input.vcsRepo,
     },
-    type: "workspaces",
+    relationships:
+      input.projectId === "" ? undefined : { project: { data: { id: input.projectId, type: "projects" } } },
   };
-  if (input.projectId !== "") {
-    data["relationships"] = { project: { data: { id: input.projectId, type: "projects" } } };
-  }
-  return data;
 }
 
 export function CreateWorkspaceModal(props: Readonly<CreateWorkspaceModalProps>): React.JSX.Element {
@@ -488,14 +501,17 @@ export function CreateWorkspaceModal(props: Readonly<CreateWorkspaceModalProps>)
 
 function WorkspaceDialog(props: Readonly<CreateWorkspaceModalProps>): React.JSX.Element {
   const { orgName, defaultIacBinary, defaultTerraformVersion, projects = [], open, onOpenChange, onCreated } = props;
+  const { defaultEngine, versionFor } = engineDefaults(defaultIacBinary, defaultTerraformVersion);
+  const defaultVersion = versionFor(defaultEngine);
   const runSettings = useRef<HTMLDivElement>(null);
   const draftName = useRef("");
+  const customVersion = useRef<HTMLInputElement>(null);
   const [hasName, setHasName] = useState(false);
   const [pathName, setPathName] = useState("");
   const [projectId, setProjectId] = useState("");
   const [autoApply, setAutoApply] = useState(false);
-  const [iacBinary, setIacBinary] = useState(defaultIacBinary ?? "terraform");
-  const [terraformVersion, setTerraformVersion] = useState(defaultTerraformVersion ?? "latest");
+  const [iacBinary, setIacBinary] = useState(defaultEngine);
+  const [terraformVersion, setTerraformVersion] = useState(defaultVersion);
   const [executionMode, setExecutionMode] = useState("inherit");
   const [agentPoolId, setAgentPoolId] = useState("");
   const [loading, setLoading] = useState(false);
@@ -509,15 +525,11 @@ function WorkspaceDialog(props: Readonly<CreateWorkspaceModalProps>): React.JSX.
   const selectedProject = projects.find((project) =>
     projectId === "" ? project.attributes["is-default"] === true : project.id === projectId,
   );
-  // Sync default engine when defaultIacBinary prop changes or modal opens
   useEffect((): void => {
-    if (open && defaultIacBinary !== undefined && defaultIacBinary !== "") {
-      setIacBinary(defaultIacBinary);
-    }
-    if (open && defaultTerraformVersion !== undefined && defaultTerraformVersion !== "") {
-      setTerraformVersion(defaultTerraformVersion);
-    }
-  }, [defaultIacBinary, defaultTerraformVersion, open]);
+    if (!open) return;
+    setIacBinary(defaultEngine);
+    setTerraformVersion(defaultVersion);
+  }, [defaultEngine, defaultVersion, open]);
 
   useEffect((): void => {
     if (open) {
@@ -549,6 +561,13 @@ function WorkspaceDialog(props: Readonly<CreateWorkspaceModalProps>): React.JSX.
       setSubmitError("Give your workspace a name.");
       return;
     }
+    const normalizedVersion =
+      terraformVersion === "custom" ? (customVersion.current?.value.trim() ?? "") : terraformVersion;
+    if (normalizedVersion === "") {
+      setSubmitError(missingVersion);
+      customVersion.current?.focus();
+      return;
+    }
     if (executionMode === "agent" && !agentPools.pools.some((pool) => pool.id === agentPoolId)) {
       setSubmitError("Choose an agent pool before creating the workspace.");
       return;
@@ -561,9 +580,8 @@ function WorkspaceDialog(props: Readonly<CreateWorkspaceModalProps>): React.JSX.
     }
     setSubmitError("");
     setLoading(true);
-    const normalizedVersion = terraformVersion.trim() !== "" ? terraformVersion.trim() : "latest";
     try {
-      const res = (await fetchApi(`/organizations/${encodeURIComponent(orgName)}/workspaces`, {
+      const res = await fetchApi<{ data: { id: string } }>(`/organizations/${encodeURIComponent(orgName)}/workspaces`, {
         method: "POST",
         body: JSON.stringify({
           data: buildCreatePayload({
@@ -578,7 +596,7 @@ function WorkspaceDialog(props: Readonly<CreateWorkspaceModalProps>): React.JSX.
             projectId,
           }),
         }),
-      })) as { data: { id: string } };
+      });
       onCreated({ id: res.data.id, name: workspaceName });
       onOpenChange(false);
       draftName.current = "";
@@ -587,8 +605,8 @@ function WorkspaceDialog(props: Readonly<CreateWorkspaceModalProps>): React.JSX.
       setAutoApply(false);
       setExecutionMode("inherit");
       setAgentPoolId("");
-      setIacBinary(defaultIacBinary ?? "terraform");
-      setTerraformVersion(defaultTerraformVersion ?? "latest");
+      setIacBinary(defaultEngine);
+      setTerraformVersion(defaultVersion);
       setVcsIdentifier("");
       setVcsConnectionValue("");
       setSourceType("tfe-api");
@@ -687,12 +705,9 @@ function WorkspaceDialog(props: Readonly<CreateWorkspaceModalProps>): React.JSX.
                     name="iac-binary"
                     value={iacBinary}
                     onValueChange={(engine): void => {
-                      // The other engine may not publish the previously selected version.
                       if (engine === iacBinary) return;
                       setIacBinary(engine);
-                      setTerraformVersion(
-                        engine === (defaultIacBinary ?? "terraform") ? (defaultTerraformVersion ?? "latest") : "latest",
-                      );
+                      setTerraformVersion(versionFor(engine));
                     }}
                   >
                     <SelectItem value="tofu">OpenTofu</SelectItem>
@@ -701,9 +716,30 @@ function WorkspaceDialog(props: Readonly<CreateWorkspaceModalProps>): React.JSX.
                 </div>
                 <EngineVersionFields
                   terraformVersion={terraformVersion}
+                  defaultVersion={versionFor(iacBinary)}
                   onTerraformVersionChange={setTerraformVersion}
                   catalog={versions}
                 />
+                {terraformVersion === "custom" && (
+                  <div className="flex min-w-0 flex-col gap-1.5 sm:col-span-2">
+                    <label htmlFor="tf-version-custom" className="text-sm font-medium">
+                      Version or constraint
+                    </label>
+                    <Input
+                      ref={customVersion}
+                      id="tf-version-custom"
+                      name="custom-terraform-version"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      required
+                      aria-invalid={submitError === missingVersion}
+                      aria-describedby={submitError === missingVersion ? "ws-submit-error" : undefined}
+                      placeholder="1.9.3 or ~> 1.6"
+                    />
+                  </div>
+                )}
               </div>
               <div ref={runSettings} className="min-w-0 scroll-mb-4">
                 <Disclosure
@@ -748,7 +784,7 @@ function WorkspaceDialog(props: Readonly<CreateWorkspaceModalProps>): React.JSX.
           </div>
           <div className="max-h-[45dvh] shrink-0 overflow-y-auto border-t bg-muted/30 px-4 py-3 sm:px-6 sm:py-4">
             {submitError !== "" && (
-              <p role="alert" className="mb-3 text-sm text-destructive [overflow-wrap:anywhere]">
+              <p id="ws-submit-error" role="alert" className="mb-3 text-sm text-destructive [overflow-wrap:anywhere]">
                 {submitError}
               </p>
             )}
