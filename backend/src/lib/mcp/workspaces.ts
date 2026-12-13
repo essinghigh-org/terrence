@@ -1,5 +1,5 @@
 import { newResourceId } from "../resource-id";
-import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, or, sql } from "drizzle-orm";
 import { db } from "../../db";
 import { projects, workspaceTags, workspaceVariables, workspaces } from "../../db/schema";
 import {
@@ -8,7 +8,8 @@ import {
   checkWorkspacePermission,
   findAuthorizedWorkspace,
   findWorkspaceByName,
-  workspaceIdsForPermission,
+  workspacePermissionResolver,
+  workspaceFilterSql,
   lockPrincipal,
   ownsWorkspaceLock,
 } from "../utils";
@@ -38,15 +39,16 @@ async function exactWorkspaceResult(
   orgId: string,
   orgName: string,
   exactName: string,
-  allowed: readonly string[] | null,
+  session: McpSession,
 ): Promise<unknown> {
   const ws = await db.query.workspaces.findFirst({
     where: and(eq(workspaces.orgId, orgId), eq(workspaces.name, exactName)),
-    columns: { id: true, name: true, orgId: true, locked: true, createdAt: true },
+    columns: { id: true, name: true, orgId: true, projectId: true, locked: true, createdAt: true },
   });
   if (ws === undefined) return toolBadRequest(`Workspace "${exactName}" not found in org "${orgName}"`);
-  if (allowed !== null && !allowed.includes(ws.id)) return toolError("Not authorized to access this workspace");
-  return ws;
+  if (!(await checkWorkspacePermission(ws, session.userId ?? undefined, session.orgId, session.teamId, "read")))
+    return toolError("Not authorized to access this workspace");
+  return { id: ws.id, name: ws.name, orgId: ws.orgId, locked: ws.locked, createdAt: ws.createdAt };
 }
 
 type WorkspaceCreationOptions = Readonly<{
@@ -309,23 +311,20 @@ export const workspaceTools: readonly McpTool[] = [
       if (!(await checkOrgPermission(session.userId ?? undefined, org.id, "member", session.orgId, session.teamId))) {
         return toolError("Not authorized to access this organization");
       }
-      const authorizedIds = await workspaceIdsForPermission(
+      if (typeof args["name"] === "string") return exactWorkspaceResult(org.id, orgName, args["name"], session);
+      const resolve = await workspacePermissionResolver(
         org.id,
         session.userId ?? undefined,
         session.orgId,
         session.teamId,
-        "read",
       );
-      if (typeof args["name"] === "string") return exactWorkspaceResult(org.id, orgName, args["name"], authorizedIds);
-      // null permits every workspace in this organization. An empty list permits none.
-      if (authorizedIds?.length === 0) return [];
       const search = typeof args["search"] === "string" ? args["search"] : undefined;
       const limit = Math.min(Math.max(Number(args["limit"] ?? 50), 1), 200);
       const offset = Math.max(Number(args["offset"] ?? 0), 0);
       const pattern = search === undefined ? undefined : `%${search.replace(/[\\%_]/g, "\\$&")}%`;
       const where = and(
         eq(workspaces.orgId, org.id),
-        authorizedIds === null ? undefined : inArray(workspaces.id, authorizedIds as string[]),
+        workspaceFilterSql(resolve("read")),
         pattern === undefined ? undefined : sql`${workspaces.name} LIKE ${pattern} ESCAPE '\\'`,
       );
       const rows = await db.query.workspaces.findMany({

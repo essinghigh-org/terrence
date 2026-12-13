@@ -83,7 +83,8 @@ import {
   checkOrgPermission,
   checkWorkspacePermission,
   runAccessForWorkspaces,
-  workspaceIdsForPermission,
+  workspacePermissionResolver,
+  workspaceFilterSql,
 } from "../lib/authorization";
 import { findAuthorizedWorkspace, findAuthorizedRun } from "../lib/authorized-resources";
 import {
@@ -606,6 +607,7 @@ async function includedCostEstimatesForRuns(
 }
 
 type RunRead = Readonly<{
+  workspaceRows: readonly RunWorkspace[];
   origins: ReadonlyMap<string, RunOrigin>;
   linkage: ReadonlyMap<string, RunRelationshipLinkage>;
   included: readonly Record<string, unknown>[];
@@ -659,7 +661,7 @@ async function readRunResources(
     ...relations.evaluations,
     ...costEstimates,
   ];
-  return { origins, linkage: relations.linkage, included };
+  return { workspaceRows: relations.workspaceRows, origins, linkage: relations.linkage, included };
 }
 
 async function notificationConfigurationIds(
@@ -814,7 +816,7 @@ async function actionRunResource(
   teamId: string | null,
 ): Promise<Record<string, unknown>> {
   const [access, configurations, baseline, linkage] = await Promise.all([
-    runAccessForWorkspaces(workspace.orgId, userId, orgId, teamId),
+    runAccessForWorkspaces(workspace.orgId, userId, orgId, teamId, workspace.id),
     configurationsForRuns([run]),
     runDurationBaseline(run),
     linkageForRuns([run], workspace),
@@ -823,7 +825,7 @@ async function actionRunResource(
     run.configurationVersionId === null
       ? undefined
       : originForConfiguration(configurations.get(run.configurationVersionId));
-  return runResource(run, access.forWorkspace(workspace.id), origin, baseline, linkage.get(run.id));
+  return runResource(run, access.forWorkspace(workspace), origin, baseline, linkage.get(run.id));
 }
 
 function safeRunEventDetails(event: AuditItem): Readonly<Record<string, string>> {
@@ -865,8 +867,8 @@ function runHistoryPageOffset(page: Readonly<{ number: number; size: number }>, 
 
 // Keep the organization boundary in the SQL statement. An unrestricted
 // reader should not need to transfer or bind one ID per workspace.
-function authorizedRunFilter(organizationId: string, ids: ReadonlySet<string> | readonly string[] | null): SQL {
-  const scope = and(eq(workspaces.orgId, organizationId), ids === null ? undefined : inArray(workspaces.id, [...ids]));
+function authorizedRunFilter(organizationId: string, visible: SQL | undefined): SQL {
+  const scope = and(eq(workspaces.orgId, organizationId), visible);
   return inArray(runs.workspaceId, db.select({ id: workspaces.id }).from(workspaces).where(scope));
 }
 
@@ -1207,9 +1209,9 @@ async function checkRunCreationGuards(
       },
     };
   }
-  const access = (await runAccessForWorkspaces(workspace.orgId, userId, null, teamId ?? null)).forWorkspace(
-    workspace.id,
-  );
+  const access = (
+    await runAccessForWorkspaces(workspace.orgId, userId, null, teamId ?? null, workspace.id)
+  ).forWorkspace(workspace);
   if (
     !access.apply &&
     (guards.requestedAutoApply === true || guards.allowEmptyApply || guards.operation === "action_only")
@@ -2195,6 +2197,20 @@ async function commitPolicyOverride(input: PolicyOverrideInput): Promise<(typeof
   });
 }
 
+/** The run page already loaded these workspace rows for relationships. */
+function pageAccess(rows: readonly RunWorkspace[], accessFor: OrgRunsScope["accessFor"]): (id: string) => RunAccess {
+  const access = new Map(rows.map((row) => [row.id, accessFor(row)]));
+  return (id: string): RunAccess =>
+    access.get(id) ?? {
+      apply: false,
+      cancel: false,
+      discard: false,
+      admin: false,
+      comment: false,
+      overridePolicy: false,
+    };
+}
+
 function queuePositionResources(
   queue: readonly RunItem[],
   accessFor: (workspaceId: string) => RunAccess,
@@ -2219,7 +2235,7 @@ function queuePositionResources(
 
 type OrgRunsScope = Readonly<{
   visible: SQL;
-  accessFor: (workspaceId: string) => RunAccess;
+  accessFor: (workspace: RunWorkspace) => RunAccess;
   number: number;
   size: number;
 }>;
@@ -2245,16 +2261,17 @@ async function runHistoryPage(
   where: SQL | undefined,
   number: number,
   size: number,
-  accessFor: (workspaceId: string) => RunAccess,
+  accessFor: OrgRunsScope["accessFor"],
   workspace?: RunWorkspace,
 ): Promise<Record<string, unknown>> {
   const [page, countRows] = await Promise.all([
     db.query.runs.findMany({ where, orderBy: parseRunSort(request), limit: size, offset: (number - 1) * size }),
     db.select({ total: count() }).from(runs).where(where),
   ]);
-  const { origins, linkage, included } = await readRunResources(page, request, workspace);
+  const { origins, linkage, included, workspaceRows } = await readRunResources(page, request, workspace);
+  const access = pageAccess(workspaceRows, accessFor);
   const data = page.map((run) =>
-    runResource(run, accessFor(run.workspaceId), origins.get(run.id), undefined, linkage.get(run.id)),
+    runResource(run, access(run.workspaceId), origins.get(run.id), undefined, linkage.get(run.id)),
   );
   return {
     data,
@@ -2595,7 +2612,13 @@ export const runRoutes = new Elysia({ name: "runs" })
         (set as { status: number }).status = 404;
         return { errors: [{ status: "404", title: "Not Found" }] };
       }
-      const access = await runAccessForWorkspaces(workspace.orgId, user?.id, orgId ?? null, teamId ?? null);
+      const access = await runAccessForWorkspaces(
+        workspace.orgId,
+        user?.id,
+        orgId ?? null,
+        teamId ?? null,
+        workspace.id,
+      );
       const { number, size } = pageRequest(request);
       const where = workspaceRunHistoryWhere(request, workspaceId);
       return runHistoryPage(request, where, number, size, access.forWorkspace, workspace);
@@ -2637,13 +2660,13 @@ export const runRoutes = new Elysia({ name: "runs" })
       ]);
       const hasMore = cursorMode && queueWithCursor.length > size;
       const queue = hasMore ? queueWithCursor.slice(0, size) : queueWithCursor;
-      const [pendingBefore, { origins, linkage, included }] = await Promise.all([
+      const [pendingBefore, { origins, linkage, included, workspaceRows }] = await Promise.all([
         countPendingBeforeQueue(visible, queue[0]),
         readRunResources(queue, request),
       ]);
       const data = queuePositionResources(
         queue,
-        accessFor,
+        pageAccess(workspaceRows, accessFor),
         origins,
         linkage,
         (runningRows[0]?.total ?? 0) + pendingBefore,
@@ -2660,7 +2683,9 @@ export const runRoutes = new Elysia({ name: "runs" })
       const { organization } = access;
       const visible = authorizedRunFilter(
         organization.id,
-        await workspaceIdsForPermission(organization.id, user?.id, orgId ?? null, teamId ?? null, "run-read"),
+        workspaceFilterSql(
+          (await workspacePermissionResolver(organization.id, user?.id, orgId ?? null, teamId ?? null))("run-read"),
+        ),
       );
       const counts = await db
         .select({ status: runs.status, total: count() })
@@ -2721,7 +2746,7 @@ export const runRoutes = new Elysia({ name: "runs" })
     const tokenOrgId = orgId ?? null;
     const tokenTeamId = teamId ?? null;
     const [access, { origins, linkage, included }, baseline, recovery, provenance] = await Promise.all([
-      runAccessForWorkspaces(authorized.workspace.orgId, user?.id, tokenOrgId, tokenTeamId),
+      runAccessForWorkspaces(authorized.workspace.orgId, user?.id, tokenOrgId, tokenTeamId, authorized.workspace.id),
       readRunResources([authorized.run], request, authorized.workspace),
       runDurationBaseline(authorized.run),
       runRecoveryAttributes(storageDir, runId),
@@ -2729,7 +2754,7 @@ export const runRoutes = new Elysia({ name: "runs" })
     ]);
     const data = runResource(
       authorized.run,
-      access.forWorkspace(authorized.workspace.id),
+      access.forWorkspace(authorized.workspace),
       origins.get(authorized.run.id),
       baseline,
       linkage.get(authorized.run.id),

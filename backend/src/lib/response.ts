@@ -271,9 +271,9 @@ type WorkspaceParam = DeepReadonly<typeof workspaces.$inferSelect>;
 
 // Project the current summary and its digest in a single indexed lookup per
 // returned workspace. Never fetch state payloads or join the state history.
-export function workspaceResourceCount(visible: boolean | readonly string[]): SQL<number | null> {
+export function workspaceResourceCount(visible: boolean | Readonly<Pick<SQL, "getSQL">>): SQL<number | null> {
   if (visible === false) return sql`NULL`;
-  const allowed = visible === true ? sql`` : sql`AND ${inArray(workspaces.id, [...visible])}`;
+  const allowed = visible === true ? sql`` : sql`AND ${visible}`;
   const pair = isPostgres
     ? sql`json_build_array(sv.state_summary, sv.upload_sha256)::text`
     : sql`json_array(sv.state_summary, sv.upload_sha256)`;

@@ -52,6 +52,7 @@ import {
   workspacePermissionSets,
   type WorkspacePermissionSets,
   workspaceAllows,
+  workspaceFilterSql,
   findAuthorizedWorkspace,
   findWorkspaceByName,
   findLockedInheritedTagKey,
@@ -325,7 +326,7 @@ async function resourcePermissions(
 ): Promise<WorkspaceAccess> {
   // One access-base load for the whole permission matrix instead of one per
   // level (the per-level derivation is pure in-memory afterwards).
-  const sets = await workspacePermissionSets(workspace.orgId, userId, principalOrgId, teamId);
+  const sets = await workspacePermissionSets(workspace.orgId, userId, principalOrgId, teamId, workspace.id);
   const canManageOrgRunTasks = await checkOrganizationPermission(
     workspace.orgId,
     userId,
@@ -333,25 +334,25 @@ async function resourcePermissions(
     teamId,
     "manage-run-tasks",
   );
-  return permissionsForWorkspace(sets, workspace.id, canManageOrgRunTasks);
+  return permissionsForWorkspace(sets, workspace, canManageOrgRunTasks);
 }
 
 function permissionsForWorkspace(
   sets: WorkspacePermissionSets,
-  id: string,
+  workspace: WsItem,
   canManageOrgRunTasks: boolean,
 ): WorkspaceAccess {
   return {
-    canReadRuns: workspaceAllows(sets.runRead, id),
-    canPlan: workspaceAllows(sets.plan, id),
-    canApply: workspaceAllows(sets.apply, id),
-    canLock: workspaceAllows(sets.lock, id),
-    canAdmin: workspaceAllows(sets.admin, id),
-    canWriteVariables: workspaceAllows(sets.variablesWrite, id),
-    canReadVariables: workspaceAllows(sets.variablesRead, id),
-    canReadStateVersions: workspaceAllows(sets.stateRead, id),
-    canWriteStateVersions: workspaceAllows(sets.stateWrite, id),
-    canManageRunTasks: workspaceAllows(sets.runTasks, id) && canManageOrgRunTasks,
+    canReadRuns: workspaceAllows(sets.runRead, workspace),
+    canPlan: workspaceAllows(sets.plan, workspace),
+    canApply: workspaceAllows(sets.apply, workspace),
+    canLock: workspaceAllows(sets.lock, workspace),
+    canAdmin: workspaceAllows(sets.admin, workspace),
+    canWriteVariables: workspaceAllows(sets.variablesWrite, workspace),
+    canReadVariables: workspaceAllows(sets.variablesRead, workspace),
+    canReadStateVersions: workspaceAllows(sets.stateRead, workspace),
+    canWriteStateVersions: workspaceAllows(sets.stateWrite, workspace),
+    canManageRunTasks: workspaceAllows(sets.runTasks, workspace) && canManageOrgRunTasks,
   };
 }
 
@@ -815,20 +816,15 @@ function latestRunField(field: "status" | "id"): SQL<string | null> {
 
 // A workspace grant can be broader than a run grant. Apply the same
 // visibility to summary groups and status filters as to included resources.
-function visibleRunStatus({ read, runRead }: WorkspacePermissionSets): SQL<string | null> {
-  if (runRead === null || (read !== null && [...read].every((id) => runRead.has(id)))) return latestRunField("status");
-  if (runRead.size === 0) return sql`NULL`;
-  return sql`CASE WHEN ${inArray(workspaces.id, [...runRead])} THEN ${latestRunField("status")} END`;
+function visibleRunStatus({ runRead }: WorkspacePermissionSets): SQL<string | null> {
+  const grant = workspaceFilterSql(runRead);
+  return grant === undefined ? latestRunField("status") : sql`CASE WHEN ${grant} THEN ${latestRunField("status")} END`;
 }
 
-function visibleWorkspaceState(
-  params: URLSearchParams,
-  { stateRead }: WorkspacePermissionSets,
-): readonly string[] | boolean {
+function visibleWorkspaceState(params: URLSearchParams, { stateRead }: WorkspacePermissionSets): boolean | SQL {
   const fields = params.get("fields[workspaces]");
   if (fields !== null && !fields.split(",").some((field) => field.trim() === "resource-count")) return false;
-  if (stateRead === null) return true;
-  return stateRead.size > 0 && [...stateRead];
+  return workspaceFilterSql(stateRead) ?? true;
 }
 
 function listFilters(params: URLSearchParams, locked: string | null, status: SQL<string | null>): SQL[] {
@@ -930,10 +926,7 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
       if ("error" in options) return failWorkspaceUpdate(set, 400, options.error);
       const { order, includeSummary, includeCurrentRun, includeEffectiveTags } = options;
       const permSets = await workspacePermissionSets(org.id, actor.actorId, actor.actorOrgId, actor.actorTeamId);
-      const authorizedWhere = and(
-        eq(workspaces.orgId, org.id),
-        permSets.read === null ? undefined : inArray(workspaces.id, [...permSets.read]),
-      );
+      const authorizedWhere = and(eq(workspaces.orgId, org.id), workspaceFilterSql(permSets.read));
       const status = visibleRunStatus(permSets);
       const conditions = listFilters(searchParams, options.locked, status);
       const where = and(authorizedWhere, ...conditions);
@@ -980,7 +973,7 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
       const totalCount = countRows[0]?.total ?? summary.total;
       const rows = wsList.map(({ workspace }) => workspace);
       const runWorkspaceIds = rows
-        .filter(({ id }) => includeCurrentRun && workspaceAllows(permSets.runRead, id))
+        .filter((workspace) => includeCurrentRun && workspaceAllows(permSets.runRead, workspace))
         .map(({ id }) => id);
       const [canManageOrgRunTasks, latestRunRows, tags] = await Promise.all([
         checkOrganizationPermission(org.id, actor.actorId, actor.actorOrgId, actor.actorTeamId, "manage-run-tasks"),
@@ -993,13 +986,13 @@ export const workspaceRoutes = new Elysia({ name: "workspaces" })
           workspaceListResource(
             workspace,
             org.defaultIacBinary,
-            permissionsForWorkspace(permSets, workspace.id, canManageOrgRunTasks),
+            permissionsForWorkspace(permSets, workspace, canManageOrgRunTasks),
             {
               orgName: org.name,
               ...(tags.byWorkspace.get(workspace.id) ?? { tagNames: [] }),
               retention,
               resourceCount,
-              ...(includeCurrentRun && workspaceAllows(permSets.runRead, workspace.id)
+              ...(includeCurrentRun && workspaceAllows(permSets.runRead, workspace)
                 ? { currentRun: currentRuns.get(workspace.id) ?? null }
                 : {}),
             },

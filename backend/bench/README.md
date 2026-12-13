@@ -439,3 +439,23 @@ HTTP status mismatches stop the benchmark.
 The dashboard benefits from the same additional run index as run history.
 Memory sampled after seeding includes the fixture and runtime. Peak RSS
 was 353 → 346 MiB on the dashboard and 186 → 178 MiB on the picker.
+
+## Access to a large project
+
+From `backend`, run `TERRENCE_QUERY_COUNT=1 bun --no-env-file test ./bench/access.bench.ts`.
+For PostgreSQL, point the test harness at a disposable test server. Copy the
+same benchmark into `c199919` for the baseline. Each trial creates 5,000
+workspaces in a shared project and checks the returned IDs or page size and
+total. The table reports the median of five alternating pairs of trials on
+the same host. Each trial measured nine requests after one warmup.
+
+| Authenticated request | SQLite before → after | PostgreSQL before → after | SQL statements |
+|---|---:|---:|---:|
+| Team token, one workspace | 26.29 → 1.37 ms | 26.52 → 1.62 ms | 11 → 9 |
+| Team member, first 50 workspaces | 39.75 → 2.86 ms | 48.29 → 3.83 ms | 13 → 10 |
+| Tag-scoped token, one workspace | 14.80 → 1.09 ms | 22.04 → 1.01 ms | 28 → 8 |
+| Team token, exact MCP name lookup | 20.56 → 0.95 ms | 19.48 → 0.92 ms | 9 → 7 |
+
+The server keeps project grants as project IDs. Single-workspace reads
+inspect only that workspace's tags. Lists still evaluate the token's tag
+expression across the organization before pagination.
