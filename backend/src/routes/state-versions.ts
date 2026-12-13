@@ -789,21 +789,12 @@ async function resolveStateVersionWorkspace(
 }
 
 function resolveStateVersionIdempotency(
-  request: ParamCtx["request"],
-  workspaceId: string,
-  userId: string | undefined,
-  orgId: string | null,
-  teamId: string | null,
+  { request, user, orgId, teamId, run, set }: ParamCtx,
+  scope: string,
   payload: Record<string, unknown>,
-  set: ParamCtx["set"],
 ): Exclude<ReturnType<typeof idempotencyContext>, "invalid"> {
-  const idempotency = idempotencyContext(
-    request,
-    `state-versions:${workspaceId}`,
-    idempotencyPrincipal({ userId, orgId, teamId }),
-    payload,
-    set,
-  );
+  const principal = idempotencyPrincipal({ userId: user?.id, orgId, teamId, runId: run?.runId });
+  const idempotency = idempotencyContext(request, scope, principal, payload, set);
   if (idempotency === "invalid") {
     throw new StateVersionRejected(400, {
       errors: [{ status: "400", title: "Bad Request", detail: "Idempotency-Key must be between 1 and 255 characters" }],
@@ -3223,143 +3214,121 @@ export const stateVersionRoutes = new Elysia({ name: "stateVersions" })
     },
   )
 
-  .post(
-    "/api/v2/workspaces/:workspace_id/state-versions",
-    async ({ params, body, user, orgId, teamId, run, request, set }: ParamCtx): Promise<unknown> => {
-      const workspaceId = params["workspace_id"] ?? "";
-      let idempotencyBegin: Awaited<ReturnType<typeof beginIdempotency>> | undefined;
-      try {
-        const ws = await resolveStateVersionWorkspace(workspaceId, run, user?.id, orgId, teamId);
-        const parsed = parseStateVersionPayload(body);
-        const idempotency = resolveStateVersionIdempotency(
-          request,
-          workspaceId,
-          user?.id,
-          orgId,
-          teamId,
-          parsed.payload,
-          set,
-        );
-        assertStateVersionCreatable(parsed, run, orgId);
-        const bodies = decodeStateVersionBodies(
-          parsed.inlineState,
-          parsed.inlineJsonState,
-          parsed.inlineJsonStateOutputs,
-        );
-        const runId = run?.runId ?? parsed.requestedRunId;
-        const relatedRunCreatedBy = await resolveStateVersionRun(runId, workspaceId);
-        const serial = assertStateVersionSerial(parsed.serial);
-        assertStateVersionWritable(run, ws, user?.id, orgId, teamId, parsed.intermediate);
-        const parsedTerraformState = parseAndAssertStatePayload(
-          bodies.statePayload,
-          parsed.expectedLineage,
-          serial,
-          parsed.attributes["md5"],
-        );
-        idempotencyBegin = await beginIdempotency(idempotency, "state-versions", set);
-        if (idempotencyBegin.kind === "replay")
-          return await replayStateVersion(idempotencyBegin.resourceId, workspaceId, request, idempotencyBegin.body);
-        if (idempotencyBegin.kind === "error") return idempotencyError(idempotencyBegin);
-        await assertStateVersionAdvances(workspaceId, serial, parsedTerraformState, bodies.jsonState);
-        const id = crypto.randomUUID();
-        await insertStateVersionRecord(
-          buildStateVersionInsert({
-            id,
-            workspaceId,
-            serial,
-            parsed,
-            bodies,
-            runId,
-            relatedRunCreatedBy,
-            userId: user?.id,
-            ws,
-          }),
-        );
-        return await completeStateVersionCreation(
+  .post("/api/v2/workspaces/:workspace_id/state-versions", async (context: ParamCtx): Promise<unknown> => {
+    const { params, body, user, orgId, teamId, run, request, set } = context;
+    const workspaceId = params["workspace_id"] ?? "";
+    let idempotencyBegin: Awaited<ReturnType<typeof beginIdempotency>> | undefined;
+    try {
+      const ws = await resolveStateVersionWorkspace(workspaceId, run, user?.id, orgId, teamId);
+      const parsed = parseStateVersionPayload(body);
+      const idempotency = resolveStateVersionIdempotency(context, `state-versions:${workspaceId}`, parsed.payload);
+      assertStateVersionCreatable(parsed, run, orgId);
+      const bodies = decodeStateVersionBodies(
+        parsed.inlineState,
+        parsed.inlineJsonState,
+        parsed.inlineJsonStateOutputs,
+      );
+      const runId = run?.runId ?? parsed.requestedRunId;
+      const relatedRunCreatedBy = await resolveStateVersionRun(runId, workspaceId);
+      const serial = assertStateVersionSerial(parsed.serial);
+      assertStateVersionWritable(run, ws, user?.id, orgId, teamId, parsed.intermediate);
+      const parsedTerraformState = parseAndAssertStatePayload(
+        bodies.statePayload,
+        parsed.expectedLineage,
+        serial,
+        parsed.attributes["md5"],
+      );
+      idempotencyBegin = await beginIdempotency(idempotency, "state-versions", set);
+      if (idempotencyBegin.kind === "replay")
+        return await replayStateVersion(idempotencyBegin.resourceId, workspaceId, request, idempotencyBegin.body);
+      if (idempotencyBegin.kind === "error") return idempotencyError(idempotencyBegin);
+      await assertStateVersionAdvances(workspaceId, serial, parsedTerraformState, bodies.jsonState);
+      const id = crypto.randomUUID();
+      await insertStateVersionRecord(
+        buildStateVersionInsert({
           id,
           workspaceId,
-          request,
-          ws,
-          user?.id,
-          orgId,
-          teamId,
-          set,
-          idempotencyBegin,
-        );
-      } catch (error: unknown) {
-        if (error instanceof StateVersionRejected) {
-          if (idempotencyBegin?.kind === "reserved") await abandonIdempotency(idempotencyBegin.id);
-          (set as { status: number }).status = error.status;
-          return error.body;
-        }
-        throw error;
-      }
-    },
-  )
-  .post(
-    "/api/v2/workspaces/:workspace_id/state-versions/upload",
-    async ({ params, body, user, orgId, teamId, run, request, set }: ParamCtx): Promise<unknown> => {
-      const workspaceId = params["workspace_id"] ?? "";
-      try {
-        const ws = await resolveUploadWorkspace(workspaceId, run, user?.id, orgId, teamId);
-        const rawState = await readUploadState(body, request);
-        const { parsed, incomingSerial } = parseUploadState(rawState);
-        assertUploadMd5(request, rawState);
-        const contentMd5 = request.headers.get("content-md5");
-        const idempotency = idempotencyContext(
-          request,
-          `state-versions-upload:${workspaceId}`,
-          idempotencyPrincipal({ userId: user?.id, orgId, teamId, runId: run?.runId }),
-          { rawState, contentMd5 },
-          set,
-        );
-        if (idempotency === "invalid") {
-          return {
-            errors: [
-              { status: "400", title: "Bad Request", detail: "Idempotency-Key must be between 1 and 255 characters" },
-            ],
-          };
-        }
-        const idempotencyBegin = await beginIdempotency(idempotency, "state-versions-upload", set);
-        if (idempotencyBegin.kind === "replay")
-          return await replayStateVersion(idempotencyBegin.resourceId, workspaceId, request, idempotencyBegin.body);
-        if (idempotencyBegin.kind === "error") return idempotencyError(idempotencyBegin);
-
-        await assertUploadPreconditions(workspaceId, incomingSerial, parsed, idempotencyBegin);
-        const runCreatedBy = await findUploadRunCreatedBy(run);
-
-        const stateVersionId = await commitUploadedState({
-          workspaceId,
-          ws,
-          rawState,
+          serial,
           parsed,
-          incomingSerial,
-          run,
-          runCreatedBy,
+          bodies,
+          runId,
+          relatedRunCreatedBy,
           userId: user?.id,
-          idempotencyBegin,
-        });
-        const sv = await requireUploadedStateVersion(stateVersionId, idempotencyBegin);
-        scheduleExplorerInventory(sv.workspaceId);
-        (set as { status: number }).status = 201;
-        const responseBody = {
-          data: stateVersionResource(
-            sv,
-            request,
-            false,
-            undefined,
-            await stateResponseAccess(ws, user?.id, orgId, teamId),
-          ),
-        };
-        if (idempotencyBegin.kind === "reserved")
-          await completeIdempotency(idempotencyBegin.id, 201, responseBody, stateVersionId);
-        return responseBody;
-      } catch (error: unknown) {
-        if (error instanceof StateVersionRejected) {
-          (set as { status: number }).status = error.status;
-          return error.body;
-        }
-        throw error;
+          ws,
+        }),
+      );
+      return await completeStateVersionCreation(
+        id,
+        workspaceId,
+        request,
+        ws,
+        user?.id,
+        orgId,
+        teamId,
+        set,
+        idempotencyBegin,
+      );
+    } catch (error: unknown) {
+      if (error instanceof StateVersionRejected) {
+        if (idempotencyBegin?.kind === "reserved") await abandonIdempotency(idempotencyBegin.id);
+        (set as { status: number }).status = error.status;
+        return error.body;
       }
-    },
-  );
+      throw error;
+    }
+  })
+  .post("/api/v2/workspaces/:workspace_id/state-versions/upload", async (context: ParamCtx): Promise<unknown> => {
+    const { params, body, user, orgId, teamId, run, request, set } = context;
+    const workspaceId = params["workspace_id"] ?? "";
+    try {
+      const ws = await resolveUploadWorkspace(workspaceId, run, user?.id, orgId, teamId);
+      const rawState = await readUploadState(body, request);
+      const { parsed, incomingSerial } = parseUploadState(rawState);
+      assertUploadMd5(request, rawState);
+      const contentMd5 = request.headers.get("content-md5");
+      const idempotency = resolveStateVersionIdempotency(context, `state-versions-upload:${workspaceId}`, {
+        rawState,
+        contentMd5,
+      });
+      const idempotencyBegin = await beginIdempotency(idempotency, "state-versions-upload", set);
+      if (idempotencyBegin.kind === "replay")
+        return await replayStateVersion(idempotencyBegin.resourceId, workspaceId, request, idempotencyBegin.body);
+      if (idempotencyBegin.kind === "error") return idempotencyError(idempotencyBegin);
+
+      await assertUploadPreconditions(workspaceId, incomingSerial, parsed, idempotencyBegin);
+      const runCreatedBy = await findUploadRunCreatedBy(run);
+
+      const stateVersionId = await commitUploadedState({
+        workspaceId,
+        ws,
+        rawState,
+        parsed,
+        incomingSerial,
+        run,
+        runCreatedBy,
+        userId: user?.id,
+        idempotencyBegin,
+      });
+      const sv = await requireUploadedStateVersion(stateVersionId, idempotencyBegin);
+      scheduleExplorerInventory(sv.workspaceId);
+      (set as { status: number }).status = 201;
+      const responseBody = {
+        data: stateVersionResource(
+          sv,
+          request,
+          false,
+          undefined,
+          await stateResponseAccess(ws, user?.id, orgId, teamId),
+        ),
+      };
+      if (idempotencyBegin.kind === "reserved")
+        await completeIdempotency(idempotencyBegin.id, 201, responseBody, stateVersionId);
+      return responseBody;
+    } catch (error: unknown) {
+      if (error instanceof StateVersionRejected) {
+        (set as { status: number }).status = error.status;
+        return error.body;
+      }
+      throw error;
+    }
+  });
