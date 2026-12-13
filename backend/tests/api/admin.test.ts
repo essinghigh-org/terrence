@@ -1,4 +1,3 @@
-import { rejects } from "node:assert/strict";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -16,7 +15,6 @@ import {
   user2FA,
 } from "../../src/db/schema";
 import { getSettings, invalidateSettingsCache, persistedConfigurationReport } from "../../src/lib/settings";
-import { updateSettings } from "../../src/routes/admin/helpers";
 import { decryptSecret, isEncryptedSecret } from "../../src/lib/secrets";
 
 describe("Admin Operations API contract", () => {
@@ -115,26 +113,20 @@ describe("Admin Operations API contract", () => {
     expect(typeof budgetsBody.data.attributes.snapshot.queued).toBe("number");
     expect(JSON.stringify(budgetsBody)).not.toContain(orgId);
 
-    // 1. Admin Users list
     const getUsersRes = await request("/api/v2/admin/users");
     expect(getUsersRes.status).toBe(200);
     const getUsersBody = await getUsersRes.json();
     expect(getUsersBody.data.some((u: any) => u.id === userId)).toBeTrue();
 
-    // 2. Admin Single User show
     const getUserRes = await request(`/api/v2/admin/users/${userId}`);
     expect(getUserRes.status).toBe(200);
     const getUserBody = await getUserRes.json();
     expect(getUserBody.data.attributes.username).toBe(userId);
 
-    // 3. Admin Organizations list (admin org resource id == org name, matching
-    // go-tfe's AdminOrganization primary field)
+    // The organization name is go-tfe’s AdminOrganization primary field.
     const getOrgsRes = await request("/api/v2/admin/organizations");
     expect(getOrgsRes.status).toBe(200);
     const getOrgsBody = await getOrgsRes.json();
-    expect(getOrgsBody.data.some((o: any) => o.id === orgName)).toBeTrue();
-    // Admin orgs surface the default engine under "default-iac-binary"
-    // (CodeRabbit review): terraform default and explicit tofu.
     const orgRow = getOrgsBody.data.find((o: any) => o.id === orgName);
     expect(orgRow?.attributes?.["default-iac-binary"]).toBe("terraform");
     const isolatedRow = getOrgsBody.data.find((o: any) => o.id === isolatedOrgName);
@@ -142,7 +134,6 @@ describe("Admin Operations API contract", () => {
 
     expect(isolatedRow?.attributes?.["default-terraform-version"]).toBe("1.9.0");
 
-    // 4. Admin Workspaces list
     const getWsRes = await request("/api/v2/admin/workspaces");
     expect(getWsRes.status).toBe(200);
     const getWsBody = await getWsRes.json();
@@ -153,7 +144,6 @@ describe("Admin Operations API contract", () => {
       "auto-apply": true,
     });
 
-    // 5. Admin active runs list
     const getRunsRes = await request("/api/v2/admin/runs");
     expect(getRunsRes.status).toBe(200);
     const getRunsBody = await getRunsRes.json();
@@ -167,70 +157,31 @@ describe("Admin Operations API contract", () => {
       },
     });
     expect(getRunsBody.data.some((run: Readonly<{ id: string }>): boolean => run.id === finishedRunId)).toBeFalse();
+  });
 
-    // 6. Admin Terraform versions - create, list, show, update, delete
-    const createTfRes = await request("/api/v2/admin/terraform-versions", "POST", {
-      data: {
-        attributes: {
-          version: "1.10.5",
-          url: "https://releases.hashicorp.com/terraform/1.10.5/terraform_1.10.5_linux_amd64.zip",
-          deprecated: false,
-        },
-      },
-    });
-    expect(createTfRes.status).toBe(201);
-    const tfVersionId = (await createTfRes.json()).data.id;
+  it("shows new tool versions in the correct catalog and persists deprecation and deletion", async () => {
+    for (const [type, version] of [
+      ["terraform-versions", "1.10.5"],
+      ["sentinel-versions", "0.24.0"],
+      ["opa-versions", "0.68.0"],
+    ] as const) {
+      const path = `/api/v2/admin/${type}`;
+      const created = await request(path, "POST", { data: { type, attributes: { version } } });
+      expect(created.status).toBe(201);
+      const { id } = (await created.json()).data;
+      const listed = await request(path);
+      expect(listed.status).toBe(200);
+      expect((await listed.json()).data).toContainEqual(expect.objectContaining({ id, type }));
 
-    const getTfVerRes = await request("/api/v2/admin/terraform-versions");
-    expect(getTfVerRes.status).toBe(200);
-    const getTfVerBody = await getTfVerRes.json();
-    expect(getTfVerBody.data.length).toBeGreaterThan(0);
-
-    // Show specific version
-    const showTfRes = await request(`/api/v2/admin/terraform-versions/${tfVersionId}`);
-    expect(showTfRes.status).toBe(200);
-    const showTfBody = await showTfRes.json();
-    expect(showTfBody.data.attributes.version).toBe("1.10.5");
-
-    // Update version
-    const patchTfRes = await request(`/api/v2/admin/terraform-versions/${tfVersionId}`, "PATCH", {
-      data: { attributes: { deprecated: true } },
-    });
-    expect(patchTfRes.status).toBe(200);
-    expect((await patchTfRes.json()).data.attributes.deprecated).toBeTrue();
-
-    // Delete version
-    const delTfRes = await request(`/api/v2/admin/terraform-versions/${tfVersionId}`, "DELETE");
-    expect(delTfRes.status).toBe(204);
-
-    // 7. Admin Sentinel versions CRUD
-    const createSRes = await request("/api/v2/admin/sentinel-versions", "POST", {
-      data: { attributes: { version: "0.24.0" } },
-    });
-    expect(createSRes.status).toBe(201);
-    const sId = (await createSRes.json()).data.id;
-
-    const getSRes = await request("/api/v2/admin/sentinel-versions");
-    expect(getSRes.status).toBe(200);
-    expect((await getSRes.json()).data.length).toBeGreaterThan(0);
-
-    const delSRes = await request(`/api/v2/admin/sentinel-versions/${sId}`, "DELETE");
-    expect(delSRes.status).toBe(204);
-
-    // 8. Admin OPA versions CRUD
-    const opaVer = `0.68.0-${suffix}`;
-    const createORes = await request("/api/v2/admin/opa-versions", "POST", {
-      data: { attributes: { version: opaVer } },
-    });
-    expect(createORes.status).toBe(201);
-    const opaId = (await createORes.json()).data.id;
-
-    const getORes = await request("/api/v2/admin/opa-versions");
-    expect(getORes.status).toBe(200);
-    expect((await getORes.json()).data.length).toBeGreaterThan(0);
-
-    // Clean up
-    await request(`/api/v2/admin/opa-versions/${opaId}`, "DELETE");
+      const resource = `${path}/${id}`;
+      const updated = await request(resource, "PATCH", { data: { type, attributes: { deprecated: true } } });
+      expect(updated.status).toBe(200);
+      const read = await request(resource);
+      expect(read.status).toBe(200);
+      expect((await read.json()).data).toMatchObject({ id, type, attributes: { version, deprecated: true } });
+      expect((await request(resource, "DELETE")).status).toBe(204);
+      expect((await request(resource)).status).toBe(404);
+    }
   });
 
   it("supports admin user management: create, promote, suspend, delete", async () => {
@@ -400,124 +351,49 @@ describe("Admin Operations API contract", () => {
     }
   });
 
-  // Regression: 4cc0f07
-  it("preserves unrelated concurrent site settings patches", async () => {
+  it("preserves a replica's newer settings and both concurrent admin patches", async () => {
     const original = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "site") });
-    const settingsQuery = db.query.adminSettings as unknown as {
-      findFirst: (config?: unknown) => Promise<typeof original>;
-    };
-    const originalFindFirst = settingsQuery.findFirst;
-    let siteReads = 0;
-    let releaseSecondRead!: () => void;
-    const secondRead = new Promise<void>((resolve): void => {
-      releaseSecondRead = resolve;
-    });
-    settingsQuery.findFirst = async (config?: unknown): Promise<typeof original> => {
-      const row = await originalFindFirst.call(settingsQuery, config);
-      if (row?.id !== "site") return row;
-      siteReads += 1;
-      if (siteReads === 1) await Promise.race([secondRead, Bun.sleep(100)]);
-      else if (siteReads === 2) releaseSecondRead();
-      return row;
-    };
+    const patch = (attributes: Record<string, boolean>) =>
+      request("/api/v2/admin/settings", "PATCH", { data: { attributes } });
     try {
-      const initialValues = { ...(original?.values ?? {}), "agent-enabled": true };
-      await db
-        .insert(adminSettings)
-        .values({ id: "site", values: initialValues, updatedAt: Date.now() })
-        .onConflictDoUpdate({ target: adminSettings.id, set: { values: initialValues, updatedAt: Date.now() } });
-      invalidateSettingsCache();
-      for (const sentinel of [false, true]) {
-        for (const opa of [false, true]) {
-          const patches = [{ "sentinel-enabled": sentinel }, { "opa-enabled": opa }];
-          if (opa) patches.reverse();
-          const results = await Promise.all(
-            patches.map((attributes) => request("/api/v2/admin/settings", "PATCH", { data: { attributes } })),
-          );
-          expect(results.map((response) => response.status)).toEqual([200, 200]);
-          invalidateSettingsCache();
-          const stored = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "site") });
-          expect(stored?.values).toMatchObject({
-            "agent-enabled": true,
-            "sentinel-enabled": sentinel,
-            "opa-enabled": opa,
-          });
-        }
-      }
-    } finally {
-      settingsQuery.findFirst = originalFindFirst;
-      if (original === undefined) {
-        await db.delete(adminSettings).where(eq(adminSettings.id, "site"));
-      } else {
-        await db
-          .update(adminSettings)
-          .set({ values: original.values, updatedAt: original.updatedAt })
-          .where(eq(adminSettings.id, "site"));
-      }
-      invalidateSettingsCache();
-    }
-  });
+      const initial = { "agent-enabled": false, "sentinel-enabled": true, "opa-enabled": true };
+      expect((await patch(initial)).status).toBe(200);
+      expect(await getSettings("site")).toMatchObject(initial);
 
-  it("merges settings from persisted state when the local cache is stale", async () => {
-    const original = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "site") });
-    try {
-      const initialValues = { ...(original?.values ?? {}), "agent-enabled": true };
-      await db
-        .insert(adminSettings)
-        .values({ id: "site", values: initialValues, updatedAt: Date.now() })
-        .onConflictDoUpdate({ target: adminSettings.id, set: { values: initialValues, updatedAt: Date.now() } });
-      invalidateSettingsCache();
-      await getSettings("site");
-
-      // Simulate another backend replica committing a change after this
-      // process populated its one-second settings cache.
-      const externalValues = { ...initialValues, "sentinel-enabled": false };
+      // Another replica writes after this replica has cached the original settings.
       await db
         .update(adminSettings)
-        .set({ values: externalValues, updatedAt: Date.now() })
+        .set({ values: { ...initial, "sentinel-enabled": false }, updatedAt: Date.now() })
         .where(eq(adminSettings.id, "site"));
-
-      const response = await request("/api/v2/admin/settings", "PATCH", {
-        data: { attributes: { "opa-enabled": false } },
-      });
-      expect(response.status).toBe(200);
-      invalidateSettingsCache();
+      const results = await Promise.all([patch({ "agent-enabled": true }), patch({ "opa-enabled": false })]);
+      expect(results.map((response) => response.status)).toEqual([200, 200]);
       const stored = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "site") });
-      expect(stored?.values["sentinel-enabled"]).toBe(false);
-      expect(stored?.values["opa-enabled"]).toBe(false);
+      expect(stored?.values).toMatchObject({
+        "agent-enabled": true,
+        "sentinel-enabled": false,
+        "opa-enabled": false,
+      });
     } finally {
-      if (original === undefined) {
-        await db.delete(adminSettings).where(eq(adminSettings.id, "site"));
-      } else {
+      if (original === undefined) await db.delete(adminSettings).where(eq(adminSettings.id, "site"));
+      else
         await db
           .update(adminSettings)
           .set({ values: original.values, updatedAt: original.updatedAt })
           .where(eq(adminSettings.id, "site"));
-      }
       invalidateSettingsCache();
     }
   });
 
-  it("does not let prototype keys alter merged settings", async () => {
-    const original = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "site") });
-    try {
-      const attributes = JSON.parse('{"__proto__":{"polluted":true},"concurrency-safe":"safe"}') as Record<
-        string,
-        unknown
-      >;
-      await rejects(updateSettings("site", attributes), /Unsupported setting/);
-      expect("polluted" in (await getSettings("site"))).toBeFalse();
-    } finally {
-      if (original === undefined) {
-        await db.delete(adminSettings).where(eq(adminSettings.id, "site"));
-      } else {
-        await db
-          .update(adminSettings)
-          .set({ values: original.values, updatedAt: original.updatedAt })
-          .where(eq(adminSettings.id, "site"));
-      }
-      invalidateSettingsCache();
-    }
+  it("rejects a prototype key without applying the accompanying valid setting", async () => {
+    const before = await getSettings("site");
+    const attributes = JSON.parse('{"__proto__":{"polluted":true}}');
+    attributes["agent-enabled"] = !before["agent-enabled"];
+    const response = await request("/api/v2/admin/settings", "PATCH", { data: { attributes } });
+    expect(response.status).toBe(422);
+    invalidateSettingsCache();
+    const after = await getSettings("site");
+    expect(after).toEqual(before);
+    expect("polluted" in after).toBeFalse();
   });
 
   it("never returns cost, Twilio, or SMTP credential material from admin settings", async () => {

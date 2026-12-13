@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { db } from "../../src/db";
@@ -47,6 +47,21 @@ const link = async (phase: "plan" | "apply", headers = owner): Promise<string> =
 beforeAll(async () => {
   await persistSeed(seed);
   await db.insert(workspaces).values({ id: workspaceId, orgId: seed.orgId, name: "log-capability" });
+  await db.insert(teams).values({ id: teamId, orgId: seed.orgId, name: "reader" });
+  await db.insert(apiTokens).values({ id: `tk-${seed.suffix}`, teamId, token: hashAuthenticationToken(teamToken) });
+});
+
+afterAll(async () => {
+  await db.delete(apiTokens).where(eq(apiTokens.teamId, teamId));
+  await db.delete(teamWorkspaces).where(eq(teamWorkspaces.teamId, teamId));
+  await db.delete(teams).where(eq(teams.id, teamId));
+  await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
+  await cleanupSeed(seed);
+});
+
+// Each revocation changes the run's signing material. Start with a known
+// pair of runs so every substitution check exercises the same token.
+beforeEach(async () => {
   await db
     .insert(runs)
     .values(
@@ -61,20 +76,12 @@ beforeAll(async () => {
       createdAt: Date.now(),
     })),
   );
-  await db.insert(teams).values({ id: teamId, orgId: seed.orgId, name: "reader" });
-  await db.insert(teamWorkspaces).values({ id: `tw-${seed.suffix}`, teamId, workspaceId, access: "read" });
-  await db.insert(apiTokens).values({ id: `tk-${seed.suffix}`, teamId, token: hashAuthenticationToken(teamToken) });
 });
 
-afterAll(async () => {
+afterEach(async () => {
   await deleteRunLogArchive(runId);
-  await db.delete(apiTokens).where(eq(apiTokens.teamId, teamId));
-  await db.delete(teamWorkspaces).where(eq(teamWorkspaces.teamId, teamId));
-  await db.delete(teams).where(eq(teams.id, teamId));
   await db.delete(logs).where(eq(logs.runId, runId));
   await db.delete(runs).where(eq(runs.workspaceId, workspaceId));
-  await db.delete(workspaces).where(eq(workspaces.id, workspaceId));
-  await cleanupSeed(seed);
 });
 
 test("phase/run-bound links survive go-tfe query replacement and long polling, then expire", async () => {
@@ -122,6 +129,7 @@ test("phase/run-bound links survive go-tfe query replacement and long polling, t
 });
 
 test("only an administrator can revoke; removed readers cannot renew; rotation invalidates both phases", async () => {
+  await db.insert(teamWorkspaces).values({ id: `tw-${seed.suffix}`, teamId, workspaceId, access: "read" });
   const plan = await link("plan", reader);
   const apply = await link("apply", reader);
   const revoke = `/api/v2/runs/${runId}/actions/revoke-log-links`;
@@ -137,7 +145,8 @@ test("only an administrator can revoke; removed readers cannot renew; rotation i
   expect((await request(apply)).status).toBe(404);
   expect((await request(await link("plan"))).status).toBe(200);
   expect((await request(await link("apply"))).status).toBe(200);
-  expect(await db.query.auditLogs.findFirst({ where: eq(auditLogs.resourceId, runId) })).toBeDefined();
+  const entries = await db.query.auditLogs.findMany({ where: eq(auditLogs.resourceId, runId) });
+  expect(entries).toContainEqual(expect.objectContaining({ action: "revoke-log-links", userId: seed.userId }));
 });
 
 // Regression: 23b7306

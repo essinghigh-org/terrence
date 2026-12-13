@@ -67,11 +67,14 @@ test("--check requests only the tool catalog and exits nonzero for rejected toke
     for (const token of [seed.token, marker]) {
       const proc = start(new URL("/mcp", server.url).href, [], token, ["--check"]);
       const output = await new Response(proc.stdout).text();
+      expect(await new Response(proc.stderr).text()).toBe("");
       expect(await proc.exited).toBe(token === seed.token ? 0 : 1);
       expect(output).not.toContain(token);
       expect(output).not.toContain(workspaceId);
-      if (token === seed.token) expect(output).toContain("get_workspace");
-      else expect(output).toContain("401");
+      const reply = JSON.parse(output);
+      if (token === seed.token)
+        expect(reply.result.tools).toContainEqual(expect.objectContaining({ name: "get_workspace" }));
+      else expect(reply.error).toMatchObject({ code: -32603, message: expect.stringContaining("401") });
     }
     expect(methods).toEqual(["tools/list", "tools/list"]);
   } finally {
@@ -105,6 +108,7 @@ async function exchange(messages: readonly unknown[], serve: (req: Request) => R
           },
       );
     for (const reply of replies) expect(reply.jsonrpc).toBe("2.0");
+    expect(new Set(replies.map((reply) => reply.id)).size).toBe(replies.length);
     return new Map(replies.map((reply) => [reply.id, reply]));
   } finally {
     await server.stop(true);
@@ -233,11 +237,13 @@ test("ignores unsolicited fields and upstream text, rejects redirects and oversi
       });
     },
   );
-  expect(replies.get(1)?.result?.isError).toBe(false);
-  expect(replies.get(2)?.error).toBeDefined();
+  expect(replies.get(1)?.result?.structuredContent).toEqual({
+    items: [{ id: runId, workspaceId, status: "pending", createdAt: "1970-01-01T00:00:00.010Z" }],
+  });
+  expect(replies.get(2)?.error?.code).toBe(-32603);
   expect(redirected).toBe(false);
   expect(replies.has(3)).toBe(false);
-  expect(replies.get(4)?.error).toBeDefined();
+  expect(replies.get(4)?.error?.code).toBe(-32603);
 });
 
 test("unsafe endpoints and absent credentials fail before reading input and without echoing secrets", async () => {

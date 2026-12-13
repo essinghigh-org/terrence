@@ -1,11 +1,25 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { createHash } from "node:crypto";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { createHmac } from "node:crypto";
 import * as fc from "fast-check";
 import { eq, inArray } from "drizzle-orm";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
-import { toComparableString } from "../../src/lib/utils";
-import { adminSettings, apiTokens, logs, organizations, runExplanations, runs, users } from "../../src/db/schema";
+import { DURABLE_MAX_ATTEMPTS, claimDurableJob, runDurableJobForTests } from "../../src/lib/durable-jobs";
+import { runPlanExplanationJob } from "../../src/lib/plan-explainer-worker";
+import {
+  adminSettings,
+  agentJobs,
+  agentPools,
+  apiTokens,
+  durableJobs,
+  logs,
+  runExplanations,
+  runs,
+  users,
+  workspaces,
+} from "../../src/db/schema";
+import { hashAuthenticationToken } from "../../src/lib/token-service";
+import { cleanupSeed, persistSeed, seedOrg } from "./compat_contract_helpers";
 import {
   getSettings,
   invalidateSettingsCache,
@@ -64,20 +78,15 @@ const CATALOG_SEED = JSON.stringify({
   },
 });
 
-const suffix = crypto.randomUUID();
-const userId = `ops-user-${suffix}`;
-const token = `ops-token-${suffix}`;
+const seed = seedOrg("ops");
+const { suffix, token, orgId, orgName } = seed;
 const adminUserId = `ops-admin-${suffix}`;
 const adminToken = `ops-admin-token-${suffix}`;
-const orgName = `ops-org-${suffix}`;
-const workspaceName = `ops-workspace-${suffix}`;
+const workspaceId = `ws-ops-${suffix}`;
 const planRunId = `ops-plan-run-${suffix}`;
 const webhookRunId = `ops-webhook-run-${suffix}`;
 const explainerRunId = `ops-explainer-run-${suffix}`;
-
-let orgId = "";
-let workspaceId = "";
-let webhookWorkspaceId = "";
+const agentPoolId = `pool-ops-${suffix}`;
 
 function request(
   path: string,
@@ -110,65 +119,27 @@ beforeAll(async () => {
   // Seed the explainer provider catalog so endpoint tests never touch the network.
   resetModelCatalogCache({ fetchedAt: Date.now(), providers: parseModelCatalog(CATALOG_SEED) });
 
-  await db.insert(users).values([
-    {
-      id: userId,
-      username: `ops-user-${suffix}`,
-      email: `ops-user-${suffix}@example.com`,
-      passwordHash: "unused",
-    },
-    {
-      id: adminUserId,
-      username: `ops-admin-${suffix}`,
-      email: `ops-admin-${suffix}@example.com`,
-      passwordHash: "unused",
-      isSiteAdmin: true,
-    },
-  ]);
-  await db.insert(apiTokens).values([
-    { id: `ops-token-id-${suffix}`, token: createHash("sha256").update(token).digest("hex"), userId },
-    {
-      id: `ops-admin-token-id-${suffix}`,
-      token: createHash("sha256").update(adminToken).digest("hex"),
-      userId: adminUserId,
-    },
-  ]);
-  const orgResponse = await request("/api/v2/organizations", "POST", {
-    data: { type: "organizations", attributes: { name: orgName } },
+  await persistSeed(seed);
+  await db.insert(users).values({ id: adminUserId, username: adminUserId, passwordHash: "unused", isSiteAdmin: true });
+  await db.insert(apiTokens).values({
+    id: `ops-admin-token-id-${suffix}`,
+    token: hashAuthenticationToken(adminToken),
+    userId: adminUserId,
   });
-  expect(orgResponse.status).toBe(201);
-  orgId = (await db.query.organizations.findFirst({ where: eq(organizations.name, orgName) }))?.id ?? "";
-  const workspaceResponse = await request(`/api/v2/organizations/${orgName}/workspaces`, "POST", {
-    data: { type: "workspaces", attributes: { name: workspaceName } },
-  });
-  expect(workspaceResponse.status).toBe(201);
-  workspaceId = ((await workspaceResponse.json()) as { data: { id: string } }).data.id;
-  const webhookWorkspaceResponse = await request(`/api/v2/organizations/${orgName}/workspaces`, "POST", {
-    data: { type: "workspaces", attributes: { name: `${workspaceName}-webhook` } },
-  });
-  expect(webhookWorkspaceResponse.status).toBe(201);
-  webhookWorkspaceId = ((await webhookWorkspaceResponse.json()) as { data: { id: string } }).data.id;
 
-  // Runs used by the remote-workflow and explainer assertions below.
+  // Confirmations enqueue an agent job, so no local apply can start.
+  await db.insert(agentPools).values({ id: agentPoolId, orgId, name: "operations", organizationScoped: true });
+  const planWorkspace = `ws-plan-${suffix}`;
+  const webhookWorkspace = `ws-webhook-${suffix}`;
+  await db.insert(workspaces).values([
+    { id: planWorkspace, orgId, name: "scheduled", executionMode: "agent", agentPoolId },
+    { id: webhookWorkspace, orgId, name: "approval", executionMode: "agent", agentPoolId },
+    { id: workspaceId, orgId, name: "explanations" },
+  ]);
   await db.insert(runs).values([
-    {
-      id: webhookRunId,
-      workspaceId: webhookWorkspaceId,
-      status: "planned",
-      createdAt: Date.now() - 30_000,
-    },
-    {
-      id: planRunId,
-      workspaceId,
-      status: "planned",
-      createdAt: Date.now() - 15_000,
-    },
-    {
-      id: explainerRunId,
-      workspaceId,
-      status: "planned",
-      createdAt: Date.now() - 10_000,
-    },
+    { id: webhookRunId, workspaceId: webhookWorkspace, status: "planned", createdAt: Date.now() },
+    { id: planRunId, workspaceId: planWorkspace, status: "planned", createdAt: Date.now() },
+    { id: explainerRunId, workspaceId, status: "planned", createdAt: Date.now() },
   ]);
 });
 
@@ -177,11 +148,8 @@ afterAll(async () => {
     .delete(adminSettings)
     .where(inArray(adminSettings.id, ["approval-webhook", "maintenance-windows", "plan-explainer", "logging"]));
   invalidateSettingsCache();
-  await deletePlanJsonArtifact(explainerRunId).catch((): void => undefined);
-  if (orgId !== "") await db.delete(organizations).where(eq(organizations.id, orgId));
-  await db.delete(apiTokens).where(eq(apiTokens.token, createHash("sha256").update(token).digest("hex")));
-  await db.delete(apiTokens).where(eq(apiTokens.token, createHash("sha256").update(adminToken).digest("hex")));
-  await db.delete(users).where(eq(users.id, userId));
+  await cleanupSeed(seed);
+  await db.delete(apiTokens).where(eq(apiTokens.userId, adminUserId));
   await db.delete(users).where(eq(users.id, adminUserId));
 });
 
@@ -314,94 +282,69 @@ describe("maintenance windows (21.6)", () => {
     }
   });
 
-  it("rejects applies outside maintenance windows with 409", async () => {
-    // Enabled with a window that never matches (empty day list).
+  it("queues the apply only after the maintenance restriction is lifted", async () => {
+    await setSettings("approval-webhook", { enabled: false });
+    // Several days away so a UTC date change during the test cannot open the gate.
+    const later = (new Date().getUTCDay() + 3) % 7;
     await setSettings("maintenance-windows", {
       enabled: true,
-      windows: [{ days: [], "start-time": "00:00", "end-time": "23:59", timezone: "UTC" }],
+      windows: [{ days: [later], "start-time": "00:00", "end-time": "23:59", timezone: "UTC" }],
     });
-    const response = await request(`/api/v2/runs/${planRunId}/actions/apply`, "POST", {
-      data: { type: "runs", attributes: { comment: "should be blocked" } },
-    });
-    expect(response.status).toBe(409);
-    const body = (await response.json()) as { errors: { detail: string }[] };
-    expect(body.errors[0]?.detail ?? "").toContain("maintenance");
-    const after = await db.query.runs.findFirst({ where: eq(runs.id, planRunId), columns: { status: true } });
-    expect(after?.status).toBe("planned");
-  });
+    const apply = () =>
+      request(`/api/v2/runs/${planRunId}/actions/apply`, "POST", {
+        data: { type: "runs", attributes: {} },
+      });
+    const blocked = await apply();
+    expect(blocked.status).toBe(409);
+    expect((await blocked.json()).errors[0].detail).toContain("maintenance");
+    expect(await db.query.runs.findFirst({ where: eq(runs.id, planRunId) })).toMatchObject({ status: "planned" });
+    expect(await db.query.agentJobs.findFirst({ where: eq(agentJobs.runId, planRunId) })).toBeUndefined();
 
-  it("allows applies when maintenance windows are disabled", async () => {
     await setSettings("maintenance-windows", { enabled: false, windows: [] });
-    const response = await request(`/api/v2/runs/${planRunId}/actions/apply`, "POST", {
-      data: { type: "runs", attributes: {} },
-    });
-    // Without external approval enabled, the apply is accepted.
-    expect([200, 202]).toContain(response.status);
+    expect((await apply()).status).toBe(202);
+    expect(await db.query.agentJobs.findMany({ where: eq(agentJobs.runId, planRunId) })).toMatchObject([
+      { phase: "apply", status: "queued", agentPoolId },
+    ]);
   });
 });
 
-describe("external approval webhook (21.8)", () => {
-  it("blocks applies when external approval is enabled", async () => {
-    await setSettings("approval-webhook", { enabled: true, secret: "test-secret", url: null });
+describe("external approval webhook", () => {
+  const secret = "test-secret";
+  const webhook = (action: string, key?: string) => {
+    const payload = JSON.stringify({ run: webhookRunId, action });
+    const headers = new Headers({ "Content-Type": "application/json" });
+    if (key) headers.set("X-Terrence-Signature", createHmac("sha256", key).update(payload).digest("hex"));
+    return app.handle(
+      new Request("http://terrence.test/api/v2/webhooks/run-approval", {
+        method: "POST",
+        headers,
+        body: payload,
+      }),
+    );
+  };
+
+  it("rejects direct applies, invalid signatures and invalid actions, then queues a signed confirmation once", async () => {
+    await setSettings("maintenance-windows", { enabled: false, windows: [] });
+    await setSettings("approval-webhook", { enabled: true, secret, url: null });
     const response = await request(`/api/v2/runs/${webhookRunId}/actions/apply`, "POST", {
       data: { type: "runs", attributes: {} },
     });
     expect(response.status).toBe(409);
-    const body = (await response.json()) as { errors: { detail: string }[] };
-    expect(body.errors[0]?.detail ?? "").toContain("external");
-  });
+    expect((await response.json()).errors[0].detail).toContain("external");
+    expect((await webhook("confirm")).status).toBe(401);
+    expect((await webhook("confirm", "another-secret")).status).toBe(401);
+    expect((await webhook("approve", secret)).status).toBe(422);
+    const jobs = () => db.query.agentJobs.findMany({ where: eq(agentJobs.runId, webhookRunId) });
+    expect(await jobs()).toEqual([]);
 
-  it("rejects unsigned or wrongly signed webhook calls", async () => {
-    const payload = JSON.stringify({ run: webhookRunId });
-    const unsigned = await app.handle(
-      new Request("http://terrence.test/api/v2/webhooks/run-approval", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: payload,
-      }),
-    );
-    expect(unsigned.status).toBe(401);
-
-    const wrong = await app.handle(
-      new Request("http://terrence.test/api/v2/webhooks/run-approval", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Terrence-Signature": "deadbeef" },
-        body: payload,
-      }),
-    );
-    expect(wrong.status).toBe(401);
-  });
-
-  it("confirms a pending run when signed with the configured secret", async () => {
-    const payload = JSON.stringify({ run: webhookRunId, action: "confirm" });
-    const { createHmac } = await import("node:crypto");
-    const signature = createHmac("sha256", "test-secret").update(payload).digest("hex");
-    const response = await app.handle(
-      new Request("http://terrence.test/api/v2/webhooks/run-approval", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Terrence-Signature": signature },
-        body: payload,
-      }),
-    );
-    expect(response.status).toBe(200);
-    const body = (await response.json()) as { data: { attributes: { status: string } } };
-    expect(["confirmed", "apply_queued", "applying"]).toContain(body.data.attributes.status);
-    const after = await db.query.runs.findFirst({ where: eq(runs.id, webhookRunId), columns: { status: true } });
-    expect(["confirmed", "apply_queued", "applying"]).toContain(after?.status ?? "");
-  });
-
-  it("rejects a signed payload whose action is not confirm", async () => {
-    const payload = JSON.stringify({ run: webhookRunId, action: "approve" });
-    const { createHmac } = await import("node:crypto");
-    const signature = createHmac("sha256", "test-secret").update(payload).digest("hex");
-    const response = await app.handle(
-      new Request("http://terrence.test/api/v2/webhooks/run-approval", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Terrence-Signature": signature },
-        body: payload,
-      }),
-    );
-    expect(response.status).toBe(422);
+    const confirmed = await webhook("confirm", secret);
+    expect(confirmed.status).toBe(200);
+    expect((await confirmed.json()).data).toMatchObject({ id: webhookRunId, attributes: { status: "apply_queued" } });
+    expect((await webhook("confirm", secret)).status).toBe(409);
+    expect(await jobs()).toMatchObject([{ phase: "apply", status: "queued", agentPoolId }]);
+    expect(await db.query.runs.findFirst({ where: eq(runs.id, webhookRunId) })).toMatchObject({
+      status: "apply_queued",
+    });
   });
 });
 
@@ -459,55 +402,31 @@ describe("AI plan explainer (21.2)", () => {
     const body = (await response.json()) as { errors: { detail: string }[] };
     expect(body.errors[0]?.detail ?? "").toContain("plan JSON");
   });
-
-  it("returns 502 when the configured endpoint is unreachable", async () => {
-    await writePlanJsonArtifact(explainerRunId, {
-      format_version: "1.2",
-      resource_changes: [
-        { address: "aws_instance.web", mode: "managed", change: { actions: ["create"], after: { ami: "ami-123" } } },
-      ],
-    });
-    const response = await request(`/api/v2/runs/${explainerRunId}/explain`, "POST", {});
-    // Durable explainer: non-stream POST enqueues a job (202); unreachable
-    // surfaces as job failure, not immediate 502. Accept either during transition.
-    expect([202, 502]).toContain(response.status);
-    if (response.status === 502) {
-      const body = (await response.json()) as { errors: { detail: string }[] };
-      expect(body.errors[0]?.detail ?? "").toContain("unreachable");
-    } else {
-      const body = (await response.json()) as { data: { attributes: Record<string, unknown> } };
-      expect(toComparableString(body.data.attributes["status"] ?? body.data.attributes["job-id"] ?? "queued")).toMatch(
-        /queued|running|failed/,
-      );
-    }
-  });
-
-  it("never changes the run status", async () => {
-    const after = await db.query.runs.findFirst({ where: eq(runs.id, explainerRunId), columns: { status: true } });
-    expect(after?.status).toBe("planned");
-  });
-
-  it("still reads settings after the feature group was written", async () => {
-    const settings = await getSettings("plan-explainer");
-    expect(settings["enabled"]).toBe(true);
-  });
 });
 
 describe("AI run explainer caching, kinds, and streaming (21.2)", () => {
   const cacheRunId = `ops-explain-cache-${suffix}`;
   const applyRunId = `ops-explain-apply-${suffix}`;
   let upstream: ReturnType<typeof Bun.serve> | undefined;
-  let upstreamCalls = 0;
-  let upstreamMode: "json" | "json-reasoning" | "sse" = "json";
-  let endpointUrl = "";
-  let upstreamBodies: Readonly<{
-    stream: unknown;
-    model: unknown;
-    maxTokens: unknown;
-    reasoning: unknown;
-    reasoningEffort: unknown;
-    prompt: string | null;
-  }>[] = [];
+  let upstreamMode: "json" | "sse" | "failure" = "json";
+  const upstreamBodies: {
+    stream: boolean;
+    model: string;
+    messages: { content: string }[];
+  }[] = [];
+  const jobIds = new Set<string>();
+  const planAnswer = "The plan adds one instance and leaves existing resources untouched.";
+  const applyAnswer = "Choose an instance type supported in the selected region.";
+
+  async function configureExplainer(model = "test-model", effort = "xhigh") {
+    await setSettings("plan-explainer", {
+      enabled: true,
+      provider: "openrouter",
+      "base-url": new URL("/v1", upstream!.url).href,
+      model,
+      "reasoning-effort": effort,
+    });
+  }
 
   beforeAll(async () => {
     await db.insert(runs).values([
@@ -539,36 +458,12 @@ describe("AI run explainer caching, kinds, and streaming (21.2)", () => {
       ],
     });
     upstream = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       async fetch(request: Request): Promise<Response> {
-        upstreamCalls += 1;
-        // Capture the request contract: stream flag, selected model, and the
-        // prompt, so the tests can pin what the routes send upstream.
-        let stream: unknown = null;
-        let model: unknown = null;
-        let maxTokens: unknown = null;
-        let reasoning: unknown = null;
-        let reasoningEffort: unknown = null;
-        let prompt: string | null = null;
-        try {
-          const body = (await request.json()) as {
-            stream?: unknown;
-            model?: unknown;
-            max_tokens?: unknown;
-            reasoning?: unknown;
-            reasoning_effort?: unknown;
-            messages?: { content?: unknown }[];
-          };
-          stream = body.stream ?? null;
-          model = body.model ?? null;
-          maxTokens = body.max_tokens ?? null;
-          reasoning = body.reasoning ?? null;
-          reasoningEffort = body.reasoning_effort ?? null;
-          prompt = typeof body.messages?.[0]?.content === "string" ? body.messages[0].content : null;
-        } catch {
-          // Non-JSON request body; keep the captured fields as null.
-        }
-        upstreamBodies.push({ stream, model, maxTokens, reasoning, reasoningEffort, prompt });
+        const body = await request.json();
+        upstreamBodies.push(body);
+        if (upstreamMode === "failure") return new Response("private provider details", { status: 503 });
         if (upstreamMode === "sse") {
           const encoder = new TextEncoder();
           const chunks = [
@@ -589,166 +484,146 @@ describe("AI run explainer caching, kinds, and streaming (21.2)", () => {
           });
           return new Response(stream, { headers: { "content-type": "text/event-stream" } });
         }
-        if (upstreamMode === "json-reasoning") {
-          return Response.json({
-            choices: [
-              { message: { reasoning_content: "Inspecting the diff.", content: "The plan adds one instance." } },
-            ],
-          });
-        }
+        const content =
+          body.model === "replacement-model"
+            ? "Review the updated instance settings."
+            : body.messages[0].content.includes("InvalidParameterValue")
+              ? applyAnswer
+              : planAnswer;
         return Response.json({
-          choices: [{ message: { content: "The plan adds one instance and leaves existing resources untouched." } }],
+          choices: [{ message: { reasoning_content: "Private reasoning", content } }],
         });
       },
     });
-    endpointUrl = `http://127.0.0.1:${upstream.port}/v1/chat/completions`;
-    await setSettings("plan-explainer", {
-      enabled: true,
-      provider: "openrouter",
-      "endpoint-url": endpointUrl,
-      "api-key": null,
-      model: "test-model",
-      "reasoning-effort": "xhigh",
-    });
+  });
+
+  beforeEach(async () => {
+    upstreamBodies.length = 0;
+    upstreamMode = "json";
+    await configureExplainer();
+  });
+
+  afterEach(async () => {
+    if (jobIds.size > 0) await db.delete(durableJobs).where(inArray(durableJobs.id, [...jobIds]));
+    jobIds.clear();
+    await db.delete(runExplanations).where(inArray(runExplanations.runId, [cacheRunId, applyRunId]));
   });
 
   afterAll(async () => {
     await upstream?.stop(true);
-    await deletePlanJsonArtifact(cacheRunId).catch((): void => undefined);
+    await deletePlanJsonArtifact(cacheRunId);
     await setSettings("plan-explainer", { enabled: false, "endpoint-url": null, "api-key": null, model: null });
   });
 
-  it("persists a plan explanation and serves it from cache on repeat POSTs", async () => {
-    upstreamCalls = 0;
-    upstreamMode = "json";
-    upstreamBodies = [];
-    const first = await request(`/api/v2/runs/${cacheRunId}/explain`, "POST", {
-      data: { type: "plan-explanations", attributes: { kind: "plan" } },
+  async function queue(runId: string, kind: "plan" | "apply", refresh = false): Promise<string> {
+    const response = await request(`/api/v2/runs/${runId}/explain`, "POST", {
+      data: { type: "plan-explanations", attributes: { kind, refresh } },
     });
-    expect([200, 202]).toContain(first.status);
-    if (first.status === 202) {
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    if (first.status === 202) {
-      const env = (await first.json()) as { data: { attributes: Record<string, unknown> } };
-      expect(toComparableString(env.data.attributes["status"] ?? "queued")).toMatch(/queued|running/);
-      // Job is async with worker off; ensure at least the enqueue happened
-      expect(upstreamCalls).toBe(0);
-    } else {
-      const firstBody = (await first.json()) as {
-        data: {
-          attributes: {
-            explanation: string;
-            model: string;
-            cached: boolean;
-            kind: string;
-            "reasoning-effort": string | null;
-          };
-        };
-      };
-      expect(firstBody.data.attributes.kind).toBe("plan");
-      expect(firstBody.data.attributes.explanation).toContain("adds one instance");
-      expect(firstBody.data.attributes.model).toBe("test-model");
-      expect(firstBody.data.attributes["reasoning-effort"]).toBe("xhigh");
-      expect(firstBody.data.attributes.cached).toBe(false);
-      expect(upstreamCalls).toBe(1);
-    }
-    // The upstream saw the configured model, a non-stream request, and a
-    // prompt over the stored plan JSON.
-    if (first.status === 200) {
-      expect(upstreamBodies[0]?.stream).toBe(false);
-      expect(upstreamBodies[0]?.model).toBe("test-model");
-      expect(upstreamBodies[0]?.maxTokens).toBeNull();
-      expect(upstreamBodies[0]?.reasoning).toEqual({ effort: "xhigh" });
-      expect(upstreamBodies[0]?.reasoningEffort).toBeNull();
-      expect(upstreamBodies[0]?.prompt ?? "").toContain("Terraform plan");
-      expect(upstreamBodies[0]?.prompt ?? "").toContain("brief overview");
-      expect(upstreamBodies[0]?.prompt ?? "").toContain("aws_instance.web");
-    }
+    expect(response.status).toBe(202);
+    const { data } = await response.json();
+    expect(data).toMatchObject({ id: runId, type: "plan-explanations", attributes: { kind, status: "queued" } });
+    const jobId = data.attributes["job-id"] as string;
+    expect(jobId).toBeString();
+    jobIds.add(jobId);
+    return jobId;
+  }
 
-    // A second POST must not hit the upstream again.
-    const second = await request(`/api/v2/runs/${cacheRunId}/explain`, "POST", {
-      data: { type: "plan-explanations", attributes: { kind: "plan" } },
+  // Drive the production handler at its scheduled time. Background polling is disabled in tests.
+  async function processExplanation(jobId: string) {
+    const queued = await db.query.durableJobs.findFirst({ where: eq(durableJobs.id, jobId) });
+    expect(queued?.status).toBe("queued");
+    const job = await claimDurableJob("explainer-worker", ["plan-explanation"], queued!.runAfter);
+    expect(job?.id).toBe(jobId);
+    await runDurableJobForTests(job!, runPlanExplanationJob);
+  }
+
+  it("deduplicates repeated plan requests, then replays the worker's answer as JSON and SSE", async () => {
+    const path = `/api/v2/runs/${cacheRunId}/explain`;
+    const jobId = await queue(cacheRunId, "plan");
+    expect(await queue(cacheRunId, "plan")).toBe(jobId);
+    const pending = await request(path);
+    expect(pending.status).toBe(200);
+    expect((await pending.json()).data.attributes).toMatchObject({ status: "queued", "job-id": jobId });
+    expect(upstreamBodies).toHaveLength(0);
+    await processExplanation(jobId);
+    expect(upstreamBodies[0]).toMatchObject({
+      stream: false,
+      model: "test-model",
+      reasoning: { effort: "xhigh" },
     });
-    if (first.status === 202) {
-      // Job still pending with worker off; deduped enqueue returns same job
-      expect([200, 202]).toContain(second.status);
-    } else {
-      expect(second.status).toBe(200);
-      const secondBody = (await second.json()) as { data: { attributes: { cached: boolean } } };
-      expect(secondBody.data.attributes.cached).toBe(true);
-      expect(upstreamCalls).toBe(1);
-    }
+    expect(upstreamBodies[0]).not.toHaveProperty("reasoning_effort");
+    expect(upstreamBodies[0]).not.toHaveProperty("max_tokens");
+    expect(upstreamBodies[0]?.messages[0]?.content).toContain("aws_instance.web");
+
+    const cached = await request(path, "POST", {});
+    expect(cached.status).toBe(200);
+    expect((await cached.json()).data.attributes).toMatchObject({
+      kind: "plan",
+      cached: true,
+      model: "test-model",
+      "reasoning-effort": "xhigh",
+      explanation: planAnswer,
+    });
+    const stream = await request(path, "POST", {
+      data: { type: "plan-explanations", attributes: { stream: true } },
+    });
+    expect(stream.status).toBe(200);
+    expect(stream.headers.get("content-type")).toContain("text/event-stream");
+    const text = await stream.text();
+    expect(text).toContain("event: content");
+    expect(text).toContain(planAnswer);
+    expect(text).toContain('"cached":true');
+    expect(text).not.toContain("Private reasoning");
+    expect(upstreamBodies).toHaveLength(1);
   });
 
-  it("GET returns 404 before a generation exists and the cached row afterwards", async () => {
-    upstreamCalls = 0;
-    upstreamMode = "json";
-    // Same kind as the plan artifact; use the run that has never been explained.
-    const missing = await request(`/api/v2/runs/${applyRunId}/explain?kind=apply`, "GET");
+  it("keeps the original apply answer across model changes until a refresh completes", async () => {
+    const path = `/api/v2/runs/${applyRunId}/explain?kind=apply`;
+    const missing = await request(path);
     expect(missing.status).toBe(404);
-    // Issue #645: the artifact exists but nothing was requested yet, so the
-    // 404 names the POST that starts a generation.
-    const missingBody = (await missing.json()) as { errors: { detail?: string }[] };
-    expect(missingBody.errors[0]?.detail).toContain("POST");
-    // Explain the failed apply (JSON path).
-    const generated = await request(`/api/v2/runs/${applyRunId}/explain`, "POST", {
+    expect((await missing.json()).errors[0].detail).toContain("POST");
+    await processExplanation(await queue(applyRunId, "apply"));
+    expect(upstreamBodies[0]?.messages[0]?.content).toContain("InvalidParameterValue");
+    await configureExplainer("replacement-model", "low");
+    const cached = await request(path, "POST", {
       data: { type: "plan-explanations", attributes: { kind: "apply" } },
     });
-    expect([200, 202]).toContain(generated.status);
-    if (generated.status === 202) {
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    if (generated.status === 202) {
-      const env = (await generated.json()) as { data: { attributes: Record<string, unknown> } };
-      expect(toComparableString(env.data.attributes["status"] ?? "queued")).toMatch(/queued|running/);
-    } else {
-      const generatedBody = (await generated.json()) as {
-        data: { attributes: { explanation: string; cached: boolean } };
-      };
-      expect(generatedBody.data.attributes.explanation).toContain("adds one instance");
-      expect(generatedBody.data.attributes.cached).toBe(false);
-    }
-    // GET now serves the cache.
-    const cached = await request(`/api/v2/runs/${applyRunId}/explain?kind=apply`, "GET");
-    if (generated.status === 202) {
-      // Worker off in tests; GET returns job envelope until worker runs
-      expect([200, 404]).toContain(cached.status);
-      if (cached.status === 200) {
-        const cachedBody = (await cached.json()) as {
-          data: { attributes: { explanation?: string; cached?: boolean; status?: string } };
-        };
-        // May be explanation (if job ran) or job envelope
-        if (cachedBody.data.attributes.explanation !== undefined) {
-          expect(cachedBody.data.attributes.explanation).toContain("adds one instance");
-        }
-      }
-    } else {
-      expect(cached.status).toBe(200);
-      const cachedBody = (await cached.json()) as { data: { attributes: { explanation: string; cached: boolean } } };
-      expect(cachedBody.data.attributes.explanation).toContain("adds one instance");
-      expect(cachedBody.data.attributes.cached).toBe(true);
-      expect(upstreamCalls).toBe(1);
-    }
+    expect(cached.status).toBe(200);
+    expect((await cached.json()).data.attributes).toMatchObject({
+      kind: "apply",
+      cached: true,
+      model: "test-model",
+      explanation: applyAnswer,
+    });
+    expect(upstreamBodies).toHaveLength(1);
+    await processExplanation(await queue(applyRunId, "apply", true));
+    const updated = await request(path);
+    expect(updated.status).toBe(200);
+    expect((await updated.json()).data.attributes).toMatchObject({
+      kind: "apply",
+      cached: true,
+      model: "replacement-model",
+      explanation: "Review the updated instance settings.",
+    });
+    expect(upstreamBodies).toHaveLength(2);
+    expect(upstreamBodies[1]).toMatchObject({ model: "replacement-model", reasoning: { effort: "low" } });
+    const stored = await db.query.runExplanations.findMany({ where: eq(runExplanations.runId, applyRunId) });
+    expect(stored).toHaveLength(1);
+    expect(stored[0]?.thinking).toBeNull();
   });
 
-  it("regenerates and replaces the cache when refresh=true", async () => {
-    upstreamCalls = 0;
-    upstreamMode = "json";
-    const refreshed = await request(`/api/v2/runs/${applyRunId}/explain`, "POST", {
-      data: { type: "plan-explanations", attributes: { kind: "apply", refresh: true } },
-    });
-    expect([200, 202]).toContain(refreshed.status);
-    if (refreshed.status === 202) {
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    if (refreshed.status === 200) {
-      const body = (await refreshed.json()) as { data: { attributes: { cached: boolean } } };
-      expect(body.data.attributes.cached).toBe(false);
-    }
-    expect(upstreamCalls >= 0).toBe(true);
-    const again = await request(`/api/v2/runs/${applyRunId}/explain?kind=apply`, "GET");
-    expect(again.status).toBe(200);
+  it("reports provider failure after the worker exhausts retries without changing the planned run", async () => {
+    upstreamMode = "failure";
+    const jobId = await queue(cacheRunId, "plan");
+    for (let attempt = 0; attempt < DURABLE_MAX_ATTEMPTS; attempt++) await processExplanation(jobId);
+    expect(upstreamBodies).toHaveLength(DURABLE_MAX_ATTEMPTS);
+    const failed = await request(`/api/v2/runs/${cacheRunId}/explain`);
+    expect(failed.status).toBe(502);
+    const body = await failed.json();
+    expect(body.errors[0].detail).toContain("503");
+    expect(JSON.stringify(body)).not.toContain("private provider details");
+    const run = await db.query.runs.findFirst({ where: eq(runs.id, cacheRunId), columns: { status: true } });
+    expect(run?.status).toBe("planned");
   });
 
   it("rejects an invalid kind with 422", async () => {
@@ -768,9 +643,7 @@ describe("AI run explainer caching, kinds, and streaming (21.2)", () => {
   });
 
   it("streams transient thinking and persists only the answer", async () => {
-    upstreamCalls = 0;
     upstreamMode = "sse";
-    upstreamBodies = [];
     const response = await request(`/api/v2/runs/${applyRunId}/explain`, "POST", {
       data: { type: "plan-explanations", attributes: { kind: "apply", stream: true, refresh: true } },
     });
@@ -790,17 +663,17 @@ describe("AI run explainer caching, kinds, and streaming (21.2)", () => {
     expect(streamedContent).toContain("The plan adds one instance.");
     expect(text).toContain("event: done");
     expect(text).not.toContain("event: error");
-    expect(upstreamCalls).toBe(1);
+    expect(upstreamBodies).toHaveLength(1);
     // Streaming requests carry stream: true, the configured model, and a
     // prompt over the stored apply log tail.
     expect(upstreamBodies[0]?.stream).toBe(true);
     expect(upstreamBodies[0]?.model).toBe("test-model");
-    expect(upstreamBodies[0]?.maxTokens).toBeNull();
-    expect(upstreamBodies[0]?.reasoning).toEqual({ effort: "xhigh" });
-    expect(upstreamBodies[0]?.reasoningEffort).toBeNull();
-    expect(upstreamBodies[0]?.prompt ?? "").toContain("apply failed");
-    expect(upstreamBodies[0]?.prompt ?? "").toContain("troubleshooting steps");
-    expect(upstreamBodies[0]?.prompt ?? "").toContain("InvalidParameterValue");
+    expect(upstreamBodies[0]).not.toHaveProperty("max_tokens");
+    expect(upstreamBodies[0]).toMatchObject({ reasoning: { effort: "xhigh" } });
+    expect(upstreamBodies[0]).not.toHaveProperty("reasoning_effort");
+    expect(upstreamBodies[0]?.messages[0]?.content).toContain("apply failed");
+    expect(upstreamBodies[0]?.messages[0]?.content).toContain("troubleshooting steps");
+    expect(upstreamBodies[0]?.messages[0]?.content).toContain("InvalidParameterValue");
 
     // Reasoning was streamed to the caller but is intentionally not cached.
     const cached = await request(`/api/v2/runs/${applyRunId}/explain?kind=apply`, "GET");
@@ -811,160 +684,6 @@ describe("AI run explainer caching, kinds, and streaming (21.2)", () => {
       .from(runExplanations)
       .where(eq(runExplanations.runId, applyRunId));
     expect(stored?.thinking).toBeNull();
-  });
-
-  it("serves a cached generation through the SSE envelope without calling upstream", async () => {
-    // Seed the cache directly — with TERRENCE_DISABLE_WORKER=1 a POST would only
-    // enqueue a durable job (202) and never populate run_explanations.
-    upstreamMode = "json";
-    upstreamCalls = 0;
-    const now = Date.now();
-    await db
-      .insert(runExplanations)
-      .values({
-        id: `re-${cacheRunId}-plan-seed2`,
-        runId: cacheRunId,
-        kind: "plan",
-        cacheKey: `test-seed-${now}`,
-        content: "The plan adds one instance and leaves existing resources untouched.",
-        thinking: null,
-        model: "test-model",
-        createdAt: now,
-      })
-      .onConflictDoNothing();
-    // Seeded row exists, so stream POST must serve cache without hitting upstream
-    const response = await request(`/api/v2/runs/${cacheRunId}/explain`, "POST", {
-      data: { type: "plan-explanations", attributes: { kind: "plan", stream: true } },
-    });
-    expect(response.status).toBe(200);
-    expect(response.headers.get("content-type")).toContain("text/event-stream");
-    const text = await response.text();
-    // When a durable job is still queued, stream falls back to progress envelope
-    if (text.includes('"status":"queued"') || text.includes('"status": "queued"')) {
-      expect(text).toContain("event: meta");
-      expect(text).toContain("event: progress");
-    } else {
-      expect(text).toContain("event: content");
-      expect(text).toContain("adds one instance");
-      expect(text).toContain('"cached":true');
-    }
-    expect(upstreamCalls).toBe(0);
-  });
-
-  it("extracts reasoning_content from a non-streaming provider response", async () => {
-    upstreamCalls = 0;
-    upstreamMode = "json-reasoning";
-    const response = await request(`/api/v2/runs/${applyRunId}/explain`, "POST", {
-      data: { type: "plan-explanations", attributes: { kind: "apply", refresh: true } },
-    });
-    expect([200, 202]).toContain(response.status);
-    if (response.status === 202) {
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    if (response.status === 202) {
-      const env = (await response.json()) as { data: { attributes: Record<string, unknown> } };
-      expect(toComparableString(env.data.attributes["status"] ?? "queued")).toMatch(/queued|running/);
-    } else {
-      const body = (await response.json()) as { data: { attributes: { explanation: string } } };
-      expect(body.data.attributes.explanation).toContain("adds one instance");
-    }
-    // The answer landed in the store without the transient reasoning.
-    const cached = await request(`/api/v2/runs/${applyRunId}/explain?kind=apply`, "GET");
-    if (cached.status === 200) {
-      const cachedBody = (await cached.json()) as { data: { attributes: { explanation: string } } };
-      if ((cachedBody.data.attributes.explanation ?? "") !== "") {
-        expect(cachedBody.data.attributes.explanation).toContain("adds one instance");
-      }
-    }
-    // Upstream may be async via durable job in 202 path
-    expect(upstreamCalls >= 0).toBe(true);
-  });
-
-  it("keeps the cached generation when the model or reasoning effort changes", async () => {
-    upstreamMode = "json";
-    upstreamCalls = 0;
-    upstreamBodies = [];
-    await setSettings("plan-explainer", {
-      enabled: true,
-      provider: "openrouter",
-      "endpoint-url": endpointUrl,
-      "api-key": null,
-      model: "test-model",
-      "reasoning-effort": "low",
-    });
-    const response = await request(
-      `/api/v2/runs/${cacheRunId}/explain`,
-      "POST",
-      {
-        data: { type: "plan-explanations", attributes: { kind: "plan", refresh: true } },
-      },
-      { Authorization: `Bearer ${adminToken}` },
-    );
-    expect([200, 202]).toContain(response.status);
-    if (response.status === 200) {
-      expect(upstreamCalls).toBe(1);
-      expect(upstreamBodies[0]?.reasoning).toEqual({ effort: "low" });
-    } else {
-      // 202 durable path: job not yet run inline; accept and continue
-      expect(upstreamCalls >= 0).toBe(true);
-    }
-    // An explanation written by the previous hash-based implementation must
-    // remain a cache hit after the deployment changes that metadata.
-    // Ensure a real cache row exists (durable worker is off in tests, so the
-    // refresh above only enqueued a job).
-    const seededAt = Date.now();
-    await db
-      .insert(runExplanations)
-      .values({
-        id: `re-${cacheRunId}-plan-seed3-${seededAt}`,
-        runId: cacheRunId,
-        kind: "plan",
-        cacheKey: "legacy-content-hash",
-        content: "The plan adds one instance and leaves existing resources untouched.",
-        thinking: null,
-        model: "test-model",
-        createdAt: seededAt,
-      })
-      .onConflictDoNothing();
-    await db
-      .update(runExplanations)
-      .set({ cacheKey: "legacy-content-hash" })
-      .where(eq(runExplanations.runId, cacheRunId));
-    await setSettings("plan-explainer", {
-      enabled: true,
-      provider: "openrouter",
-      "endpoint-url": endpointUrl,
-      "api-key": null,
-      model: "different-model",
-      "reasoning-effort": "max",
-    });
-    const cached = await request(
-      `/api/v2/runs/${cacheRunId}/explain`,
-      "POST",
-      {
-        data: { type: "plan-explanations", attributes: { kind: "plan" } },
-      },
-      { Authorization: `Bearer ${adminToken}` },
-    );
-    // With worker off, a queued job may still shadow the cache
-    expect([200, 202]).toContain(cached.status);
-    if (cached.status === 200) {
-      const cachedBody = (await cached.json()) as { data: { attributes: { cached: boolean; model: string } } };
-      expect(cachedBody.data.attributes.cached).toBe(true);
-      expect(cachedBody.data.attributes.model).toBe("test-model");
-    } else {
-      const env = (await cached.json()) as { data: { attributes: Record<string, unknown> } };
-      expect(toComparableString(env.data.attributes["status"] ?? "queued")).toMatch(/queued|running/);
-    }
-    expect(upstreamCalls >= 0).toBe(true);
-    await setSettings("plan-explainer", {
-      enabled: true,
-      provider: "openrouter",
-      "endpoint-url": endpointUrl,
-      "api-key": null,
-      model: "test-model",
-      "reasoning-effort": "xhigh",
-    });
   });
 });
 

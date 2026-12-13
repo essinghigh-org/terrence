@@ -1,5 +1,5 @@
-import { beforeAll, describe, expect, it } from "bun:test";
-import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { eq, inArray } from "drizzle-orm";
 import { db, getQueryCount, resetQueryCount } from "../../src/db";
 import {
   apiTokens,
@@ -13,7 +13,7 @@ import {
   workspaces,
 } from "../../src/db/schema";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
-import { jsonHeaders, persistSeed, request, seedOrg } from "./compat_contract_helpers";
+import { cleanupSeed, jsonHeaders, persistSeed, request, seedOrg } from "./compat_contract_helpers";
 
 describe("authorized operations search candidates", () => {
   const seed = seedOrg("search");
@@ -25,6 +25,7 @@ describe("authorized operations search candidates", () => {
   const teamId = `team-${seed.suffix}`;
   const orgToken = `org-secret-${seed.suffix}`;
   const teamToken = `team-secret-${seed.suffix}`;
+  const foreignIds: string[] = [];
   const scopedToken = `scoped-secret-${seed.suffix}`;
 
   async function search(token: string, path = "/api/v2/search"): Promise<string[]> {
@@ -71,6 +72,7 @@ describe("authorized operations search candidates", () => {
         id: `foreign-${seed.suffix}-${offset + index}`,
         name: `foreign-${seed.suffix}-${offset + index}`,
       }));
+      foreignIds.push(...foreignOrganizations.map(({ id }) => id));
       await db.insert(organizations).values(foreignOrganizations);
       await db.insert(workspaces).values(
         foreignOrganizations.map((organization) => ({
@@ -82,35 +84,36 @@ describe("authorized operations search candidates", () => {
     }
   });
 
-  it("searches the user's readable workspaces before applying the candidate cap", async () => {
+  afterAll(async () => {
+    await db.delete(organizations).where(inArray(organizations.id, foreignIds));
+    await cleanupSeed(seed);
+  });
+
+  it("limits candidates to readable workspaces without checking each foreign tenant", async () => {
+    const limited = [projectId, runId, workspaceId].sort();
+    const full = [...limited, hiddenWorkspaceId].sort();
     const previous = process.env["TERRENCE_QUERY_COUNT"];
     process.env["TERRENCE_QUERY_COUNT"] = "1";
     try {
-      resetQueryCount();
-      const ids = await search(seed.token);
-      // Permission work depends on the user's organizations, not on the
-      // 500 unrelated organizations seeded above.
-      expect(getQueryCount()).toBeGreaterThan(0);
-      expect(getQueryCount()).toBeLessThan(20);
-      expect(ids).toEqual([hiddenWorkspaceId, projectId, runId, workspaceId].sort());
+      for (const [token, expected] of [
+        [seed.token, full],
+        [orgToken, full],
+        [teamToken, limited],
+        [scopedToken, limited],
+      ] as const) {
+        resetQueryCount();
+        expect(await search(token)).toEqual(expected);
+        expect(getQueryCount()).toBeGreaterThan(0);
+        expect(getQueryCount()).toBeLessThan(20);
+        expect(await search(token, "/api/v2/operations/search")).toEqual(expected);
+      }
     } finally {
       if (previous === undefined) delete process.env["TERRENCE_QUERY_COUNT"];
       else process.env["TERRENCE_QUERY_COUNT"] = previous;
     }
   });
 
-  // Regression: 7349f18
-  it("applies identical visibility before candidate limits on both search routes for every principal", async () => {
-    const limited = [projectId, runId, workspaceId].sort();
-    const full = [...limited, hiddenWorkspaceId].sort();
-    for (const path of ["/api/v2/search", "/api/v2/operations/search"]) {
-      for (const token of [seed.token, orgToken]) expect(await search(token, path)).toEqual(full);
-      for (const token of [teamToken, scopedToken]) expect(await search(token, path)).toEqual(limited);
-    }
-  });
-
-  it("applies fine-grained workspace scopes for owners and site administrators", async () => {
-    expect(await search(scopedToken)).toEqual([projectId, runId, workspaceId].sort());
+  it("also applies workspace scopes when the token owner is a site administrator", async () => {
     await db.update(users).set({ isSiteAdmin: true }).where(eq(users.id, seed.userId));
     try {
       expect(await search(scopedToken)).toEqual([projectId, runId, workspaceId].sort());

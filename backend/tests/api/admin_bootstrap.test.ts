@@ -13,7 +13,7 @@ async function runProbe(
 ): Promise<Record<string, unknown>> {
   const testDir = await mkdtemp(join(tmpdir(), "terrence-admin-bootstrap-"));
   testDirs.push(testDir);
-  const child = Bun.spawn([process.execPath, "-e", source], {
+  const child = Bun.spawn([process.execPath, "--no-env-file", "-e", source], {
     cwd: backendDir,
     env: {
       ...process.env,
@@ -204,6 +204,10 @@ describe("initial administrator bootstrap", () => {
         email: "owner@example.test",
         password: "chosen-admin-password",
       };
+      const query = await app.handle(new Request(
+        "http://localhost/admin/initial-admin-user?token=initial-admin-token",
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(attributes) },
+      ));
       const denied = await request("wrong", attributes);
       const invalid = await request("initial-admin-token", { username: "owner" });
       const created = await request("initial-admin-token", attributes);
@@ -215,6 +219,7 @@ describe("initial administrator bootstrap", () => {
       const repeated = await request("initial-admin-token", attributes);
 
       console.log(JSON.stringify({
+        query: query.status,
         denied: denied.status,
         invalid: invalid.status,
         created: created.status,
@@ -232,6 +237,7 @@ describe("initial administrator bootstrap", () => {
     );
 
     expect(result).toEqual({
+      query: 404,
       denied: 404,
       invalid: 422,
       created: 200,
@@ -244,75 +250,7 @@ describe("initial administrator bootstrap", () => {
     });
   });
 
-  it("accepts the bootstrap secret via header as an alternative to the query string (kanban 5.3)", async () => {
-    const result = await runProbe(
-      `
-      const { app } = await import("./src/app.ts");
-      const { db } = await import("./src/db/index.ts");
-
-      const request = (body) => app.handle(new Request(
-        "http://localhost/admin/initial-admin-user",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-iact-token": "initial-admin-token" },
-          body: JSON.stringify(body),
-        },
-      ));
-      const attributes = {
-        username: "owner",
-        email: "owner@example.test",
-        password: "chosen-admin-password",
-      };
-      const created = await request(attributes);
-      const createdBody = await created.json();
-      console.log(JSON.stringify({
-        status: created.status,
-        responseStatus: createdBody.status,
-        users: (await db.query.users.findMany()).length,
-      }));
-      process.exit(0);
-    `,
-      "unused-admin-password",
-      { IACT_TOKEN: "initial-admin-token" },
-    );
-
-    expect(result).toEqual({ status: 200, responseStatus: "created", users: 1 });
-  });
-
-  it("query-token form is opt-in (IACT_QUERY_TOKEN_ENABLED) and header form is the default", async () => {
-    // Default: query form disabled — even the correct token via query is 404.
-    const defaultResult = await runProbe(
-      `
-      const { app } = await import("./src/app.ts");
-      const { db } = await import("./src/db/index.ts");
-
-      const attributes = {
-        username: "owner",
-        email: "owner@example.test",
-        password: "chosen-admin-password",
-      };
-      const body = JSON.stringify(attributes);
-      const queryForm = await app.handle(new Request(
-        "http://localhost/admin/initial-admin-user?token=initial-admin-token",
-        { method: "POST", headers: { "Content-Type": "application/json" }, body },
-      ));
-      const headerForm = await app.handle(new Request(
-        "http://localhost/admin/initial-admin-user",
-        { method: "POST", headers: { "Content-Type": "application/json", "x-iact-token": "initial-admin-token" }, body },
-      ));
-      console.log(JSON.stringify({
-        queryForm: queryForm.status,
-        headerForm: headerForm.status,
-        users: (await db.query.users.findMany()).length,
-      }));
-      process.exit(0);
-    `,
-      "unused-admin-password",
-      { IACT_TOKEN: "initial-admin-token" },
-    );
-    expect(defaultResult).toEqual({ queryForm: 404, headerForm: 200, users: 1 });
-
-    // Opt-in restores the reference installer's query form.
+  it("accepts a bootstrap query token only when IACT_QUERY_TOKEN_ENABLED is set", async () => {
     const optInResult = await runProbe(
       `
       const { app } = await import("./src/app.ts");

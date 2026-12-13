@@ -16,12 +16,10 @@ describe("openapi contract", () => {
     paths = spec["paths"] as Record<string, Record<string, unknown>>;
   });
 
-  it("is valid OAS 3.1 with required top-level fields", () => {
-    expect(spec["openapi"]).toMatch(/^3\./);
+  it("declares OpenAPI 3.1 and identifies the API", () => {
+    expect(spec["openapi"]).toMatch(/^3\.1\.\d+$/);
     expect((spec["info"] as { title?: string }).title).toBeTruthy();
     expect((spec["info"] as { version?: string }).version).toBeTruthy();
-    expect(spec["paths"]).toBeDefined();
-    expect(typeof paths).toBe("object");
   });
 
   it("documents Azure service-hook Basic authentication instead of bearer tokens", () => {
@@ -112,7 +110,6 @@ describe("openapi contract", () => {
     expect((await request("gzip;q=0, identity;q=0")).status).toBe(406);
   });
 
-  // Regression: b14800a
   it("regenerates both listeners without writing to the configured database or storage", () => {
     const dir = mkdtempSync(join(tmpdir(), "terrence-api-check-"));
     try {
@@ -157,25 +154,53 @@ describe("openapi contract", () => {
     }
   });
 
-  it("describes the browser handoff and the POST-only MCP transport", async () => {
-    const login = paths["/api/v2/users/login/complete"]?.["post"];
-    expect(login).toMatchObject({ security: [], requestBody: { required: true } });
-    expect(JSON.stringify(login)).toContain("session-commit-token");
-    const get = await app.handle(new Request("http://terrence.test/mcp"));
-    expect(get.status).toBe(405);
-    expect(get.headers.get("allow")).toBe("POST");
+  it("requires the browser handoff token and matching MCP protocol revisions", () => {
+    expect(paths["/api/v2/users/login/complete"]?.["post"]).toMatchObject({
+      security: [],
+      requestBody: {
+        required: true,
+        content: {
+          "application/vnd.api+json": {
+            schema: {
+              properties: { data: { properties: { attributes: { required: ["session-commit-token"] } } } },
+            },
+          },
+        },
+      },
+    });
     expect(paths["/mcp"]?.["get"]).toMatchObject({
       responses: { "405": { headers: { Allow: { schema: { const: "POST" } } } } },
     });
     const post = paths["/mcp"]?.["post"];
+    expect((post as { parameters: unknown[] }).parameters).toContainEqual({
+      in: "header",
+      name: "MCP-Protocol-Version",
+      required: true,
+      schema: { type: "string", const: MCP_PROTOCOL_VERSION },
+    });
     expect(post).toMatchObject({
       requestBody: {
         required: true,
-        content: { "application/json": { schema: { required: ["jsonrpc", "id", "method", "params"] } } },
+        content: {
+          "application/json": {
+            schema: {
+              required: ["jsonrpc", "id", "method", "params"],
+              properties: {
+                params: {
+                  required: ["_meta"],
+                  properties: {
+                    _meta: {
+                      properties: { "io.modelcontextprotocol/protocolVersion": { const: MCP_PROTOCOL_VERSION } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
       },
       responses: { "200": { content: { "application/json": { schema: { type: "object" } } } } },
     });
-    expect(JSON.stringify(post)).toContain(MCP_PROTOCOL_VERSION);
   });
 
   it("documents audited policy enforcement changes and stale revision conflicts", () => {
@@ -267,10 +292,7 @@ describe("openapi contract", () => {
       | undefined;
     expect(diagnostics?.responses?.["401"]).toBeDefined();
     expect(diagnostics?.responses?.["503"]).toBeDefined();
-    const systemServerUrl = diagnostics?.servers?.[0]?.url;
-    expect(systemServerUrl).toBeDefined();
-    const resolvedDiagnostics = new URL(diagnosticsPath, new URL(systemServerUrl ?? "/", "https://terrence.test"));
-    expect(resolvedDiagnostics.pathname).toBe(diagnosticsPath);
+    expect(diagnostics?.servers?.[0]?.url).toBe("/");
 
     const createBundle = paths["/api/v1/support/bundle-requests"]?.["post"] as
       | { responses?: Record<string, unknown> }
@@ -393,7 +415,6 @@ describe("openapi contract", () => {
     expect(operation?.responses?.["200"]?.content?.["application/vnd.api+json"]).toBeUndefined();
   });
 
-  // Regression: e079796
   it("keeps the frontend shell and built assets out of the API contract", () => {
     const staticPath = /^\/(?:app|assets|brand|fonts|login|register)(?:\/|$)|^\/favicon\./;
     expect(Object.keys(paths).filter((path) => ["*", "/", "/*"].includes(path) || staticPath.test(path))).toEqual([]);

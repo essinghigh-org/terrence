@@ -1,6 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { count, eq } from "drizzle-orm";
-import fc from "fast-check";
 import { db, getQueryCount, resetQueryCount } from "../../src/db";
 import {
   agentJobs,
@@ -75,12 +74,19 @@ test("pending positions and blockers include rows outside the newest 200, withou
   const now = Date.now() + 60_000;
   const isolated = id("solo");
   const primary = id("primary");
-  const batch = Array.from({ length: 50 }, (_, i) => ({ id: id(`batch-${i}`), orgId, name: `service-${i}` }));
+  const batch = Array.from({ length: 50 }, (_, i) => ({
+    id: id(`batch-${i}`),
+    orgId,
+    name: `service-${i}`,
+    locked: i === 0,
+  }));
   const [prior] = await db.select({ total: count() }).from(runs).where(eq(runs.status, "pending"));
   await db
     .insert(workspaces)
     .values([{ id: primary, orgId, name: "app" }, { id: isolated, orgId, name: "solo" }, ...batch]);
   await db.insert(runs).values([
+    { id: id("other-planned"), workspaceId: batch[1]!.id, status: "planned", createdAt: now },
+    { id: id("other-confirmed"), workspaceId: batch[2]!.id, status: "confirmed", createdAt: now },
     { id: id("outside"), workspaceId: primary, status: "pending", createdAt: now },
     { id: id("blocker"), workspaceId: primary, status: "planning", createdAt: now + 1 },
     ...Array.from({ length: 195 }, (_, i) => ({
@@ -107,6 +113,9 @@ test("pending positions and blockers include rows outside the newest 200, withou
   expect(rows).toHaveLength(200);
   expect(inspection("outside")).toBeUndefined();
   expect(inspection("blocker")).toBeUndefined();
+  // Older pending work in a locked workspace affects global rank, but neither
+  // its lock nor another workspace's in-flight apply blocks this workspace.
+  expect(inspection("fill-0")).toMatchObject({ workspace: { locked: true } });
   const first = (prior?.total ?? 0) + 1 + 195 + 1;
   expect(inspection("a")).toMatchObject({
     position: first,
@@ -115,7 +124,7 @@ test("pending positions and blockers include rows outside the newest 200, withou
   });
   expect(inspection("b")).toMatchObject({
     position: first + 1,
-    workspace: { name: "solo", "serialization-blocked": false },
+    workspace: { name: "solo", locked: false, "serialization-blocked": false },
   });
   expect(inspection("c")).toMatchObject({
     position: first + 1,
@@ -214,45 +223,5 @@ test("agent snapshots respect project and workspace grants, claimed agents and b
       "queued-jobs": 49,
       "claimed-jobs": 1,
     }),
-  );
-});
-
-// Perturb an unrelated workspace's queue. Only a pending run can take a
-// position from later pending runs. Locks and serialization are local.
-test("inserting older work changes only the global pending rank across workspace boundaries", async () => {
-  const target = id("position-target");
-  const other = id("position-other");
-  const now = Date.now() + 60000;
-  await db.insert(workspaces).values([
-    { id: target, orgId, name: "target" },
-    { id: other, orgId, name: "other", locked: true },
-  ]);
-  await db.insert(runs).values({ id: id("target"), workspaceId: target, status: "pending", createdAt: now });
-  const initial = (await snapshot()).inspection("target");
-  expect(initial?.["position"]).toBeNumber();
-  await fc.assert(
-    fc.asyncProperty(
-      fc.array(fc.constantFrom("pending", "queuing", "planning", "planned", "confirmed", "applied"), {
-        minLength: 1,
-        maxLength: 16,
-      }),
-      async (statuses) => {
-        await db.delete(runs).where(eq(runs.workspaceId, other));
-        await db.insert(runs).values(
-          statuses.map((status, index) => ({
-            id: id(`perturb-${index}`),
-            workspaceId: other,
-            status,
-            createdAt: now - index - 1,
-          })),
-        );
-        const current = (await snapshot()).inspection("target");
-        expect(current?.["workspace"]).toEqual(initial?.["workspace"]);
-        expect(current?.["position"]).toBe(
-          Number(initial?.["position"]) + statuses.filter((s) => s === "pending").length,
-        );
-      },
-    ),
-    { numRuns: 12, seed: 20261213 },
   );
 });

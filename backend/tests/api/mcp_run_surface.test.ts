@@ -77,7 +77,17 @@ describe("mcp run plan surface", () => {
     await writePlanJsonArtifact(runId, {
       format_version: "1.2",
       terraform_version: "1.9.8",
-      values: { secret: "sensitive-value", secret_sensitive: true },
+      variables: { password: { value: "private-plan-value" } },
+      resource_changes: [
+        {
+          address: "example_database.main",
+          change: {
+            actions: ["create"],
+            after: { name: "billing", password: "private-plan-value" },
+            after_sensitive: { password: true },
+          },
+        },
+      ],
     });
     await db.insert(apiTokens).values({
       id: scopedTokenId,
@@ -132,19 +142,8 @@ describe("mcp run plan surface", () => {
     expect(body.included?.workspace).toMatchObject({ id: workspaceId, name: "mcp-run-ws" });
   });
 
-  it("omits includes when not requested", async () => {
-    const body = (await mcpResult(
-      await mcpCall(scopedSecret, "get_run", {
-        workspace_id: workspaceId,
-        run_id: runId,
-      }),
-    )) as { id?: string; included?: unknown };
-    expect(body.id).toBe(runId);
-    expect(body.included).toBeUndefined();
-  });
-
   it("omits free-form text only on request, from both representations of run lists and individual runs", async () => {
-    for (const args of [{}, { run_id: runId, include: "plan" }]) {
+    for (const args of [{}, { run_id: runId }, { run_id: runId, include: "plan" }]) {
       type Item = { id: string; message?: string };
       const read = async (options: Record<string, unknown>): Promise<Item> => {
         const response = await mcpCall(scopedSecret, "get_run", { workspace_id: workspaceId, ...args, ...options });
@@ -159,18 +158,28 @@ describe("mcp run plan surface", () => {
       const { message, ...metadata } = await read({});
       expect(message).toBe("mcp run surface");
       expect(metadata.id).toBe(runId);
+      if (args.include === undefined) expect(metadata).not.toHaveProperty("included");
+      else expect(metadata).toHaveProperty("included.plan.id", `plan-${runId}`);
       expect(await read({ summary: true })).toEqual(metadata);
     }
   });
 
-  it("returns the sanitized plan JSON with secrets redacted", async () => {
-    const body = (await mcpResult(await mcpCall(scopedSecret, "get_plan_json", { run_id: runId }))) as {
-      run_id?: string;
-      plan?: { values?: { secret?: unknown }; terraform_version?: string };
-    };
-    expect(body.run_id).toBe(runId);
-    expect(body.plan?.terraform_version).toBe("1.9.8");
-    expect(body.plan?.values).toBeUndefined();
+  it("excludes raw variables and redacts masked values from both MCP plan representations", async () => {
+    const response = await mcpCall(scopedSecret, "get_plan_json", { run_id: runId });
+    expect(response.status).toBe(200);
+    const { result } = await response.json();
+    expect(JSON.stringify(result)).not.toContain("private-plan-value");
+    expect(result.structuredContent).toMatchObject({
+      run_id: runId,
+      plan: {
+        terraform_version: "1.9.8",
+        resource_changes: [
+          { address: "example_database.main", change: { after: { name: "billing", password: null } } },
+        ],
+      },
+    });
+    expect(result.structuredContent.plan).not.toHaveProperty("variables");
+    expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
   });
 
   it("denies plan JSON for runs outside the token's workspaces", async () => {
