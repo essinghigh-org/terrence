@@ -14,8 +14,8 @@ process.env.TERRENCE_QUERY_COUNT = "1";
 
 const { db, closeDatabase, resetQueryCount, getQueryCount } = await import("../src/db");
 const { organizations, projects, workspaces, variableSets, variableSetVariables } = await import("../src/db/schema");
-const { effectiveWorkspaceVariables } = await import("../src/lib/effective-variables");
-const { executionVariables } = await import("../src/worker");
+const { effectiveWorkspaceVariables, executionVariables } = await import("../src/lib/effective-variables");
+const { buildRunInputs, runVariablesForWrite } = await import("../src/lib/run-variables");
 const { variableValueForWrite } = await import("../src/lib/variable-crypto");
 
 async function measure(orgId: string, total: number, active: number): Promise<void> {
@@ -62,7 +62,35 @@ async function measure(orgId: string, total: number, active: number): Promise<vo
   await suite(orgId, { display, execute });
 }
 
+async function measureInputs(): Promise<void> {
+  const workspace = Array.from({ length: 1600 }, (_, i) => ({
+    key: `WS_REGION_${i}`,
+    value: `workspace-${i}`,
+    category: i % 3 === 0 ? "env" : "terraform",
+    priority: i % 5 === 0,
+  }));
+  for (const count of [0, 1, 128]) {
+    const run = await runVariablesForWrite(
+      Array.from({ length: count }, (_, i) => ({
+        key: `INPUT_${i}`,
+        value: `synthetic-${i}`,
+        category: i % 3 === 0 ? "env" : "terraform",
+        sensitive: true,
+      })),
+    );
+    const plan = (): void => {
+      const { envVars, runTfVarsLines } = buildRunInputs("plan", workspace, run, {
+        TF_CLI_CONFIG_FILE: "/tmp/synthetic",
+      });
+      if (envVars["TF_CLI_CONFIG_FILE"] !== "/tmp/synthetic" || runTfVarsLines.length !== Math.floor((2 * count) / 3))
+        throw new Error("Unexpected plan inputs");
+    };
+    await suite(`plan-${count}-encrypted`, { plan }, count > 1 ? 128 : 1200);
+  }
+}
+
 try {
+  await measureInputs();
   await measure("small", 4, 2);
   await measure("many-overrides", 50, 50);
   await measure("sparse", 2000, 2);
