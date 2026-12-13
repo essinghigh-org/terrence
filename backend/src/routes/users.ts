@@ -826,8 +826,8 @@ function parseUserTokenInputOrThrow(body: unknown): {
 }
 
 async function resolveUserTokenExpiryOrThrow(requestedExpiry: number | null): Promise<number | null> {
-  // Organization TTL policy governs user tokens (todo 72-74): the effective
-  // expiry is capped by the policy; max-ttl-ms = 0 forbids minting.
+  // Personal credentials can span organizations. Validate the requested
+  // expiry without inferring an issuing organization from the user's memberships.
   const policyResolution = await resolveTokenExpiryUnderPolicy(null, "user", requestedExpiry);
   if (policyResolution.kind === "invalid") {
     throw new HttpStatusError(422, {

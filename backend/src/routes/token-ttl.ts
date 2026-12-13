@@ -2,11 +2,13 @@ import { newResourceId } from "../lib/resource-id";
 import { Elysia } from "elysia";
 import { db } from "../db";
 import { orgTokenTTLPolicies, type users } from "../db/schema";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { checkOrganizationPermission, notFound } from "../lib/utils";
 import {
+  TTL_POLICY_TOKEN_TYPES,
   denormalizeTtlPolicyTokenType,
   isTtlPolicyTokenType,
+  isValidTokenTtlMs,
   normalizeTtlPolicyTokenType,
 } from "../lib/token-ttl-policy";
 import { authPlugin } from "../auth";
@@ -36,6 +38,11 @@ function ttlResource(r: TtlRow): Record<string, unknown> {
   };
 }
 
+function invalidTtlPolicy(set: ParamCtx["set"], detail: string): { error: unknown } {
+  set.status = 422;
+  return { error: { errors: [{ status: "422", title: "Unprocessable Entity", detail }] } };
+}
+
 function parseTtlPolicyList(body: unknown, set: ParamCtx["set"]): { rawList: unknown[] } | { error: unknown } {
   const root = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
   const data =
@@ -44,19 +51,9 @@ function parseTtlPolicyList(body: unknown, set: ParamCtx["set"]): { rawList: unk
     data["attributes"] !== null && typeof data["attributes"] === "object"
       ? (data["attributes"] as Record<string, unknown>)
       : undefined;
-  if (attributes === undefined) {
-    (set as { status: number }).status = 422;
-    return { error: { errors: [{ status: "422", title: "Unprocessable Entity", detail: "missing data.attributes" }] } };
-  }
+  if (attributes === undefined) return invalidTtlPolicy(set, "missing data.attributes");
   const rawList = attributes["token-ttl-policies"];
-  if (!Array.isArray(rawList)) {
-    (set as { status: number }).status = 422;
-    return {
-      error: {
-        errors: [{ status: "422", title: "Unprocessable Entity", detail: "token-ttl-policies must be an array" }],
-      },
-    };
-  }
+  if (!Array.isArray(rawList)) return invalidTtlPolicy(set, "token-ttl-policies must be an array");
   return { rawList };
 }
 
@@ -70,55 +67,51 @@ function cleanTtlPolicies(
   // payload must be rejected outright, never silently dropped (which would
   // otherwise delete the whole existing set and write garbage).
   const cleaned: (typeof orgTokenTTLPolicies.$inferInsert)[] = [];
+  const seen = new Set<string>();
   for (const item of rawList) {
     if (item === null || typeof item !== "object" || Array.isArray(item)) {
-      (set as { status: number }).status = 422;
-      return {
-        error: {
-          errors: [
-            { status: "422", title: "Unprocessable Entity", detail: "each token-ttl-policies entry must be an object" },
-          ],
-        },
-      };
+      return invalidTtlPolicy(set, "each token-ttl-policies entry must be an object");
     }
     const o = item as Record<string, unknown>;
-    const rawTokenType = typeof o["token-type"] === "string" ? o["token-type"].trim() : "";
+    const rawTokenType = typeof o["token-type"] === "string" ? o["token-type"].trim() : undefined;
+    // An explicit empty string selects the organization slot. A missing type is invalid.
+    if (rawTokenType === undefined || !isTtlPolicyTokenType(rawTokenType)) {
+      return invalidTtlPolicy(set, `token-type must be one of ${JSON.stringify(TTL_POLICY_TOKEN_TYPES)}`);
+    }
     const tokenType = normalizeTtlPolicyTokenType(rawTokenType);
+    if (seen.has(tokenType)) {
+      return invalidTtlPolicy(set, `duplicate token-type: ${denormalizeTtlPolicyTokenType(tokenType)}`);
+    }
+    seen.add(tokenType);
     const maxTtlMs = o["max-ttl-ms"];
-    // The empty string is the org-token slot (see schema.ts apiTokens.tokenType).
-    // Only an *absent or non-string* token-type is malformed here. Token
-    // types are whitelisted (todo 76): a policy can only govern token kinds
-    // the mint path actually enforces.
-    if (
-      typeof o["token-type"] !== "string" ||
-      tokenType.length > 100 ||
-      !isTtlPolicyTokenType(tokenType) ||
-      typeof maxTtlMs !== "number" ||
-      !Number.isFinite(maxTtlMs) ||
-      maxTtlMs < 0
-    ) {
-      (set as { status: number }).status = 422;
-      return {
-        error: {
-          errors: [
-            {
-              status: "422",
-              title: "Unprocessable Entity",
-              detail:
-                'each policy requires a whitelisted token-type string ("" (empty, organization token slot) | user | team | team-legacy | audit-trails | agent; empty = org token slot) and a non-negative max-ttl-ms number',
-            },
-          ],
-        },
-      };
+    if (!isValidTokenTtlMs(maxTtlMs, now)) {
+      return invalidTtlPolicy(set, "max-ttl-ms must be a non-negative integer that produces a valid expiration date");
     }
     cleaned.push({ id: newResourceId("ttl"), orgId, tokenType, maxTtlMs, createdAt: now, updatedAt: now });
   }
   return { cleaned };
 }
 
+const providerTokenTypes = new Set(["", "team", "user", "audit-trails"]);
+const providerStorageKeys = TTL_POLICY_TOKEN_TYPES.filter((type): boolean =>
+  providerTokenTypes.has(normalizeTtlPolicyTokenType(type)),
+);
+
 async function replaceTtlPolicies(orgId: string, cleaned: (typeof orgTokenTTLPolicies.$inferInsert)[]): Promise<void> {
+  // hashicorp/tfe always sends these four slots, including when it resets
+  // them on destroy. Other sets retain full replacement semantics, including [].
+  const providerUpdate =
+    cleaned.length === providerTokenTypes.size &&
+    cleaned.every((row): boolean => providerTokenTypes.has(row.tokenType));
   await db.transaction(async (tx): Promise<void> => {
-    await tx.delete(orgTokenTTLPolicies).where(eq(orgTokenTTLPolicies.orgId, orgId));
+    await tx
+      .delete(orgTokenTTLPolicies)
+      .where(
+        and(
+          eq(orgTokenTTLPolicies.orgId, orgId),
+          providerUpdate ? inArray(orgTokenTTLPolicies.tokenType, providerStorageKeys) : undefined,
+        ),
+      );
     if (cleaned.length > 0) await tx.insert(orgTokenTTLPolicies).values(cleaned);
   });
 }

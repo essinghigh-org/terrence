@@ -29,6 +29,20 @@ Revoking a token invalidates it immediately.
 
 Organization owners create organization tokens. Team owners create team tokens. A team token acts with the team's permissions. These tokens are full-permission tokens for their scope.
 
+## Audit trail tokens
+
+Use a dedicated audit credential for a log collector. An owner can issue or rotate it with `POST /api/v2/organizations/:org_name/authentication-token?token=audit-trails`. Store the returned token when you create it. Use `DELETE` on the same URL to revoke it.
+
+The credential reads the issuing organization's events through `/api/v2/audit-trails`, `/api/v2/organization-audit-trailers` and the organization's `audit-logs` endpoint. It cannot manage other tokens, access workspaces or start an MCP session.
+
+## Lifetime limits
+
+Organization owners can set limits through `/api/v2/organizations/:org_name/token-ttl-policies`. Supply whole milliseconds. Zero prevents issuing that type of credential. A positive value caps the expiry of newly issued organization, audit, team and agent pool credentials. Existing credentials keep their expiration dates.
+
+The provider manages four entries together, for organization, audit, team and user tokens. Updating or resetting those four preserves separate Terrence limits for agent pools and legacy team credentials. Other lists replace the policy set. An empty list clears it.
+
+The user entry round-trips through the API. Personal tokens may span organizations and currently use their own expiry. For automation that needs an organization-enforced lifetime, issue a team token with the required permissions.
+
 ## Fine-grained tokens
 
 A user token can carry scopes. Scopes restrict the token to:
