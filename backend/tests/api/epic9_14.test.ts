@@ -333,6 +333,76 @@ describe("Epics 9-14: Runs Comments, Tasks, Tokens, Entitlements & Audit Logs", 
     ).toBe(200);
   });
 
+  it("round-trips ordered workspace task stages across provider and legacy routes", async () => {
+    const taskId = `task-${crypto.randomUUID()}`;
+    await db.insert(runTasks).values({ id: taskId, orgId, name: "scan", url: "https://scanner.test/scan" });
+    const workspaceUrl = `http://localhost/api/v2/workspaces/${workspaceId}`;
+    const request = (path: string, method = "GET", data?: object) =>
+      app.handle(
+        new Request(`${workspaceUrl}/${path}`, {
+          method,
+          headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/vnd.api+json" },
+          ...(data === undefined ? {} : { body: JSON.stringify({ data }) }),
+        }),
+      );
+    const task = { data: { id: taskId, type: "tasks" } };
+    const attach = (attributes: object) =>
+      request("tasks", "POST", { type: "workspace-tasks", attributes, relationships: { task } });
+    const invalid = [
+      { stages: [] },
+      { stages: ["pre_plan", "pre_plan"] },
+      { stages: ["post_plan", 1] },
+      { stages: ["post_plan", "unknown"] },
+      { stages: "pre_plan" },
+      { stages: null },
+      { stage: "invalid" },
+      { stage: "post_plan", stages: ["pre_apply"] },
+    ];
+    for (const attributes of invalid) expect((await attach(attributes)).status).toBe(422);
+
+    const plan = { stages: ["post_plan", "pre_plan"], "enforcement-level": "advisory" };
+    const created = await attach(plan);
+    expect(created.status).toBe(201);
+    const { data: binding } = await created.json();
+    expect(binding).toMatchObject({
+      type: "workspace-tasks",
+      attributes: { ...plan, stage: "post_plan" },
+      relationships: { task, workspace: { data: { id: workspaceId, type: "workspaces" } } },
+    });
+    const id: string = binding.id;
+    const patch = (attributes: object) => request(`tasks/${id}`, "PATCH", { type: "workspace-tasks", id, attributes });
+    const apply = { stages: ["pre_apply", "post_apply"], "enforcement-level": "mandatory" };
+    const updated = await patch(apply);
+    expect(updated.status).toBe(200);
+    expect((await updated.json()).data).toMatchObject({ id, attributes: { ...apply, stage: "pre_apply" } });
+    for (const attributes of invalid)
+      expect((await patch({ ...attributes, "enforcement-level": "advisory" })).status).toBe(422);
+    const read = await request(`tasks/${id}`);
+    expect((await read.json()).data.attributes).toMatchObject({ ...apply, stage: "pre_apply" });
+    const listed = await request("tasks");
+    expect((await listed.json()).data).toMatchObject([{ id, attributes: { ...apply, stage: "pre_apply" } }]);
+    const levelOnly = await patch({ "enforcement-level": "advisory" });
+    expect((await levelOnly.json()).data.attributes).toMatchObject({
+      stages: apply.stages,
+      "enforcement-level": "advisory",
+    });
+
+    const single = await request(`run-tasks/${id}`, "PATCH", { attributes: { stage: "pre_plan" } });
+    expect((await single.json()).data.attributes).toMatchObject({ stage: "pre_plan", stages: ["pre_plan"] });
+    expect((await db.query.workspaceRunTasks.findFirst({ where: eq(workspaceRunTasks.id, id) }))?.stages).toBeNull();
+    const singleList = await patch({ stages: ["post_apply"] });
+    expect((await singleList.json()).data.attributes).toMatchObject({ stage: "post_apply", stages: ["post_apply"] });
+    expect((await db.query.workspaceRunTasks.findFirst({ where: eq(workspaceRunTasks.id, id) }))?.stages).toBeNull();
+    expect((await request(`tasks/${id}`, "DELETE")).status).toBe(204);
+    expect((await request(`tasks/${id}`)).status).toBe(404);
+    const defaultBinding = await attach({});
+    expect((await defaultBinding.json()).data.attributes).toMatchObject({
+      stage: "post_plan",
+      stages: ["post_plan"],
+      "enforcement-level": "advisory",
+    });
+  });
+
   it("manages Run Tasks and Workspace Task Bindings", async () => {
     const createTask = await app.handle(
       new Request(`http://localhost/api/v2/organizations/${orgName}/run-tasks`, {

@@ -1920,7 +1920,7 @@ async function collectRunTaskExecutions(
 ): Promise<Map<string, RunTaskExecution>> {
   const [bindings, globalTasks] = await Promise.all([
     db.query.workspaceRunTasks.findMany({
-      where: and(eq(workspaceRunTasks.workspaceId, workspace.id), eq(workspaceRunTasks.stage, stage)),
+      where: eq(workspaceRunTasks.workspaceId, workspace.id),
       orderBy: [asc(workspaceRunTasks.id)],
     }),
     db.query.runTasks.findMany({
@@ -1938,6 +1938,7 @@ async function collectRunTaskExecutions(
   );
   const executions = new Map<string, RunTaskExecution>();
   for (const binding of bindings) {
+    if (!(binding.stages ?? [binding.stage]).includes(stage)) continue;
     const task = tasksById.get(binding.runTaskId);
     if (task !== undefined)
       executions.set(task.id, { task, enforcementLevel: binding.enforcementLevel, isGlobal: false });

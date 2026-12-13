@@ -891,7 +891,7 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
         name: "overlap",
         url: endpoint + "/overlap",
         hmacKey: encryptedHmacKey,
-        globalConfiguration: { enabled: true, stages: ["pre_apply"], enforcementLevel: "advisory" },
+        globalConfiguration: { enabled: true, stages: ["pre_apply", "post_apply"], enforcementLevel: "advisory" },
       },
       {
         id: "disabled-global-task",
@@ -914,7 +914,7 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
       { id: "post-binding", workspaceId: "workspace", runTaskId: "post-task", stage: "post_plan", enforcementLevel: "mandatory" },
       { id: "pre-apply-binding", workspaceId: "workspace", runTaskId: "pre-apply-task", stage: "pre_apply", enforcementLevel: "mandatory" },
       { id: "post-apply-binding", workspaceId: "workspace", runTaskId: "post-apply-task", stage: "post_apply", enforcementLevel: "mandatory" },
-      { id: "overlap-binding", workspaceId: "workspace", runTaskId: "overlap-task", stage: "pre_apply", enforcementLevel: "mandatory" },
+      { id: "overlap-binding", workspaceId: "workspace", runTaskId: "overlap-task", stage: "pre_plan", stages: ["pre_plan", "pre_apply"], enforcementLevel: "mandatory" },
     ]);
     await db.insert(runs).values({
       id: "run",
@@ -994,7 +994,9 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
   expect(result.tasks).toEqual([
     { path: "/global", stage: "pre_apply", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
     { path: "/global", stage: "post_apply", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
+    { path: "/overlap", stage: "pre_plan", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
     { path: "/overlap", stage: "pre_apply", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
+    { path: "/overlap", stage: "post_apply", enforcementLevel: "advisory", hasCallback: true, signatureValid: true },
     { path: "/post", stage: "post_plan", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
     {
       path: "/post-apply",
@@ -1006,7 +1008,7 @@ test("runs signed pre-plan and post-plan tasks around cost and policy stages", a
     { path: "/pre", stage: "pre_plan", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
     { path: "/pre-apply", stage: "pre_apply", enforcementLevel: "mandatory", hasCallback: true, signatureValid: true },
   ]);
-  expect(result.resultStatuses).toEqual(["passed", "passed", "passed", "passed", "passed", "passed", "passed"]);
+  expect(result.resultStatuses).toEqual(Array(9).fill("passed"));
   expect(result.statusKeys).toEqual([
     "pending-at",
     "fetching-at",
@@ -1064,7 +1066,7 @@ test("blocks apply on mandatory pre-apply failure and preserves applied after po
       { id: "post-failing-task", orgId: "org", name: "post-failing", url: endpoint + "/post-failing" },
     ]);
     await db.insert(workspaceRunTasks).values([
-      { id: "pre-failing-binding", workspaceId: "pre-workspace", runTaskId: "pre-failing-task", stage: "pre_apply", enforcementLevel: "mandatory" },
+      { id: "pre-failing-binding", workspaceId: "pre-workspace", runTaskId: "pre-failing-task", stage: "post_plan", stages: ["post_plan", "pre_apply"], enforcementLevel: "mandatory" },
       { id: "post-failing-binding", workspaceId: "post-workspace", runTaskId: "post-failing-task", stage: "post_apply", enforcementLevel: "mandatory" },
     ]);
     await db.insert(runs).values([
@@ -1084,7 +1086,7 @@ test("blocks apply on mandatory pre-apply failure and preserves applied after po
     console.log(JSON.stringify({
       preStatus: preRun?.status,
       postStatus: postRun?.status,
-      preResults: preResults.map((entry) => entry.status),
+      preResults: preResults.map((entry) => entry.status).sort(),
       postResults: postResults.map((entry) => entry.status),
       preAppliedLog: preLogs.some((entry) => entry.outputText.includes("Simulated apply completed successfully")),
       prePartialStateLog: preLogs.some((entry) => entry.outputText.includes("partial state was journaled")),
@@ -1099,7 +1101,7 @@ test("blocks apply on mandatory pre-apply failure and preserves applied after po
   expect(result).toEqual({
     preStatus: "errored",
     postStatus: "applied",
-    preResults: ["failed"],
+    preResults: ["failed", "passed"],
     postResults: ["failed"],
     preAppliedLog: false,
     prePartialStateLog: false,
