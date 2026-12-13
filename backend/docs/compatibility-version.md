@@ -59,17 +59,19 @@ A green provider job emits `provider-lifecycle-results` JSON artifacts with the 
 
 The priority fixtures verify creation, reads, two consecutive unchanged plans, an unchanged apply and an empty state after destroy. The tests check the stored variable set description and organization default agent pool after changing and clearing them. They also exercise bounded list pagination and denied tokens for workspaces, variable sets, teams, projects, policies, notifications and registry objects.
 
-A second, independent state adopts 11 existing objects with minimal configuration. The CLI must import each original ID and produce a plan with no changes. The evidence names each address explicitly because a successful import does not establish that other instances of the same type will work.
+A second, independent state adopts 13 existing objects with minimal configuration. The CLI must import each original ID and produce a plan with no changes. The evidence names each address explicitly because a successful import does not establish that other instances of the same type will work.
 
 | Objects | Import identifier |
 | --- | --- |
-| Team and workspace | Organization name and object name |
+| Team and both workspaces | Organization name and object name |
 | Project, variable set, managed policy set | Object ID |
-| Workspace HYOK setting | Workspace ID |
+| Workspace settings and HYOK setting | Workspace ID |
 | Variable set attached to a workspace | Organization name, workspace name and set name |
 | Variable set attached to a project | Organization name, project ID and set name |
 | Two non-sensitive variables | Organization name, workspace name or variable set ID, and variable ID |
 | Private registry provider | Organization name, registry name, namespace and provider name |
+
+The provider keeps `force_delete` in local configuration. The import check excludes it on both workspaces. On the workspace with global state sharing, the provider also leaves the deprecated `remote_state_consumer_ids` attribute unknown. The test checks sharing through `tfe_workspace_settings` instead, then reads both workspaces through the API to verify that only the intended one shares state globally.
 
 The CLI joins the fields in each row with `/`. The original state owns deletion. The test discards the second state without deleting shared objects. Terraform and OpenTofu exercise these checks on SQLite and PostgreSQL. CI also repeats the Terraform fixture with required sandboxing. Further import formats, legacy IDs and optional fields need separate verification. Headless API/provider resources remain valid without a dedicated UI editor.
 

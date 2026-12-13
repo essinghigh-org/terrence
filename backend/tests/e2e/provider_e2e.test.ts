@@ -573,6 +573,7 @@ type ImportCase = readonly [address: string, importId: string, config: Readonly<
 function importCases(suffix: string, id: (address: string) => string): ImportCase[] {
   const organization = `pe2e-org-${suffix}`;
   const name = `pe2e-ws-${suffix}`;
+  const second = `pe2e-ws2-${suffix}`;
   const set = `pe2e-vs-${suffix}`;
   const provider = `pe2e-prov-${suffix}`;
   const ws = id("tfe_workspace.ws");
@@ -589,10 +590,26 @@ function importCases(suffix: string, id: (address: string) => string): ImportCas
         name,
         project_id: project,
         auto_apply: true,
-        // The provider's deletion preference has no API field. Its own workspace
-        // import tests exclude this local default. Keep every server field in scope.
+        // With global sharing, the provider leaves the deprecated consumer list
+        // unknown. Verify sharing on its owning settings resource below instead.
+        lifecycle: { ignore_changes: ["force_delete", "remote_state_consumer_ids"] },
+      },
+    ],
+    [
+      "tfe_workspace.ws2",
+      `${organization}/${second}`,
+      {
+        organization,
+        name: second,
+        project_id: project,
+        // force_delete is a local deletion preference on both workspaces.
         lifecycle: { ignore_changes: ["force_delete"] },
       },
+    ],
+    [
+      "tfe_workspace_settings.ws_settings",
+      ws,
+      { workspace_id: ws, global_remote_state: true, execution_mode: "remote" },
     ],
     ["tfe_workspace_hyok_enabled.ws_hyok", ws, { workspace_id: ws }],
     [
@@ -2189,6 +2206,17 @@ describe("tfe provider e2e", () => {
             expect(importedId(address) === originalId(address), `Wrong object imported for ${address}`).toBe(true);
             return address;
           });
+          for (const address of ["tfe_workspace.ws", "tfe_workspace.ws2"]) {
+            const workspace = await api(
+              backend.port,
+              "GET",
+              `/api/v2/workspaces/${importedId(address)}`,
+              undefined,
+              auth.token,
+            );
+            expect(workspace.status).toBe(200);
+            expect(workspace.json["data"].attributes["global-remote-state"]).toBe(address === "tfe_workspace.ws");
+          }
 
           const stateList = await cli(bin, ["state", "list"], cfgDir, cliEnv);
           cliOk(stateList, "state list");

@@ -82,8 +82,8 @@
       "id": "resource-imports",
       "label": "Import existing objects and assignments",
       "priority": true,
-      "resources": ["tfe_project", "tfe_workspace", "tfe_policy_set", "tfe_variable_set", "tfe_workspace_variable_set", "tfe_project_variable_set", "tfe_variable", "tfe_registry_provider"],
-      "addresses": ["tfe_project.proj", "tfe_workspace.ws", "tfe_policy_set.native_managed", "tfe_variable_set.vs", "tfe_workspace_variable_set.ws_vs", "tfe_project_variable_set.proj_vs", "tfe_variable.var", "tfe_variable.vs_var", "tfe_registry_provider.regprov"],
+      "resources": ["tfe_project", "tfe_workspace", "tfe_workspace_settings", "tfe_policy_set", "tfe_variable_set", "tfe_workspace_variable_set", "tfe_project_variable_set", "tfe_variable", "tfe_registry_provider"],
+      "addresses": ["tfe_project.proj", "tfe_workspace.ws", "tfe_workspace.ws2", "tfe_workspace_settings.ws_settings", "tfe_policy_set.native_managed", "tfe_variable_set.vs", "tfe_workspace_variable_set.ws_vs", "tfe_project_variable_set.proj_vs", "tfe_variable.var", "tfe_variable.vs_var", "tfe_registry_provider.regprov"],
       "required_behaviors": ["import-minimal", "no-op-plan-after-import", "same-id-after-import"]
     },
     {
