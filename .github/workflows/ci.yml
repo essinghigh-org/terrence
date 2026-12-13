@@ -350,6 +350,18 @@ jobs:
         run: |
           docker build -f Dockerfile -t terrence:ci . > /tmp/docker-build.log 2>&1 || (cat /tmp/docker-build.log; exit 1)
           docker run --rm terrence:ci /usr/bin/bun --version
+          # Check both migration bundles inside the actual runtime image.
+          docker run --rm terrence:ci /usr/bin/bun -e '
+            const fs = require("node:fs");
+            for (const dir of ["drizzle", "drizzle/pg"]) {
+              const { entries } = await Bun.file(dir + "/meta/_journal.json").json();
+              if (!entries.length || entries.some(({tag}) => !fs.existsSync(dir + "/" + tag + ".sql"))) {
+                throw new Error("Incomplete migration bundle in " + dir);
+              }
+              if (fs.readdirSync(dir + "/meta").some(file => file.endsWith("_snapshot.json"))) {
+                throw new Error("Development snapshots included in " + dir);
+              }
+            }'
           # Verify non-root guarantee (issue #379)
           user=$(docker inspect terrence:ci --format '{{.Config.User}}' 2>/dev/null || true); echo "image USER=$user"; case "$user" in nonroot*|65532*) ;; *) echo "FAIL: image USER must be nonroot/65532" >&2; exit 1;; esac
           # Deep-verify with the tracked script: image USER, live process

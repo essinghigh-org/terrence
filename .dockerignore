@@ -1,4 +1,5 @@
 .git
+.codegraph
 .github
 .agents
 references
@@ -6,6 +7,10 @@ references
 **/dist
 **/*.db*
 backend/storage
+# Drizzle generates schema snapshots for development. Runtime upgrades read
+# only the SQL files and each dialect's meta/_journal.json.
+backend/drizzle/meta/*_snapshot.json
+backend/drizzle/pg/meta/*_snapshot.json
 .env*
 coverage
 scratch/
