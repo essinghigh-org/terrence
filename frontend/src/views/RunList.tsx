@@ -12,7 +12,7 @@ import {
   RefreshCw,
   Search,
 } from "lucide-react";
-import { Avatar, AvatarImage } from "../components/ui/avatar";
+import { UserAvatar } from "../components/ui/avatar";
 import { DegradedBanner } from "../components/DegradedBanner";
 import { EmptyState } from "../components/EmptyState";
 import { Button } from "../components/ui/button";
@@ -248,11 +248,13 @@ function RunAuthor({ run, user }: Readonly<{ run: RunItem; user: IncludedUser | 
   const source = formatRunSource(attributes.source, attributes["trigger-reason"]);
   return (
     <div className="col-span-full flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground @xl/history:col-span-1 @xl/history:col-start-2 @xl/history:row-start-2 @3xl/history:col-start-3 @3xl/history:row-start-1">
-      {isString(avatarUrl) && avatarUrl !== "" && (
-        <Avatar className="size-4 @3xl/history:size-6">
-          <AvatarImage src={avatarUrl} alt="" />
-        </Avatar>
-      )}
+      <UserAvatar
+        name={username}
+        src={avatarUrl}
+        vcs={avatarUrl === attributes["triggered-by-avatar-url"]}
+        compact
+        className="size-4 text-2xs @3xl/history:size-6 @3xl/history:text-xs"
+      />
       <div className="flex min-w-0 items-baseline gap-1 @3xl/history:block">
         <span className="block truncate font-medium text-foreground @3xl/history:text-sm" title={username}>
           {username}

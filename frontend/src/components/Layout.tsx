@@ -1,4 +1,4 @@
-import { SiteBanner, SiteFooter, useSitePresentation } from "./SitePresentation";
+import { SiteBanner, SiteFooter } from "./SitePresentation";
 import { RunSandboxGate } from "./RunSandboxGate";
 import { TerrenceLogo } from "./brand/Terrence";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type JSX, type ReactNode } from "react";
@@ -63,7 +63,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
-import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
+import { UserAvatar } from "./ui/avatar";
 import { Button, buttonVariants } from "./ui/button";
 import { lazyView, preloadView } from "../lib/lazy-view";
 import { DocsSidebarNav } from "./DocsSidebarNav";
@@ -1391,7 +1391,6 @@ function HeaderActions({
   onShortcuts: () => void;
 }>): JSX.Element {
   const navigate = useNavigate();
-  const presentation = useSitePresentation();
   const handleLogout = (): void => {
     void logoutAuthSession().finally((): void => {
       void navigate("/login");
@@ -1466,15 +1465,7 @@ function HeaderActions({
       <DropdownMenu>
         <DropdownMenuTrigger render={<Button variant="ghost" className="gap-1.5 px-1" />}>
           <span className="sr-only">{accountName === "" ? "Account menu" : `Account menu for ${accountName}`}</span>
-          <Avatar aria-hidden="true">
-            {avatarUrl !== "" && presentation["gravatar-enabled"] !== false ? (
-              <AvatarImage src={avatarUrl} alt={accountName} className="rounded-full object-cover" />
-            ) : (
-              <AvatarFallback className="rounded-full bg-accent text-accent-foreground text-xs font-semibold">
-                {accountName === "" ? <UserRound aria-hidden="true" /> : accountName.slice(0, 2).toUpperCase()}
-              </AvatarFallback>
-            )}
-          </Avatar>
+          <UserAvatar name={accountName} src={avatarUrl} className="bg-accent text-accent-foreground" />
           <ChevronDown className="hidden size-3.5 text-muted-foreground sm:block" data-icon="inline-end" />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-56">

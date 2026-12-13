@@ -2,13 +2,9 @@ import { History, MessageSquare } from "lucide-react";
 import { formatDate, RUN_EVENT_LABELS } from "@/lib/run-detail-format";
 import { formatRunSource, formatRunStatus } from "@/lib/run-labels";
 import { TERMINAL_STATUSES, type RunComment, type RunEvent } from "@/lib/run-view-state";
-import { Avatar, AvatarFallback, AvatarImage } from "../ui/avatar";
+import { UserAvatar } from "../ui/avatar";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
-
-function hasAvatarUrl(value: string | null | undefined): value is string {
-  return value !== undefined && value !== null && value !== "";
-}
 
 function ActivityEventRow({ event }: Readonly<{ event: RunEvent }>): React.JSX.Element {
   const actor = event.attributes["actor-username"] ?? "System";
@@ -23,15 +19,7 @@ function ActivityEventRow({ event }: Readonly<{ event: RunEvent }>): React.JSX.E
   const actorAvatarUrl = event.attributes["actor-avatar-url"];
   return (
     <li className="flex gap-3 wrap-anywhere px-5 py-3">
-      <Avatar className="size-7 shrink-0 rounded-full">
-        {hasAvatarUrl(actorAvatarUrl) ? (
-          <AvatarImage src={actorAvatarUrl} alt={actor} className="rounded-full object-cover" />
-        ) : (
-          <AvatarFallback className="rounded-full bg-muted text-xs font-semibold text-muted-foreground">
-            {actor.slice(0, 2).toUpperCase()}
-          </AvatarFallback>
-        )}
-      </Avatar>
+      <UserAvatar name={actor} src={actorAvatarUrl} className="size-7" />
       <div className="min-w-0 flex-1 text-sm">
         <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
           <p className="text-foreground/85">
@@ -63,19 +51,7 @@ function CommentRow({ comment }: Readonly<{ comment: RunComment }>): React.JSX.E
     <article className="wrap-anywhere px-5 py-4">
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex items-center gap-2 font-medium text-foreground/85">
-          <Avatar className="size-5 shrink-0 rounded-full">
-            {hasAvatarUrl(commentAvatarUrl) ? (
-              <AvatarImage
-                src={commentAvatarUrl}
-                alt={commentActorName ?? "User"}
-                className="rounded-full object-cover"
-              />
-            ) : (
-              <AvatarFallback className="rounded-full bg-muted text-2xs text-muted-foreground">
-                {(commentActorName ?? "S").slice(0, 2).toUpperCase()}
-              </AvatarFallback>
-            )}
-          </Avatar>
+          <UserAvatar name={commentActorName ?? "System"} src={commentAvatarUrl} className="size-5 text-2xs" compact />
           {commentActorName ?? "System"}
         </span>
         <time dateTime={comment.attributes["created-at"]}>{formatDate(comment.attributes["created-at"])}</time>

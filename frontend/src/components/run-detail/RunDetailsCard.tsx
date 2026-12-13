@@ -4,7 +4,7 @@ import type { PlanCountSource } from "@/lib/run-detail-model";
 import { formatRunStatus } from "@/lib/run-labels";
 import { isNumber } from "@/lib/type-guards";
 import type { RunAttributes } from "@/lib/run-view-state";
-import { Avatar, AvatarFallback, AvatarImage } from "../ui/avatar";
+import { UserAvatar } from "../ui/avatar";
 import { Disclosure } from "../ui/disclosure";
 import { MetaList } from "../ui/meta-list";
 import { ResourceCounts } from "./phase-bits";
@@ -128,19 +128,12 @@ export function RunDetailsCard(props: RunDetailsCardProps): React.JSX.Element {
                   label: "Created by",
                   value: (
                     <span className="flex items-center gap-2 wrap-anywhere">
-                      <Avatar className="size-6 shrink-0 rounded-full">
-                        {props.creatorAvatarUrl !== "" ? (
-                          <AvatarImage
-                            src={props.creatorAvatarUrl}
-                            alt={props.creatorUsername}
-                            className="rounded-full object-cover"
-                          />
-                        ) : (
-                          <AvatarFallback className="rounded-full bg-muted text-2xs text-muted-foreground">
-                            {props.creatorUsername.slice(0, 2).toUpperCase()}
-                          </AvatarFallback>
-                        )}
-                      </Avatar>
+                      <UserAvatar
+                        name={props.creatorUsername}
+                        src={props.creatorAvatarUrl}
+                        vcs={props.creatorAvatarUrl === attributes["triggered-by-avatar-url"]}
+                        className="size-6 text-2xs"
+                      />
                       {props.creatorUsername}
                     </span>
                   ),

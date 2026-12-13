@@ -1,11 +1,12 @@
 import { useEffect, useState, type JSX } from "react";
 import { Link, useLocation, useOutletContext, useSearchParams } from "react-router-dom";
-import { Check, Copy, Eye, EyeOff, KeyRound, MonitorSmartphone, Plus, Trash2, User, X } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, KeyRound, MonitorSmartphone, Plus, Trash2, X } from "lucide-react";
 import type { LayoutOutletContext } from "../components/Layout";
 import { PageHeader, PageShell, SettingsSection } from "../components/PageHeader";
 import { QrCodeImage } from "../components/QrCodeImage";
 import { summarizeTokenScopes, TokenScopeDialog } from "../components/TokenScopeDialog";
-import { Avatar, AvatarFallback, AvatarImage } from "../components/ui/avatar";
+import { useGravatarEnabled } from "../components/SitePresentation";
+import { UserAvatar } from "../components/ui/avatar";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Callout } from "../components/ui/callout";
@@ -172,6 +173,7 @@ async function updateAccount(attributes: JsonObject): Promise<{ data: Account }>
 }
 
 function ProfileCard({ account, onSaved }: Readonly<{ account: Account; onSaved: () => void }>): JSX.Element {
+  const gravatar = useGravatarEnabled();
   const [saved, setSaved] = useState(account.attributes);
   const [username, setUsername] = useState(saved.username);
   const [email, setEmail] = useState(saved.email ?? "");
@@ -196,26 +198,25 @@ function ProfileCard({ account, onSaved }: Readonly<{ account: Account; onSaved:
         title="Profile"
         description={
           <span className="flex items-center gap-3">
-            <Avatar size="lg" aria-hidden="true">
-              {saved["avatar-url"] && <AvatarImage src={saved["avatar-url"]} alt="" />}
-              <AvatarFallback>
-                {saved.username === "" ? <User /> : saved.username.slice(0, 2).toUpperCase()}
-              </AvatarFallback>
-            </Avatar>
+            <UserAvatar name={saved.username} src={saved["avatar-url"]} className="size-10 text-sm" />
             <span>
               <strong className="block text-sm font-medium text-foreground [overflow-wrap:anywhere]">
                 {saved.username}
               </strong>
-              Edit your avatar on{" "}
-              <a
-                href="https://gravatar.com"
-                target="_blank"
-                rel="noreferrer"
-                className="underline underline-offset-2 hover:text-foreground"
-              >
-                Gravatar
-              </a>
-              .
+              {gravatar && (
+                <>
+                  Edit your avatar on{" "}
+                  <a
+                    href="https://gravatar.com"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="underline underline-offset-2 hover:text-foreground"
+                  >
+                    Gravatar
+                  </a>
+                  .
+                </>
+              )}
             </span>
           </span>
         }

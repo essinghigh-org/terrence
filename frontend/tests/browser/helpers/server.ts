@@ -486,10 +486,12 @@ function handleMockApi(req: Request): Response | null {
   );
 }
 
+type ApiFixture = (pathname: string) => Response | undefined;
+
 /**
  * Start a static preview server for the frontend build output on an ephemeral port.
  */
-export async function startStaticServer(customDistDir?: string): Promise<TestServer> {
+export async function startStaticServer(customDistDir?: string, fixture?: ApiFixture): Promise<TestServer> {
   const distDir = customDistDir ?? resolve(import.meta.dir, "../../../dist");
 
   if (!existsSync(distDir) || !existsSync(join(distDir, "index.html"))) {
@@ -515,6 +517,9 @@ export async function startStaticServer(customDistDir?: string): Promise<TestSer
 
       // Handle /api requests
       if (url.pathname.startsWith("/api/")) {
+        // Some bootstrap reads can begin before the browser installs a fetch mock.
+        const override = fixture?.(url.pathname);
+        if (override !== undefined) return override;
         const backendUrl = process.env["TERRENCE_API_URL"];
         if (backendUrl) {
           const target = new URL(url.pathname + url.search, backendUrl);
@@ -597,6 +602,6 @@ export async function startStaticServer(customDistDir?: string): Promise<TestSer
 /**
  * Start test servers (frontend static server with built-in or proxied API).
  */
-export async function startTestServer(): Promise<TestServer> {
-  return await startStaticServer();
+export async function startTestServer(fixture?: ApiFixture): Promise<TestServer> {
+  return await startStaticServer(undefined, fixture);
 }

@@ -38,6 +38,55 @@ afterAll(async () => {
   await server?.close();
 });
 
+test("account and menu retain initials for failed or disabled photos and replace them on success", async () => {
+  const client = await createBrowser();
+  let state = "broken";
+  let imageReads = 0;
+  const fixture = await startTestServer((path) => {
+    if (path === "/api/v2/site-presentation") {
+      return Response.json({ data: { attributes: { "gravatar-enabled": state !== "disabled" } } });
+    }
+    if (path === "/api/v2/account/details") {
+      return Response.json({
+        data: {
+          id: "user-admin",
+          type: "users",
+          attributes: { username: "admin", "avatar-url": "/api/v2/avatars/" + state },
+        },
+      });
+    }
+    if (path.startsWith("/api/v2/avatars/")) {
+      imageReads++;
+      if (state === "broken") return new Response(null, { status: 422 });
+      return new Response('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle r="16"/></svg>', {
+        headers: { "content-type": "image/svg+xml" },
+      });
+    }
+    return undefined;
+  });
+  try {
+    for (state of ["broken", "loaded", "disabled"]) {
+      imageReads = 0;
+      await client.goto(fixture.baseUrl + "/app/account", { initStorage: authInitStorage(), waitUntil: "networkidle" });
+      const loaded = state === "loaded";
+      const slot = loaded ? "avatar-image" : "avatar-fallback";
+      await client.waitForSelector(`#profile [data-slot="${slot}"]`);
+      expect(
+        await client.evaluate<string[]>(`[...document.querySelectorAll('[data-slot="avatar"]')].map(element =>
+          element.querySelector('img')?.naturalWidth ? 'photo' : element.textContent.trim()
+        )`),
+      ).toEqual(loaded ? ["photo", "photo"] : ["AD", "AD"]);
+      expect(
+        await client.evaluate<boolean>(`!!document.querySelector('#profile a[href="https://gravatar.com"]')`),
+      ).toBe(state !== "disabled");
+      expect(imageReads > 0).toBe(state !== "disabled");
+    }
+  } finally {
+    client.close();
+    await fixture.close();
+  }
+}, 45_000);
+
 test("appearance changes render in the built application with accessible controls", async () => {
   await page.goto(`${server.baseUrl}/app/admin/appearance`, {
     initStorage: authInitStorage(),
