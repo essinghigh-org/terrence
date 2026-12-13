@@ -880,16 +880,25 @@ export function cleanupRunCgroup(runId: string): void {
   destroyRunCgroup(runId);
 }
 
-async function runWasCanceled(runId: string): Promise<boolean> {
+async function runCancellationState(runId: string): Promise<"missing" | "canceled" | "present"> {
   const row = await db.query.runs.findFirst({ where: eq(runs.id, runId), columns: { status: true } });
-  return row?.status === "canceled" || row?.status === "force_canceled";
+  if (row === undefined) return "missing";
+  return row.status === "canceled" || row.status === "force_canceled" ? "canceled" : "present";
+}
+
+async function runWasCanceled(runId: string): Promise<boolean> {
+  return (await runCancellationState(runId)) === "canceled";
 }
 
 /** Plan-phase cancel exit (issue #615): leave a user-visible line so a
  *  canceled run never ends in log silence or, worse, an internal
  *  state-machine error. Returns true when the caller must return. */
 async function returnIfRunCanceled(runId: string): Promise<boolean> {
-  if (!(await runWasCanceled(runId))) return false;
+  const state = await runCancellationState(runId);
+  // A deleted plan has no log target. Stop before interpreting a cooperative
+  // process exit as failure, leaving workdir cleanup to the plan finalizer.
+  if (state === "missing") return true;
+  if (state !== "canceled") return false;
   await writeLog(runId, "plan", "[terrence] Run canceled.");
   return true;
 }

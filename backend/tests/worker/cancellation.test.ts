@@ -225,35 +225,37 @@ test(
   { timeout: 30000 },
 );
 
-test(
-  "deleting the run record mid-execution stops the subprocess without publishing success (issue #693)",
-  async () => {
+// Regression: b0260ce
+test.each(["init", "plan", "apply"])(
+  "deleting the run record during %s stops the subprocess without publishing success (issue #693)",
+  async (phase) => {
     const result = await runCancellationScript(`
     const { chmod, exists, mkdir, readFile, writeFile } = await import("fs/promises");
     const { join } = await import("path");
     const { db } = await import("./src/db/index.ts");
     const { eq } = await import("drizzle-orm");
     const { organizations, projects, workspaces, configurationVersions, runs } = await import("./src/db/schema.ts");
-    const { executeRun } = await import("./src/worker.ts");
+    const { executeRun, runWorkDir } = await import("./src/worker.ts");
 
     const testDir = process.env.TEST_DIR;
     const recordDir = join(testDir, "record");
     const binaryDir = join(process.env.STORAGE_DIR, "binaries", "tofu", "1.2.3");
     const binaryPath = join(binaryDir, "tofu");
-    const applyPidFile = join(recordDir, "apply-pid");
-    const runId = "deleted-mid-execution-run";
+    const pidFile = join(recordDir, "phase-pid");
+    const runId = "deleted-mid-execution-" + crypto.randomUUID();
     await mkdir(recordDir, { recursive: true });
     await mkdir(binaryDir, { recursive: true });
 
-    // Fake tofu: instant plan, apply that blocks forever and only writes its
-    // success marker after the block (never reached once cancelled).
+    // The stub blocks only in the selected phase. Deletion must prevent
+    // the apply success marker in either case.
     await writeFile(binaryPath, [
       "#!/bin/sh",
+      'if [ "$1" = "${phase}" ]; then echo "$$" > "' + pidFile + '"; while :; do sleep 30; done; fi',
       "case \\"$1\\" in",
       '  init) : ;;',
       '  plan) echo "Plan: 1 to add, 0 to change, 0 to destroy."; : > tfplan ;;',
       '  show) echo "{}" ;;',
-      '  apply) echo "$$" > "' + applyPidFile + '"; while :; do sleep 30; done; : > "' + join(recordDir, "applied") + '" ;;',
+      '  apply) : > "' + join(recordDir, "applied") + '" ;;',
       "  *) exit 2 ;;",
       "esac",
     ].join("\\n"));
@@ -282,21 +284,21 @@ test(
 
     const runPromise = executeRun(runId);
     let attempts = 0;
-    while (attempts++ < 1000 && !(await exists(applyPidFile))) {
+    while (attempts++ < 1000 && !(await exists(pidFile))) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    if (!(await exists(applyPidFile))) throw new Error("apply subprocess did not start");
+    if (!(await exists(pidFile))) throw new Error("stub subprocess did not start");
 
     // Unexpected removal out from under a live execution: no cancel status,
     // no API involved, the row is simply gone.
     await db.delete(runs).where(eq(runs.id, runId));
 
-    // Watchdog: the apply process group must die through the cooperative
+    // Watchdog: the active process group must die through the cooperative
     // path (SIGINT, escalating to SIGKILL at ~5s), never orphaned.
     let subprocessDead = false;
     for (let i = 0; i < 900; i++) {
-      if (await exists(applyPidFile)) {
-        const p = parseInt(await readFile(applyPidFile, "utf8"), 10);
+      if (await exists(pidFile)) {
+        const p = parseInt(await readFile(pidFile, "utf8"), 10);
         let alive = false;
         try { process.kill(p, 0); alive = true; } catch { alive = false; }
         if (!alive) { subprocessDead = true; break; }
@@ -307,14 +309,16 @@ test(
     let errorMessage = null;
     await runPromise.then(() => undefined, (error) => { errorMessage = error instanceof Error ? error.message : String(error); });
     const applied = await exists(join(recordDir, "applied")).catch(() => false);
+    const cleaned = !(await exists(runWorkDir(runId)));
     const rowGone = (await db.query.runs.findFirst({ where: eq(runs.id, runId) })) === undefined;
-    process.stdout.write(JSON.stringify({ subprocessDead, applied, rowGone, errorMessage }) + "\\n");
+    process.stdout.write(JSON.stringify({ subprocessDead, applied, rowGone, cleaned, errorMessage }) + "\\n");
   `);
 
     expect(result.subprocessDead).toBe(true);
     expect(result.applied).toBe(false);
     expect(result.rowGone).toBe(true);
     expect(result.errorMessage).toBeNull();
+    expect(result.cleaned).toBe(true);
   },
   { timeout: 30000 },
 );
