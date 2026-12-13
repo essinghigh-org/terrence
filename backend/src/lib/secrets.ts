@@ -19,7 +19,7 @@ type PasswordKdfOptions = Readonly<{ ["N"]: number; r: number; p: number; maxmem
 // scrypt's memory cost is intentionally explicit. Node's default N=2^14 is
 // too small for a key protecting Terraform state; these parameters use the
 // current OWASP baseline while staying within a bounded 256 MiB allocation.
-export const PASSWORD_KDF_OPTIONS: PasswordKdfOptions = {
+const PASSWORD_KDF_OPTIONS: PasswordKdfOptions = {
   N: 2 ** 17,
   r: 8,
   p: 1,

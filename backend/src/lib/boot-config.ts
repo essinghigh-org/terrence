@@ -218,7 +218,7 @@ export function readBootConfigFile(storageDir: string): BootConfig {
  * no async I/O is required. A missing secret, or one that cannot be
  * decrypted, is a configuration error: fail fast with a clear message.
  */
-export function resolveStorageSecret(storageDir: string, name: string): string {
+function resolveStorageSecret(storageDir: string, name: string): string {
   validateSecretName(name, "storage secret");
   const path = storageSecretPath(storageDir, name);
   let blob: string;
