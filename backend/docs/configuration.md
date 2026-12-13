@@ -301,9 +301,10 @@ Environment for the helper scripts under `backend/scripts` and `frontend/scripts
 | `BACKEND_URL` | `http://127.0.0.1:3000` | Backend proxied by the frontend dev server. |
 | `HOST` | `127.0.0.1` | Bind address for the frontend preview server. The `--host` option takes precedence. |
 | `TERRENCE_E2E_SEED` | `eng21` | Stable fixture seed used by the named operational CLI profiles. |
-| `TERRENCE_E2E_RESULTS_DIR` | temporary | Redacted result directory for operational profile artifacts. |
+| `TERRENCE_E2E_ROOT` | temporary | Parent directory for disposable CLI fixture data. The profile runner allocates this directory. |
+| `TERRENCE_E2E_RESULTS_DIR` | temporary | Export directory for operational profile artifacts. Review logs and suite-generated files before sharing. |
 | `TERRENCE_E2E_SECURITY_PROFILE` | `default` | Named security profile for operational profile runs. |
-| `TERRENCE_E2E_TIER` | `small` | Fixture size tier for operational profile runs. |
+| `TERRENCE_E2E_TIER` | `current` | CLI version tier for operational profiles. Use `floor`, `current` or `canary`. |
 
 ## Dependency update policy
 

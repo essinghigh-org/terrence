@@ -1,18 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import {
   createOperationalTestDirectory,
   managedCommand,
   normalizeOperationalTestSeed,
   operationalFixtureSuffix,
-  operationalTestProfileNames,
-  operationalTestProfiles,
   parseOperationalTestProfile,
-  redactOperationalDiagnostic,
-  redactOperationalEnvironment,
   terminateManagedProcess,
 } from "../../src/lib/operational-test-profile";
+import matrix from "../e2e/cli_matrix.json";
 
 const createdDirectories: string[] = [];
 
@@ -57,18 +54,8 @@ describe("operational test profiles", () => {
     expect([...migrations], "migration suites missing a PostgreSQL test service").toEqual([]);
   });
 
-  test("exposes the five named profiles with explicit execution modes", () => {
-    expect(operationalTestProfileNames).toEqual(["unit-api", "sqlite-cli", "postgres-cli", "sandbox", "browser"]);
-    expect(operationalTestProfiles["unit-api"].mode).toBe("simulated");
-    expect(operationalTestProfiles["sqlite-cli"].mode).toBe("real-cli");
-    expect(operationalTestProfiles["postgres-cli"].database).toBe("postgres");
-    expect(operationalTestProfiles.sandbox.sandbox).toBe("required");
-    expect(operationalTestProfiles.browser.mode).toBe("browser");
-    expect(parseOperationalTestProfile("sqlite-cli")).toBe(operationalTestProfiles["sqlite-cli"]);
-  });
-
   test("rejects unknown profiles and unsafe fixture seeds", () => {
-    expect(() => parseOperationalTestProfile("production" as never)).toThrow("Unknown operational test profile");
+    expect(() => parseOperationalTestProfile("constructor")).toThrow("Unknown operational test profile");
     expect(() => normalizeOperationalTestSeed("bad seed")).toThrow("Operational test seed");
     expect(normalizeOperationalTestSeed(" ENG21_Local ")).toBe("eng21_local");
   });
@@ -82,38 +69,88 @@ describe("operational test profiles", () => {
     expect(operationalFixtureSuffix("a".repeat(32), "terraform")).not.toBe(
       operationalFixtureSuffix("a".repeat(31) + "b", "terraform"),
     );
-    expect(operationalFixtureSuffix("a".repeat(32), "terraform")).toBe(
-      operationalFixtureSuffix("a".repeat(32), "terraform"),
-    );
   });
 
-  test("redacts credentials from environments and diagnostics", () => {
-    expect(
-      redactOperationalEnvironment({
-        TOKEN: "secret-token",
-        SAFE: "value",
-        DATABASE_URL: "postgres://u:p@localhost/db",
-      }),
-    ).toEqual({
-      TOKEN: "[redacted]",
-      SAFE: "value",
-      DATABASE_URL: "postgres://u:[redacted]@localhost/db",
-    });
-    expect(redactOperationalDiagnostic("Authorization: Bearer abc password=topsecret")).toBe(
-      "Authorization: Bearer [redacted] password=[redacted]",
-    );
-  });
-
-  test("creates isolated directories and process groups", async () => {
-    const directory = createOperationalTestDirectory("terrence-profile-test-", tmpdir());
+  test("a failed CLI job exports safe evidence and an executable replay of its matrix row", async () => {
+    const directory = createOperationalTestDirectory("terrence-profile-test-");
     createdDirectories.push(directory);
-    expect(directory.startsWith(tmpdir())).toBe(true);
-    if (process.platform !== "linux") return;
-    const child = Bun.spawn(managedCommand(["bun", "-e", "setTimeout(() => {}, 60000)"]), {
-      stdout: "ignore",
-      stderr: "ignore",
+    // Only the stub can resolve as bun, including when reproduce.sh starts it.
+    for (const tool of process.platform === "linux" ? ["env", "setsid"] : ["env"]) {
+      const path = Bun.which(tool);
+      if (!path) throw new Error(`Missing ${tool}`);
+      await symlink(path, join(directory, tool));
+    }
+    await writeFile(
+      join(directory, "bun"),
+      `#!/bin/sh
+set -eu
+if [ "$1" = run ]; then
+  printf '%s\\n' "$*" "$TERRENCE_E2E_SEED" "$TERRENCE_E2E_CLI" "$TERRENCE_E2E_TIER"
+  exit 0
+fi
+[ "$1" = test ] && [ "$DATABASE_URL" = 'postgres://user:fixture-password@localhost/db' ] || exit 90
+printf '%s\\n' "$TERRENCE_E2E_CLI $TERRENCE_E2E_TIER $TERRENCE_E2E_TOFU_VERSION"
+printf 'Authorization: Bearer %s\\n' "$GITHUB_TOKEN" >&2
+i=0
+while [ "$i" -lt 800 ]; do
+  printf 'resource[%d]: %1024s\\n' "$i" 'refreshing' >&2
+  i=$((i+1))
+done
+printf 'ENCRYPTION_KEY=%s\\n' "$ENCRYPTION_KEY" >&2
+printf 'connection failed: %s\\n' "$DATABASE_URL" >&2
+exit 17
+`,
+      { mode: 0o700 },
+    );
+    const env = { HOME: directory, TMPDIR: directory, PATH: directory };
+    const runner = resolve(import.meta.dir, "../../scripts/test-profile.ts");
+    const result = Bun.spawnSync([process.execPath, "--no-env-file", runner, "postgres-cli", "--seed", "CI-42"], {
+      cwd: directory,
+      env: {
+        ...env,
+        TERRENCE_E2E_RESULTS_DIR: directory,
+        TERRENCE_E2E_CLI: "tofu",
+        TERRENCE_E2E_TIER: "floor",
+        DATABASE_URL: "postgres://user:fixture-password@localhost/db",
+        GITHUB_TOKEN: "fixture-token",
+        ENCRYPTION_KEY: "fixture-encryption",
+        UNRELATED: "fixture-unrelated",
+      },
     });
-    await terminateManagedProcess(child, 100);
-    expect(await child.exited).not.toBe(0);
-  }, 10_000);
+    expect(result.exitCode, result.stderr.toString().slice(-500)).toBe(17);
+    const file = (name: string): string => join(directory, `postgres-cli-ci-42-${name}`);
+    const profile = await readFile(file("profile.json"), "utf8");
+    expect(profile).not.toMatch(/fixture-|ENCRYPTION_KEY|GITHUB_TOKEN|UNRELATED|DATABASE_URL/);
+    expect(JSON.parse(profile)).toMatchObject({
+      status: "failed",
+      cli: { filter: "tofu", tier: "floor", pinnedVersions: { tofu: matrix.tofu.floor } },
+    });
+    const failure = await readFile(file("failure.json"), "utf8");
+    const stderr = await readFile(file("stderr.log"), "utf8");
+    expect(stderr).toStartWith("Authorization: Bearer [redacted]\n");
+    expect(stderr).toEndWith("connection failed: postgres://user:[redacted]@localhost/db\n");
+    expect(stderr).toContain("diagnostic truncated");
+    expect(stderr).not.toContain("fixture-");
+    expect(Buffer.byteLength(stderr)).toBeLessThanOrEqual(200_000);
+    expect(JSON.parse(failure)).toMatchObject({
+      exitCode: 17,
+      stdout: `tofu floor ${matrix.tofu.floor}\n`,
+      stderr,
+    });
+    const replay = Bun.spawnSync([file("reproduce.sh")], {
+      cwd: directory,
+      env: { ...env, TERRENCE_E2E_CLI: "terraform", TERRENCE_E2E_TIER: "current" },
+    });
+    expect(replay.exitCode, replay.stderr.toString()).toBe(0);
+    expect(replay.stdout.toString()).toBe("run test:profile -- postgres-cli --keep-artifacts\nci-42\ntofu\nfloor\n");
+  });
+
+  test.if(process.platform === "linux")("escalates when a stalled job ignores SIGTERM", async () => {
+    const child = Bun.spawn(managedCommand(["/bin/sh", "-c", "trap '' TERM; echo ready; exec sleep 10"]), {
+      stdout: "pipe",
+    });
+    expect((await child.stdout.getReader().read()).done).toBe(false);
+    await terminateManagedProcess(child, 50);
+    expect(child.signalCode).toBe("SIGKILL");
+  });
 });

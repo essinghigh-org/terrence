@@ -107,13 +107,12 @@ export const DEFAULT_OPERATIONAL_TEST_SEED = "eng21";
 
 /** Parse a profile name without allowing an arbitrary command to masquerade as a profile. */
 export function parseOperationalTestProfile(value: string): OperationalTestProfile {
-  const profile = operationalTestProfiles[value as OperationalTestProfileName];
-  if (profile === undefined) {
+  if (!Object.hasOwn(operationalTestProfiles, value)) {
     throw new Error(
       `Unknown operational test profile "${value}". Choose one of: ${operationalTestProfileNames.join(", ")}`,
     );
   }
-  return profile;
+  return operationalTestProfiles[value as OperationalTestProfileName];
 }
 
 /**
@@ -241,24 +240,8 @@ export function redactOperationalDiagnostic(value: string): string {
   return value
     .replace(/(authorization\s*:\s*bearer\s+)[^\s\r\n]+/gi, "$1[redacted]")
     .replace(
-      /((?:password|token|secret|private[_-]?key|client[_-]?secret)\s*[=:]\s*["']?)[^\s"'&,}\r\n]+/gi,
+      /((?:password|token|secret|(?:private|encryption|api)[_-]?key)\s*[=:]\s*["']?)[^\s"'&,}\r\n]+/gi,
       "$1[redacted]",
     )
     .replace(/(postgres(?:ql)?:\/\/[^\s/@]+:)[^\s/@]+(@)/gi, "$1[redacted]$2");
-}
-
-/** Redact environment entries while preserving safe values useful for reruns. */
-export function redactOperationalEnvironment(
-  environment: Readonly<Record<string, string | undefined>>,
-): Record<string, string> {
-  const redacted: Record<string, string> = {};
-  for (const [name, value] of Object.entries(environment)) {
-    if (value === undefined) continue;
-    if (/(?:PASSWORD|TOKEN|SECRET|PRIVATE_KEY|CREDENTIAL|AUTHORIZATION)/i.test(name)) {
-      redacted[name] = "[redacted]";
-    } else {
-      redacted[name] = redactOperationalDiagnostic(value);
-    }
-  }
-  return redacted;
 }
