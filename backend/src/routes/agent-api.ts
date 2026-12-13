@@ -26,6 +26,7 @@ import {
   authenticateAgent,
   claimAgentJob,
   hasNativeEvaluation,
+  hasStandardApplyRecovery,
   timestampsWithStatus,
   failAgentJobDelivery,
   failAgentJobDeliveryInTransaction,
@@ -679,7 +680,8 @@ async function findStatusAgentJob(
   });
   return job !== undefined &&
     ["errored", "completed"].includes(job.status) &&
-    typeof job.result?.["nativePolicyEvaluationId"] !== "string"
+    !hasNativeEvaluation(job) &&
+    !hasStandardApplyRecovery(job)
     ? undefined
     : job;
 }

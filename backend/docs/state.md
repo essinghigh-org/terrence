@@ -73,6 +73,10 @@ The workspace page shows the state version history with serials and dates. Selec
 
 ## Interrupted-apply recovery
 
+For a standard agent apply, a lost lease after payload delivery or an agent report of `state_recovery_required: true` holds the workspace lock. The controller does not replay the apply. Keep the agent directory and reconcile the state with the infrastructure. An unstarted preflight failure can resolve a lost lease, but cannot clear an agent-confirmed interruption.
+
+After verification, use `PUT /api/agent/status` with the original agent identity, run ID, `operation: "apply"` and fencing token. Report `job.status: "errored"` and include the raw v4 state as a JSON string in `job.data.state`, with `state_recovered: true` and `state_recovery_required: false` in the same object. The state must match the current lineage and advance its serial if a prior version exists. The controller commits it once before releasing the lock, without turning a canceled or errored run into a success. Force-unlocking invalidates this recovery path.
+
 Power loss mid-apply is the standard homelab failure mode. When the process restarts with a run stuck in `applying`, boot reconciliation copies the run's `terraform.tfstate` into `<storage>/recovery/<run-id>/` (atomically written, read-back verified, marked complete) and the run log tells you a copy was captured.
 
 - `GET /api/v2/runs/:run_id/recovery-state` downloads the captured state (requires workspace admin). Returns 404 when no verified copy exists.
