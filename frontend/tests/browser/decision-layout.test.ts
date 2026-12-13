@@ -110,7 +110,8 @@ test("workspace status and the search shortcut fit their controls at each layout
   }
 }, 30000);
 
-test("apply labels and durations share a baseline and stay centered on the icon", async () => {
+// Regression: cf85672
+test("apply rows keep progress aligned and only turn the chevron on the expanded resource", async () => {
   const server = await startTestServer((path) => runFixture(path, "applying"));
   const page = await createBrowser({ width: 1440, height: 900 });
   try {
@@ -118,8 +119,10 @@ test("apply labels and durations share a baseline and stay centered on the icon"
     await page.waitForSelector('[aria-label^="Apply details for"] svg');
     const result = await page.evaluate<string[]>(`(async () => {
       await document.fonts.ready;
-      return Array.from(document.querySelectorAll('[aria-label^="Apply details for"] .rounded-full'), badge => {
-        const icon = badge.querySelector('svg').getBoundingClientRect();
+      return Array.from(document.querySelectorAll('[aria-label^="Apply details for"]'), row => {
+        const progress = row.querySelector('svg:not(button *)');
+        const badge = progress.parentElement;
+        const icon = progress.getBoundingClientRect();
         const center = r => r.top + r.height / 2;
         const texts = document.createTreeWalker(badge, NodeFilter.SHOW_TEXT);
         const range = new Range();
@@ -136,6 +139,24 @@ test("apply labels and durations share a baseline and stay centered on the icon"
       });
     })()`);
     expect(result).toEqual(["created (1s)", "creating… [1m10s]", "Pending"]);
+    const toggle = '[aria-label^="Apply details for"] button[aria-expanded]';
+    const directions = () =>
+      page.evaluate<string[]>(`(async () => {
+      const arrows = Array.from(document.querySelectorAll('${toggle}'), button => button.querySelector('svg path'));
+      await Promise.all(arrows.flatMap(path => path.ownerSVGElement.getAnimations().map(a => a.finished)));
+      return arrows.map(path => {
+        const { width, height } = path.getBoundingClientRect();
+        return width > height ? 'down' : height > width ? 'right' : 'missing';
+      });
+    })()`);
+    expect(await directions()).toEqual(["right", "right", "right"]);
+    const proxy = '[aria-label="Apply details for terraform_data.proxy"] button[aria-expanded]';
+    await page.click(proxy);
+    await page.waitForSelector(`${proxy}[aria-expanded="true"]`);
+    expect(await directions()).toEqual(["right", "down", "right"]);
+    await page.click(proxy);
+    await page.waitForSelector(`${proxy}[aria-expanded="false"]`);
+    expect(await directions()).toEqual(["right", "right", "right"]);
   } finally {
     page.close();
     await server.close();
