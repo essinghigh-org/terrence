@@ -1832,18 +1832,21 @@ test("stale recovery observes admission committed after its scan and skips repla
       await db.insert(s.runs).values({id,workspaceId:id,agentId:"agent",status:apply?"applying":"planning",createdAt:Date.now()});
       await db.insert(s.agentJobs).values({id,runId:id,agentPoolId:"pool",agentId:"agent",phase:apply?"apply":"plan",status:"claimed",fencingToken:7,claimedAt:index+1});
     }
-    // Pause at the real database read boundary, after capturing candidates but
-    // before recovery opens its transaction. No production test hook is needed.
+    // Commit admission and a replacement lease on a second connection after
+    // the candidate scan and just before the first recovery transaction.
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const peer = new Database(process.env.DATABASE_URL.slice("file:".length), {readwrite:true});
+    const other = drizzle(peer);
     const { spyOn } = await import("bun:test");
-    const findMany = db.query.agentJobs.findMany.bind(db.query.agentJobs);
-    const scan = spyOn(db.query.agentJobs, "findMany").mockImplementation(async (...args) => {
-      const candidates = await findMany(...args);
-      scan.mockRestore();
-      await db.update(s.agentJobs).set({result:{nativePolicyEvaluationId:"eval",policyApplyAdmissionToken:7,payloadDeliveryToken:7}}).where(eq(s.agentJobs.id,"admitted"));
-      await db.update(s.agentJobs).set({fencingToken:8}).where(eq(s.agentJobs.id,"replaced"));
-      return candidates;
+    const transaction = db.transaction.bind(db);
+    const recovery = spyOn(db, "transaction").mockImplementation(async (...args) => {
+      recovery.mockRestore();
+      await other.update(s.agentJobs).set({result:{nativePolicyEvaluationId:"eval",policyApplyAdmissionToken:7,payloadDeliveryToken:7}}).where(eq(s.agentJobs.id,"admitted"));
+      await other.update(s.agentJobs).set({fencingToken:8}).where(eq(s.agentJobs.id,"replaced"));
+      return transaction(...args);
     });
-    const recovered = await recoverStaleAgentJobs(Date.now());
+    const recovered = await recoverStaleAgentJobs(Date.now()).finally(() => peer.close());
     const outcome = {};
     for (const id of ["admitted", "replaced"]) {
       const job = await db.query.agentJobs.findFirst({where:eq(s.agentJobs.id,id)});

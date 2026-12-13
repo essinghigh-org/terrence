@@ -1,5 +1,5 @@
 import { newResourceId } from "./resource-id";
-import { and, asc, eq, gt, inArray, lt, lte, or } from "drizzle-orm";
+import { and, asc, eq, exists, gt, inArray, lt, lte, or, sql } from "drizzle-orm";
 import { envFlag } from "./env";
 import { db } from "../db";
 import { durableJobs } from "../db/schema";
@@ -22,15 +22,17 @@ import { PERSISTED_JOB_PAYLOAD_SCHEMA_VERSION, parsePersistedJobPayload } from "
 import { createOperationContext } from "./operation-context";
 import type { DeepReadonly } from "./types";
 
-export type DurableJobKind =
-  | "module-test"
-  | "stack-configuration"
-  | "stack-deployment"
-  | "explorer-inventory"
-  | "explorer-catalog"
-  | "plan-explanation"
-  | "vcs-webhook"
-  | "outbox-delivery";
+const DURABLE_JOB_KINDS = [
+  "module-test",
+  "stack-configuration",
+  "stack-deployment",
+  "explorer-inventory",
+  "explorer-catalog",
+  "plan-explanation",
+  "vcs-webhook",
+  "outbox-delivery",
+] as const;
+export type DurableJobKind = (typeof DURABLE_JOB_KINDS)[number];
 export type DurableJob = Readonly<typeof durableJobs.$inferSelect>;
 export type DurableJobContext = Readonly<{
   heartbeat: () => Promise<boolean>;
@@ -272,6 +274,35 @@ export async function enqueueDurableJob(
   }
 }
 
+// This used to take a SQLite writer lock on every idle poll. A read checks
+// both ways work may become due, including leases for kinds owned by another
+// worker. Recheck the deadline in the UPDATE in case a heartbeat won the race.
+const durableActivity = db
+  .select({
+    expired: exists(
+      db
+        .select({ status: durableJobs.status })
+        .from(durableJobs)
+        .where(and(eq(durableJobs.status, "running"), lt(durableJobs.leaseExpiresAt, sql.placeholder("now")))),
+    ).mapWith(Boolean),
+    ready: exists(
+      db
+        .select({ status: durableJobs.status })
+        .from(durableJobs)
+        .where(
+          and(
+            // Use the (kind, status, run_after) index even when a large
+            // backlog consists entirely of jobs scheduled for later.
+            inArray(durableJobs.kind, DURABLE_JOB_KINDS),
+            eq(durableJobs.status, "queued"),
+            lte(durableJobs.runAfter, sql.placeholder("now")),
+          ),
+        ),
+    ).mapWith(Boolean),
+  })
+  .from(sql`(select 1) as activity`)
+  .prepare();
+
 async function requeueExpiredJobs(now: number): Promise<void> {
   await db
     .update(durableJobs)
@@ -332,7 +363,9 @@ export async function claimDurableJob(
   now = Date.now(),
 ): Promise<DurableJob | undefined> {
   if (kinds.length === 0) return undefined;
-  await requeueExpiredJobs(now);
+  const [activity] = await durableActivity.execute({ now });
+  if (activity?.expired === true) await requeueExpiredJobs(now);
+  else if (activity?.ready !== true) return undefined;
   const config = parseResourceBudgetConfig();
   // Candidate reads are page-bounded but scan the admitted queue boundary so
   // older budget-blocked work cannot hide a later protected job.

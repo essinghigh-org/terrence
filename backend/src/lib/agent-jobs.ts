@@ -579,7 +579,7 @@ function agentPhaseRunStatuses(phase: string): readonly [string, string] {
 }
 
 async function recoverOneStaleAgentJob(
-  snapshot: AgentJob,
+  snapshot: Pick<AgentJob, "id" | "agentId" | "fencingToken">,
   now: number,
   afterRunQueued: StaleAgentRecoveryHook | undefined,
 ): Promise<RecoveredStaleAgentJob | null> {
@@ -690,40 +690,40 @@ async function recoverOneStaleAgentJob(
   });
 }
 
+const timedOutStatus = and(lt(agents.lastPingAt, sql.placeholder("cutoff")), inArray(agents.status, ["idle", "busy"]));
+const staleOnlineAgent = db.select({ status: agents.status }).from(agents).where(timedOutStatus).limit(1).prepare();
+const expireOnlineAgents = db.update(agents).set({ status: "unknown" }).where(timedOutStatus).prepare();
+
+// Start from claimed jobs so long-departed agents with no work cost neither
+// a status UPDATE nor a growing list of IDs in each recovery query.
+const staleClaims = db
+  .select({ id: agentJobs.id, agentId: agentJobs.agentId, fencingToken: agentJobs.fencingToken })
+  .from(agentJobs)
+  .leftJoin(agents, eq(agents.id, agentJobs.agentId))
+  .where(
+    and(
+      eq(agentJobs.status, "claimed"),
+      or(
+        isNull(agentJobs.agentId),
+        lt(agents.lastPingAt, sql.placeholder("cutoff")),
+        inArray(agents.status, ["unknown", "exited", "errored"]),
+      ),
+    ),
+  )
+  .orderBy(asc(agentJobs.claimedAt))
+  .limit(100)
+  .prepare();
+
 export async function recoverStaleAgentJobs(
   now = Date.now(),
   afterRunQueued?: StaleAgentRecoveryHook,
 ): Promise<string[]> {
   const timeout = configuredHeartbeatTimeoutMs();
   const cutoff = now - timeout;
-  const unavailableAgents = await db
-    .select({ id: agents.id })
-    .from(agents)
-    .where(or(lt(agents.lastPingAt, cutoff), inArray(agents.status, ["unknown", "exited", "errored"])));
-  const unavailableAgentIds = unavailableAgents.map((agent): string => agent.id);
+  // A concurrent ping must still win between the read and the update.
+  if ((await staleOnlineAgent.execute({ cutoff })).length > 0) await expireOnlineAgents.execute({ cutoff });
 
-  if (unavailableAgentIds.length > 0) {
-    await db
-      .update(agents)
-      .set({ status: "unknown" })
-      .where(
-        and(
-          inArray(agents.id, unavailableAgentIds),
-          inArray(agents.status, ["idle", "busy"]),
-          lt(agents.lastPingAt, cutoff),
-        ),
-      );
-  }
-
-  const unavailableClaim =
-    unavailableAgentIds.length === 0
-      ? isNull(agentJobs.agentId)
-      : or(isNull(agentJobs.agentId), inArray(agentJobs.agentId, unavailableAgentIds));
-  const staleJobs = await db.query.agentJobs.findMany({
-    where: and(eq(agentJobs.status, "claimed"), unavailableClaim),
-    orderBy: [asc(agentJobs.claimedAt)],
-    limit: 100,
-  });
+  const staleJobs = await staleClaims.execute({ cutoff });
   const recoveredJobs: RecoveredStaleAgentJob[] = [];
 
   for (const job of staleJobs) {
@@ -762,6 +762,14 @@ async function hasLiveAgent(agentIds: readonly string[], cutoff: number): Promis
   return live !== undefined;
 }
 
+const heldAgentLocks = db.query.workspaces
+  .findMany({
+    where: and(eq(workspaces.locked, true), eq(workspaces.lockOwnerType, "agent-run")),
+    columns: { id: true, lockOwnerId: true },
+    limit: 100,
+  })
+  .prepare();
+
 /** Lease-expiry backstop for locks held after cancel (issue #617): when a
  * canceled/force-canceled run has no active jobs left and none of its
  * canceled-out jobs can still have a live agent behind them, no remote apply
@@ -769,11 +777,7 @@ async function hasLiveAgent(agentIds: readonly string[], cutoff: number): Promis
  * still heartbeating; a truly wedged agent is the operator's force-unlock. */
 async function releaseCanceledRunLocks(now = Date.now()): Promise<void> {
   const cutoff = now - configuredHeartbeatTimeoutMs();
-  const heldLocks = await db.query.workspaces.findMany({
-    where: and(eq(workspaces.locked, true), eq(workspaces.lockOwnerType, "agent-run")),
-    columns: { id: true, lockOwnerId: true },
-    limit: 100,
-  });
+  const heldLocks = await heldAgentLocks.execute();
   for (const held of heldLocks) {
     if (held.lockOwnerId === null) continue;
     const run = await db.query.runs.findFirst({

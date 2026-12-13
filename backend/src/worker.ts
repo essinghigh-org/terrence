@@ -142,7 +142,6 @@ import {
 } from "./lib/validation";
 import { log, safeJsonStringify } from "./lib/log";
 import { extractSafeTarArchive } from "./lib/archive";
-export { tarMemberIsForbiddenSpecial, tarMemberPathUnsafe } from "./lib/archive";
 import { activeDurableJobCount, startDurableJobWorker, stopDurableJobWorker } from "./lib/durable-jobs";
 import { handleOutboxDeliveryJob, repairOutboxJobs } from "./lib/outbox";
 import { handleVcsWebhookJob } from "./lib/webhook-jobs";
@@ -6670,58 +6669,81 @@ let coordinatorWorkerGeneration = 0;
 let durableWorkerQueueStarted = false;
 let workerQueueCursor: { createdAt: number; id: string } = { createdAt: 0, id: "" };
 
+// The claim only needs scheduling fields. Leave variables, plan data and
+// other payloads in the database until execution owns the run.
+const queueRunColumns = {
+  id: true,
+  workspaceId: true,
+  planOnly: true,
+  savePlan: true,
+  statusTimestamps: true,
+} as const;
+type QueueRun = Pick<typeof runs.$inferSelect, keyof typeof queueRunColumns>;
+const scheduledWorkspaceColumns = {
+  id: true,
+  orgId: true,
+  locked: true,
+  lockedReason: true,
+  executionMode: true,
+  agentPoolId: true,
+  projectId: true,
+} as const;
+const pendingWorkspaceColumns = { ...scheduledWorkspaceColumns, trustedExecution: true, iacBinary: true } as const;
+type QueueWorkspace = Pick<typeof workspaces.$inferSelect, keyof typeof pendingWorkspaceColumns>;
+type QueueProject = Pick<typeof projects.$inferSelect, "id" | "allowedExecutionModes">;
+type QueueOrganization = Pick<typeof organizations.$inferSelect, "id" | "requireHardIsolation">;
+
 type QueuePageContext = Readonly<{
-  workspacesById: ReadonlyMap<string, typeof workspaces.$inferSelect>;
+  workspacesById: ReadonlyMap<string, QueueWorkspace>;
   poolsById: ReadonlyMap<string, typeof agentPools.$inferSelect>;
-  projectsById: ReadonlyMap<string, typeof projects.$inferSelect>;
-  organizationsById: ReadonlyMap<string, typeof organizations.$inferSelect>;
+  projectsById: ReadonlyMap<string, QueueProject>;
+  organizationsById: ReadonlyMap<string, QueueOrganization>;
   allowedWorkspacesByPool: ReadonlyMap<string, ReadonlySet<string>>;
   allowedProjectsByPool: ReadonlyMap<string, ReadonlySet<string>>;
   noAllowedIds: ReadonlySet<string>;
 }>;
 
-async function prefetchQueuePageContext(pendingRuns: readonly (typeof runs.$inferSelect)[]): Promise<QueuePageContext> {
+async function prefetchQueuePageContext(pendingRuns: readonly QueueRun[]): Promise<QueuePageContext> {
   // Pre-fetch workspaces to avoid N+1 inside the loop
   const workspaceIds = [...new Set(pendingRuns.map((run): string => run.workspaceId))];
-  const workspacesById =
-    workspaceIds.length === 0
-      ? new Map<string, typeof workspaces.$inferSelect>()
-      : new Map(
-          (
-            await db.query.workspaces.findMany({
-              where: inArray(workspaces.id, workspaceIds),
-            })
-          ).map((ws): [string, typeof workspaces.$inferSelect] => [ws.id, ws]),
-        );
+  const workspaceRows = await db.query.workspaces.findMany({
+    columns: pendingWorkspaceColumns,
+    where: inArray(workspaces.id, workspaceIds),
+  });
+  const workspacesById = new Map(workspaceRows.map((ws): [string, QueueWorkspace] => [ws.id, ws]));
 
-  // Resolve queue eligibility inputs once per page instead of querying the
-  // same pool, project, organization, and scope rows for every candidate.
+  // Locked runs need only their block reason. Agent dispatch checks pool
+  // grants, while the local executor checks project and organization policy.
+  const unlocked = workspaceRows.filter((workspace): boolean => workspace.locked !== true);
+  const local = unlocked.filter((workspace): boolean => workspace.executionMode !== "agent");
   const agentPoolIds = [
     ...new Set(
-      [...workspacesById.values()]
+      unlocked
         .filter((workspace): boolean => workspace.executionMode === "agent" && workspace.agentPoolId !== null)
         .map((workspace): string | null => workspace.agentPoolId)
         .filter((id): id is string => id !== null),
     ),
   ];
   const projectIds = [
-    ...new Set(
-      [...workspacesById.values()]
-        .map((workspace): string | null => workspace.projectId)
-        .filter((id): id is string => id !== null),
-    ),
+    ...new Set(local.map((workspace): string | null => workspace.projectId).filter((id): id is string => id !== null)),
   ];
-  const organizationIds = [...new Set([...workspacesById.values()].map((workspace): string => workspace.orgId))];
+  const organizationIds = [...new Set(local.map((workspace): string => workspace.orgId))];
   const [poolRows, projectRows, organizationRows, allowedWorkspaceRows, allowedProjectRows] = await Promise.all([
     agentPoolIds.length === 0
       ? Promise.resolve([])
       : db.query.agentPools.findMany({ where: inArray(agentPools.id, agentPoolIds) }),
     projectIds.length === 0
       ? Promise.resolve([])
-      : db.query.projects.findMany({ where: inArray(projects.id, projectIds) }),
+      : db.query.projects.findMany({
+          columns: { id: true, allowedExecutionModes: true },
+          where: inArray(projects.id, projectIds),
+        }),
     organizationIds.length === 0
       ? Promise.resolve([])
-      : db.query.organizations.findMany({ where: inArray(organizations.id, organizationIds) }),
+      : db.query.organizations.findMany({
+          columns: { id: true, requireHardIsolation: true },
+          where: inArray(organizations.id, organizationIds),
+        }),
     agentPoolIds.length === 0
       ? Promise.resolve([])
       : db.query.agentPoolAllowedWorkspaces.findMany({
@@ -6734,14 +6756,9 @@ async function prefetchQueuePageContext(pendingRuns: readonly (typeof runs.$infe
         }),
   ]);
   const poolsById = new Map(poolRows.map((pool): [string, typeof agentPools.$inferSelect] => [pool.id, pool]));
-  const projectsById = new Map(
-    projectRows.map((project): [string, typeof projects.$inferSelect] => [project.id, project]),
-  );
+  const projectsById = new Map(projectRows.map((project): [string, QueueProject] => [project.id, project]));
   const organizationsById = new Map(
-    organizationRows.map((organization): [string, typeof organizations.$inferSelect] => [
-      organization.id,
-      organization,
-    ]),
+    organizationRows.map((organization): [string, QueueOrganization] => [organization.id, organization]),
   );
   const allowedWorkspacesByPool = new Map<string, Set<string>>();
   for (const row of allowedWorkspaceRows) {
@@ -6766,7 +6783,7 @@ async function prefetchQueuePageContext(pendingRuns: readonly (typeof runs.$infe
   };
 }
 
-async function noteLockedQueueRun(runId: string, workspace: typeof workspaces.$inferSelect): Promise<void> {
+async function noteLockedQueueRun(runId: string, workspace: QueueWorkspace): Promise<void> {
   // A lock acquired after run creation parks the run silently (issue
   // #575). Log the block throttled instead of parking with no signal.
   if (notePlanLockLogged(runId)) {
@@ -6782,7 +6799,7 @@ async function noteLockedQueueRun(runId: string, workspace: typeof workspaces.$i
   }
 }
 
-function buildRunClaimWhere(run: typeof runs.$inferSelect): SQL | undefined {
+function buildRunClaimWhere(run: QueueRun): SQL | undefined {
   // Atomic conditional claim: only claim if no planning/applying run exists for this workspace,
   // and the run is still pending.
   // Speculative/plan-only runs do NOT block the queue — they can run alongside other runs.
@@ -6811,8 +6828,8 @@ function buildRunClaimWhere(run: typeof runs.$inferSelect): SQL | undefined {
 }
 
 async function claimAgentPoolRun(
-  run: typeof runs.$inferSelect,
-  workspace: typeof workspaces.$inferSelect,
+  run: QueueRun,
+  workspace: QueueWorkspace,
   ctx: QueuePageContext,
   claimWhere: SQL | undefined,
   claimedRunIds: string[],
@@ -6910,8 +6927,8 @@ async function claimAgentPoolRun(
 }
 
 async function enforceQueueExecutorPolicy(
-  run: typeof runs.$inferSelect,
-  workspace: typeof workspaces.$inferSelect,
+  run: QueueRun,
+  workspace: QueueWorkspace,
   ctx: QueuePageContext,
   claimWhere: SQL | undefined,
 ): Promise<boolean> {
@@ -6958,8 +6975,8 @@ async function enforceQueueExecutorPolicy(
 }
 
 async function rejectLocalExecutionRun(
-  run: typeof runs.$inferSelect,
-  workspace: typeof workspaces.$inferSelect,
+  run: QueueRun,
+  workspace: QueueWorkspace,
   claimWhere: SQL | undefined,
 ): Promise<void> {
   // Local-execution workspaces never run on the server (issue #567):
@@ -6993,8 +7010,8 @@ async function rejectLocalExecutionRun(
 }
 
 async function claimLocalRun(
-  run: typeof runs.$inferSelect,
-  workspace: typeof workspaces.$inferSelect,
+  run: QueueRun,
+  workspace: QueueWorkspace,
   claimWhere: SQL | undefined,
   claimedRunIds: string[],
   claimedWorkspaceIds: Set<string>,
@@ -7037,10 +7054,9 @@ async function claimLocalRun(
 }
 
 async function dispatchQueuedRun(
-  run: typeof runs.$inferSelect,
-  workspace: typeof workspaces.$inferSelect | undefined,
+  run: QueueRun,
+  workspace: QueueWorkspace | undefined,
   ctx: QueuePageContext,
-  claimWhere: SQL | undefined,
   claimedRunIds: string[],
   claimedWorkspaceIds: Set<string>,
 ): Promise<void> {
@@ -7052,6 +7068,7 @@ async function dispatchQueuedRun(
     return;
   }
 
+  const claimWhere = buildRunClaimWhere(run);
   if (workspace.executionMode === "agent") {
     await claimAgentPoolRun(run, workspace, ctx, claimWhere, claimedRunIds, claimedWorkspaceIds);
     return;
@@ -7073,6 +7090,27 @@ async function dispatchQueuedRun(
   await claimLocalRun(run, workspace, claimWhere, claimedRunIds, claimedWorkspaceIds);
 }
 
+// Prepare both keyset pages once and bind the live cursor on each poll.
+const RUN_QUEUE_PAGE_SIZE = 50;
+const runQueuePage = {
+  columns: { ...queueRunColumns, createdAt: true } as const,
+  orderBy: [asc(runs.createdAt), asc(runs.id)],
+  limit: RUN_QUEUE_PAGE_SIZE,
+};
+const firstPendingRuns = db.query.runs.findMany({ ...runQueuePage, where: eq(runs.status, "pending") }).prepare();
+const nextPendingRuns = db.query.runs
+  .findMany({
+    ...runQueuePage,
+    where: and(
+      eq(runs.status, "pending"),
+      or(
+        gt(runs.createdAt, sql.placeholder("cursorCreatedAt")),
+        and(eq(runs.createdAt, sql.placeholder("cursorCreatedAt")), gt(runs.id, sql.placeholder("cursorId"))),
+      ),
+    ),
+  })
+  .prepare();
+
 export async function pollWorkerQueue(): Promise<string[]> {
   return withQueueGate("worker", async (): Promise<string[]> => {
     if (isMaintenanceActive()) return [];
@@ -7084,7 +7122,6 @@ export async function pollWorkerQueue(): Promise<string[]> {
     // no longer hide newer eligible ones (kanban 1.5). The cursor is stable even
     // while earlier runs are claimed and leave the pending set.
     const MAX_CLAIMS = 5;
-    const SCAN_PAGE_SIZE = 50;
     // Hard bound on pages per poll: a queue dominated by permanently ineligible
     // runs (locked workspaces, agent-pool outages) must not turn one poll cycle
     // into a full-table scan. Eligible runs beyond the budget wait for the next
@@ -7098,23 +7135,17 @@ export async function pollWorkerQueue(): Promise<string[]> {
     let scannedPages = 0;
     while (claimedRunIds.length < MAX_CLAIMS && morePages && scannedPages < MAX_SCAN_PAGES) {
       scannedPages += 1;
-      const pendingRuns = await db.query.runs.findMany({
-        where: and(
-          eq(runs.status, "pending"),
-          cursorId === ""
-            ? undefined
-            : or(gt(runs.createdAt, cursorCreatedAt), and(eq(runs.createdAt, cursorCreatedAt), gt(runs.id, cursorId))),
-        ),
-        orderBy: [asc(runs.createdAt), asc(runs.id)],
-        limit: SCAN_PAGE_SIZE,
-      });
+      const pendingRuns =
+        cursorId === ""
+          ? await firstPendingRuns.execute()
+          : await nextPendingRuns.execute({ cursorCreatedAt, cursorId });
       if (pendingRuns.length === 0) {
         // A complete pass reached the end of the pending set. Wrap so newly
         // queued runs and previously blocked prefixes are eligible next poll.
         workerQueueCursor = { createdAt: 0, id: "" };
         break;
       }
-      morePages = pendingRuns.length === SCAN_PAGE_SIZE;
+      morePages = pendingRuns.length === RUN_QUEUE_PAGE_SIZE;
 
       const ctx = await prefetchQueuePageContext(pendingRuns);
 
@@ -7125,8 +7156,7 @@ export async function pollWorkerQueue(): Promise<string[]> {
         workerQueueCursor = { createdAt: cursorCreatedAt, id: cursorId };
 
         const workspace = ctx.workspacesById.get(run.workspaceId);
-        const claimWhere = buildRunClaimWhere(run);
-        await dispatchQueuedRun(run, workspace, ctx, claimWhere, claimedRunIds, claimedWorkspaceIds);
+        await dispatchQueuedRun(run, workspace, ctx, claimedRunIds, claimedWorkspaceIds);
       }
     }
 
@@ -7145,27 +7175,20 @@ export async function pollWorkerQueue(): Promise<string[]> {
  * batch. Gate semantics mirror the auto-apply path: a blocked apply stays
  * confirmed and is retried on the next poll.
  */
-type DueScheduledRun = Pick<
-  typeof runs.$inferSelect,
-  "id" | "workspaceId" | "planOnly" | "savePlan" | "statusTimestamps"
->;
-type ScheduledWorkspaceRow = Pick<
-  typeof workspaces.$inferSelect,
-  "id" | "orgId" | "locked" | "lockedReason" | "executionMode" | "agentPoolId" | "projectId"
->;
+type ScheduledWorkspaceRow = Pick<typeof workspaces.$inferSelect, keyof typeof scheduledWorkspaceColumns>;
 
-async function fetchDueScheduledRuns(now: number): Promise<DueScheduledRun[]> {
-  return await db.query.runs.findMany({
-    columns: { id: true, workspaceId: true, planOnly: true, savePlan: true, statusTimestamps: true },
+const dueScheduledRuns = db.query.runs
+  .findMany({
+    columns: queueRunColumns,
     where: and(
       eq(runs.status, "confirmed"),
       isNotNull(runs.scheduledAt),
-      sql`${runs.scheduledAt} <= ${now}`,
+      lte(runs.scheduledAt, sql.placeholder("now")),
       eq(runs.planOnly, false),
     ),
     limit: 50,
-  });
-}
+  })
+  .prepare();
 
 function pruneScheduledBlockReasons(dueIds: ReadonlySet<string>): void {
   for (const key of scheduledBlockReasons.keys()) {
@@ -7179,15 +7202,7 @@ function pruneScheduledBlockReasons(dueIds: ReadonlySet<string>): void {
 
 async function fetchScheduledWorkspaces(workspaceIds: string[]): Promise<ScheduledWorkspaceRow[]> {
   return await db.query.workspaces.findMany({
-    columns: {
-      id: true,
-      orgId: true,
-      locked: true,
-      lockedReason: true,
-      executionMode: true,
-      agentPoolId: true,
-      projectId: true,
-    },
+    columns: scheduledWorkspaceColumns,
     where: inArray(workspaces.id, workspaceIds),
   });
 }
@@ -7208,7 +7223,7 @@ async function handleLockedScheduledWorkspace(
   }
 }
 
-async function errorLocalModeScheduledRun(run: DueScheduledRun): Promise<void> {
+async function errorLocalModeScheduledRun(run: QueueRun): Promise<void> {
   // Local-execution workspaces never run on the server (issue #567):
   // a confirmed row here predates the creation gate. Error it with
   // an explanation instead of dispatching or leaving it confirmed
@@ -7248,7 +7263,7 @@ async function checkScheduledApplyGate(runId: string): Promise<boolean> {
   return true;
 }
 
-async function dispatchAgentScheduledRun(run: DueScheduledRun, workspace: ScheduledWorkspaceRow): Promise<boolean> {
+async function dispatchAgentScheduledRun(run: QueueRun, workspace: ScheduledWorkspaceRow): Promise<boolean> {
   if (coordinatorWorkerDraining()) return false;
   const pool =
     workspace.agentPoolId === null
@@ -7284,7 +7299,7 @@ async function dispatchAgentScheduledRun(run: DueScheduledRun, workspace: Schedu
   return true;
 }
 
-async function dispatchLocalScheduledRun(run: DueScheduledRun): Promise<boolean> {
+async function dispatchLocalScheduledRun(run: QueueRun): Promise<boolean> {
   if (coordinatorWorkerDraining()) return false;
   // Atomic claim: only the poll that flips confirmed -> apply_queued
   // may dispatch; concurrent polls see zero rows and skip.
@@ -7341,7 +7356,7 @@ async function restoreFailedScheduledRun(runId: string, error: unknown): Promise
 }
 
 async function processDueScheduledRun(
-  run: DueScheduledRun,
+  run: QueueRun,
   workspacesById: ReadonlyMap<string, ScheduledWorkspaceRow>,
 ): Promise<boolean> {
   if (coordinatorWorkerDraining()) return false;
@@ -7377,7 +7392,7 @@ export async function applyDueScheduledRuns(): Promise<string[]> {
   if (coordinatorWorkerDraining()) return [];
   if (isStorageDegraded()) return [];
   const now = Date.now();
-  const dueRuns = await fetchDueScheduledRuns(now);
+  const dueRuns = await dueScheduledRuns.execute({ now });
   // Prune block-reason bookkeeping for runs that left the due set (applied,
   // canceled, or rescheduled).
   pruneScheduledBlockReasons(new Set(dueRuns.map((run): string => run.id)));

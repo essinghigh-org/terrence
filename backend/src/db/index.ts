@@ -38,14 +38,19 @@ import { AGENT_POOL_TOKEN_DEFAULT_TTL_MS } from "../lib/agent-token";
 mkdirSync(storageDir, { recursive: true });
 
 // Opt-in SQL query instrumentation for the benchmark suite
-// (TERRENCE_QUERY_COUNT=1). On sqlite, drizzle routes every statement
-// through client.prepare(), so counting prepares counts queries. On postgres
-// every statement lands in client.unsafe(). Zero overhead when the env var
-// is unset (the wrappers are never installed). Set TERRENCE_QUERY_LOG=1
-// alongside it to also capture the SQL text.
+// (TERRENCE_QUERY_COUNT=1). SQLite's Drizzle logger runs at execution time,
+// including repeated use of a prepared statement. PostgreSQL uses unsafe().
+// Set TERRENCE_QUERY_LOG=1 alongside it to also capture the SQL text.
 let queryCount = 0;
 const queryLog: string[] = [];
 let queryLogEnabled = envFlag("TERRENCE_QUERY_LOG");
+const sqliteQueryLogger = {
+  logQuery(queryText: string): void {
+    if (!envFlag("TERRENCE_QUERY_COUNT")) return;
+    queryCount += 1;
+    if (queryLogEnabled) queryLog.push(queryText);
+  },
+};
 
 // ---------------------------------------------------------------------------
 // SQLite backend (default): bun:sqlite keeps a single stable native
@@ -55,17 +60,12 @@ let queryLogEnabled = envFlag("TERRENCE_QUERY_LOG");
 // ---------------------------------------------------------------------------
 let sqliteClient: Database | null = null;
 let sqliteTransactionCompletion: Promise<void> | null = null;
-let prepareSqliteStatement: ((sqlText: string, ...params: readonly unknown[]) => unknown) | null = null;
 
 function requireSqliteClient(): Database {
   if (sqliteClient === null) throw new Error("SQLite client is not initialized");
   return sqliteClient;
 }
 
-function requirePrepareSqliteStatement(): (sqlText: string, ...params: readonly unknown[]) => unknown {
-  if (prepareSqliteStatement === null) throw new Error("SQLite prepare hook is not installed");
-  return prepareSqliteStatement;
-}
 const gatedSqliteQueryMethods = new Set(["run", "all", "get", "values"]);
 const sqliteTransactionContext = new AsyncLocalStorage<symbol>();
 
@@ -164,19 +164,6 @@ if (!isPostgres) {
   // bun:sqlite defaults foreign_keys to OFF per-connection; enable enforcement
   // explicitly so referential integrity holds (drizzle's migrate() does not set it).
   client.run("PRAGMA foreign_keys = ON;");
-
-  const originalPrepare = client.prepare.bind(client);
-  // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types -- mirrors bun:sqlite's generic prepare() signature that an explicit return type cannot widen.
-  prepareSqliteStatement = (sqlText: string, ...params: unknown[]): unknown => {
-    if (envFlag("TERRENCE_QUERY_COUNT")) {
-      queryCount += 1;
-      if (queryLogEnabled) queryLog.push(sqlText);
-    }
-    return originalPrepare(sqlText, ...(params as [never]));
-  };
-  // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types, @typescript-eslint/explicit-function-return-type -- mirrors bun:sqlite's generic prepare() signature that an explicit return type cannot widen.
-  client.prepare = ((sqlText: string, ...params: unknown[]) =>
-    requirePrepareSqliteStatement()(sqlText, ...params)) as typeof client.prepare;
 }
 
 // ---------------------------------------------------------------------------
@@ -334,7 +321,7 @@ export function setQueryLogging(enabled: boolean): void {
 // carried explicitly — ReturnType<typeof sqliteDrizzle> would instantiate
 // with the default (empty) schema and type db.query as {}.
 type AppDb = BunSQLiteDatabase<typeof schema>;
-const sqliteDb = sqliteClient === null ? null : sqliteDrizzle(sqliteClient, { schema });
+const sqliteDb = sqliteClient === null ? null : sqliteDrizzle(sqliteClient, { schema, logger: sqliteQueryLogger });
 const pgDb = pgClient === null ? null : pgDrizzle({ client: pgClient, schema });
 if (pgDb !== null) {
   // Drizzle exposes transactions on the database object rather than through
@@ -377,16 +364,6 @@ if (!isPostgres) {
   (mainSession as unknown as { prepareQuery: (...args: readonly never[]) => unknown }).prepareQuery = (
     ...args: readonly never[]
   ): unknown => gateSqlitePreparedQuery(Reflect.apply(originalPrepareQuery, mainSession, args) as object);
-  const rawClient = new Proxy(client, {
-    get(target: Readonly<Database>, property: string | symbol, receiver: unknown): unknown {
-      const value: unknown = Reflect.get(target, property, receiver);
-      if (property === "prepare" && typeof value === "function") {
-        return (...args: readonly unknown[]): unknown =>
-          requirePrepareSqliteStatement()(...(args as [string, ...unknown[]]));
-      }
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
   (sharedDatabase.session as unknown as { transaction: unknown }).transaction = async function (
     // The callback signature mirrors drizzle's own session.transaction type.
     // eslint-disable-next-line @typescript-eslint/prefer-readonly-parameter-types
@@ -403,7 +380,9 @@ if (!isPostgres) {
         finishTransaction = resolve;
       });
       sqliteTransactionCompletion = completion;
-      const transactionSession = new SQLiteBunSession(rawClient, mainInternals.dialect, mainInternals.schema as never);
+      const transactionSession = new SQLiteBunSession(client, mainInternals.dialect, mainInternals.schema as never, {
+        logger: sqliteQueryLogger,
+      });
       const tx = patchNestedSqliteTransaction(
         new SQLiteBunTransaction<Record<string, unknown>, never>(
           "sync",

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { eq } from "drizzle-orm";
 import * as fc from "fast-check";
-import { db } from "../../src/db";
+import { db, isPostgres } from "../../src/db";
 import { databaseUrl } from "../../src/db/driver";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,6 +59,24 @@ afterEach(async (): Promise<void> => {
 });
 
 describe("durable job leases", () => {
+  test.skipIf(isPostgres)(
+    "idle polling coexists with a SQLite writer and sees its commit on the next tick",
+    async () => {
+      const now = Date.now();
+      const delayed = await enqueueDurableJob(kind, { workspaceId: "delayed" }, { runAfter: now + 1 });
+      const peer = new Database(databaseUrl.slice("file:".length), { readwrite: true });
+      try {
+        peer.run("BEGIN IMMEDIATE");
+        peer.query("UPDATE durable_jobs SET run_after = ? WHERE id = ?").run(now, delayed.id);
+        expect(await claimDurableJob("worker", [kind], now)).toBeUndefined();
+        peer.run("COMMIT");
+        expect((await claimDurableJob("worker", [kind], now))?.id).toBe(delayed.id);
+      } finally {
+        peer.close();
+      }
+    },
+  );
+
   // Regression: 3a11a21 2cb85ba
   test("draining defers both plan and apply explanations until the worker resumes", async () => {
     Reflect.deleteProperty(process.env, "TERRENCE_DISABLE_WORKER");
