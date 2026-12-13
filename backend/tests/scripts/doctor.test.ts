@@ -66,6 +66,7 @@ afterAll((): void => {
 });
 
 describe("doctor self-diagnostics (issue #593)", () => {
+  // Regression: f989e6d
   test("bootstrap diagnostics follow existing users after first boot and never require the consumed password", () => {
     fc.assert(
       fc.property(
