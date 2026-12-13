@@ -299,7 +299,7 @@ function agentJobResource(details: DeepReadonly<ClaimedAgentJob>): Record<string
                   overridable: policySet.overridable,
                   policies: policySet.policies.map(
                     (policy): Record<string, unknown> => ({
-                      id: policy.id,
+                      id: policy.reportId,
                       name: policy.name,
                       description: policy.description,
                       "enforcement-level": policy.enforcementLevel,

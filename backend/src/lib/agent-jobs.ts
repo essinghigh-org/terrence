@@ -189,6 +189,7 @@ type AgentPolicyEvaluation = Readonly<{
     overridable: boolean;
     policies: readonly Readonly<{
       id: string;
+      reportId: string;
       name: string;
       description: string | null;
       enforcementLevel: string;
@@ -253,33 +254,48 @@ function notifyRunStatus(runId: string, status: string): void {
 
 async function getAgentPolicyEvaluation(
   snapshot: DeepReadonly<WorkspacePolicySnapshot>,
-  nativeVerified = false,
+  checkpointId: string,
+  phase: "dispatch" | "completion",
+  nativeVerified: boolean,
 ): Promise<AgentPolicyEvaluation | null> {
   const effectiveSets = snapshot.sets;
   const unsupportedSets = effectiveSets.filter(
     (set) => !(nativeVerified && set.kind === "tfpolicy") && (set.kind !== "sentinel" || !set.agentEnabled),
   );
-  const effectivePolicies = snapshot.policies;
-  const parameters = snapshot.parameters;
+  const policiesBySet = Map.groupBy(snapshot.policies, (policy) => policy.policySetId);
+  const policiesById = Map.groupBy(snapshot.policies, (policy) => policy.id);
+  // The checkpoint already binds stored parameters. Only delivery needs to
+  // decrypt them, never completion or replay of a result.
+  const parametersBySet = Map.groupBy(
+    phase === "dispatch" ? snapshot.parameters : [],
+    (parameter) => parameter.policySetId,
+  );
   const policySetsWithPolicies: AgentPolicyEvaluation["policySets"][number][] = [];
   for (const policySet of effectiveSets) {
     if (policySet.kind !== "sentinel" || !policySet.agentEnabled) continue;
-    const setPolicies = effectivePolicies
-      .filter((policy): boolean => policy.policySetId === policySet.id)
-      .map(
-        (policy): AgentPolicy => ({
-          id: policy.id,
-          name: policy.name,
-          description: policy.description,
-          enforcementLevel: policy.enforcementLevel,
-          query: policy.query,
-          source: policy.source,
-        }),
-      );
+    const setPolicies = (policiesBySet.get(policySet.id) ?? []).map(
+      (policy): AgentPolicy => ({
+        id: policy.id,
+        // Legacy reports identify a verdict by policy ID alone. Keep single
+        // IDs unchanged, but give each repeated membership its own stable
+        // wire ID for this evaluation, including poll retries.
+        reportId:
+          policiesById.get(policy.id)?.length === 1
+            ? policy.id
+            : `pol-${createHash("sha256")
+                .update(JSON.stringify([checkpointId, policySet.id, policy.id]))
+                .digest("hex")}`,
+        name: policy.name,
+        description: policy.description,
+        enforcementLevel: policy.enforcementLevel,
+        query: policy.query,
+        source: policy.source,
+      }),
+    );
     if (setPolicies.length === 0) continue;
     // Sensitive parameters are stored encrypted (issue #577): resolve the
     // plaintext for the agent payload, which the agent passes to the engine.
-    const setParameters = parameters.filter((parameter): boolean => parameter.policySetId === policySet.id);
+    const setParameters = parametersBySet.get(policySet.id) ?? [];
     const decryptedParameters = await Promise.all(
       setParameters.map(
         async (parameter): Promise<AgentPolicyParameter> => ({
@@ -330,28 +346,35 @@ function validatedAgentPolicyResult(
   return { status, result: values };
 }
 
+type ReportedPolicy = ReturnType<typeof validatedAgentPolicyResult>;
+
 function agentPolicyResults(
   result: Readonly<Record<string, unknown>>,
-): ReadonlyMap<string, Readonly<{ status: string; result: Record<string, unknown> }>> {
+  sets: AgentPolicyEvaluation["policySets"],
+): (reportId: string) => ReportedPolicy {
+  const missing = (): ReportedPolicy => ({
+    status: "errored",
+    result: { error: "Agent did not return a policy outcome" },
+  });
+  const invalid = (): ReportedPolicy => ({
+    status: "errored",
+    result: { error: "Agent returned duplicate or unexpected policy outcomes" },
+  });
   const rawChecks = result["policy-checks"];
-  if (!Array.isArray(rawChecks)) return new Map();
-  const reported = new Map<string, Readonly<{ status: string; result: Record<string, unknown> }>>();
-  const seen = new Set<string>();
+  if (!Array.isArray(rawChecks)) return missing;
+  const ids = sets.flatMap((set) => set.policies.map((policy) => policy.reportId));
+  const outstanding = new Set(ids);
+  if (outstanding.size !== ids.length) return invalid;
+  const reported = new Map<string, ReportedPolicy>();
   for (const rawCheck of rawChecks) {
-    if (typeof rawCheck !== "object" || rawCheck === null || Array.isArray(rawCheck)) continue;
+    if (typeof rawCheck !== "object" || rawCheck === null || Array.isArray(rawCheck)) return invalid;
     const check = rawCheck as Record<string, unknown>;
     const policyId = check["policy-id"];
-    if (typeof policyId !== "string") continue;
-    // Poison duplicates before parsing: an invalid first report must not be
-    // replaced with a later apparently valid result for the same policy.
-    if (seen.has(policyId)) {
-      reported.delete(policyId);
-      continue;
-    }
-    seen.add(policyId);
+    // Unknown and repeated IDs cannot be safely assigned to an evaluation.
+    if (typeof policyId !== "string" || !outstanding.delete(policyId)) return invalid;
     reported.set(policyId, validatedAgentPolicyResult(check));
   }
-  return reported;
+  return (reportId) => reported.get(reportId) ?? missing();
 }
 
 function agentPolicyCheckVerdict(
@@ -433,7 +456,7 @@ async function recordAgentPolicyChecks(
   }
   const nativeOutcome = await recordNativeAgentPolicies(database, runId, checkpoint.id, snapshot.fingerprint, native);
   if (nativeOutcome === null) return { evaluated: true, hardFailed: true, softFailed: false };
-  const evaluation = await getAgentPolicyEvaluation(snapshot, native !== undefined);
+  const evaluation = await getAgentPolicyEvaluation(snapshot, checkpoint.id, "completion", native !== undefined);
   if (evaluation === null)
     return finishAgentPolicyEvaluation(database, workspace, checkpoint.id, snapshot.fingerprint, nativeOutcome);
 
@@ -442,22 +465,22 @@ async function recordAgentPolicyChecks(
     return { evaluated: true, hardFailed: true, softFailed: false };
   }
 
-  const reported = agentPolicyResults(result);
+  const outcomeFor = agentPolicyResults(result, evaluation.policySets);
+  const checks: (typeof policyChecks.$inferInsert)[] = [];
   let hardFailed = nativeOutcome.hardFailed;
   let softFailed = nativeOutcome.softFailed;
   for (const policySet of evaluation.policySets) {
     for (const policy of policySet.policies) {
-      const outcome = reported.get(policy.id);
-      const checkStatus = outcome?.status ?? "errored";
-      const verdict = agentPolicyCheckVerdict(policy, policySet, checkStatus);
-      await database.insert(policyChecks).values({
+      const outcome = outcomeFor(policy.reportId);
+      const verdict = agentPolicyCheckVerdict(policy, policySet, outcome.status);
+      checks.push({
         id: newResourceId("pchk"),
         runId,
         policyId: policy.id,
         policySetId: policySet.id,
         status: verdict.status,
         result: {
-          ...(outcome?.result ?? { error: "Agent did not return a policy outcome" }),
+          ...outcome.result,
           policyEvaluationId: checkpoint.id,
         },
         createdAt: now,
@@ -466,6 +489,8 @@ async function recordAgentPolicyChecks(
       softFailed = softFailed || verdict.softFailed;
     }
   }
+  // A missing or malformed report can generate checks for every membership.
+  for (let i = 0; i < checks.length; i += 100) await database.insert(policyChecks).values(checks.slice(i, i + 100));
   return finishAgentPolicyEvaluation(database, workspace, checkpoint.id, snapshot.fingerprint, {
     hardFailed,
     softFailed,
@@ -1015,7 +1040,12 @@ async function agentDispatchPolicyEvaluation(
     return undefined;
   }
   return {
-    evaluation: await getAgentPolicyEvaluation(evaluation.snapshot, await jobSupportsNativePolicy(db, job)),
+    evaluation: await getAgentPolicyEvaluation(
+      evaluation.snapshot,
+      evaluation.id,
+      "dispatch",
+      await jobSupportsNativePolicy(db, job),
+    ),
     nativeEvaluation: evaluation,
   };
 }

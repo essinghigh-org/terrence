@@ -1449,6 +1449,24 @@ test("agent completion blocks unsupported tfpolicy sets with no individual polic
 
 test("agent policy results fail closed while preserving advisory and authorized override semantics", async () => {
   const cases = [
+    ...(
+      [
+        ["pass", "apply_queued"],
+        ["allow-override", "policy_soft_failed"],
+        ["hard-denial", "errored"],
+        ["missing", "errored"],
+        ["duplicate", "errored"],
+        ["unexpected", "errored"],
+        ["ambiguous", "errored"],
+        ["detached", "errored"],
+        ["inconsistent", "errored"],
+      ] as const
+    ).map(([shared, expected]) => ({
+      name: `shared-${shared}`,
+      shared,
+      level: "hard-mandatory",
+      expected,
+    })),
     { name: "passed", level: "advisory", status: "passed", result: { passed: true }, expected: "apply_queued" },
     {
       name: "advisory-denial",
@@ -1572,7 +1590,7 @@ test("agent policy results fail closed while preserving advisory and authorized 
     const { eq } = await import("drizzle-orm");
     const { app } = await import("./src/app.ts");
     const { db } = await import("./src/db/index.ts");
-    const { organizations, workspaces, runs, agentPools, agentPoolTokens, agents, agentJobs, policies, policySets, policySetWorkspaces, policyChecks, adminSettings } = await import("./src/db/schema.ts");
+    const { organizations, workspaces, runs, agentPools, agentPoolTokens, agents, agentJobs, policies, policySets, policySetWorkspaces, policyChecks, policySetParameters, policySetPolicies, adminSettings } = await import("./src/db/schema.ts");
     const { hashAuthenticationToken } = await import("./src/lib/token-service.ts");
     const cases = ${JSON.stringify(cases)};
     const results = [];
@@ -1586,6 +1604,12 @@ test("agent policy results fail closed while preserving advisory and authorized 
       await db.insert(policySets).values({ id, orgId: id, name: id, kind: entry.kind ?? "sentinel", agentEnabled: entry.agentEnabled !== false, overridable: entry.overridable === true });
       await db.insert(policySetWorkspaces).values({ id, policySetId: id, workspaceId: id });
       await db.insert(policies).values({ id, orgId: id, policySetId: id, name: id, kind: entry.kind ?? "sentinel", enforcementLevel: entry.level, source: "main = rule { true }" });
+      const secondary = id + "-secondary";
+      if (entry.shared) {
+        await db.insert(policySets).values({ id: secondary, orgId: id, name: secondary, kind: "sentinel", agentEnabled: true, overridable: true, global: true });
+        await db.insert(policySetPolicies).values({ id, policyId: id, policySetId: secondary });
+        await db.insert(policySetParameters).values([id, secondary].map(key => ({ id: key, policySetId: key, key: "scope", value: key })));
+      }
       await db.insert(runs).values({ id, workspaceId: id, agentPoolId: id, autoApply: true, status: "plan_queued", createdAt: 1 });
       await db.insert(agentJobs).values({ id, runId: id, agentPoolId: id, phase: "plan", status: "queued" });
       const request = (path, body, fencingToken) => app.handle(new Request("http://terrence.test/api/v2/agents/" + id + path, {
@@ -1598,7 +1622,26 @@ test("agent policy results fail closed while preserving advisory and authorized 
       if (!claim) throw new Error(entry.name + " claim failed: " + claimedResponse.status + " " + JSON.stringify(claimBody));
       if (entry.changed) await db.update(policies).set({ source: "main = rule { false }" }).where(eq(policies.id, id));
       const check = { "policy-id": id, status: entry.status, result: entry.result };
-      const checks = entry.omit ? [] : entry.malformedDuplicate ? [{ "policy-id": id, status: "skipped", result: {} }, check] : entry.duplicate ? [check, check] : [check];
+      let checks = entry.omit ? [] : entry.malformedDuplicate ? [{ "policy-id": id, status: "skipped", result: {} }, check] : entry.duplicate ? [check, check] : [check];
+      if (entry.shared) {
+        const sets = claim.attributes["policy-evaluation"]["policy-sets"];
+        if (sets.length !== 2 || !sets.every(s => s.policies.length === 1 && s.parameters[0].value === s.id)) throw new Error("Shared policy parameters lost");
+        const reportIds = sets.map(s => s.policies[0].id);
+        if (new Set(reportIds).size !== 2 || reportIds.includes(id)) throw new Error("Ambiguous policy result IDs");
+        const replay = await (await request("/jobs/poll")).json();
+        const replayIds = replay.data.attributes["policy-evaluation"]["policy-sets"].map(s => s.policies[0].id);
+        if (JSON.stringify(reportIds) !== JSON.stringify(replayIds)) throw new Error("Report IDs changed on redelivery");
+        checks = sets.map(s => {
+          const passed = s.id === secondary ? entry.shared !== "allow-override" : entry.shared !== "hard-denial";
+          return { "policy-id": s.policies[0].id, status: passed ? "passed" : "failed", result: { passed } };
+        }).reverse();
+        if (entry.shared === "missing") checks.pop();
+        if (entry.shared === "duplicate") checks.push(checks[0]);
+        if (entry.shared === "unexpected") checks.push({ ...checks[0], "policy-id": "unknown" });
+        if (entry.shared === "ambiguous") checks = [{ ...checks[0], "policy-id": id }];
+        if (entry.shared === "detached") await db.delete(policySetPolicies).where(eq(policySetPolicies.id, id));
+        if (entry.shared === "inconsistent") await db.update(policySets).set({ kind: "opa" }).where(eq(policySets.id, secondary));
+      }
       const completion = await request("/jobs/" + id + "/complete", { data: { type: "agent-jobs", attributes: {
         status: "completed", "resource-additions": 1, result: { "plan-handle": "saved-plan", "policy-checks": checks },
       } } }, claim.attributes["fencing-token"]);
@@ -1622,6 +1665,12 @@ test("agent policy results fail closed while preserving advisory and authorized 
       const run = await db.query.runs.findFirst({ where: eq(runs.id, id) });
       const jobs = await db.query.agentJobs.findMany({ where: eq(agentJobs.runId, id) });
       const workspace = await db.query.workspaces.findFirst({ where: eq(workspaces.id, id) });
+      if (entry.shared && !["detached", "inconsistent"].includes(entry.shared)) {
+        const saved = await db.query.policyChecks.findMany({ where: eq(policyChecks.policyId, id) });
+        if (saved.length !== 2 || ![id, secondary].every(setId => saved.some(row => row.policySetId === setId))) throw new Error("Policy checks lost their original IDs");
+        if (entry.shared === "allow-override" && saved.find(row => row.policySetId === secondary).status !== "soft_failed") throw new Error("Wrong set received the denial");
+        if (entry.shared === "hard-denial" && saved.find(row => row.policySetId === id).status !== "failed") throw new Error("Mandatory denial lost");
+      }
       results.push({ name: id, claim: claimedResponse.status, completion: completion.status, status: run.status, applyClaimStatus, firstApplyClaimStatus, locked: workspace.locked, lockOwnerId: workspace.lockOwnerId, activeApplyJobs: jobs.filter(job => job.phase === "apply" && ["queued", "claimed"].includes(job.status)).length });
     }
     console.log(JSON.stringify({ results }));

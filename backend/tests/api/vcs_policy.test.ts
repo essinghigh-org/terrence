@@ -16,6 +16,7 @@ import {
   policies,
   policyChecks,
   policySets,
+  policySetPolicies,
   runs,
   users,
   workspaces,
@@ -247,6 +248,10 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
       { id: foreignId, orgId: otherOrgId, name: foreignId, kind: "sentinel" },
     ]);
     const ref = (id: string) => ({ id, type: "policies" });
+    const linkedSets = async (policyId: string) =>
+      (await db.query.policySetPolicies.findMany({ where: eq(policySetPolicies.policyId, policyId) })).map(
+        (row) => row.policySetId,
+      );
     try {
       const invalidBatches = [
         [ref(sentinelId), ref(opaId)],
@@ -294,28 +299,29 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
         (await request(`/api/v2/policy-sets/${targetId}/relationships/policies`, "POST", { data: [ref(sentinelId)] }))
           .status,
       ).toBe(204);
-      expect((await db.query.policies.findFirst({ where: eq(policies.id, sentinelId) }))?.policySetId).toBe(targetId);
+      expect(await linkedSets(sentinelId)).toEqual([targetId]);
       for (const body of [{}, { data: null }, { data: [null] }, { data: [{ id: sentinelId, type: "workspaces" }] }]) {
         expect((await request(`/api/v2/policy-sets/${targetId}/relationships/policies`, "DELETE", body)).status).toBe(
           422,
         );
-        expect((await db.query.policies.findFirst({ where: eq(policies.id, sentinelId) }))?.policySetId).toBe(targetId);
+        expect(await linkedSets(sentinelId)).toEqual([targetId]);
       }
       expect(
         (await request(`/api/v2/policy-sets/${targetId}/relationships/policies`, "DELETE", { data: [] })).status,
       ).toBe(204);
-      expect((await db.query.policies.findFirst({ where: eq(policies.id, sentinelId) }))?.policySetId).toBe(targetId);
+      expect(await linkedSets(sentinelId)).toEqual([targetId]);
       // A standard JSON:API removal for an unrelated policy must not detach all.
       expect(
         (await request(`/api/v2/policy-sets/${targetId}/relationships/policies`, "DELETE", { data: [ref(opaId)] }))
           .status,
       ).toBe(204);
-      expect((await db.query.policies.findFirst({ where: eq(policies.id, sentinelId) }))?.policySetId).toBe(targetId);
+      expect(await linkedSets(sentinelId)).toEqual([targetId]);
       expect(
         (await request(`/api/v2/policy-sets/${targetId}/relationships/policies`, "DELETE", { data: [ref(sentinelId)] }))
           .status,
       ).toBe(204);
-      expect((await db.query.policies.findFirst({ where: eq(policies.id, sentinelId) }))?.policySetId).toBeNull();
+      expect(await linkedSets(sentinelId)).toEqual([]);
+      expect((await db.query.policies.findFirst({ where: eq(policies.id, sentinelId) }))?.policySetId).toBe(sourceId);
       const created = await request(`/api/v2/organizations/${orgName}/policy-sets`, "POST", {
         data: {
           attributes: { name: "Valid initial attachment", kind: "opa" },
@@ -324,7 +330,7 @@ describe("VCS OAuth & Policy as Code (Sentinel/OPA) API contract", () => {
       });
       expect(created.status).toBe(201);
       const createdId = (await created.json()).data.id;
-      expect((await db.query.policies.findFirst({ where: eq(policies.id, opaId) }))?.policySetId).toBe(createdId);
+      expect(await linkedSets(opaId)).toEqual([createdId]);
       await request(`/api/v2/policy-sets/${createdId}`, "DELETE");
     } finally {
       await db.delete(policies).where(eq(policies.id, sentinelId));

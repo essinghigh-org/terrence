@@ -1,5 +1,8 @@
 import { deleteOrganization } from "../../src/lib/lifecycle";
 import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { db } from "../../src/db";
 import {
@@ -9,6 +12,7 @@ import {
   policies,
   policyChecks,
   policySetParameters,
+  policySetPolicies,
   policySets,
   policySetWorkspaces,
   runs,
@@ -17,11 +21,13 @@ import {
 import {
   captureWorkspacePolicyEvaluation,
   completeWorkspacePolicyEvaluation,
+  loadWorkspacePolicySnapshot,
+  overridableWorkspacePolicyChecks,
   policyFailureIsOverridable,
   workspacePolicyExecutionError,
   workspacePolicyPlanningError,
 } from "../../src/lib/workspace-policy-gate";
-import { executeApply } from "../../src/worker";
+import { executeApply, runPolicyChecks } from "../../src/worker";
 
 const organizationsToDelete: string[] = [];
 afterEach(async () => {
@@ -150,6 +156,109 @@ test("a new applicable policy cannot inherit an empty plan's checkpoint", async 
   expect(await workspacePolicyExecutionError(db, f.workspace, f.id)).toBeNull();
   await db.insert(policySetWorkspaces).values({ id: f.id, policySetId: f.id, workspaceId: f.id });
   expect(await workspacePolicyExecutionError(db, f.workspace, f.id)).toContain("changed after evaluation");
+});
+
+test("shared Sentinel checks use each set's parameters and only its own override permission", async () => {
+  const { id, workspace } = await fixture("sentinel", "hard-mandatory");
+  const second = `z-${id}`;
+  const directory = await mkdtemp(join(tmpdir(), "terrence-shared-policy-"));
+  const previous = process.env["SENTINEL_BINARY_PATH"];
+  try {
+    const stub = join(directory, "sentinel");
+    await writeFile(
+      stub,
+      `#!/bin/sh
+case " $* " in
+  *" decision=1 "*) echo '{"result":true}' ;;
+  *" decision=0 "*) echo '{"result":false}'; exit 1 ;;
+  *) exit 2 ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    process.env["SENTINEL_BINARY_PATH"] = stub;
+    await db
+      .insert(policySets)
+      .values({ id: second, orgId: id, name: second, kind: "sentinel", global: true, overridable: true });
+    await db.insert(policySetParameters).values([
+      { id, policySetId: id, key: "decision", value: "1", hcl: true },
+      { id: second, policySetId: second, key: "decision", value: "0", hcl: true },
+    ]);
+    const single = await loadWorkspacePolicySnapshot(db, workspace);
+    await db.insert(policySetPolicies).values({ id, policyId: id, policySetId: second });
+    const verdict = await runPolicyChecks(id, id, id, undefined, undefined, {});
+    expect(verdict).toEqual({ proceed: false, hardFailed: false, softFailed: true });
+    const checks = await db.query.policyChecks.findMany({ where: eq(policyChecks.policyId, id) });
+    expect(checks).toHaveLength(2);
+    expect(checks.find((row) => row.policySetId === id)?.status).toBe("passed");
+    const denied = checks.find((row) => row.policySetId === second);
+    if (denied === undefined) throw new Error("Second membership did not produce a policy check");
+    expect(denied.status).toBe("soft_failed");
+    expect((await overridableWorkspacePolicyChecks(db, workspace, id)).map((row) => row.id)).toEqual([denied.id]);
+    expect(await workspacePolicyExecutionError(db, workspace, id)).toContain("soft_failed");
+    await db
+      .update(policyChecks)
+      .set({
+        status: "overridden",
+        result: {
+          ...denied.result,
+          overrideEvaluationId: denied.result?.["policyEvaluationId"],
+        },
+      })
+      .where(eq(policyChecks.id, denied.id));
+    expect(await workspacePolicyExecutionError(db, workspace, id)).toBeNull();
+    await db.update(policyChecks).set({ status: "failed" }).where(eq(policyChecks.policySetId, id));
+    expect(await workspacePolicyExecutionError(db, workspace, id, true)).toContain("policy policy failed");
+    expect(await overridableWorkspacePolicyChecks(db, workspace, id)).toHaveLength(0);
+    await db.delete(policySetPolicies).where(eq(policySetPolicies.id, id));
+    expect(await workspacePolicyExecutionError(db, workspace, id)).toContain("changed after evaluation");
+    expect((await loadWorkspacePolicySnapshot(db, workspace)).fingerprint).toBe(single.fingerprint);
+  } finally {
+    if (previous === undefined) Reflect.deleteProperty(process.env, "SENTINEL_BINARY_PATH");
+    else process.env["SENTINEL_BINARY_PATH"] = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a legacy assignment and its junction equivalent count as one membership", async () => {
+  const f = await fixture();
+  const { snapshot } = await evaluated(f);
+  await db.insert(policySetPolicies).values({ id: f.id, policyId: f.id, policySetId: f.id });
+  expect(await loadWorkspacePolicySnapshot(db, f.workspace)).toEqual(snapshot);
+  await db.update(policies).set({ policySetId: null }).where(eq(policies.id, f.id));
+  expect(await loadWorkspacePolicySnapshot(db, f.workspace)).toEqual(snapshot);
+  expect(await workspacePolicyExecutionError(db, f.workspace, f.id)).toBeNull();
+});
+
+test("inconsistent policy ownership blocks planning, apply and override", async () => {
+  const f = await fixture("sentinel", "soft-mandatory");
+  const other = await fixture("sentinel", "soft-mandatory");
+  await evaluated(f, "soft_failed");
+  expect(await overridableWorkspacePolicyChecks(db, f.workspace, f.id)).toHaveLength(1);
+  await db.insert(policySetPolicies).values({ id: f.id, policyId: other.id, policySetId: f.id });
+  expect(await workspacePolicyPlanningError(db, f.workspace)).toContain("could not be verified");
+  expect(await workspacePolicyExecutionError(db, f.workspace, f.id)).toContain("could not be verified");
+  expect(await overridableWorkspacePolicyChecks(db, f.workspace, f.id)).toHaveLength(0);
+});
+
+test("a shared policy cannot reuse one set's passing check for another", async () => {
+  const f = await fixture();
+  const second = `a-${f.id}`;
+  await db.insert(policySets).values({ id: second, orgId: f.id, name: second, kind: "opa", global: true });
+  await db.insert(policySetPolicies).values({ id: second, policyId: f.id, policySetId: second });
+  const evaluation = await evaluated(f);
+  expect(await workspacePolicyExecutionError(db, f.workspace, f.id)).toContain("missing or duplicated");
+  await db.insert(policyChecks).values({
+    id: second,
+    runId: f.id,
+    policyId: f.id,
+    policySetId: second,
+    status: "passed",
+    result: { policyEvaluationId: evaluation.id },
+  });
+  expect(await workspacePolicyExecutionError(db, f.workspace, f.id)).toBeNull();
+  await db.update(policyChecks).set({ policySetId: f.id }).where(eq(policyChecks.id, second));
+  expect(await workspacePolicyExecutionError(db, f.workspace, f.id)).toContain("missing or duplicated");
 });
 
 test("a successful checkpoint cannot hide missing, duplicate, or stale policy results", async () => {
