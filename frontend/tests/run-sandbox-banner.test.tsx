@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { Layout } from "../src/components/Layout";
@@ -30,12 +30,11 @@ function sandboxResponse(available: boolean): Response {
 test("sandbox metadata follows the authenticated layout and clears a warning when the account changes", async () => {
   expireAuthSession();
   const headers: (string | null)[] = [];
-  // SAFETY: the test supplies the HTTP responses used by Layout.
-  globalThis.fetch = mock(async (input: string | Request | URL, init?: RequestInit): Promise<Response> => {
+  globalThis.fetch = Object.assign(async (input: string | Request | URL, init?: RequestInit): Promise<Response> => {
     if (input !== "/api/v2/meta") return Response.json({ data: [] });
     headers.push(new Headers(init?.headers).get("Authorization"));
     return sandboxResponse(headers.length > 1);
-  }) as unknown as typeof fetch;
+  }, originalFetch);
   const view = renderSession();
   expect(headers).toEqual([]);
   await act(async () => {
@@ -58,8 +57,7 @@ test("sandbox metadata follows the authenticated layout and clears a warning whe
 test("leaving the session cancels an in-flight metadata request", () => {
   setAuthToken("active");
   const signals: (AbortSignal | null | undefined)[] = [];
-  // SAFETY: the test supplies the HTTP responses used by Layout.
-  globalThis.fetch = mock(async (input: string | Request | URL, init?: RequestInit): Promise<Response> => {
+  globalThis.fetch = Object.assign(async (input: string | Request | URL, init?: RequestInit): Promise<Response> => {
     if (input !== "/api/v2/meta") return Response.json({ data: [] });
     signals.push(init?.signal);
     return new Promise<Response>((_, reject): void => {
@@ -67,7 +65,7 @@ test("leaving the session cancels an in-flight metadata request", () => {
         reject(new DOMException("Cancelled", "AbortError"));
       });
     });
-  }) as unknown as typeof fetch;
+  }, originalFetch);
   const view = renderSession();
   expect(signals[0]?.aborted).toBe(false);
   view.unmount();

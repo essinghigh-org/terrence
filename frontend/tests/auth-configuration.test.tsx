@@ -1,231 +1,109 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
-import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, test } from "bun:test";
+import { fireEvent, render, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { Layout } from "../src/components/Layout";
 import { AdminDashboard } from "../src/views/AdminDashboard";
 import AuthenticationSettings from "../src/views/admin/authentication-settings";
-import { isString } from "../src/lib/type-guards";
+import { isRecord, isString } from "../src/lib/type-guards";
 import type { JsonObject, JsonValue } from "../src/lib/json";
 
 const originalFetch = globalThis.fetch;
-const json = (data: JsonValue): Response =>
-  new Response(JSON.stringify(data), {
-    headers: { "Content-Type": "application/vnd.api+json" },
-  });
-
-/**
- * React-dom's `isInputEventSupported` flag is computed when react-dom loads
- * (before this suite's jsdom setup), so text-input `onChange` only fires
- * through the keyup polyfill path: focus the field, update its value, then
- * dispatch keyup so the change is detected. Plain fireEvent.change alone is
- * ignored by React's onChange in this environment.
- */
-const typeInput = (element: HTMLInputElement, value: string): void => {
-  fireEvent.focusIn(element);
-  fireEvent.change(element, { target: { value } });
-  fireEvent.keyUp(element, { key: "a" });
-};
-const urlOf = (input: string | URL | Request): string =>
-  isString(input) ? input : input instanceof URL ? input.toString() : input.url;
-
-// Track the configuration as the mock IdP "server" sees it after each PATCH,
-// so the GET re-fetches after saving reflect the newly enabled providers.
-let samlServerEnabled = false;
-let oidcServerEnabled = false;
-let oidcServerSecretSet = true;
-let ldapServerEnabled = false;
-let oidcPatchAttributes: JsonObject | null = null;
-let ldapPatchAttributes: JsonObject | null = null;
-let localAuthServerEnabled = true;
-
-beforeEach((): void => {
-  samlServerEnabled = false;
-  oidcServerEnabled = false;
-  oidcServerSecretSet = true;
-  ldapServerEnabled = false;
-  oidcPatchAttributes = null;
-  ldapPatchAttributes = null;
-  localAuthServerEnabled = true;
-});
+const admin = "/api/v2/admin";
+const samlPem = "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n";
+const certificates = `${admin}/saml-settings/idp-certificates`;
+const signingKeys = `${admin}/oidc-settings/workload-identity-keys`;
 
 afterEach((): void => {
-  cleanup();
   globalThis.fetch = originalFetch;
 });
 
-test("shows SAML and OIDC auth configuration in the admin dashboard", async (): Promise<void> => {
-  const samlPem = "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n";
-  let certificateRequests = 0;
-  const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = urlOf(input);
-    if (url === "/api/v2/account/details") {
-      return json({ data: { attributes: { username: "alice", "is-site-admin": true } } });
-    }
-    if (url === "/api/v2/organizations?page[size]=100") return json({ data: [] });
-    if (url.startsWith("/api/v2/admin/users")) return json({ data: [] });
-    if (url === "/api/v2/admin/saml-settings/idp-certificates") {
-      certificateRequests += 1;
-      return json({ data: [] });
-    }
-    if (url === "/api/v2/admin/oidc-settings/workload-identity-keys") return json({ data: [] });
-    if (url === "/api/v2/admin/saml-settings" && init?.method === undefined) {
-      return json({
-        data: {
-          id: "saml",
-          type: "saml-settings",
-          attributes: {
-            enabled: samlServerEnabled,
-            debug: false,
-            "idp-cert": samlPem,
-            "old-idp-cert": null,
-            "sso-endpoint-url": null,
-            "slo-endpoint-url": null,
-            "attr-username": "Username",
-            "attr-groups": "MemberOf",
-            "attr-site-admin": "SiteAdmin",
-            "site-admin-role": "site-admins",
-            "sso-api-token-session-timeout": 1209600,
-            "acs-consumer-url": "http://localhost/users/saml/auth",
-            "metadata-url": "http://localhost/users/saml/metadata",
-          },
-        },
-      });
-    }
-    if (url === "/api/v2/admin/oidc-settings" && init?.method === undefined) {
-      return json({
-        data: {
-          id: "oidc-settings",
-          type: "oidc-settings",
-          attributes: {
-            enabled: oidcServerEnabled,
-            issuer: null,
-            "client-id": null,
-            "client-secret-set": oidcServerSecretSet,
-            scopes: "openid profile email",
-            "pkce-method": null,
-          },
-        },
-      });
-    }
-    if (url === "/api/v2/admin/saml-settings" && init?.method === "PATCH") {
-      // SAFETY: the fixture matches the JSON:API envelope the component consumes.
-      const body = isString(init.body)
-        ? (JSON.parse(init.body) as { data?: { attributes?: { enabled?: unknown } } })
-        : {};
-      samlServerEnabled = body.data?.attributes?.enabled === true;
-      return json({
-        data: {
-          id: "saml",
-          type: "saml-settings",
-          attributes: {
-            enabled: samlServerEnabled,
-            debug: false,
-            "sso-endpoint-url": "https://idp.example.com/sso",
-            "slo-endpoint-url": null,
-            "idp-cert": null,
-            "attr-username": "Username",
-            "attr-groups": "MemberOf",
-            "attr-site-admin": "SiteAdmin",
-            "site-admin-role": "site-admins",
-            "sso-api-token-session-timeout": 1209600,
-          },
-        },
-      });
-    }
-    if (url === "/api/v2/admin/oidc-settings" && init?.method === "PATCH") {
-      // SAFETY: the fixture matches the JSON:API envelope the component consumes.
-      const body = isString(init.body) ? (JSON.parse(init.body) as { data?: { attributes?: JsonObject } }) : {};
-      const attributes = body.data?.attributes ?? {};
-      oidcPatchAttributes = attributes;
-      oidcServerEnabled = attributes["enabled"] === true;
-      if (isString(attributes["client-secret"])) oidcServerSecretSet = true;
-      if (attributes["client-secret"] === null) oidcServerSecretSet = false;
-      return json({
-        data: {
-          id: "oidc-settings",
-          type: "oidc-settings",
-          attributes: {
-            enabled: oidcServerEnabled,
-            issuer: "https://accounts.example.com",
-            "client-id": "my-client-id",
-            "client-secret-set": oidcServerSecretSet,
-            scopes: "openid profile email",
-            "pkce-method": "S256",
-          },
-        },
-      });
-    }
-    if (url === "/api/v2/admin/general-settings" && init?.method === undefined) {
-      return json({
-        data: {
-          id: "general-settings",
-          type: "general-settings",
-          attributes: { "local-auth-enabled": localAuthServerEnabled },
-        },
-      });
-    }
-    if (url === "/api/v2/admin/general-settings" && init?.method === "PATCH") {
-      // SAFETY: the fixture matches the JSON:API envelope the component consumes.
-      const body = isString(init.body)
-        ? (JSON.parse(init.body) as { data?: { attributes?: { "local-auth-enabled"?: boolean } } })
-        : {};
-      localAuthServerEnabled = body.data?.attributes?.["local-auth-enabled"] ?? localAuthServerEnabled;
-      return json({
-        data: {
-          id: "general-settings",
-          type: "general-settings",
-          attributes: { "local-auth-enabled": localAuthServerEnabled },
-        },
-      });
-    }
-    if (url === "/api/v2/admin/ldap-settings" && init?.method === undefined) {
-      return json({
-        data: {
-          id: "ldap-settings",
-          type: "ldap-settings",
-          attributes: {
-            enabled: ldapServerEnabled,
-            host: "ldap.example.com",
-            port: 389,
-            encryption: "plain",
-            "bind-dn": null,
-            "bind-password-set": true,
-            "base-dn": "dc=example,dc=com",
-            "user-filter": "(uid={{username}})",
-            "attr-username": "uid",
-            "attr-email": "mail",
-            "attr-display-name": "cn",
-          },
-        },
-      });
-    }
-    if (url === "/api/v2/admin/ldap-settings" && init?.method === "PATCH") {
-      // SAFETY: the fixture matches the JSON:API envelope the component consumes.
-      const body = isString(init.body) ? (JSON.parse(init.body) as { data?: { attributes?: JsonObject } }) : {};
-      ldapPatchAttributes = body.data?.attributes ?? null;
-      ldapServerEnabled = body.data?.attributes?.["enabled"] === true;
-      return json({
-        data: {
-          id: "ldap-settings",
-          type: "ldap-settings",
-          attributes: {
-            enabled: ldapServerEnabled,
-            host: "ldap.example.com",
-            port: 389,
-            "base-dn": "dc=example,dc=com",
-          },
-        },
-      });
-    }
-    throw new Error(`Unexpected request: ${url} method=${init?.method ?? "GET"}`);
-  });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
+// React loads before jsdom in this suite. Its onChange fallback observes
+// text edits on the focused field's keyup.
+function typeInput(element: HTMLInputElement, value: string) {
+  fireEvent.focusIn(element);
+  fireEvent.change(element, { target: { value } });
+  fireEvent.keyUp(element, { key: "a" });
+}
 
-  const view = render(
-    <MemoryRouter initialEntries={["/app/admin/auth"]}>
+function serve(handler: (url: string, method: string, init: RequestInit) => Response, siteAdmin = true) {
+  const reads: string[] = [];
+  const writes: string[] = [];
+  const fetchMock = async (input: string | URL | Request, init: RequestInit = {}) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const method = init.method ?? "GET";
+    if (method === "GET") {
+      reads.push(url);
+      if (url === "/api/v2/account/details")
+        return Response.json({ data: { attributes: { username: "alice", "is-site-admin": siteAdmin } } });
+      if (url === "/api/v2/organizations?page[size]=100") return Response.json({ data: [] });
+    } else writes.push(`${method} ${url}`);
+    return handler(url, method, init);
+  };
+  globalThis.fetch = Object.assign(fetchMock, originalFetch);
+  return { reads, writes };
+}
+
+function serveAuth() {
+  const settings = new Map<string, JsonObject>([
+    ["general-settings", { "local-auth-enabled": true }],
+    [
+      "saml-settings",
+      {
+        enabled: false,
+        "idp-cert": samlPem,
+        "acs-consumer-url": "http://localhost/users/saml/auth",
+        "metadata-url": "http://localhost/users/saml/metadata",
+      },
+    ],
+    ["oidc-settings", { enabled: false, "client-secret-set": true, scopes: "openid profile email" }],
+    [
+      "ldap-settings",
+      {
+        enabled: false,
+        host: "ldap.example.com",
+        port: 389,
+        encryption: "plain",
+        "bind-password-set": true,
+        "base-dn": "dc=example,dc=com",
+        "user-filter": "(uid={{username}})",
+      },
+    ],
+  ]);
+  const patches: JsonObject[] = [];
+  const { reads, writes } = serve((url, method, init) => {
+    if (method === "GET" && (url === certificates || url === signingKeys || url.startsWith(`${admin}/users`)))
+      return Response.json({ data: [] });
+    const type = url.slice(admin.length + 1);
+    const current = settings.get(type);
+    if (current === undefined || !url.startsWith(`${admin}/`)) throw new Error(`Unexpected request: ${method} ${url}`);
+    if (method === "PATCH") {
+      if (!isString(init.body)) throw new Error("Missing settings payload");
+      const body: JsonValue = JSON.parse(init.body);
+      if (!isRecord(body)) throw new Error("Missing settings document");
+      const { data } = body;
+      if (!isRecord(data)) throw new Error("Missing settings resource");
+      const { type: resourceType, attributes } = data;
+      if (resourceType !== type || !isRecord(attributes)) throw new Error(`Invalid ${type} resource`);
+      patches.push(attributes);
+      // Reload persisted values without reflecting write-only credentials.
+      const { "client-secret": secret, "bind-password": password, ...visible } = attributes;
+      const saved = { ...current, ...visible };
+      if (secret !== undefined) saved["client-secret-set"] = isString(secret);
+      if (password !== undefined) saved["bind-password-set"] = isString(password);
+      settings.set(type, saved);
+    }
+    return Response.json({ data: { id: type, type, attributes: settings.get(type) } });
+  });
+  return { reads, writes, patches };
+}
+
+function renderAdmin(initial = "/app/admin") {
+  return render(
+    <MemoryRouter initialEntries={[initial]}>
       <Routes>
         <Route path="/app" element={<Layout />}>
+          <Route index element={<p>Redirect target</p>} />
           <Route path="admin" element={<AdminDashboard section="security" />} />
           <Route path="admin/users" element={<AdminDashboard section="users" />} />
           <Route path="admin/auth" element={<AdminDashboard section="auth" />} />
@@ -233,268 +111,161 @@ test("shows SAML and OIDC auth configuration in the admin dashboard", async (): 
       </Routes>
     </MemoryRouter>,
   );
+}
 
-  // The admin sections live in the sidebar, not in a dashboard navbar
-  await waitFor((): void => {
-    expect(view.getByText("SAML SSO")).toBeTruthy();
-  });
+test("navigates to users and back to authentication through the admin sidebar", async () => {
+  const { reads } = serveAuth();
+  const view = renderAdmin("/app/admin/auth");
+  await view.findByText("SAML SSO");
   expect(view.getByRole("link", { name: "Site overview" }).getAttribute("href")).toBe("/app/admin");
   expect(view.getByRole("link", { name: "Users" }).getAttribute("href")).toBe("/app/admin/users");
-  expect(
-    view
-      .getAllByRole("link", { name: "Organizations" })
-      .some((link): boolean => link.getAttribute("href") === "/app/admin/organizations"),
-  ).toBeTrue();
+  expect(view.getAllByRole("link", { name: "Organizations" }).map((link) => link.getAttribute("href"))).toContain(
+    "/app/admin/organizations",
+  );
   expect(view.getByRole("link", { name: "Authentication" }).getAttribute("aria-current")).toBe("page");
-
-  // Navigate between sections via the sidebar
   fireEvent.click(view.getByRole("link", { name: "Users" }));
-  await waitFor((): void => {
-    expect(view.getByRole("heading", { name: "Registered users" })).toBeTruthy();
-  });
+  await view.findByRole("heading", { name: "Registered users" });
   fireEvent.click(view.getByRole("link", { name: "Authentication" }));
-  await waitFor((): void => {
-    expect(view.getByRole("link", { name: "Authentication" }).getAttribute("aria-current")).toBe("page");
-    expect(view.getByText("SAML SSO")).toBeTruthy();
-  });
+  await view.findByText("SAML SSO");
+  expect(view.getByRole("link", { name: "Authentication" }).getAttribute("aria-current")).toBe("page");
   expect(view.getByText("OpenID Connect")).toBeTruthy();
-
-  // --- SAML section ---
-  expect(certificateRequests).toBe(0);
-  const samlSection = view.getByRole("group", { name: "SAML SSO" });
-  fireEvent.click(within(samlSection).getByText("SAML SSO"));
-  await within(samlSection).findByRole("button", { name: "Copy ACS consumer URL" });
-  expect(within(samlSection).getByText("http://localhost/users/saml/metadata")).toBeTruthy();
-  expect(certificateRequests).toBe(1);
-
-  // Enable SAML
-  // SAFETY: the component renders this element type for the queried role/label.
-  const samlEnabledCheckbox = within(samlSection).getByLabelText("Enable SAML SSO") as HTMLInputElement;
-  expect(samlEnabledCheckbox.checked).toBeFalse();
-  await act(async (): Promise<void> => {
-    fireEvent.click(samlEnabledCheckbox);
-  });
-  expect(within(samlSection).getByText("Unsaved")).toBeTruthy();
-
-  // Fill in SSO endpoint
-  // SAFETY: the component renders this element type for the queried role/label.
-  const ssoInput = within(samlSection).getByLabelText("SSO endpoint URL") as HTMLInputElement;
-  await act(async (): Promise<void> => {
-    typeInput(ssoInput, "https://idp.example.com/sso");
-  });
-  expect(ssoInput.value).toBe("https://idp.example.com/sso");
-  fireEvent.click(within(samlSection).getByText("SAML SSO"));
-  expect(samlSection.hasAttribute("open")).toBe(false);
-  fireEvent.click(within(samlSection).getByText("SAML SSO"));
-  expect(ssoInput.value).toBe("https://idp.example.com/sso");
-  expect(certificateRequests).toBe(1);
-
-  // Save SAML settings
-  const saveSaml = within(samlSection).getByRole("button", { name: "Save SAML settings" });
-  await act(async (): Promise<void> => {
-    fireEvent.click(saveSaml);
-  });
-  await waitFor((): void => {
-    expect(
-      fetchMock.mock.calls.some(
-        ([input, init]): boolean => urlOf(input) === "/api/v2/admin/saml-settings" && init?.method === "PATCH",
-      ),
-    ).toBeTrue();
-  });
-
-  const samlBody = fetchMock.mock.calls.find(
-    ([input, init]): boolean => urlOf(input) === "/api/v2/admin/saml-settings" && init?.method === "PATCH",
-  )?.[1]?.body;
-  if (!isString(samlBody)) throw new Error("Missing SAML settings payload");
-  const saved = JSON.parse(samlBody) as { data: { attributes: JsonObject } };
-  expect(saved.data.attributes["idp-cert"]).toBe(samlPem);
-  expect(await within(samlSection).findByText("Enabled")).toBeTruthy();
-
-  // --- OIDC section ---
-  const oidcSection = view.getByRole("group", { name: "OpenID Connect" });
-  fireEvent.click(within(oidcSection).getByText("OpenID Connect"));
-  expect(await within(oidcSection).findByText(/without a client ID removes the stored secret/)).toBeTruthy();
-
-  // Fill in OIDC issuer URL and client ID
-  // SAFETY: the component renders this element type for the queried role/label.
-  const issuerInput = within(oidcSection).getByLabelText("Issuer URL") as HTMLInputElement;
-  await act(async (): Promise<void> => {
-    typeInput(issuerInput, "https://accounts.example.com");
-  });
-  expect(issuerInput.value).toBe("https://accounts.example.com");
-  // SAFETY: the component renders this element type for the queried role/label.
-  const clientIdInput = within(oidcSection).getByLabelText("Client ID") as HTMLInputElement;
-  await act(async (): Promise<void> => {
-    typeInput(clientIdInput, "my-client-id");
-  });
-  expect(clientIdInput.value).toBe("my-client-id");
-  expect(within(oidcSection).getByText("Leave blank to keep the stored secret.")).toBeTruthy();
-
-  // Save OIDC settings
-  const saveOidc = within(oidcSection).getByRole("button", { name: "Save OIDC settings" });
-  await act(async (): Promise<void> => {
-    fireEvent.click(saveOidc);
-  });
-  await waitFor((): void => {
-    expect(
-      fetchMock.mock.calls.some(
-        ([input, init]): boolean => urlOf(input) === "/api/v2/admin/oidc-settings" && init?.method === "PATCH",
-      ),
-    ).toBeTrue();
-  });
-  // The secret field was left untouched: with a client ID configured, an
-  // empty secret preserves the stored value instead of clearing it.
-  expect(oidcPatchAttributes?.["client-secret"]).toBeUndefined();
-
-  // --- Local authentication section ---
-  const localAuthCard = view.getByText("Local authentication").closest<HTMLElement>('[data-slot="card"]');
-  expect(localAuthCard).not.toBeNull();
-  if (localAuthCard === null) throw new Error("Local authentication card is missing");
-  // SAFETY: the component renders this element type for the queried role/label.
-  const localAuthCheckbox = within(localAuthCard).getByLabelText(
-    "Allow local password authentication",
-  ) as HTMLInputElement;
-  expect(localAuthCheckbox.checked).toBeTrue();
-  await act(async (): Promise<void> => {
-    fireEvent.click(localAuthCheckbox);
-  });
-  const saveLocalAuth = within(localAuthCard).getByRole("button", { name: "Save sign-in settings" });
-  await act(async (): Promise<void> => {
-    fireEvent.click(saveLocalAuth);
-  });
-  await waitFor((): void => {
-    // SAFETY: the fixture matches the JSON:API envelope the component consumes.
-    expect(
-      fetchMock.mock.calls.some(
-        ([input, init]): boolean =>
-          urlOf(input) === "/api/v2/admin/general-settings" &&
-          init?.method === "PATCH" &&
-          isString(init.body) &&
-          !(JSON.parse(init.body) as { data: { attributes: { "local-auth-enabled": boolean } } }).data.attributes[
-            "local-auth-enabled"
-          ],
-      ),
-    ).toBeTrue();
-  });
-
-  // --- LDAP section ---
-  const ldapSection = view.getByRole("group", { name: "LDAP" });
-  fireEvent.click(within(ldapSection).getByText("LDAP"));
-  expect(await within(ldapSection).findByText(/without a bind DN removes the stored password/)).toBeTruthy();
-  expect(within(ldapSection).getByText(/Plain LDAP sends passwords without encryption/)).toBeTruthy();
-  await waitFor((): void => {
-    expect(view.getByRole("button", { name: "Save LDAP settings" })).toBeTruthy();
-  });
-  // SAFETY: the component renders this element type for the queried role/label.
-  const ldapEnabledCheckbox = within(ldapSection).getByLabelText("Enable LDAP") as HTMLInputElement;
-  expect(ldapEnabledCheckbox.checked).toBeFalse();
-
-  await waitFor((): void => {
-    // SAFETY: the component renders this element type for the queried role/label.
-    expect((view.getByLabelText("LDAP host") as HTMLInputElement).value).toBe("ldap.example.com");
-    // SAFETY: the component renders this element type for the queried role/label.
-    expect((view.getByLabelText("LDAP base DN") as HTMLInputElement).value).toBe("dc=example,dc=com");
-  });
-  await act(async (): Promise<void> => {
-    fireEvent.click(ldapEnabledCheckbox);
-  });
-  const saveLdap = within(ldapSection).getByRole("button", { name: "Save LDAP settings" });
-  // Fill in a service account bind DN
-  // SAFETY: the component renders this element type for the queried role/label.
-  const bindDnInput = within(ldapSection).getByLabelText("LDAP bind DN") as HTMLInputElement;
-  await act(async (): Promise<void> => {
-    typeInput(bindDnInput, "cn=service,dc=example,dc=com");
-  });
-  expect(bindDnInput.value).toBe("cn=service,dc=example,dc=com");
-  expect(within(ldapSection).getByText("Leave blank to keep the stored password.")).toBeTruthy();
-  await act(async (): Promise<void> => {
-    fireEvent.click(saveLdap);
-  });
-  await waitFor((): void => {
-    expect(
-      fetchMock.mock.calls.some(
-        ([input, init]): boolean => urlOf(input) === "/api/v2/admin/ldap-settings" && init?.method === "PATCH",
-      ),
-    ).toBeTrue();
-  });
-  // The bind password field was left untouched: with a bind DN configured,
-  // an empty password preserves the stored value instead of clearing it.
-  expect(ldapPatchAttributes?.["bind-password"]).toBeUndefined();
-  expect(ldapPatchAttributes?.["enabled"]).toBeTrue();
+  expect(reads).not.toContain(certificates);
 });
 
-test("failed settings reads never expose defaults as live configuration", async (): Promise<void> => {
-  const writes: string[] = [];
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = urlOf(input);
-    if (init?.method !== undefined && init.method !== "GET") writes.push(url);
-    if (url.endsWith("workload-identity-keys")) return json({ data: [] });
-    if (url.endsWith("oidc-settings")) return json({ data: { attributes: { enabled: false } } });
-    return Response.json({ errors: [{ detail: "Read failed" }] }, { status: 503 });
-  }) as typeof fetch;
-
+test("only a saved SAML provider allows turning off the last password sign-in method", async () => {
+  const { reads, writes, patches } = serveAuth();
   const view = render(<AuthenticationSettings />);
-  const saml = within(view.getByRole("group", { name: "SAML SSO" }));
-  expect(await saml.findByRole("alert")).toBeTruthy();
-  expect(saml.getByText("Unavailable")).toBeTruthy();
-  expect(saml.queryByLabelText("Enable SAML SSO")).toBeNull();
-  expect(view.queryByLabelText("Allow local password authentication")).toBeNull();
-  expect(view.queryByRole("button", { name: "Save sign-in settings" })).toBeNull();
-  expect(view.queryByRole("button", { name: "Save LDAP settings" })).toBeNull();
+  const section = view.getByRole("group", { name: "SAML SSO" });
+  const saml = within(section);
+  await saml.findByText("Disabled");
+  expect(reads).not.toContain(certificates);
+  fireEvent.click(saml.getByText("SAML SSO"));
+  await saml.findByRole("button", { name: "Copy ACS consumer URL" });
+  expect(saml.getByText("http://localhost/users/saml/metadata")).toBeTruthy();
+  expect(reads.filter((url) => url === certificates)).toHaveLength(1);
 
-  // An independently loaded provider is editable. A secret without a client ID
-  // would otherwise be silently discarded by the conditional PATCH payload.
+  const enable = saml.getByLabelText<HTMLInputElement>("Enable SAML SSO");
+  expect(enable.checked).toBeFalse();
+  fireEvent.click(enable);
+  expect(saml.getByText("Unsaved")).toBeTruthy();
+  const endpoint = "https://idp.example.com/sso";
+  typeInput(saml.getByLabelText<HTMLInputElement>("SSO endpoint URL"), endpoint);
+  fireEvent.click(saml.getByText("SAML SSO"));
+  expect(section.hasAttribute("open")).toBe(false);
+  fireEvent.click(saml.getByText("SAML SSO"));
+  expect(saml.getByLabelText<HTMLInputElement>("SSO endpoint URL").value).toBe(endpoint);
+  expect(reads.filter((url) => url === certificates)).toHaveLength(1);
+
+  const local = view.getByLabelText("Allow local password authentication");
+  expect(local).toHaveProperty("checked", true);
+  fireEvent.click(local);
+  fireEvent.click(view.getByRole("button", { name: "Save sign-in settings" }));
+  await view.findByText("At least one authentication method must remain enabled.");
+  expect(writes).toEqual([]);
+
+  fireEvent.click(saml.getByRole("button", { name: "Save SAML settings" }));
+  await saml.findByText("Enabled");
+  expect(patches[0]).toMatchObject({ enabled: true, "idp-cert": samlPem, "sso-endpoint-url": endpoint });
+  fireEvent.click(view.getByRole("button", { name: "Save sign-in settings" }));
+  await waitFor(() => {
+    expect(writes).toEqual([`PATCH ${admin}/saml-settings`, `PATCH ${admin}/general-settings`]);
+  });
+  expect(patches[1]).toMatchObject({ "local-auth-enabled": false });
+  expect(await view.findByLabelText("Allow local password authentication")).toHaveProperty("checked", false);
+});
+
+test("saving an OIDC issuer and client ID preserves the stored secret until the ID is cleared", async () => {
+  const { writes, patches } = serveAuth();
+  const view = render(<AuthenticationSettings />);
   const oidc = within(view.getByRole("group", { name: "OpenID Connect" }));
   fireEvent.click(oidc.getByText("OpenID Connect"));
-  const secret = await oidc.findByLabelText<HTMLInputElement>("Client secret");
-  typeInput(secret, "temporary");
-  expect(oidc.getByRole("alert").textContent).toContain("Enter a client ID");
+  await oidc.findByText(/without a client ID removes the stored secret/);
+  typeInput(oidc.getByLabelText<HTMLInputElement>("Issuer URL"), "https://accounts.example.com");
+  typeInput(oidc.getByLabelText<HTMLInputElement>("Client ID"), "my-client-id");
+  expect(oidc.getByText("Leave blank to keep the stored secret.")).toBeTruthy();
   fireEvent.click(oidc.getByRole("button", { name: "Save OIDC settings" }));
-  expect(writes).toHaveLength(0);
+  await waitFor(() => {
+    expect(writes).toEqual([`PATCH ${admin}/oidc-settings`]);
+  });
+  expect(patches[0]).toMatchObject({ issuer: "https://accounts.example.com", "client-id": "my-client-id" });
+  expect(patches[0]).not.toHaveProperty("client-secret");
+
+  const clientId = await oidc.findByLabelText<HTMLInputElement>("Client ID");
+  expect(clientId.value).toBe("my-client-id");
+  typeInput(clientId, "");
+  fireEvent.click(oidc.getByRole("button", { name: "Save OIDC settings" }));
+  await waitFor(() => {
+    expect(patches[1]).toMatchObject({ "client-id": null, "client-secret": null });
+  });
 });
 
-test("hides the site administration sidebar from non-admin users", async (): Promise<void> => {
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = urlOf(input);
-    if (url === "/api/v2/account/details") {
-      return json({ data: { attributes: { username: "bob", "is-site-admin": false } } });
-    }
-    if (url === "/api/v2/organizations?page[size]=100") return json({ data: [] });
-    throw new Error(`Unexpected request: ${url}`);
-  }) as unknown as typeof fetch;
+test("enabling LDAP with a bind DN keeps its stored password and warns about plain LDAP", async () => {
+  const { writes, patches } = serveAuth();
+  const view = render(<AuthenticationSettings />);
+  const ldap = within(view.getByRole("group", { name: "LDAP" }));
+  fireEvent.click(ldap.getByText("LDAP"));
+  await ldap.findByText(/without a bind DN removes the stored password/);
+  expect(ldap.getByText(/Plain LDAP sends passwords without encryption/)).toBeTruthy();
+  expect(ldap.getByLabelText<HTMLInputElement>("LDAP host").value).toBe("ldap.example.com");
+  expect(ldap.getByLabelText<HTMLInputElement>("LDAP base DN").value).toBe("dc=example,dc=com");
+  const enabled = ldap.getByLabelText<HTMLInputElement>("Enable LDAP");
+  expect(enabled.checked).toBeFalse();
+  fireEvent.click(enabled);
+  const bindDn = "cn=service,dc=example,dc=com";
+  typeInput(ldap.getByLabelText<HTMLInputElement>("LDAP bind DN"), bindDn);
+  expect(ldap.getByText("Leave blank to keep the stored password.")).toBeTruthy();
+  fireEvent.click(ldap.getByRole("button", { name: "Save LDAP settings" }));
+  await ldap.findByText("Enabled");
+  expect(writes).toEqual([`PATCH ${admin}/ldap-settings`]);
+  expect(patches[0]).toMatchObject({ enabled: true, "bind-dn": bindDn });
+  expect(patches[0]).not.toHaveProperty("bind-password");
+  expect(ldap.getByLabelText<HTMLInputElement>("LDAP bind DN").value).toBe(bindDn);
+});
 
-  const view = render(
-    <MemoryRouter initialEntries={["/app/admin"]}>
-      <Routes>
-        <Route path="/app" element={<Layout />}>
-          <Route index element={<p>Redirect target</p>} />
-          <Route path="admin" element={<AdminDashboard section="security" />} />
-        </Route>
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  // Non-admins are redirected to the app home once their account is loaded
-  await waitFor((): void => {
-    expect(view.getByText("Redirect target")).toBeTruthy();
+test("failed settings reads never expose defaults as live configuration", async () => {
+  const { writes } = serve((url) => {
+    if (url === signingKeys) return Response.json({ data: [] });
+    if (url === `${admin}/oidc-settings`) return Response.json({ data: { attributes: { enabled: false } } });
+    return Response.json({ errors: [{ detail: "Read failed" }] }, { status: 503 });
   });
+  const view = render(<AuthenticationSettings />);
+  for (const name of ["SAML SSO", "LDAP"]) {
+    const provider = within(view.getByRole("group", { name }));
+    expect((await provider.findByRole("alert")).textContent).toContain("Read failed");
+    expect(provider.getByText("Unavailable")).toBeTruthy();
+    expect(provider.queryByLabelText(`Enable ${name}`)).toBeNull();
+    expect(provider.queryByRole("button", { name: /Save .* settings/ })).toBeNull();
+  }
+  expect(view.queryByLabelText("Allow local password authentication")).toBeNull();
+  expect(view.queryByRole("button", { name: "Save sign-in settings" })).toBeNull();
+  const oidc = within(view.getByRole("group", { name: "OpenID Connect" }));
+  fireEvent.click(oidc.getByText("OpenID Connect"));
+  typeInput(await oidc.findByLabelText<HTMLInputElement>("Client secret"), "temporary");
+  expect(oidc.getByRole("alert").textContent).toContain("Enter a client ID");
+  const save = oidc.getByRole<HTMLButtonElement>("button", { name: "Save OIDC settings" });
+  expect(save.disabled).toBeTrue();
+  fireEvent.click(save);
+  expect(writes).toEqual([]);
+});
+
+test("redirects non-admin users without requesting site administration data", async () => {
+  const { reads } = serve((url) => {
+    throw new Error(`Unexpected request: ${url}`);
+  }, false);
+  const view = renderAdmin();
+  await view.findByText("Redirect target");
   expect(view.queryByRole("link", { name: "Authentication" })).toBeNull();
   expect(view.queryByRole("link", { name: "Site overview" })).toBeNull();
   expect(view.getByRole("link", { name: "Terrence organizations" }).getAttribute("href")).toBe("/app");
+  expect(reads.filter((url) => url.startsWith(`${admin}/`))).toEqual([]);
 });
 
-test("shows the security overview from existing admin controls", async (): Promise<void> => {
-  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = urlOf(input);
-    if (url === "/api/v2/account/details") {
-      return json({ data: { attributes: { username: "alice", "is-site-admin": true } } });
-    }
-    if (url === "/api/v2/organizations?page[size]=100") return json({ data: [] });
-    if (url === "/api/v2/admin/overview") {
-      return json({
+test("shows the security overview from existing admin controls", async () => {
+  const { reads } = serve((url) => {
+    if (url === `${admin}/overview`) {
+      return Response.json({
         data: {
-          accounts: { total: 2, admins: 1, suspended: 1 },
+          accounts: { total: 5, admins: 2, suspended: 1 },
           events: [{ id: "audit-1", action: "user.suspend", resource: "users", createdAt: 123456 }],
           signIn: { signup: false, local: false, saml: true, oidc: false, ldap: false },
           sandbox: { enabled: true, available: true, reason: null, "net-policy": "allow", "extra-rw-allowed": false },
@@ -504,58 +275,42 @@ test("shows the security overview from existing admin controls", async (): Promi
     }
     throw new Error(`Unexpected request: ${url}`);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/admin"]}>
-      <Routes>
-        <Route path="/app" element={<Layout />}>
-          <Route path="admin" element={<AdminDashboard section="security" />} />
-        </Route>
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(view.getByText("Identity providers")).toBeTruthy();
-  });
+  const view = renderAdmin();
+  await view.findByText("Identity providers");
   expect(view.getByRole("link", { name: "Site overview" }).getAttribute("aria-current")).toBe("page");
-
-  const identityCard = view.getByText("Identity providers").closest<HTMLElement>('[data-slot="card"]') ?? document.body;
+  const identityCard = view.getByText("Identity providers").closest<HTMLElement>('[data-slot="card"]');
+  if (identityCard === null) throw new Error("Missing identity provider card");
   expect(within(identityCard).getByText("Enabled")).toBeTruthy();
   expect(view.getByText("Local account signup")).toBeTruthy();
-  expect(view.getByText("Site administrators").nextElementSibling?.textContent).toBe("1");
+  expect(view.getByText("Site administrators").nextElementSibling?.textContent).toBe("2");
   expect(view.getByText("Suspended users").nextElementSibling?.textContent).toBe("1");
   expect(view.getByText("Sandbox available")).toBeTruthy();
   expect(view.getByText("Available")).toBeTruthy();
   expect(view.getByText("user.suspend")).toBeTruthy();
   expect(view.getByText("PostgreSQL database")).toBeTruthy();
   expect(view.queryByText("WAL sidecar")).toBeNull();
-  expect(
-    fetchMock.mock.calls.filter(([input]) => urlOf(input).startsWith("/api/v2/admin/")).map(([input]) => urlOf(input)),
-  ).toEqual(["/api/v2/admin/overview"]);
+  expect(reads.filter((url) => url.startsWith(`${admin}/`))).toEqual([`${admin}/overview`]);
 });
 
-test("trimming retired signing keys requires an explicit confirmation", async (): Promise<void> => {
-  const actions: string[] = [];
-  const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = urlOf(input);
-    if (init?.method === "POST") actions.push(url);
-    if (url.endsWith("/workload-identity-keys"))
-      return json({ data: [{ id: "key-1", attributes: { status: "retired" } }] });
-    return json({ data: { attributes: { enabled: false } } });
+test("trimming retired signing keys requires an explicit confirmation", async () => {
+  let retired = true;
+  const { writes } = serve((url, method) => {
+    if (method === "POST" && url === `${admin}/oidc-settings/actions/trim-key`) retired = false;
+    if (url === signingKeys)
+      return Response.json({ data: retired ? [{ id: "key-1", attributes: { status: "retired" } }] : [] });
+    return Response.json({ data: { attributes: { enabled: false } } });
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
   const view = render(<AuthenticationSettings />);
-  expect(await view.findByText("key-1")).toBeTruthy();
+  await view.findByText("key-1");
   fireEvent.click(view.getByRole("button", { name: "Trim retired keys" }));
-  expect(actions).toEqual([]);
+  expect(writes).toEqual([]);
   const dialog = within(view.getByRole("dialog", { name: "Trim retired signing keys?" }));
   fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
-  expect(actions).toEqual([]);
+  expect(writes).toEqual([]);
   fireEvent.click(view.getByRole("button", { name: "Trim retired keys" }));
   fireEvent.click(view.getByRole("button", { name: "Trim keys" }));
-  await waitFor((): void => {
-    expect(actions).toEqual(["/api/v2/admin/oidc-settings/actions/trim-key"]);
+  await waitFor(() => {
+    expect(writes).toEqual([`POST ${admin}/oidc-settings/actions/trim-key`]);
+    expect(view.queryByText("key-1")).toBeNull();
   });
 });

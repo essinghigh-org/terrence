@@ -2,7 +2,6 @@ import { afterEach, expect, jest, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 
-import { RegistrySettingsRedirect } from "../src/App";
 import { clearProviderIconCacheForTests, ProviderIcon } from "../src/components/ProviderIcon";
 import { Registry } from "../src/views/Registry";
 import { RegistryModuleDetail } from "../src/views/RegistryModuleDetail";
@@ -546,32 +545,6 @@ test("keeps module management hidden from a read-only detail viewer", async () =
   expect(view.queryByRole("button", { name: "Settings" })).toBeNull();
   expect(view.queryByRole("button", { name: "Add version" })).toBeNull();
   expect(view.queryByText("Manage version")).toBeNull();
-});
-
-test("keeps legacy registry settings URLs as redirects", async () => {
-  const modules = render(
-    <MemoryRouter initialEntries={["/app/acme/settings/registry-modules"]}>
-      <Routes>
-        <Route path="/app/:orgName/settings/registry-modules" element={<RegistrySettingsRedirect tab="modules" />} />
-        <Route path="/app/:orgName/registry" element={<LocationProbe />} />
-      </Routes>
-    </MemoryRouter>,
-  );
-  await modules.findByText("/app/acme/registry");
-  modules.unmount();
-
-  const providers = render(
-    <MemoryRouter initialEntries={["/app/acme/settings/registry-providers"]}>
-      <Routes>
-        <Route
-          path="/app/:orgName/settings/registry-providers"
-          element={<RegistrySettingsRedirect tab="providers" />}
-        />
-        <Route path="/app/:orgName/registry" element={<LocationProbe />} />
-      </Routes>
-    </MemoryRouter>,
-  );
-  await providers.findByText("/app/acme/registry?tab=providers");
 });
 
 test("Azure module settings restore and save submodule ingress without republishing existing versions", async () => {

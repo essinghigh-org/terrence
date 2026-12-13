@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { ApplyOutput } from "../src/components/ApplyOutput";
 
@@ -14,41 +14,54 @@ function resource(address: string, actions: string[] = ["update"]) {
 }
 
 function serve(resources: ReturnType<typeof resource>[]): void {
-  globalThis.fetch = mock(
+  globalThis.fetch = Object.assign(
     async (): Promise<Response> => Response.json({ resource_changes: resources }),
-  ) as unknown as typeof fetch;
+    originalFetch,
+  );
 }
 
 function output(applyLogs: string, status = "running", runId = "run-test"): React.JSX.Element {
-  return <ApplyOutput runId={runId} status="applying" applyStatus={status} applyLogs={applyLogs} />;
+  const runStatus = status === "finished" ? "applied" : status === "running" ? "applying" : status;
+  return <ApplyOutput runId={runId} status={runStatus} applyStatus={status} applyLogs={applyLogs} />;
 }
 
-// Regression: 7349f18
-test("every split of a live apply log converges to the one-shot result, including previous instances", async () => {
+test("a replacement stays created when cleanup of its previous instance fails", async () => {
   const address = 'terraform_data.host["west: 1"]';
   serve([resource(address, ["create", "delete"])]);
-  const logs = [
-    JSON.stringify({ type: "apply_complete", hook: { resource: { addr: address }, action: "create" } }),
-    `${address} (deposed object deadbeef): Destroying... [id=old]`,
-    `${address}: Still destroying... [id=old, 10s elapsed]`,
-  ].join("\n");
-  const view = render(output(logs));
+  const created = `${address}: Creation complete after 2s [id=new]\n`;
+  const cleanup = `${address} (deposed object deadbeef): Destroying... [id=old]\n`;
+  const view = render(output(created + cleanup));
   const row = await view.findByLabelText(`Apply details for ${address}`);
+  const previous = "Cleanup of deposed object deadbeef";
   expect(within(row).getByText("created")).toBeTruthy();
-  expect(within(row).getByLabelText("Cleanup of deposed object deadbeef").textContent).toContain("10s");
-  const expected = row.textContent;
+  expect(within(row).getByLabelText(previous).textContent).toContain("destroying…");
 
-  for (let split = 0; split < logs.length; split++) {
-    view.rerender(output(logs.slice(0, split)));
-    view.rerender(output(logs));
-    expect(row.textContent).toBe(expected);
-  }
-  view.rerender(output(`${logs}\n${address}: Error during update`));
-  expect(within(row).getByText("Failed")).toBeTruthy();
-  expect(within(row).getByText("destroying…")).toBeTruthy();
-  view.rerender(output(`${address}: Modifying...`));
+  // The periodic progress line omits the deposed key and can span two reads.
+  const partial = created + cleanup + `${address}: Still destroying... [id=old, 10s`;
+  view.rerender(output(partial));
+  const complete = partial + " elapsed]\n";
+  view.rerender(output(complete));
+  expect(within(row).getByLabelText(previous).textContent).toContain("10s");
+  view.rerender(output(complete + "Error: deleting old instance\n", "errored"));
+  expect(within(row).getByText("created")).toBeTruthy();
+  expect(within(row).getByLabelText(previous).textContent).toContain("Failed");
+});
+
+test("a split agent completion updates only the matching resource and a replaced log clears its status", async () => {
+  const address = "terraform_data.host[0]";
+  const other = "terraform_data.host[1]";
+  serve([resource(address), resource(other)]);
+  const hook = { resource: { addr: address }, action: "update" };
+  const start = JSON.stringify({ type: "apply_start", hook }) + "\n";
+  const complete = JSON.stringify({ type: "apply_complete", hook: { ...hook, elapsed_seconds: 5 } });
+  const view = render(output(start + complete.slice(0, -1)));
+  const row = await view.findByLabelText(`Apply details for ${address}`);
   expect(within(row).getByText("modifying…")).toBeTruthy();
-  expect(within(row).queryByLabelText("Cleanup of deposed object deadbeef")).toBeNull();
+  view.rerender(output(start + complete + "\n"));
+  expect(within(row).getByText("modified")).toBeTruthy();
+  expect(view.getByLabelText(`Apply details for ${other}`).textContent).toContain("Pending");
+  view.rerender(output(""));
+  expect(within(row).getByText("Pending")).toBeTruthy();
 });
 
 test("a live update retains the selected page and only an opened resource renders its diff", async () => {
@@ -71,12 +84,13 @@ test("a live update retains the selected page and only an opened resource render
   expect(view.queryByText(last)).toBeNull();
 });
 
-test("future actions never imply a successful removal or creation", async () => {
+test("an unsupported operation remains unknown even when the agent reports completion", async () => {
   const address = "terraform_data.future";
-  serve([resource(address, ["future"])]);
+  serve([resource(address, ["unsupported"])]);
   const view = render(output("", "finished"));
   const row = await view.findByLabelText(`Apply details for ${address}`);
   expect(within(row).getByText("Unknown")).toBeTruthy();
+  expect(within(row).getByRole("alert").textContent).toContain("Review the raw apply log");
   view.rerender(
     output(
       JSON.stringify({ type: "apply_complete", hook: { action: "future", resource: { addr: address } } }),
@@ -90,12 +104,13 @@ test("changing runs clears the previous plan before the next response and reject
   serve([resource("terraform_data.first")]);
   const view = render(output(""));
   expect(await view.findByText("terraform_data.first")).toBeTruthy();
-  globalThis.fetch = mock(
+  globalThis.fetch = Object.assign(
     async (): Promise<Response> => Response.json({ resource_changes: [{}] }),
-  ) as unknown as typeof fetch;
+    originalFetch,
+  );
   view.rerender(output("", "running", "run-next"));
   expect(view.queryByText("terraform_data.first")).toBeNull();
-  expect(await view.findByRole("alert")).toBeTruthy();
+  expect((await view.findByRole("alert")).textContent).toContain("Could not load apply output");
 });
 
 test("a previous object listed in the plan has independent progress even after a current instance update", async () => {

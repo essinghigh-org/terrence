@@ -203,12 +203,17 @@ function inFlightDecision(attributes: RunAttributes, fresh: boolean, awaitingAct
   };
 }
 
-function terminalDecision(status: string): RunDecision {
+function terminalDecision(attributes: RunAttributes, fresh: boolean): RunDecision {
+  const { status } = attributes;
+  // Cancel is recorded before a worker necessarily exits. Only offer the
+  // escalation the controller permits for this particular cancellation.
+  const escalation =
+    status === "canceled" ? stopOffers(attributes, fresh).filter((item) => item.kind === "force-cancel") : [];
   return {
     kind: "settled",
     headline: SETTLED_HEADLINES[status] ?? "Run finished",
-    detail: "",
-    offers: [],
+    detail: escalation.length === 0 ? "" : "Only force cancel if execution is still running.",
+    offers: status === "unreachable" ? discardOffer(attributes, fresh, "Discard run") : escalation,
     showProgress: false,
   };
 }
@@ -226,28 +231,20 @@ function planOnlyDecision(speculative: boolean): RunDecision {
 function policyDecision(attributes: RunAttributes, fresh: boolean): RunDecision {
   const { permissions } = attributes;
   const canOverride = fresh && permissions?.["can-override-policy-check"] === true;
-  // Overrides require a recorded justification comment (enforced by the
-  // API): without comment permission the offer must stay blocked, or the
-  // panel would invite an action that can never carry its justification.
-  const canJustify = fresh && permissions?.["can-comment"] === true;
+  // The override records its own required justification. A delegated
+  // reviewer need not have permission to post general run comments.
   return {
     kind: "decide",
     headline: "A policy check needs an override before this run can apply",
     detail: canOverride
-      ? canJustify
-        ? "Overrides are recorded with your comment. Explain why the finding is acceptable."
-        : "Overrides are recorded with a justification comment, which needs comment permission on this run."
+      ? "Explain why the finding is acceptable. Your justification will be recorded with the override."
       : "Someone with override permission has to accept the finding, or the run can be discarded.",
     offers: [
       offer(
         "override-policy",
         "Override policy check",
         "primary",
-        !canOverride
-          ? permissionBlocker(fresh, false, "You do not have permission to override policy checks.")
-          : !canJustify
-            ? "Overriding requires a written justification, and you cannot comment on this run."
-            : null,
+        permissionBlocker(fresh, canOverride, "You do not have permission to override policy checks."),
       ),
       ...discardOffer(attributes, fresh, "Discard run"),
     ],
@@ -307,7 +304,7 @@ export function resolveRunDecision(
 
   if (awaitingAction !== null) return inFlightDecision(attributes, fresh, awaitingAction);
 
-  if (TERMINAL_STATUSES.has(status)) return terminalDecision(status);
+  if (TERMINAL_STATUSES.has(status)) return terminalDecision(attributes, fresh);
 
   // Speculative and plan-only runs stop at a finished plan by design. This is
   // checked before the confirmable branch, because such a run reaches
@@ -336,7 +333,10 @@ export function resolveRunDecision(
     kind: "waiting",
     headline: WAITING_HEADLINES[status] ?? "Run in progress",
     detail: "",
-    offers: stopOffers(attributes, fresh),
+    offers:
+      status === "pending" && actions?.["is-cancelable"] !== true
+        ? discardOffer(attributes, fresh, "Discard run")
+        : stopOffers(attributes, fresh),
     showProgress: true,
   };
 }

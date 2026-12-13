@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { Link, MemoryRouter, Outlet, Route, Routes, useParams } from "react-router-dom";
 
 import { Layout } from "../src/components/Layout";
-import { ProtectedRoute } from "../src/App";
+import { ProtectedRoute } from "../src/Root";
 import { Dashboard } from "../src/views/Dashboard";
 import { useOrganizationPermissions } from "../src/hooks/useOrganizationPermissions";
 import { logoutAuthSession, setAuthToken } from "../src/lib/api";

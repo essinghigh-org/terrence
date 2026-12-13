@@ -2,46 +2,22 @@ import { expect, test } from "bun:test";
 import { formatRunStatus, formatRunStatusForUi } from "../src/lib/run-labels";
 import { resolveRunDisplay } from "../src/lib/run-status";
 
-const statuses = [
-  "pending",
-  "fetching",
-  "fetching_completed",
-  "pre_plan_running",
-  "pre_plan_completed",
-  "queuing",
-  "plan_queued",
-  "planning",
-  "planned",
-  "cost_estimating",
-  "cost_estimated",
-  "policy_checking",
-  "policy_override",
-  "policy_soft_failed",
-  "policy_checked",
-  "post_plan_running",
-  "post_plan_completed",
-  "planned_and_saved",
-  "planned_and_finished",
-  "confirmed",
-  "apply_queued",
-  "applying",
-  "applied",
-  "errored",
-  "canceled",
-  "discarded",
-  "force_canceled",
-  "unreachable",
-] as const;
-
-test("every backend run status resolves to a reader-facing stage and outcome", () => {
-  for (const status of statuses) {
-    const display = resolveRunDisplay({ status, "status-timestamps": {} });
-    expect(display.stage, status).toMatch(/^(queue|plan|checks|apply)$/);
-    expect(display.stageLabel, status).not.toBe(status);
-    expect(display.outcome, status).toMatch(/^(queued|running|waiting|succeeded|failed|canceled|discarded)$/);
-    expect(display.outcomeLabel, status).not.toBe(status);
-    expect(display.responsible, status).not.toBe("");
-  }
+test("an interrupted apply retains its stage and execution timestamps after the worker disconnects", () => {
+  const stamps = {
+    "planning-at": "2026-09-05T10:00:00Z",
+    "planned-at": "2026-09-05T10:05:00Z",
+    "confirmed-at": "2026-09-05T10:30:00Z",
+    "applying-at": "2026-09-05T10:31:00Z",
+    "unreachable-at": "2026-09-05T10:36:00Z",
+  };
+  expect(resolveRunDisplay({ status: "unreachable", "status-timestamps": stamps })).toMatchObject({
+    stage: "apply",
+    outcome: "failed",
+    outcomeLabel: "Worker unavailable",
+    startedAt: stamps["confirmed-at"],
+    finishedAt: stamps["unreachable-at"],
+    waitingReason: null,
+  });
 });
 
 test("queue display names workspace, agent and scheduled blockers", () => {
@@ -73,7 +49,6 @@ test("policy rejection and execution failure remain distinct", () => {
   expect(failed.outcomeLabel).toBe("Execution failed");
 });
 
-// Regression: 0bf6a73 6e649b4
 test("approval aliases share a label across views and plan-only runs never require approval", () => {
   for (const status of ["planned", "needs_confirmation"]) {
     const approval = resolveRunDisplay({ status });

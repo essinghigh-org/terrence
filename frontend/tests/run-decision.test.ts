@@ -9,23 +9,7 @@ const attributes = (over: Partial<RunAttributes>): RunAttributes => ({
   ...over,
 });
 
-const options = (
-  over: Partial<{
-    fresh: boolean;
-    speculative: boolean;
-    awaitingAction: string | null;
-  }> = {},
-): Readonly<{ fresh: boolean; speculative: boolean; awaitingAction: string | null }> => ({
-  fresh: true,
-  speculative: false,
-  awaitingAction: null,
-  ...over,
-});
-
-// The bug this file exists for: the decision panel was gated on "any action is
-// available", so a run that was merely planning rendered a panel headed
-// "Please review the planned changes before continuing" above the words
-// "Resources pending", offering only "Add comment".
+const options = { fresh: true, speculative: false, awaitingAction: null };
 
 test("a planning run is not asked to be reviewed", () => {
   const decision = resolveRunDecision(
@@ -34,7 +18,7 @@ test("a planning run is not asked to be reviewed", () => {
       actions: { "is-cancelable": true },
       permissions: { "can-cancel": true },
     }),
-    options(),
+    options,
   );
   expect(decision.kind).toBe("waiting");
   expect(decision.headline).toBe("Planning");
@@ -50,7 +34,7 @@ test("a planned run asks for an apply and offers a discard", () => {
       actions: { "is-confirmable": true, "is-discardable": true },
       permissions: { "can-apply": true, "can-discard": true },
     }),
-    options(),
+    options,
   );
   expect(decision.kind).toBe("decide");
   const offers = decision.offers;
@@ -60,64 +44,17 @@ test("a planned run asks for an apply and offers a discard", () => {
   expect(offers[1]?.kind).toBe("discard");
 });
 
-test("a blocked apply names its blocker on the button rather than in a list", () => {
-  const decision = resolveRunDecision(
-    attributes({
-      status: "planned",
-      actions: { "is-confirmable": true },
-      permissions: { "can-apply": false },
-    }),
-    options(),
-  );
-  const apply = decision.offers.find((offer): boolean => offer.kind === "apply");
-  expect(apply?.blockedReason).toContain("permission");
+test("confirmable plans with missing permissions stay blocked during permission refresh", () => {
+  const decision = resolveRunDecision(attributes({ status: "planned", actions: { "is-confirmable": true } }), options);
+  expect(decision.offers.find((offer) => offer.kind === "apply")?.blockedReason).toContain("permission");
 });
 
-test("a locked workspace is reported as the blocker, not a permission problem", () => {
-  const decision = resolveRunDecision(
-    attributes({
-      status: "planned",
-      actions: { "is-confirmable": true },
-      permissions: { "can-apply": true },
-      "workspace-locked": true,
-      "workspace-locked-reason": "migrating state",
-    }),
-    options(),
-  );
-  const apply = decision.offers.find((offer): boolean => offer.kind === "apply");
-  expect(apply?.blockedReason).toContain("migrating state");
-});
-
-test("a soft-failed policy outranks the apply decision", () => {
-  const decision = resolveRunDecision(
-    attributes({
-      status: "policy_soft_failed",
-      actions: { "is-confirmable": true, "is-discardable": true },
-      permissions: { "can-apply": true, "can-discard": true, "can-override-policy-check": true },
-    }),
-    options(),
-  );
-  expect(decision.kind).toBe("decide");
-  expect(decision.offers[0]?.kind).toBe("override-policy");
-  // Nothing can be applied until the finding is accepted, so no apply is on
-  // offer at all — offering one that the backend would refuse is worse than
-  // not offering it.
-  expect(decision.offers.some((offer): boolean => offer.kind === "apply")).toBe(false);
-});
-
-test("a speculative plan says it never applies instead of asking for one", () => {
-  const decision = resolveRunDecision(
-    attributes({
-      status: "planned",
-      "plan-only": true,
-      actions: { "is-confirmable": true },
-      permissions: { "can-apply": true },
-    }),
-    options({ speculative: true }),
-  );
-  expect(decision.kind).toBe("settled");
-  expect(decision.headline).toContain("never applies");
-  expect(decision.offers).toEqual([]);
+test("a discard-only grant can stop a pending or unreachable run without permission to cancel", () => {
+  for (const status of ["pending", "unreachable"]) {
+    const run = attributes({ status, actions: { "is-discardable": true }, permissions: { "can-discard": true } });
+    expect(resolveRunDecision(run, options).offers).toMatchObject([{ kind: "discard", blockedReason: null }]);
+    expect(resolveRunDecision(run, { ...options, fresh: false }).offers[0]?.blockedReason).toContain("Reload");
+  }
 });
 
 test("an action already sent is reported as in flight, not re-offered", () => {
@@ -127,7 +64,7 @@ test("an action already sent is reported as in flight, not re-offered", () => {
       actions: { "is-confirmable": true, "is-discardable": true },
       permissions: { "can-apply": true, "can-discard": true },
     }),
-    options({ awaitingAction: "apply" }),
+    { ...options, awaitingAction: "apply" },
   );
   expect(decision.kind).toBe("waiting");
   expect(decision.headline).toContain("Apply confirmed");
@@ -136,23 +73,10 @@ test("an action already sent is reported as in flight, not re-offered", () => {
 
 test("a finished run asks for nothing", () => {
   for (const status of ["applied", "errored", "canceled", "discarded", "planned_and_finished"]) {
-    const decision = resolveRunDecision(attributes({ status }), options());
+    const decision = resolveRunDecision(attributes({ status }), options);
     expect(decision.kind).toBe("settled");
     expect(decision.offers).toEqual([]);
   }
-});
-
-test("a stale page refuses to apply rather than acting on data it cannot vouch for", () => {
-  const decision = resolveRunDecision(
-    attributes({
-      status: "planned",
-      actions: { "is-confirmable": true },
-      permissions: { "can-apply": true },
-    }),
-    options({ fresh: false }),
-  );
-  const apply = decision.offers.find((offer): boolean => offer.kind === "apply");
-  expect(apply?.blockedReason).not.toBeNull();
 });
 
 // ── Stage strip ─────────────────────────────────────────────────────────────
@@ -206,7 +130,7 @@ test("the checks stage is omitted when nothing has ever run there", () => {
 // ── Regressions found in review ─────────────────────────────────────────────
 
 test("a hard policy failure is reported as failed, not as work in progress", () => {
-  const decision = resolveRunDecision(attributes({ status: "policy_hard_failed" }), options());
+  const decision = resolveRunDecision(attributes({ status: "policy_hard_failed" }), options);
   expect(decision.kind).toBe("settled");
   expect(decision.headline).toContain("policy check failed");
   expect(decision.showProgress).toBe(false);
@@ -215,36 +139,8 @@ test("a hard policy failure is reported as failed, not as work in progress", () 
 test("needs_confirmation is treated as a finished plan even without an actions block", () => {
   // The API can omit `actions`. Without this the status whose whole name says
   // a human is being waited on fell through to a generic spinner.
-  const decision = resolveRunDecision(attributes({ status: "needs_confirmation" }), options());
-  expect(decision.kind).not.toBe("waiting");
-  expect(decision.headline).not.toBe("Run in progress");
-});
-
-test("a cancel that is not acknowledged still offers force cancel", () => {
-  // Hiding every offer while an action was in flight hid force cancel in
-  // exactly the situation it exists for: a process that will not stop.
-  const decision = resolveRunDecision(
-    attributes({
-      status: "applying",
-      actions: { "is-cancelable": true, "is-force-cancelable": true },
-      permissions: { "can-cancel": true, "can-force-cancel": true },
-    }),
-    options({ awaitingAction: "cancel" }),
-  );
-  const kinds = decision.offers.map((offer): string => offer.kind);
-  expect(kinds).toContain("force-cancel");
-  // ...but the action already sent is not re-offered.
-  expect(kinds).not.toContain("cancel");
-});
-
-test("a hard policy failure marks the checks stage failed, not still running", () => {
-  const stages = resolveStages(
-    "policy_hard_failed",
-    { "planning-at": "t1", "planned-at": "t2", "policy-checking-at": "t3" },
-    { planOnly: false, hasPolicyChecks: true },
-  );
-  const byId = new Map(stages.map((stage): [string, string] => [stage.id, stage.state]));
-  expect(byId.get("plan")).toBe("done");
-  expect(byId.get("policy")).toBe("failed");
-  expect(byId.get("apply")).toBe("skipped");
+  const decision = resolveRunDecision(attributes({ status: "needs_confirmation" }), options);
+  expect(decision.kind).toBe("settled");
+  expect(decision.headline).toBe("Plan finished");
+  expect(decision.offers).toEqual([]);
 });

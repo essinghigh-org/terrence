@@ -1,13 +1,11 @@
-import { afterEach, expect, mock, test } from "bun:test";
-import { act, cleanup, fireEvent, render, renderHook, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, test } from "bun:test";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import type { SyntheticEvent } from "react";
 import { RunDetail } from "../src/views/RunDetail";
 import { RunList } from "../src/views/RunList";
-import { useRunActions } from "../src/lib/use-run-actions";
 import { isString } from "../src/lib/type-guards";
-import type { JsonValue } from "../src/lib/json";
-import { anyPhaseLog, phaseLogResponse } from "./support/run-log-fixture";
+import type { JsonObject, JsonValue } from "../src/lib/json";
+import { anyPhaseLog } from "./support/run-log-fixture";
 
 import { EventProvider, type EventStreamFactory } from "../src/lib/event-provider";
 import type { SseEvent } from "../src/lib/events";
@@ -21,91 +19,80 @@ function json(data: JsonValue, status = 200): Response {
   });
 }
 
-/** A whole phase log served over the byte-offset raw log protocol. */
-function rawLog(body: string, url: string): Response {
-  return phaseLogResponse(body, url);
-}
-
 function requestUrl(input: string | URL | Request): string {
   if (isString(input)) return input;
   return input instanceof URL ? input.toString() : input.url;
 }
 
-type RunOverrides = {
-  id?: string;
-  status?: string;
-  extraAttributes?: Record<string, JsonValue>;
-  actions?: Record<string, boolean>;
-  permissions?: Record<string, boolean>;
-  cvId?: string | null;
+type RunSetup = Readonly<{
+  id: string;
+  attributes: JsonObject;
+  respond?: (url: string, init?: RequestInit) => Response | Promise<Response> | null;
+  streamFactory?: EventStreamFactory;
+}>;
+
+const confirmable = {
+  status: "planned",
+  actions: { "is-confirmable": true, "is-discardable": true },
+  permissions: { "can-apply": true, "can-discard": true, "can-comment": true },
 };
 
-function runFixture(overrides: RunOverrides = {}): JsonValue {
-  const relationships: Record<string, JsonValue> = {
-    workspace: { data: { id: "ws-1", type: "workspaces" } },
-  };
-  if (overrides.cvId !== undefined && overrides.cvId !== null) {
-    relationships["configuration-version"] = { data: { id: overrides.cvId, type: "configuration-versions" } };
-  }
+function runFixture(id: string, attributes: JsonObject): JsonValue {
   return {
     data: {
-      id: overrides.id ?? "run-polish",
+      id,
       type: "runs",
       attributes: {
-        message: "Polished run",
-        status: overrides.status ?? "planned",
-        actions: {
-          "is-confirmable": false,
-          "is-discardable": false,
-          "is-cancelable": false,
-          "is-force-cancelable": false,
-          ...(overrides.actions ?? {}),
-        },
-        permissions: {
-          "can-apply": false,
-          "can-discard": false,
-          "can-cancel": false,
-          "can-comment": true,
-          ...(overrides.permissions ?? {}),
-        },
-        "created-at": "2026-07-29T10:00:00.000Z",
+        message: "Review production changes",
+        "created-at": "2026-07-29T08:59:00.000Z",
         "status-timestamps": { "planned-at": "2026-07-29T09:00:00.000Z" },
-        ...(overrides.extraAttributes ?? {}),
+        ...attributes,
       },
-      relationships,
+      relationships: { workspace: { data: { id: "ws-1", type: "workspaces" } } },
     },
   };
 }
 
-function baseMock(
-  runId: string,
-  run: JsonValue,
-  extra: (url: string, init?: RequestInit) => Response | null,
-  seen: string[],
-): (input: string | URL | Request, init?: RequestInit) => Promise<Response> {
-  return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+function renderDetail({ id, attributes, respond, streamFactory }: RunSetup) {
+  const posts: { url: string; body: unknown }[] = [];
+  const read = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = requestUrl(input);
-    if (init?.method === "POST") seen.push(`${init.method} ${url}`);
-    const handled = extra(url, init);
-    if (handled !== null) return handled;
-    if (url === `/api/v2/runs/${runId}`) return json(run);
-    if (url === `/api/v2/runs/${runId}/plan`) return json({ data: { attributes: { status: "finished" } } });
-    if (url === `/api/v2/applies/apply-${runId}`) return json({ data: { attributes: { status: "pending" } } });
-    if (url.startsWith(`/api/v2/runs/${runId}/plan/log`)) return rawLog("", url);
-    if (url.startsWith(`/api/v2/runs/${runId}/apply/log`)) return rawLog("", url);
+    if (init?.method === "POST") posts.push({ url, body: isString(init.body) ? JSON.parse(init.body) : undefined });
+    const response = respond?.(url, init);
+    if (response != null) return response;
+    if (url === `/api/v2/runs/${id}`) return json(runFixture(id, attributes));
+    if (url === `/api/v2/runs/${id}/plan`) {
+      return json({ data: { attributes: { status: "finished", "resource-additions": 1 } } });
+    }
+    if (url === `/api/v2/applies/apply-${id}`) {
+      return json({ data: { attributes: { status: attributes["status"] === "applying" ? "running" : "pending" } } });
+    }
+    if (url === `/api/v2/plans/plan-${id}/json-output`) {
+      return Response.json({
+        resource_changes: [
+          {
+            address: "terraform_data.web",
+            type: "terraform_data",
+            change: { actions: ["create"], before: null, after: {} },
+          },
+        ],
+      });
+    }
     if (url.endsWith("/cost-estimate")) return json({ data: null });
-    return json({ data: [] });
+    return anyPhaseLog(url) ?? json({ data: [] });
   };
-}
-
-function renderDetail(runId: string): ReturnType<typeof render> {
-  return render(
-    <MemoryRouter initialEntries={[`/app/acme/workspaces/production/runs/${runId}`]}>
+  globalThis.fetch = Object.assign(read, originalFetch);
+  const route = (
+    <MemoryRouter initialEntries={[`/app/acme/workspaces/production/runs/${id}`]}>
       <Routes>
         <Route path="/app/:orgName/workspaces/:workspaceName/runs/:runId" element={<RunDetail />} />
       </Routes>
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+  const view = render(
+    streamFactory === undefined ? route : <EventProvider streamFactory={streamFactory}>{route}</EventProvider>,
+  );
+  return { view, posts };
 }
 
 afterEach((): void => {
@@ -113,213 +100,164 @@ afterEach((): void => {
   globalThis.fetch = originalFetch;
 });
 
-test("failed apply keeps the raw log visible beside diagnostics (issue #589)", async () => {
-  const seen: string[] = [];
-  globalThis.fetch = mock(
-    baseMock(
-      "run-failed",
-      runFixture({
-        id: "run-failed",
-        status: "failed",
-        extraAttributes: { "status-timestamps": { "applying-at": "2026-07-29T09:05:00.000Z" } },
-      }),
-      (url) => {
-        if (url === "/api/v2/applies/apply-run-failed") {
-          return json({ data: { attributes: { status: "errored" } } });
-        }
-        if (url.startsWith("/api/v2/runs/run-failed/apply/log")) {
-          return rawLog("Error: Apply failed\n\n  on main.tf line 1:\n  boom\n", url);
-        }
-        return null;
-      },
-      seen,
-    ),
-  ) as unknown as typeof fetch;
-
-  const view = renderDetail("run-failed");
-  await waitFor((): void => {
-    expect(view.getByText("Raw apply log")).toBeTruthy();
+test("a blocked apply explains the workspace lock on the button while discard stays available", async () => {
+  const { view } = renderDetail({
+    id: "run-planned",
+    attributes: { ...confirmable, "workspace-locked": true, "workspace-locked-reason": "Migrating state" },
   });
-  expect(seen).toEqual([]);
-});
-
-test("a blocked action names its blocker on the button it blocks (issue #597)", async () => {
-  const seen: string[] = [];
-  globalThis.fetch = mock(
-    baseMock(
-      "run-planned",
-      runFixture({
-        id: "run-planned",
-        actions: { "is-confirmable": true, "is-discardable": true },
-        permissions: { "can-apply": false, "can-discard": true },
-      }),
-      () => null,
-      seen,
-    ),
-  ) as unknown as typeof fetch;
-
-  const view = renderDetail("run-planned");
-  const apply = await waitFor((): HTMLElement => view.getByRole("button", { name: "Apply changes" }));
-  // Disabled, with the reason on the control rather than in a separate list
-  // that had to restate which action each line referred to.
+  const apply = await view.findByRole("button", { name: "Apply changes", description: /Migrating state/ });
   expect(apply.hasAttribute("disabled")).toBe(true);
-  expect(apply.getAttribute("title")).toContain("permission to apply");
-  // The action the user *can* take is still live beside it.
   expect(view.getByRole("button", { name: "Discard plan" }).hasAttribute("disabled")).toBe(false);
 });
 
-test("actions the run cannot take at all are not rendered as dead buttons", async () => {
-  const seen: string[] = [];
-  globalThis.fetch = mock(
-    baseMock(
-      "run-quiet",
-      runFixture({
-        id: "run-quiet",
-        status: "planning",
-        actions: { "is-cancelable": false, "is-force-cancelable": false },
-      }),
-      () => null,
-      seen,
-    ),
-  ) as unknown as typeof fetch;
-
-  const view = renderDetail("run-quiet");
-  // "Planning" renders in several places at once (breadcrumb, status badge,
-  // decision panel), so wait for all of them instead of a getByText that
-  // throws on multiple matches.
-  await waitFor((): void => {
-    expect(view.getAllByText("Planning").length).toBeGreaterThan(0);
+test("canceling mid-apply warns about partial state and leaves force cancel available if the worker is stuck", async () => {
+  const id = "run-stuck";
+  const attributes = {
+    status: "applying",
+    actions: { "is-cancelable": true, "is-force-cancelable": false },
+    permissions: { "can-cancel": true, "can-force-cancel": false, "can-comment": true },
+    "status-timestamps": { "applying-at": "2026-07-29T09:05:00.000Z" },
+  };
+  let canceled = false;
+  const { view, posts } = renderDetail({
+    id,
+    attributes,
+    respond: (url, init) => {
+      if (init?.method === "POST" && url.endsWith("/actions/cancel")) {
+        canceled = true;
+        return new Response(null, { status: 202 });
+      }
+      if (canceled && url === `/api/v2/runs/${id}`) {
+        return json(
+          runFixture(id, {
+            ...attributes,
+            status: "canceled",
+            actions: { "is-cancelable": false, "is-force-cancelable": true },
+            permissions: { "can-cancel": false, "can-force-cancel": true, "can-comment": true },
+            "status-timestamps": {
+              ...attributes["status-timestamps"],
+              "cancel-requested-at": "2026-07-29T09:05:30.000Z",
+            },
+          }),
+        );
+      }
+      if (init?.method === "POST" && url.endsWith("/actions/force-cancel")) return new Response(null, { status: 202 });
+      return null;
+    },
   });
+  const cancel = await view.findByRole("button", { name: "Cancel run" });
+  expect(view.getByRole("heading", { name: "Applying changes" })).toBeTruthy();
+  expect(view.queryByRole("button", { name: "Apply changes" })).toBeNull();
   expect(view.queryByRole("button", { name: "Force cancel" })).toBeNull();
-  // And no panel asking the user to review changes that do not exist yet.
-  expect(view.queryByText(/review the planned changes/i)).toBeNull();
-});
-
-test("cancel during apply warns about partial state before firing (issue #604)", async () => {
-  const seen: string[] = [];
-  globalThis.fetch = mock(
-    baseMock(
-      "run-applying",
-      runFixture({
-        id: "run-applying",
-        status: "applying",
-        actions: { "is-cancelable": true },
-        permissions: { "can-cancel": true },
-        extraAttributes: { "status-timestamps": { "applying-at": "2026-07-29T09:05:00.000Z" } },
-      }),
-      (url) => {
-        if (url === "/api/v2/runs/run-applying/actions/cancel") return new Response(null, { status: 202 });
-        return null;
-      },
-      seen,
-    ),
-  ) as unknown as typeof fetch;
-
-  const view = renderDetail("run-applying");
-  await waitFor((): void => {
-    expect(view.getByRole("button", { name: "Cancel run" })).toBeTruthy();
-  });
-  fireEvent.click(view.getByRole("button", { name: "Cancel run" }));
-  await waitFor((): void => {
-    expect(view.getByRole("heading", { name: "Cancel this run?" })).toBeTruthy();
-  });
-  expect(view.getByText(/partial state/).textContent).toBeTruthy();
-  expect(seen).toEqual([]);
+  fireEvent.click(cancel);
+  expect(view.getByText(/partial state/)).toBeTruthy();
+  expect(posts).toHaveLength(0);
   fireEvent.click(view.getByRole("button", { name: "Yes, cancel the run" }));
-  await waitFor((): void => {
-    expect(seen).toContain("POST /api/v2/runs/run-applying/actions/cancel");
+  const force = await view.findByRole("button", { name: "Force cancel" });
+  expect(view.queryByRole("button", { name: "Cancel run" })).toBeNull();
+  fireEvent.click(force);
+  expect(view.getByText(/without waiting for the process to exit/)).toBeTruthy();
+  expect(posts.map((post) => post.url)).toEqual(["/api/v2/runs/run-stuck/actions/cancel"]);
+  fireEvent.click(view.getByRole("button", { name: "Yes, force cancel" }));
+  await waitFor(() => {
+    expect(posts.map((post) => post.url)).toEqual([
+      "/api/v2/runs/run-stuck/actions/cancel",
+      "/api/v2/runs/run-stuck/actions/force-cancel",
+    ]);
   });
-}, 15000);
-
-test("force cancel and override route through confirmation with copy (issue #610)", async () => {
-  const seen: string[] = [];
-  globalThis.fetch = mock(
-    baseMock(
-      "run-stuck",
-      runFixture({
-        id: "run-stuck",
-        status: "applying",
-        actions: { "is-force-cancelable": true },
-        permissions: { "can-force-cancel": true },
-        extraAttributes: { "status-timestamps": { "applying-at": "2026-07-29T09:05:00.000Z" } },
-      }),
-      () => null,
-      seen,
-    ),
-  ) as unknown as typeof fetch;
-
-  const view = renderDetail("run-stuck");
-  await waitFor((): void => {
-    expect(view.getByRole("button", { name: "Force cancel" })).toBeTruthy();
-  });
-  fireEvent.click(view.getByRole("button", { name: "Force cancel" }));
-  await waitFor((): void => {
-    expect(view.getByRole("heading", { name: "Force cancel this run?" })).toBeTruthy();
-  });
-  expect(view.getByText(/without waiting for the process to exit/).textContent).toBeTruthy();
-  expect(seen).toEqual([]);
-}, 15000);
-
-test("destroy runs show a disabled re-run with a reason (issue #630)", async () => {
-  const seen: string[] = [];
-  globalThis.fetch = mock(
-    baseMock(
-      "run-destroy",
-      runFixture({
-        id: "run-destroy",
-        extraAttributes: { "is-destroy": true },
-      }),
-      () => null,
-      seen,
-    ),
-  ) as unknown as typeof fetch;
-
-  const view = renderDetail("run-destroy");
-  await waitFor((): void => {
-    expect(view.getByText("Rerun is unavailable for destroy runs.")).toBeTruthy();
-  });
-  expect(view.getByRole("button", { name: "Re-run" }).hasAttribute("disabled")).toBe(true);
 });
 
-test("speculative runs get a badge and a never-applies note (issue #603)", async () => {
-  const seen: string[] = [];
-  globalThis.fetch = mock(
-    baseMock(
-      "run-spec",
-      runFixture({
-        id: "run-spec",
-        extraAttributes: { "plan-only": true },
-        cvId: "cv-spec",
-      }),
-      (url) => {
-        if (url === "/api/v2/configuration-versions/cv-spec") {
-          return json({ data: { id: "cv-spec", type: "configuration-versions", attributes: { speculative: true } } });
-        }
-        return null;
-      },
-      seen,
-    ),
-  ) as unknown as typeof fetch;
+test("a delegated reviewer can justify an override without general comment permission", async () => {
+  const id = "run-policy";
+  let overridden = false;
+  const { view, posts } = renderDetail({
+    id,
+    attributes: {
+      status: "policy_soft_failed",
+      actions: { "is-confirmable": false, "is-discardable": false },
+      permissions: { "can-discard": false, "can-comment": false, "can-override-policy-check": true },
+    },
+    respond: (url, init) => {
+      if (url === `/api/v2/runs/${id}/actions/override-policy` && init?.method === "POST") {
+        overridden = true;
+        return json(runFixture(id, { status: "planned", actions: { "is-confirmable": false } }));
+      }
+      if (overridden && url === `/api/v2/runs/${id}`)
+        return json(runFixture(id, { status: "planned", actions: { "is-confirmable": false } }));
+      if (url.endsWith("/policy-checks")) {
+        return json({
+          data: [
+            { id: "pc-1", type: "policy-checks", attributes: { status: overridden ? "overridden" : "soft_failed" } },
+          ],
+        });
+      }
+      return null;
+    },
+  });
+  fireEvent.click(await view.findByRole("button", { name: "Override policy check" }));
+  expect(view.queryByRole("button", { name: "Apply changes" })).toBeNull();
+  const comment = view.getByRole("textbox", { name: "Comment (required)" });
+  const submit = view.getByRole("button", { name: "Yes, override the check" });
+  fireEvent.input(comment, { target: { value: "  " } });
+  expect(submit.hasAttribute("disabled")).toBe(true);
+  expect(posts).toHaveLength(0);
+  fireEvent.input(comment, { target: { value: "  Approved exception CHG-123  " } });
+  fireEvent.click(submit);
+  expect(await view.findByRole("heading", { name: "Plan finished" })).toBeTruthy();
+  expect(view.queryByRole("button", { name: "Apply changes" })).toBeNull();
+  expect(posts).toEqual([
+    {
+      url: "/api/v2/runs/run-policy/actions/override-policy",
+      body: { data: { type: "runs", attributes: { comment: "Approved exception CHG-123" } } },
+    },
+  ]);
+});
 
-  const view = renderDetail("run-spec");
-  await waitFor((): void => {
-    expect(view.getByText("Speculative")).toBeTruthy();
+test("a speculative configuration never offers apply, even when a planned run advertises it", async () => {
+  const id = "run-preview";
+  const attributes = { ...confirmable, "plan-only": true };
+  const { view } = renderDetail({
+    id,
+    attributes,
+    respond: (url) => {
+      if (url === "/api/v2/runs/run-preview")
+        return json({
+          data: {
+            id,
+            type: "runs",
+            attributes,
+            relationships: {
+              "configuration-version": { data: { id: "cv-preview", type: "configuration-versions" } },
+            },
+          },
+        });
+      if (url === "/api/v2/configuration-versions/cv-preview") {
+        return json({ data: { id: "cv-preview", type: "configuration-versions", attributes: { speculative: true } } });
+      }
+      return null;
+    },
   });
-  await waitFor((): void => {
-    expect(view.getByRole("heading", { name: /Speculative plan .* never applies/ })).toBeTruthy();
-  });
+  expect(await view.findByText("Speculative")).toBeTruthy();
+  expect(view.getByRole("heading", { name: /Speculative plan .* never applies/ })).toBeTruthy();
+  expect(view.queryByRole("button", { name: "Apply changes" })).toBeNull();
+});
+
+test("destroy runs show a disabled re-run with a reason", async () => {
+  const { view } = renderDetail({ id: "run-destroy", attributes: { ...confirmable, "is-destroy": true } });
+  expect(await view.findByText("Rerun is unavailable for destroy runs.")).toBeTruthy();
+  expect(view.getByRole("button", { name: "Re-run" }).hasAttribute("disabled")).toBe(true);
 });
 
 test("destroy runs from the dialog confirm and pin auto-apply false (issue #586)", async () => {
   let createBody: unknown;
-  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = requestUrl(input);
     if (url === "/api/v2/workspaces/ws-1/runs" || url === "/api/v2/workspaces/ws-1/runs?sort=-created-at") {
       return json({ data: [] });
     }
     if (url === "/api/v2/runs" && init?.method === "POST") {
       if (!isString(init.body)) throw new Error("Expected a JSON request body");
-      createBody = JSON.parse(init.body) as unknown;
+      createBody = JSON.parse(init.body);
       return json({ data: { id: "run-destroy-new" } }, 201);
     }
     {
@@ -327,7 +265,7 @@ test("destroy runs from the dialog confirm and pin auto-apply false (issue #586)
       if (phaseLogFallback !== null) return phaseLogFallback;
     }
     throw new Error(`Unexpected request: ${url}`);
-  }) as unknown as typeof fetch;
+  }, originalFetch);
 
   const view = render(
     <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs"]}>
@@ -374,30 +312,19 @@ test("an explicit apply collapse survives the apply starting", async () => {
     emit = listener;
     return { close: (): void => undefined };
   };
-  globalThis.fetch = mock(
-    baseMock(
-      "run-expand",
-      runFixture({ id: "run-expand" }),
-      (url) => {
-        if (url === "/api/v2/runs/run-expand") return json(runFixture({ id: "run-expand", status }));
-        if (url === "/api/v2/applies/apply-run-expand") {
-          applyReads += 1;
-          return json({ data: { attributes: { status: status === "applying" ? "running" : "pending" } } });
-        }
-        return null;
-      },
-      [],
-    ),
-  ) as unknown as typeof fetch;
-  const view = render(
-    <EventProvider streamFactory={streamFactory}>
-      <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs/run-expand"]}>
-        <Routes>
-          <Route path="/app/:orgName/workspaces/:workspaceName/runs/:runId" element={<RunDetail />} />
-        </Routes>
-      </MemoryRouter>
-    </EventProvider>,
-  );
+  const { view } = renderDetail({
+    id: "run-expand",
+    attributes: confirmable,
+    streamFactory,
+    respond: (url) => {
+      if (url === "/api/v2/runs/run-expand" && status === "applying") return json(runFixture("run-expand", { status }));
+      if (url === "/api/v2/applies/apply-run-expand") {
+        applyReads += 1;
+        return json({ data: { attributes: { status: status === "applying" ? "running" : "pending" } } });
+      }
+      return null;
+    },
+  });
   const section = await waitFor((): HTMLDetailsElement => {
     const element = view.container.querySelector<HTMLDetailsElement>('details[aria-labelledby="apply-heading"]');
     expect(element).not.toBeNull();
@@ -432,60 +359,72 @@ test("an explicit apply collapse survives the apply starting", async () => {
   expect(raw.open).toBe(false);
 });
 
-test("double-submitting a comment sends one request", async () => {
-  const posts: string[] = [];
-  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = requestUrl(input);
-    if (init?.method === "POST") posts.push(`${init.method} ${url}`);
-    if (url === "/api/v2/runs/run-comment-guard/comments") return json({ data: { id: "c1", type: "comments" } });
-    return json({ data: [] });
-  }) as unknown as typeof fetch;
-
-  const hook = renderHook(() =>
-    useRunActions({
-      runId: "run-comment-guard",
-      markActionSent: (): void => undefined,
-      markActionSettled: (): void => undefined,
-      refreshAll: (): void => undefined,
-      refresh: (): void => undefined,
-    }),
-  );
-  act((): void => {
-    hook.result.current.setCommentBody("Double-click guard");
+test("an accepted comment appears once without fetching the plan again", async () => {
+  const pending = Promise.withResolvers<Response>();
+  const comment = {
+    id: "rc-1",
+    type: "comments",
+    attributes: { body: "Ready for review", "actor-username": "reviewer" },
+  };
+  let posted = false;
+  let planReads = 0;
+  const { view, posts } = renderDetail({
+    id: "run-comment",
+    attributes: confirmable,
+    respond: (url, init) => {
+      if (url.endsWith("/plan")) planReads++;
+      if (!url.endsWith("/comments")) return null;
+      if (init?.method === "POST") return pending.promise;
+      return json({ data: posted ? [comment] : [] });
+    },
   });
-  const submit = hook.result.current.handleCommentSubmit;
-  const event = { preventDefault: (): void => undefined } as unknown as SyntheticEvent<HTMLFormElement>;
-  // Two submissions from the same render closure: the synchronous in-flight
-  // guard must drop the second one.
-  await act(async (): Promise<void> => {
-    await Promise.all([submit(event), submit(event)]);
-  });
-  expect(posts.filter((entry) => entry === "POST /api/v2/runs/run-comment-guard/comments")).toHaveLength(1);
+  const field = await view.findByRole("textbox", { name: "Add a comment" });
+  const submit = view.getByRole("button", { name: "Add comment" });
+  expect(submit.hasAttribute("disabled")).toBe(true);
+  field.focus();
+  fireEvent.input(field, { target: { value: "Ready for review" } });
+  fireEvent.keyUp(field, { key: "w" });
+  expect(submit.hasAttribute("disabled")).toBe(false);
+  fireEvent.click(submit);
+  expect(submit.hasAttribute("disabled")).toBe(true);
+  fireEvent.click(submit);
+  posted = true;
+  pending.resolve(json({ data: comment }, 201));
+  expect(await view.findByText("Ready for review", { selector: "p" })).toBeTruthy();
+  expect(view.queryByDisplayValue("Ready for review")).toBeNull();
+  expect(posts).toEqual([
+    {
+      url: "/api/v2/runs/run-comment/comments",
+      body: { data: { type: "comments", attributes: { body: "Ready for review" } } },
+    },
+  ]);
+  expect(planReads).toBe(1);
 });
 
-test("double-confirming apply sends one action request", async () => {
-  const posts: string[] = [];
-  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = requestUrl(input);
-    if (init?.method === "POST") posts.push(`${init.method} ${url}`);
-    if (url === "/api/v2/runs/run-apply-guard/actions/apply") return new Response(null, { status: 202 });
-    return json({ data: [] });
-  }) as unknown as typeof fetch;
-
-  const hook = renderHook(() =>
-    useRunActions({
-      runId: "run-apply-guard",
-      markActionSent: (): void => undefined,
-      markActionSettled: (): void => undefined,
-      refreshAll: (): void => undefined,
-      refresh: (): void => undefined,
-    }),
-  );
-  const send = hook.result.current.performRunAction;
-  await act(async (): Promise<void> => {
-    const [first, second] = await Promise.all([send("apply", "Applied"), send("apply", "Applied")]);
-    expect(first).toBe(true);
-    expect(second).toBe(false);
+test("a pending apply cannot be submitted twice and a conflicting status refresh withdraws the offer", async () => {
+  const pending = Promise.withResolvers<Response>();
+  let discarded = false;
+  const { view, posts } = renderDetail({
+    id: "run-apply",
+    attributes: confirmable,
+    respond: (url, init) => {
+      if (url === "/api/v2/runs/run-apply/actions/apply" && init?.method === "POST") return pending.promise;
+      if (discarded && url === "/api/v2/runs/run-apply") return json(runFixture("run-apply", { status: "discarded" }));
+      return null;
+    },
   });
-  expect(posts.filter((entry) => entry === "POST /api/v2/runs/run-apply-guard/actions/apply")).toHaveLength(1);
+  fireEvent.click(await view.findByRole("button", { name: "Apply changes" }));
+  expect(posts).toHaveLength(0);
+  fireEvent.click(view.getByRole("button", { name: "Yes, apply changes" }));
+  const sending = await view.findByRole("button", { name: "Sending…" });
+  expect(sending.hasAttribute("disabled")).toBe(true);
+  fireEvent.click(sending);
+  discarded = true;
+  pending.resolve(
+    json({ errors: [{ status: "409", title: "Conflict", detail: "Run is no longer confirmable" }] }, 409),
+  );
+  expect(await view.findByRole("heading", { name: "Plan discarded" })).toBeTruthy();
+  expect(view.queryByRole("button", { name: "Apply changes" })).toBeNull();
+  expect(view.queryByRole("button", { name: "Yes, apply changes" })).toBeNull();
+  expect(posts.map((post) => post.url)).toEqual(["/api/v2/runs/run-apply/actions/apply"]);
 });

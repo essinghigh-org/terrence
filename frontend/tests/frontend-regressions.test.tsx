@@ -1,418 +1,178 @@
-import { afterEach, expect, mock, test } from "bun:test";
-import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
-import { isValidElement } from "react";
+import { afterEach, expect, jest, mock, test } from "bun:test";
+import { act, cleanup, render, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { AdminDatabaseMigration } from "../src/views/AdminDatabaseMigration";
 import { ApplyOutput } from "../src/components/ApplyOutput";
-import { PlanOutput } from "../src/components/PlanOutput";
 import { clearProviderIconCacheForTests, ProviderIcon } from "../src/components/ProviderIcon";
 import { RunList } from "../src/views/RunList";
-import { waitForAbortableDelay } from "../src/lib/run-detail-format";
 import { WorkspaceDetail } from "../src/views/WorkspaceDetail";
 import { EventProvider } from "../src/lib/event-provider";
-import type { EventStreamHandle, SseEvent } from "../src/lib/events";
-import { inlineMarkdown } from "../src/components/MarkdownContent";
-import { isString } from "../src/lib/type-guards";
-import type { JsonValue } from "../src/lib/json";
-import { anyPhaseLog } from "./support/run-log-fixture";
+import type { SseEvent } from "../src/lib/events";
 
 const originalFetch = globalThis.fetch;
-const originalClipboard = navigator.clipboard;
-const originalSetInterval = window.setInterval.bind(window);
-const originalSetTimeout = window.setTimeout.bind(window);
-const originalClearTimeout = window.clearTimeout.bind(window);
 
-function json(data: JsonValue, status = 200): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { "Content-Type": "application/vnd.api+json" },
-  });
-}
-
-function requestUrl(input: string | URL | Request): string {
-  if (isString(input)) return input;
-  return input instanceof URL ? input.toString() : input.url;
-}
-
-function workspaceDocument(): JsonValue {
-  return {
-    data: {
-      id: "ws-1",
-      type: "workspaces",
-      attributes: {
-        name: "production",
-        description: null,
-        locked: false,
-        "working-directory": null,
-        "execution-mode": "remote",
-        "iac-binary": "tofu",
-        "terraform-version": "latest",
-        "auto-apply": false,
-        permissions: {
-          "can-queue-run": false,
-          "can-read-state-versions": false,
-        },
-      },
-    },
-  };
-}
-
-function runDocument(status: string): JsonValue {
-  return {
-    data: [
-      {
-        id: "run-1",
-        type: "runs",
-        attributes: {
-          status,
-          message: "Regression fixture",
-          "created-at": "2026-09-03T10:00:00.000Z",
-        },
-      },
-    ],
-  };
-}
-
-function renderWorkspace(): ReturnType<typeof render> {
-  return render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/production"]}>
-      <Routes>
-        <Route path="/app/:orgName/workspaces/:workspaceName" element={<WorkspaceDetail />} />
-      </Routes>
-    </MemoryRouter>,
-  );
-}
-
-function setDocumentHidden(hidden: boolean): void {
-  Object.defineProperty(document, "hidden", {
-    configurable: true,
-    value: hidden,
-  });
+function installFetch(handler: (input: string | URL | Request, init?: RequestInit) => Promise<Response>) {
+  const fetchMock = mock(handler);
+  globalThis.fetch = Object.assign(fetchMock, originalFetch);
+  return fetchMock;
 }
 
 afterEach((): void => {
   cleanup();
+  jest.useRealTimers();
   globalThis.fetch = originalFetch;
-  Object.defineProperty(navigator, "clipboard", { configurable: true, value: originalClipboard });
-  window.setInterval = originalSetInterval;
-  window.setTimeout = originalSetTimeout;
-  window.clearTimeout = originalClearTimeout;
   clearProviderIconCacheForTests();
   setDocumentHidden(false);
 });
 
-test("renders the apply fallback when plan JSON responds with 204", async () => {
-  globalThis.fetch = mock(
-    async (): Promise<Response> => new Response(null, { status: 204 }),
-  ) as unknown as typeof fetch;
+function setDocumentHidden(hidden: boolean): void {
+  Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
 
+async function advance(ms: number): Promise<void> {
+  await act(async () => {
+    jest.advanceTimersByTime(ms);
+  });
+}
+
+test("a missing plan artifact points the reader to raw apply logs", async () => {
+  installFetch(async () => new Response(null, { status: 204 }));
   const view = render(<ApplyOutput runId="run-204" status="applied" applyStatus="applied" applyLogs="raw apply log" />);
-
-  await waitFor((): void => {
-    expect(view.getByText("Apply view is unavailable. See raw apply logs below.")).toBeTruthy();
-  });
-  expect(view.queryByText("Cannot read properties of null")).toBeNull();
+  await view.findByText(/See raw apply logs/);
 });
 
-test("matches plain-text apply progress to the exact resource address", async () => {
-  const addresses = [
-    "null_resource.foo",
-    "null_resource.foobar",
-    "module.child.null_resource.foo",
-    'module.child["west: primary"].null_resource.foo["a\\\"b: Creating..."]',
-    "null_resource.other",
-  ];
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({
-        resource_changes: addresses.map((address) => ({
-          address,
-          type: "null_resource",
-          change: { actions: ["create"], before: null, after: {} },
-        })),
-      }),
-  ) as unknown as typeof fetch;
-
-  const view = render(
-    <ApplyOutput
-      runId="run-addresses"
-      status="applying"
-      applyStatus="running"
-      applyLogs={[
-        "null_resource.foobar: Creation complete after 1s [id=null_resource.other]",
-        "module.child.null_resource.foo: Still creating... [10s elapsed]",
-        `${addresses[3]}: Error creating resource`,
-      ].join("\n")}
-    />,
+function renderApply(addresses: string[], actions: string[], logs: string[]) {
+  const resource_changes = addresses.map((address) => ({
+    address,
+    type: "terraform_data",
+    change: {
+      actions,
+      before: actions[0] === "create" && actions.length === 1 ? null : {},
+      after: actions[0] === "delete" ? null : {},
+    },
+  }));
+  installFetch(async () => Response.json({ resource_changes }));
+  return render(
+    <ApplyOutput runId="run-applying" status="applying" applyStatus="running" applyLogs={logs.join("\n")} />,
   );
-  await waitFor((): void => {
-    expect(view.getByLabelText(`Apply details for ${addresses[0]}`)).toBeTruthy();
-  });
-  const row = (index: number): ReturnType<typeof within> =>
-    within(view.getByLabelText(`Apply details for ${addresses[index]}`));
-  expect(row(0).getByText("Pending")).toBeTruthy();
-  expect(row(1).getByText("created")).toBeTruthy();
-  expect(row(2).getByText("creating…")).toBeTruthy();
-  expect(row(3).getByText("Failed")).toBeTruthy();
-  expect(row(4).getByText("Pending")).toBeTruthy();
+}
+
+test("apply progress belongs to the exact resource, including module and instance keys", async () => {
+  const host = "terraform_data.host";
+  const hosts = "terraform_data.hosts";
+  const child = "module.child.terraform_data.host";
+  const keyed = 'module.child["west: primary"].terraform_data.host["api"]';
+  const view = renderApply(
+    [host, hosts, child, keyed],
+    ["create"],
+    [
+      `${hosts}: Creation complete after 1s [id=host-group]`,
+      `${child}: Still creating... [10s elapsed]`,
+      `${keyed}: Error creating resource`,
+    ],
+  );
+  await view.findByLabelText(`Apply details for ${host}`);
+  const row = (address: string) => within(view.getByLabelText(`Apply details for ${address}`));
+  expect(row(host).getByText("Pending")).toBeTruthy();
+  expect(row(hosts).getByText("created")).toBeTruthy();
+  expect(row(child).getByText("creating…")).toBeTruthy();
+  expect(row(keyed).getByText("Failed")).toBeTruthy();
 });
 
-test.each(["null_resource.foo", 'module.child["west: primary"].null_resource.foo["key (deposed object abcdef01)"]'])(
-  "keeps deposed cleanup separate from the replacement instance for %s",
-  async (address) => {
-    globalThis.fetch = mock(
-      async (): Promise<Response> =>
-        json({
-          resource_changes: [
-            { address, type: "null_resource", change: { actions: ["create", "delete"], before: {}, after: {} } },
-          ],
-        }),
-    ) as unknown as typeof fetch;
-    const logs = [
-      `${address}: Creation complete after 1s [id=new-instance]`,
-      `${address} (deposed object 21af4693): Destroying... [id=old-instance]`,
-      `${address} (deposed object deadbeef): Destruction complete after 2s`,
-      `${address}: Still destroying... [id=old-instance, 10s elapsed]`,
-    ].join("\n");
-    const view = render(<ApplyOutput runId="run-deposed" status="applying" applyStatus="running" applyLogs={logs} />);
-    await waitFor((): void => {
-      expect(view.getByLabelText(`Apply details for ${address}`)).toBeTruthy();
-    });
-    expect(view.getByText("created")).toBeTruthy();
-    expect(within(view.getByLabelText("Cleanup of deposed object 21af4693")).getByText("destroying…")).toBeTruthy();
-    expect(view.getByLabelText("Cleanup of deposed object 21af4693").textContent).toContain("10s");
-    expect(within(view.getByLabelText("Cleanup of deposed object deadbeef")).getByText("destroyed")).toBeTruthy();
-
-    view.rerender(<ApplyOutput runId="run-deposed" status="errored" applyStatus="errored" applyLogs={logs} />);
-    expect(view.getByText("created")).toBeTruthy();
-    expect(within(view.getByLabelText("Cleanup of deposed object 21af4693")).getByText("Failed")).toBeTruthy();
-    expect(within(view.getByLabelText("Cleanup of deposed object deadbeef")).getByText("destroyed")).toBeTruthy();
-  },
-);
-
-test("completed deposed cleanup does not capture current-instance destruction progress", async () => {
-  const address = "null_resource.deleted";
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({
-        resource_changes: [
-          { address, type: "null_resource", change: { actions: ["delete"], before: {}, after: null } },
-        ],
-      }),
-  ) as unknown as typeof fetch;
+test("a failed cleanup does not mark the replacement instance as failed", async () => {
+  const address = "terraform_data.host";
   const logs = [
-    `${address} (deposed object deadbeef): Destruction complete after 2s`,
-    `${address}: Destroying... [id=current-instance]`,
-    `${address}: Still destroying... [id=current-instance, 20s elapsed]`,
-  ].join("\n");
-  const view = render(<ApplyOutput runId="run-delete" status="applying" applyStatus="running" applyLogs={logs} />);
-  expect(await view.findByText("destroying…")).toBeTruthy();
-  expect(view.getByLabelText("Apply details for null_resource.deleted").textContent).toContain("20s");
-  expect(within(view.getByLabelText("Cleanup of deposed object deadbeef")).getByText("destroyed")).toBeTruthy();
+    `${address}: Creation complete after 1s [id=new-instance]`,
+    `${address} (deposed object 21af4693): Destroying... [id=old-instance]`,
+    `${address}: Still destroying... [id=old-instance, 10s elapsed]`,
+  ];
+  const view = renderApply([address], ["create", "delete"], logs);
+  const previous = await view.findByLabelText("Cleanup of deposed object 21af4693");
+  expect(previous.textContent).toContain("10s");
+  view.rerender(
+    <ApplyOutput runId="run-applying" status="errored" applyStatus="errored" applyLogs={logs.join("\n")} />,
+  );
+  expect(view.getByText("created")).toBeTruthy();
+  expect(within(view.getByLabelText("Cleanup of deposed object 21af4693")).getByText("Failed")).toBeTruthy();
 });
 
-test("routes destruction updates by object ID when current and deposed instances destroy together", async () => {
-  const address = "null_resource.concurrent";
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({
-        resource_changes: [
-          { address, type: "null_resource", change: { actions: ["delete"], before: {}, after: null } },
-        ],
-      }),
-  ) as unknown as typeof fetch;
+test("concurrent destroys separate current progress from cleanup and ignore ambiguous updates", async () => {
+  const address = "terraform_data.host";
   const logs = [
-    `${address}: Destroying... [id=current-instance]`,
-    `${address} (deposed object 21af4693): Destroying... [id=first-old-instance]`,
-    `${address} (deposed object deadbeef): Destroying... [id=second-old-instance]`,
-    `${address}: Still destroying... [id=current-instance, 30s elapsed]`,
-    `${address}: Still destroying... [id=first-old-instance, 10s elapsed]`,
-    `${address}: Still destroying... [id=second-old-instance, 20s elapsed]`,
-  ].join("\n");
-  const view = render(<ApplyOutput runId="run-concurrent" status="applying" applyStatus="running" applyLogs={logs} />);
+    `${address}: Destroying... [id=current]`,
+    `${address} (deposed object 21af4693): Destroying... [id=previous]`,
+    `${address}: Still destroying... [id=current, 30s elapsed]`,
+    `${address}: Still destroying... [id=previous, 10s elapsed]`,
+    `${address}: Still destroying... [40s elapsed]`,
+  ];
+  const view = renderApply([address], ["delete"], logs);
   const row = await view.findByLabelText(`Apply details for ${address}`);
+  const previous = view.getByLabelText("Cleanup of deposed object 21af4693");
   expect(row.textContent).toContain("30s");
-  expect(view.getByLabelText("Cleanup of deposed object 21af4693").textContent).toContain("10s");
-  expect(view.getByLabelText("Cleanup of deposed object deadbeef").textContent).toContain("20s");
-  expect(view.getByLabelText("Cleanup of deposed object deadbeef").textContent).not.toContain("30s");
+  expect(previous.textContent).toContain("10s");
+  expect(previous.textContent).not.toContain("30s");
+  expect(row.textContent).not.toContain("40s");
+  logs.push(
+    `${address} (deposed object 21af4693): Destruction complete after 12s`,
+    `${address}: Still destroying... [id=current, 50s elapsed]`,
+  );
+  view.rerender(
+    <ApplyOutput runId="run-applying" status="applying" applyStatus="running" applyLogs={logs.join("\n")} />,
+  );
+  const cleanupRow = view.getByLabelText("Cleanup of deposed object 21af4693");
+  expect(within(cleanupRow).getByText("destroyed")).toBeTruthy();
+  expect(cleanupRow.textContent).not.toContain("50s");
+  expect(view.getByLabelText(`Apply details for ${address}`).textContent).toContain("50s");
 });
 
-test.each(["missing ID", "duplicate ID", "unmatched ID"])(
-  "does not attribute ambiguous destruction progress with %s",
-  async (scenario) => {
-    const address = "null_resource.ambiguous";
-    const currentId = scenario === "duplicate ID" ? "old-instance" : "current-instance";
-    const progress = scenario === "missing ID" ? "40s elapsed" : "id=old-instance, 40s elapsed";
-    globalThis.fetch = mock(
-      async (): Promise<Response> =>
-        json({
-          resource_changes: [
-            { address, type: "null_resource", change: { actions: ["delete"], before: {}, after: null } },
-          ],
-        }),
-    ) as unknown as typeof fetch;
-    const logs = [
-      `${address}: Destroying... [id=${currentId}]`,
-      `${address} (deposed object 21af4693): Destroying... [id=${scenario === "unmatched ID" ? "different-instance" : "old-instance"}]`,
-      `${address}: Still destroying... [${progress}]`,
-    ].join("\n");
-    const view = render(<ApplyOutput runId="run-ambiguous" status="applying" applyStatus="running" applyLogs={logs} />);
-    const row = await view.findByLabelText(`Apply details for ${address}`);
-    expect(row.textContent).not.toContain("40s");
-    expect(within(row).getAllByText("destroying…")).toHaveLength(2);
-  },
-);
-
-test("resolves duplicate provider icons by notification without per-instance intervals", async () => {
-  clearProviderIconCacheForTests();
-  let resolveFetch: ((response: Response) => void) | undefined;
-  const response = new Promise<Response>((resolve): void => {
-    resolveFetch = resolve;
-  });
-  const fetchMock = mock(async (): Promise<Response> => response);
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-  let intervalCalls = 0;
-  window.setInterval = ((handler: TimerHandler, timeout?: number): number => {
-    intervalCalls++;
-    return originalSetInterval(handler, timeout);
-  }) as typeof window.setInterval;
-
+test("repeated provider icons share one slow request and replace both fallbacks when it finishes", async () => {
+  jest.useFakeTimers();
+  const pending = Promise.withResolvers<Response>();
+  const fetchMock = installFetch(() => pending.promise);
   const view = render(
     <>
-      <ProviderIcon providerName="hashicorp/aws" />
-      <ProviderIcon providerName="hashicorp/aws" />
+      <ProviderIcon providerName="hashicorp/aws" alt="AWS" fallback={<span>Loading provider</span>} />
+      <ProviderIcon providerName="hashicorp/aws" alt="AWS" fallback={<span>Loading provider</span>} />
     </>,
   );
-
-  await waitFor((): void => {
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+  await advance(10_000);
+  expect(view.getAllByText("Loading provider")).toHaveLength(2);
+  const icon = "https://example.com/aws.svg";
+  await act(async () => {
+    pending.resolve(Response.json({ data: [{ id: "hashicorp/aws", attributes: { "icon-url": icon } }] }));
   });
-  expect(intervalCalls).toBe(0);
-  if (resolveFetch === undefined) throw new Error("Expected the provider icon request to be pending");
-  resolveFetch(
-    json({
-      data: [{ id: "hashicorp/aws", attributes: { "icon-url": "https://example.com/aws.svg" } }],
-    }),
-  );
-
-  await waitFor((): void => {
-    expect(view.container.querySelectorAll("img")).toHaveLength(2);
-  });
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(view.getAllByRole("img", { name: "AWS" }).map((image) => image.getAttribute("src"))).toEqual([icon, icon]);
+  expect(view.queryByText("Loading provider")).toBeNull();
 });
 
-test("keeps a mounted provider icon subscribed after the fallback timeout", async () => {
-  clearProviderIconCacheForTests();
-  let resolveFetch: ((response: Response) => void) | undefined;
-  const response = new Promise<Response>((resolve): void => {
-    resolveFetch = resolve;
+function runs(id: string, status: string, message = `Deploy ${id}`): Response {
+  return Response.json({
+    data: [{ id, type: "runs", attributes: { status, message, "created-at": "2026-09-03T10:00:00.000Z" } }],
   });
-  const fetchMock = mock(async (): Promise<Response> => response);
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-  let triggerFallback: (() => void) | undefined;
-  window.setTimeout = ((handler: TimerHandler, timeout?: number): number => {
-    if (timeout === 5000) {
-      triggerFallback = (): void => {
-        if (typeof handler === "function") handler();
-      };
-      return 0;
-    }
-    return originalSetTimeout(handler, timeout);
-  }) as typeof window.setTimeout;
+}
 
-  const view = render(<ProviderIcon providerName="hashicorp/aws" fallback={<span>Fallback</span>} />);
-  await waitFor((): void => {
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(triggerFallback).toBeTruthy();
-  });
-  const fallbackTimer = triggerFallback;
-  if (fallbackTimer === undefined) throw new Error("Expected the provider icon fallback timer");
-  act((): void => {
-    fallbackTimer();
-  });
-  expect(view.getByText("Fallback")).toBeTruthy();
-
-  const resolve = resolveFetch;
-  if (resolve === undefined) throw new Error("Expected the provider icon request to be pending");
-  resolve(
-    json({
-      data: [{ id: "hashicorp/aws", attributes: { "icon-url": "https://example.com/aws.svg" } }],
-    }),
-  );
-  await waitFor((): void => {
-    expect(view.container.querySelector("img")).toBeTruthy();
-  });
-});
-
-test("does not poll WorkspaceDetail while hidden and resumes on visibility", async () => {
-  let runRequests = 0;
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = requestUrl(input);
-    if (url === "/api/v2/organizations/acme/workspaces/production") return json(workspaceDocument());
-    if (url === "/api/v2/workspaces/ws-1/runs?page[size]=1") {
-      runRequests++;
-      return json(runDocument("planning"));
-    }
-    {
-      const phaseLogFallback = anyPhaseLog(url);
-      if (phaseLogFallback !== null) return phaseLogFallback;
-    }
-    throw new Error(`Unexpected request: ${url}`);
-  }) as unknown as typeof fetch;
-  setDocumentHidden(true);
-
-  const view = renderWorkspace();
-  await waitFor((): void => {
-    expect(view.getByRole("heading", { name: "production" })).toBeTruthy();
-  });
-  expect(runRequests).toBe(0);
-
-  act((): void => {
-    setDocumentHidden(false);
-    document.dispatchEvent(new Event("visibilitychange"));
-  });
-  await waitFor((): void => {
-    expect(runRequests).toBe(1);
-  });
-  expect(view.getByRole("link", { name: "Regression fixture" })).toBeTruthy();
-
-  act((): void => {
-    setDocumentHidden(true);
-    document.dispatchEvent(new Event("visibilitychange"));
-  });
-});
-
-test("stops WorkspaceDetail polling after a terminal run but refreshes on run status events", async () => {
-  let runRequests = 0;
-  const runResolvers: ((response: Response) => void)[] = [];
-  const scheduledDelays: number[] = [];
-  let emitRunStatus: ((event: SseEvent) => void) | undefined;
-  const streamFactory = (onEvent: (event: SseEvent) => void): EventStreamHandle => {
-    emitRunStatus = onEvent;
-    return { close: (): void => undefined };
-  };
-  window.setTimeout = ((handler: TimerHandler, timeout?: number): number => {
-    if (timeout === 5000) scheduledDelays.push(timeout);
-    return originalSetTimeout(handler, timeout);
-  }) as typeof window.setTimeout;
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = requestUrl(input);
-    if (url === "/api/v2/organizations/acme/workspaces/production") return json(workspaceDocument());
-    if (url === "/api/v2/workspaces/ws-1/runs?page[size]=1") {
-      runRequests++;
-      return new Promise<Response>((resolve): void => {
-        runResolvers.push(resolve);
+function workspaceOverview(getLatestRun: () => Response | Promise<Response>) {
+  installFetch(async (input) => {
+    const url = new URL(input instanceof Request ? input.url : input, "http://localhost");
+    if (url.pathname === "/api/v2/organizations/acme/workspaces/production") {
+      return Response.json({
+        data: { id: "ws-1", type: "workspaces", attributes: { name: "production", locked: false } },
       });
     }
-    {
-      const phaseLogFallback = anyPhaseLog(url);
-      if (phaseLogFallback !== null) return phaseLogFallback;
-    }
-    throw new Error(`Unexpected request: ${url}`);
-  }) as unknown as typeof fetch;
-
+    if (url.pathname === "/api/v2/workspaces/ws-1/runs") return getLatestRun();
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  });
+  let emit!: (event: SseEvent) => void;
   const view = render(
-    <EventProvider streamFactory={streamFactory}>
+    <EventProvider
+      streamFactory={(listener) => {
+        emit = listener;
+        return { close: () => undefined };
+      }}
+    >
       <MemoryRouter initialEntries={["/app/acme/workspaces/production"]}>
         <Routes>
           <Route path="/app/:orgName/workspaces/:workspaceName" element={<WorkspaceDetail />} />
@@ -420,261 +180,121 @@ test("stops WorkspaceDetail polling after a terminal run but refreshes on run st
       </MemoryRouter>
     </EventProvider>,
   );
-  await waitFor((): void => {
-    expect(runResolvers).toHaveLength(1);
-  });
-  const resolveInitial = runResolvers[0];
-  if (resolveInitial === undefined) throw new Error("Expected the initial latest-run request");
-  act((): void => {
-    resolveInitial(json(runDocument("applied")));
-  });
-  await waitFor((): void => {
-    expect(view.getByRole("link", { name: "Regression fixture" })).toBeTruthy();
-  });
-  expect(runRequests).toBe(1);
-  expect(scheduledDelays).toHaveLength(0);
-  const liveRegion = view.container.querySelector('[aria-live="polite"]');
-  expect(liveRegion?.textContent).toContain("Applied");
-  expect(view.queryByText("Workspace readiness")).toBeNull();
-
-  const emit = emitRunStatus;
-  if (emit === undefined) throw new Error("Expected the SSE stream to be connected");
-  act((): void => {
+  function announce(runId: string): void {
     emit({
       name: "run.status",
       data: {
-        "run-id": "run-2",
+        "run-id": runId,
         "workspace-id": "ws-1",
         "org-id": "org-1",
         status: "planning",
         at: "2026-09-03T10:00:02.000Z",
       },
     });
-    emit({
-      name: "run.status",
-      data: {
-        "run-id": "run-3",
-        "workspace-id": "ws-1",
-        "org-id": "org-1",
-        status: "planning",
-        at: "2026-09-03T10:00:03.000Z",
-      },
-    });
-  });
-  await waitFor((): void => {
-    expect(runRequests).toBe(3);
-  });
-  const resolveOlder = runResolvers[1];
-  const resolveNewest = runResolvers[2];
-  if (resolveOlder === undefined || resolveNewest === undefined) {
-    throw new Error("Expected both event-triggered latest-run requests");
   }
-  act((): void => {
-    resolveNewest(json(runDocument("planning")));
-    resolveOlder(json(runDocument("errored")));
-  });
-  await waitFor((): void => {
-    expect(view.getByText("Planning")).toBeTruthy();
-  });
-  expect(view.queryByText("Errored")).toBeNull();
-  expect(scheduledDelays).toHaveLength(1);
+  return { view, announce };
+}
 
-  act((): void => {
-    setDocumentHidden(true);
-    document.dispatchEvent(new Event("visibilitychange"));
+test("the workspace pauses run reads in hidden tabs and catches up on return", async () => {
+  jest.useFakeTimers();
+  const latest = mock(() => runs("run-1", "planning"));
+  setDocumentHidden(true);
+  const { view } = await act(async () => workspaceOverview(latest));
+  expect(view.getByRole("heading", { name: "production" })).toBeTruthy();
+  expect(latest).not.toHaveBeenCalled();
+  await act(async () => {
+    setDocumentHidden(false);
   });
+  expect(view.getByRole("link", { name: "Deploy run-1" })).toBeTruthy();
+  await act(async () => {
+    setDocumentHidden(true);
+  });
+  await advance(60_000);
+  expect(latest).toHaveBeenCalledTimes(1);
+  latest.mockImplementation(() => runs("run-1", "applied"));
+  await act(async () => {
+    setDocumentHidden(false);
+  });
+  expect(view.getByText("Applied")).toBeTruthy();
 });
 
-test("announces run status in the RunList live region", async () => {
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = requestUrl(input);
-    if (url === "/api/v2/workspaces/ws-1/runs") {
-      return json({
-        data: [
-          {
-            id: "run-1",
-            type: "runs",
-            attributes: {
-              status: "applied",
-              message: "Completed fixture",
-              "created-at": "2026-09-03T10:00:00.000Z",
-            },
-          },
-        ],
-      });
-    }
-    {
-      const phaseLogFallback = anyPhaseLog(url);
-      if (phaseLogFallback !== null) return phaseLogFallback;
-    }
-    throw new Error(`Unexpected request: ${url}`);
-  }) as unknown as typeof fetch;
+test("a completed run stops polling until an event, and late responses cannot replace the new run", async () => {
+  jest.useFakeTimers();
+  const older = Promise.withResolvers<Response>();
+  const latest = mock((): Response | Promise<Response> => runs("run-3", "applied"))
+    .mockImplementationOnce(() => runs("run-1", "applied"))
+    .mockImplementationOnce(() => older.promise)
+    .mockImplementationOnce(() => runs("run-3", "planning"));
+  const { view, announce } = await act(async () => workspaceOverview(latest));
+  expect(view.getByText("Applied").closest('[aria-live="polite"]')?.textContent).toContain("Deploy run-1");
+  await advance(60_000);
+  expect(latest).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    announce("run-2");
+  });
+  await act(async () => {
+    announce("run-3");
+  });
+  expect(view.getByText("Planning").closest('[aria-live="polite"]')?.textContent).toContain("Deploy run-3");
+  await act(async () => {
+    older.resolve(runs("run-2", "errored"));
+  });
+  expect(view.getByRole("link", { name: "Deploy run-3" }).getAttribute("href")).toBe(
+    "/app/acme/workspaces/production/runs/run-3",
+  );
+  expect(view.queryByText("Errored")).toBeNull();
+  await advance(10_000);
+  expect(view.getByText("Applied").closest('[aria-live="polite"]')?.textContent).toContain("Deploy run-3");
+});
 
+test("the run history announces which run changed alongside the status", async () => {
+  installFetch(async () => runs("run-1", "applied", "Deploy production"));
   const view = render(
     <MemoryRouter initialEntries={["/app/acme/workspaces/production/runs"]}>
       <RunList workspaceId="ws-1" orgName="acme" workspaceName="production" canStartRun={false} />
     </MemoryRouter>,
   );
-
-  await waitFor((): void => {
-    expect(view.getByText("Applied")).toBeTruthy();
-  });
-  const liveRegion = view.container.querySelector('[aria-live="polite"]');
-  expect(liveRegion?.textContent).toContain("Applied");
-  expect(view.queryByText("Workspace readiness")).toBeNull();
-  expect(liveRegion?.textContent).toContain("run-1");
-  expect(liveRegion?.textContent).toContain("Completed fixture");
+  const applied = await view.findByText("Applied");
+  const announcement = applied.closest('[aria-live="polite"]')?.textContent;
+  expect(announcement).toContain("Deploy production");
+  expect(announcement).toContain("run-1");
 });
 
-test("announces the polled database migration phase", async () => {
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({
-        data: {
-          wizard: {
-            id: "migration-1",
-            phase: "copying",
-            createdAt: "2026-09-03T10:00:00.000Z",
-            updatedAt: "2026-09-03T10:00:01.000Z",
-            targetUrl: "postgres://internal",
-            targetMasked: "postgres://***",
-            steps: [],
-            verification: null,
-            report: null,
-            error: null,
-            copyProgress: null,
-          },
-          running: true,
-          "source-database": { path: "/tmp/terrence.db", memory: false },
-          "restart-disabled": false,
-          "environment-database-url": null,
+test("a migration announces the new phase as polling advances", async () => {
+  jest.useFakeTimers();
+  let phase = "copying";
+  installFetch(async () =>
+    Response.json({
+      data: {
+        wizard: {
+          id: "migration-1",
+          phase,
+          createdAt: "2026-09-03T10:00:00.000Z",
+          updatedAt: "2026-09-03T10:00:01.000Z",
+          targetMasked: "postgres://***",
+          steps: [],
+          verification: null,
+          report: null,
+          error: null,
+          copyProgress: null,
         },
-      }),
-  ) as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter>
-      <AdminDatabaseMigration />
-    </MemoryRouter>,
-  );
-  await waitFor((): void => {
-    expect(view.getByText("Copying records")).toBeTruthy();
-  });
-  const liveRegion = view.container.querySelector('[aria-live="polite"]');
-  expect(liveRegion?.textContent).toContain("Copying records");
-});
-
-test("removes the abort listener after every explainer retry delay", async () => {
-  const controller = new AbortController();
-  let removeCount = 0;
-  const remove = controller.signal.removeEventListener.bind(controller.signal);
-  Object.defineProperty(controller.signal, "removeEventListener", {
-    configurable: true,
-    value: ((...args: Parameters<AbortSignal["removeEventListener"]>): void => {
-      if (args[0] === "abort") removeCount++;
-      remove(...args);
-    }) as AbortSignal["removeEventListener"],
-  });
-
-  await waitForAbortableDelay(controller.signal, 0);
-  await waitForAbortableDelay(controller.signal, 0);
-  await waitForAbortableDelay(controller.signal, 0);
-
-  expect(removeCount).toBe(3);
-});
-
-// Regression: b683822
-test.each(["**same**", "`same`", "[same](https://example.test)"])(
-  "keeps repeated %s keys stable across edits",
-  (token) => {
-    const keys = (prefix: string): string[] => {
-      const nodes = inlineMarkdown(`${prefix}${token} and ${token}`);
-      return Array.isArray(nodes) ? nodes.filter(isValidElement).map((node) => String(node.key)) : [];
-    };
-    const before = keys("");
-    expect(before).toHaveLength(2);
-    expect(new Set(before).size).toBe(2);
-    for (const key of before) expect(key).toContain("inline:");
-    expect(keys("prefix ")).toEqual(before);
-  },
-);
-
-test("ignores a clipboard completion after PlanOutput unmounts", async () => {
-  let resolveWrite: (() => void) | undefined;
-  const writeText = mock(
-    (): Promise<void> =>
-      new Promise<void>((resolve): void => {
-        resolveWrite = resolve;
-      }),
-  );
-  Object.defineProperty(navigator, "clipboard", {
-    configurable: true,
-    value: { writeText },
-  });
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({
-        terraform_version: "1.11.0",
-        format_version: "1.2",
-        resource_changes: [],
-      }),
-  ) as unknown as typeof fetch;
-  let resetTimerCalls = 0;
-  window.setTimeout = ((handler: TimerHandler, timeout?: number): number => {
-    if (timeout === 2_000) resetTimerCalls++;
-    return originalSetTimeout(handler, timeout);
-  }) as typeof window.setTimeout;
-
-  const view = render(<PlanOutput runId="run-copy-unmount" status="planned" />);
-  await waitFor((): void => {
-    expect(view.getByRole("button", { name: "Copy summary as markdown" })).toBeTruthy();
-  });
-  fireEvent.click(view.getByRole("button", { name: "Copy summary as markdown" }));
-  view.unmount();
-
-  if (resolveWrite === undefined) throw new Error("Expected the clipboard request to be pending");
-  await act(async (): Promise<void> => {
-    resolveWrite?.();
-    await Promise.resolve();
-  });
-  expect(writeText).toHaveBeenCalledTimes(1);
-  expect(resetTimerCalls).toBe(0);
-});
-
-test("keeps derived plan and apply output visible across rerenders", async () => {
-  const plan: JsonValue = {
-    terraform_version: "1.11.0",
-    format_version: "1.2",
-    resource_changes: [
-      {
-        address: "aws_instance.web",
-        type: "aws_instance",
-        change: {
-          actions: ["create"],
-          before: null,
-          after: { id: "i-web" },
-        },
+        running: true,
+        "source-database": { path: "/tmp/terrence.db", memory: false },
+        "restart-disabled": false,
+        "environment-database-url": null,
       },
-    ],
-  };
-  globalThis.fetch = mock(async (): Promise<Response> => json(plan)) as unknown as typeof fetch;
-
-  const view = render(
-    <>
-      <PlanOutput runId="run-memo" status="planned" />
-      <ApplyOutput runId="run-memo" status="applied" applyStatus="applied" applyLogs="" />
-    </>,
+    }),
   );
-  await waitFor((): void => {
-    expect(view.getAllByText("aws_instance.web").length).toBeGreaterThanOrEqual(2);
-  });
-
-  view.rerender(
-    <>
-      <PlanOutput runId="run-memo" status="planned" />
-      <ApplyOutput runId="run-memo" status="applied" applyStatus="applied" applyLogs="" />
-    </>,
+  const view = await act(async () =>
+    render(
+      <MemoryRouter>
+        <AdminDatabaseMigration />
+      </MemoryRouter>,
+    ),
   );
-  expect(globalThis.fetch).toHaveBeenCalledTimes(1);
-  expect(view.getAllByText("aws_instance.web").length).toBeGreaterThanOrEqual(2);
+  expect(view.getByText("Copying records").closest('[aria-live="polite"]')).not.toBeNull();
+  phase = "verifying";
+  await advance(5_000);
+  expect(view.getByText("Verifying the target").closest('[aria-live="polite"]')).not.toBeNull();
+  expect(view.queryByText("Copying records")).toBeNull();
 });

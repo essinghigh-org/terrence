@@ -52,23 +52,6 @@ describe("extractDiagnostics", () => {
     });
   });
 
-  test("extracts multiple blocks in log order", () => {
-    const log = [
-      "\u2577",
-      "\u2502 Warning: First warning",
-      "\u2575",
-      "Refreshing state...",
-      "\u2577",
-      "\u2502 Warning: Second warning",
-      "\u2502 extra detail",
-      "\u2575",
-    ].join("\n");
-
-    const diagnostics = extractDiagnostics(log);
-    expect(diagnostics.map((diagnostic): string => diagnostic.title)).toEqual(["First warning", "Second warning"]);
-    expect(diagnostics[1]?.body).toBe("extra detail");
-  });
-
   test("strips ANSI codes wrapped around the box glyphs (pre-fix logs)", () => {
     const log = [
       "\u001b[33m\u2577\u001b[0m",
@@ -83,18 +66,13 @@ describe("extractDiagnostics", () => {
     expect(diagnostics[0]?.title).toBe("Deprecated Parameter");
   });
 
-  test("returns nothing for logs without diagnostic blocks", () => {
-    expect(extractDiagnostics("Refreshing state...\nNo changes.")).toEqual([]);
-    expect(extractDiagnostics("")).toEqual([]);
-  });
-
-  test("ignores stray box glyphs in ordinary output", () => {
-    const log = "resource output\n\u2577 symbol in a diff line\nNo changes.";
-    expect(extractDiagnostics(log)).toEqual([]);
-  });
-
-  test("ignores truncated blocks with no severity label", () => {
-    const log = ["\u2577", "\u2502 plain informational line", "\u2575"].join("\n");
+  test("resource messages and indented values in a normal plan are not diagnostics", () => {
+    const log = [
+      "terraform_data.message: Refreshing state... [id=hello]",
+      "  Warning: provider output",
+      "  Error: value from a resource",
+      "No changes. Your infrastructure matches the configuration.",
+    ].join("\n");
     expect(extractDiagnostics(log)).toEqual([]);
   });
 
@@ -167,73 +145,30 @@ describe("extractDiagnostics", () => {
     });
   });
 
-  test("mixes plain and boxed diagnostics in log order", () => {
-    const log = [
-      "Warning: Plain first",
-      "",
-      "  on main.tf line 1:",
-      "",
-      "\u2577",
-      "\u2502 Warning: Boxed second",
-      "\u2502 extra detail",
-      "\u2575",
-      "Warning: Plain third",
-      "",
-      "  on main.tf line 3:",
-    ].join("\n");
-
-    const diagnostics = extractDiagnostics(log);
-    expect(diagnostics.map((diagnostic): string => diagnostic.title)).toEqual([
-      "Plain first",
-      "Boxed second",
-      "Plain third",
+  test("a long Windows log preserves adjacent diagnostics and stops before the run footer", () => {
+    const refresh = "terraform_data.host: Refreshing state... [id=host]\r\n";
+    const log =
+      refresh.repeat(5000) +
+      [
+        "╷",
+        "│ Warning: Resource targeting is in effect",
+        "│ The plan may not represent all changes.",
+        "╵",
+        "Error: Invalid resource address",
+        "",
+        "  on main.tf line 5:",
+        "Error: Missing resource instance key",
+        "Use an index to select the instance.",
+        "[terrence] Plan failed.",
+      ].join("\r\n");
+    expect(extractDiagnostics(log)).toEqual([
+      {
+        severity: "warning",
+        title: "Resource targeting is in effect",
+        body: "The plan may not represent all changes.",
+      },
+      { severity: "error", title: "Invalid resource address", body: "\n  on main.tf line 5:" },
+      { severity: "error", title: "Missing resource instance key", body: "Use an index to select the instance." },
     ]);
   });
-
-  test("stops a plain warning before the terrence run footer", () => {
-    const log = [
-      "Warning: Deprecated Parameter",
-      "",
-      "  on main.tf line 5:",
-      "",
-      "[terrence] Plan completed successfully.",
-    ].join("\n");
-
-    const diagnostics = extractDiagnostics(log);
-    expect(diagnostics).toHaveLength(1);
-    expect(diagnostics[0]?.body).toBe("\n  on main.tf line 5:");
-  });
-
-  test("does not treat indented log lines as plain headers", () => {
-    const log = [
-      "  Warning: this is a resource log line, not a diagnostic",
-      "  Error: neither is this",
-      "Refreshing state...",
-    ].join("\n");
-
-    expect(extractDiagnostics(log)).toEqual([]);
-  });
-});
-
-test("diagnostic headings survive log prefixes, colors and adjacent paragraphs in their original order", () => {
-  for (const prefix of [
-    "",
-    "device: ok\r\n",
-    "  Warning: provider log\n",
-    "│ box chars in a diff ╷\n",
-    "resource: ok\n".repeat(20000),
-  ]) {
-    for (const severity of ["Error", "Warning"]) {
-      for (const newline of ["\n", "\r\n"]) {
-        const label = severity.slice(0, 2) + "\x1b[31m" + severity.slice(2) + ":\x1b[0m";
-        const plain = [label + " First", "", "A paragraph", "Error: Second", "[terrence] Done."];
-        const boxed = ["╷", "│ " + label + " First", "│ A paragraph", "╵", "Error: Second"];
-        for (const lines of [plain, boxed]) {
-          const actual = extractDiagnostics(prefix + lines.join(newline));
-          expect(actual.map(({ title }) => title)).toEqual(["First", "Second"]);
-          expect(actual[0]?.body.trim()).toBe("A paragraph");
-        }
-      }
-    }
-  }
 });

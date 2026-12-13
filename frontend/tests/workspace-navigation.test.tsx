@@ -1,30 +1,58 @@
-import { afterEach, expect, mock, test } from "bun:test";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, expect, test } from "bun:test";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 
 import { Layout } from "../src/components/Layout";
-import { WorkspaceDetail } from "../src/views/WorkspaceDetail";
-import { isString } from "../src/lib/type-guards";
+import { WorkspaceDetail, type WorkspaceSection } from "../src/views/WorkspaceDetail";
+import { isRecord, isString } from "../src/lib/type-guards";
 import { getRecentWorkspaces, recordWorkspaceVisit } from "../src/lib/workspace-shortcuts";
 import { formatDateTime } from "../src/lib/utils";
 import type { JsonObject, JsonValue } from "../src/lib/json";
 
 const originalFetch = globalThis.fetch;
+const org = "/api/v2/organizations/acme";
+const production = `${org}/workspaces/production`;
+const staging = `${org}/workspaces/staging`;
+const workspaceUrl = "/api/v2/workspaces/ws-1";
+const overview = "/app/acme/workspaces/production";
 
-const json = (data: JsonValue): Response =>
-  new Response(JSON.stringify(data), {
-    headers: { "Content-Type": "application/vnd.api+json" },
+afterEach((): void => {
+  globalThis.fetch = originalFetch;
+});
+
+function serve(handler: (url: string, method: string, init: RequestInit) => Response | Promise<Response>) {
+  const reads: string[] = [];
+  const writes: string[] = [];
+  const fetchMock = async (input: string | URL | Request, init: RequestInit = {}) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const method = init.method ?? "GET";
+    if (method === "GET") reads.push(url);
+    else writes.push(`${method} ${url}`);
+    return handler(url, method, init);
+  };
+  globalThis.fetch = Object.assign(fetchMock, originalFetch);
+  return { reads, writes };
+}
+
+function serveLayout() {
+  serve((url) => {
+    if (url === "/api/v2/account/details") return Response.json({ data: { attributes: { username: "alice" } } });
+    if (url === "/api/v2/projects/prj-1")
+      return Response.json({ data: { id: "prj-1", attributes: { name: "Default Project" } } });
+    if (url.startsWith("/api/v2/organizations?")) return Response.json({ data: [] });
+    throw new Error(`Unexpected request: ${url}`);
   });
+}
 
-const getUrl = (input: string | URL | Request): string =>
-  isString(input) ? input : input instanceof URL ? input.toString() : input.url;
+function workspace(attributes: JsonObject = {}) {
+  return Response.json({ data: { id: "ws-1", attributes: { name: "production", ...attributes } } });
+}
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((complete): void => {
-    resolve = complete;
-  });
-  return { promise, resolve };
+function requestBody(init: RequestInit): JsonObject {
+  if (!isString(init.body)) throw new Error("Missing request body");
+  const body: JsonValue = JSON.parse(init.body);
+  if (!isRecord(body)) throw new Error("Expected a JSON object");
+  return body;
 }
 
 function CurrentLocation(): React.JSX.Element {
@@ -38,13 +66,34 @@ function CurrentLocation(): React.JSX.Element {
   );
 }
 
-afterEach((): void => {
-  cleanup();
-  localStorage.clear();
-  globalThis.fetch = originalFetch;
-});
+function renderWorkspace(section: WorkspaceSection, suffix = "", initial = overview + suffix) {
+  return render(
+    <MemoryRouter initialEntries={[initial]}>
+      <CurrentLocation />
+      <Routes>
+        <Route
+          path={`/app/:orgName/workspaces/:workspaceName${suffix}`}
+          element={<WorkspaceDetail section={section} />}
+        />
+        <Route path="/app/:orgName/workspaces" element={<p>Organization workspaces</p>} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+
+function renderWorkspaceSwitch() {
+  return render(
+    <MemoryRouter initialEntries={[overview]}>
+      <Link to="/app/acme/workspaces/staging">Open staging</Link>
+      <Routes>
+        <Route path="/app/:orgName/workspaces/:workspaceName" element={<WorkspaceDetail section="overview" />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
 
 test("uses a persisted, route-aware workspace settings sidebar", async () => {
+  serveLayout();
   const view = render(
     <MemoryRouter initialEntries={["/app/acme/workspaces/production/settings/general"]}>
       <Routes>
@@ -95,56 +144,26 @@ test("uses a persisted, route-aware workspace settings sidebar", async () => {
 });
 
 test("ignores an aborted workspace response after the route changes", async () => {
-  const production = deferred<Response>();
-  const staging = deferred<Response>();
-  let productionSignal: AbortSignal | null = null;
-  const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
-    if (url === "/api/v2/organizations/acme/workspaces/production") {
-      productionSignal = init?.signal ?? null;
-      return production.promise;
+  const pending = Promise.withResolvers<Response>();
+  const started = Promise.withResolvers<AbortSignal | null | undefined>();
+  const { reads } = serve((url, _method, init) => {
+    if (url === production) {
+      started.resolve(init.signal);
+      return pending.promise;
     }
-    if (url === "/api/v2/organizations/acme/workspaces/staging") return staging.promise;
-    if (url === "/api/v2/workspaces/ws-staging/runs?page[size]=1") return json({ data: [] });
+    if (url === staging) return Response.json({ data: { id: "ws-staging", attributes: { name: "staging" } } });
+    if (url === "/api/v2/workspaces/ws-staging/runs?page[size]=1") return Response.json({ data: [] });
     throw new Error(`Unexpected request: ${url}`);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/production"]}>
-      <Link to="/app/acme/workspaces/staging">Open staging</Link>
-      <Routes>
-        <Route path="/app/:orgName/workspaces/:workspaceName" element={<WorkspaceDetail section="overview" />} />
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(productionSignal).not.toBeNull();
-  });
+  const view = renderWorkspaceSwitch();
+  const signal = await started.promise;
+  expect(signal?.aborted).toBe(false);
   fireEvent.click(view.getByRole("link", { name: "Open staging" }));
-  await waitFor((): void => {
-    expect(
-      fetchMock.mock.calls.some(
-        ([input]): boolean =>
-          (isString(input) ? input : input instanceof URL ? input.toString() : input.url) ===
-          "/api/v2/organizations/acme/workspaces/staging",
-      ),
-    ).toBe(true);
-  });
-  await act(async (): Promise<void> => {
-    staging.resolve(json({ data: { id: "ws-staging", attributes: { name: "staging" } } }));
-  });
-  await waitFor((): void => {
-    expect(view.getByRole("heading", { name: "staging" })).toBeTruthy();
-  });
-  expect(productionSignal!.aborted).toBe(true);
-
-  await act(async (): Promise<void> => {
-    production.resolve(json({ data: { id: "ws-production", attributes: { name: "production" } } }));
-    await new Promise<void>((resolve): void => {
-      window.setTimeout(resolve, 0);
-    });
+  await view.findByRole("heading", { name: "staging" });
+  expect(reads).toContain(staging);
+  expect(signal?.aborted).toBe(true);
+  await act(async () => {
+    pending.resolve(workspace());
   });
   expect(view.getByRole("heading", { name: "staging" })).toBeTruthy();
   expect(view.queryByRole("heading", { name: "production" })).toBeNull();
@@ -152,185 +171,86 @@ test("ignores an aborted workspace response after the route changes", async () =
 
 test("renders before the latest run finishes and ignores an aborted run response", async () => {
   const createdAt = new Date(Date.now() - 5 * 60_000).toISOString();
-  const productionRun = deferred<Response>();
-  const stagingRun = deferred<Response>();
-  let productionRunSignal: AbortSignal | null = null;
-  const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
-    if (url === "/api/v2/organizations/acme/workspaces/production") {
-      return json({ data: { id: "ws-production", attributes: { name: "production" } } });
-    }
-    if (url === "/api/v2/organizations/acme/workspaces/staging") {
-      return json({ data: { id: "ws-staging", attributes: { name: "staging" } } });
-    }
-    if (url === "/api/v2/workspaces/ws-production/runs?page[size]=1") {
-      productionRunSignal = init?.signal ?? null;
+  const productionRun = Promise.withResolvers<Response>();
+  const stagingRun = Promise.withResolvers<Response>();
+  const started = Promise.withResolvers<AbortSignal | null | undefined>();
+  serve((url, _method, init) => {
+    if (url === production) return workspace();
+    if (url === staging) return Response.json({ data: { id: "ws-staging", attributes: { name: "staging" } } });
+    if (url === `${workspaceUrl}/runs?page[size]=1`) {
+      started.resolve(init.signal);
       return productionRun.promise;
     }
     if (url === "/api/v2/workspaces/ws-staging/runs?page[size]=1") return stagingRun.promise;
     throw new Error(`Unexpected request: ${url}`);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/production"]}>
-      <Link to="/app/acme/workspaces/staging">Open staging</Link>
-      <Routes>
-        <Route path="/app/:orgName/workspaces/:workspaceName" element={<WorkspaceDetail section="overview" />} />
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(view.getByRole("heading", { name: "production" })).toBeTruthy();
-    expect(productionRunSignal).not.toBeNull();
-  });
+  const view = renderWorkspaceSwitch();
+  const signal = await started.promise;
+  expect(signal?.aborted).toBe(false);
+  await view.findByRole("heading", { name: "production" });
   expect(view.getByText("Loading run history…")).toBeTruthy();
-  expect(view.getByRole("link", { name: "View runs" }).getAttribute("href")).toBe(
-    "/app/acme/workspaces/production/runs",
-  );
+  expect(view.getByRole("link", { name: "View runs" }).getAttribute("href")).toBe(`${overview}/runs`);
 
   fireEvent.click(view.getByRole("link", { name: "Open staging" }));
-  await waitFor((): void => {
-    expect(view.getByRole("heading", { name: "staging" })).toBeTruthy();
-  });
-  expect(productionRunSignal!.aborted).toBe(true);
-
-  await act(async (): Promise<void> => {
+  await view.findByRole("heading", { name: "staging" });
+  expect(signal?.aborted).toBe(true);
+  await act(async () => {
     stagingRun.resolve(
-      json({
-        data: [
-          {
-            id: "run-staging",
-            attributes: { status: "planned_and_finished", "created-at": createdAt },
-          },
-        ],
+      Response.json({
+        data: [{ id: "run-staging", attributes: { status: "planned_and_finished", "created-at": createdAt } }],
       }),
     );
   });
-  await waitFor((): void => {
-    expect(view.getByRole("link", { name: "run-staging" })).toBeTruthy();
-  });
+  await view.findByRole("link", { name: "run-staging" });
   const latestRunTime = view.getByText("5 minutes ago");
   expect(latestRunTime.getAttribute("dateTime")).toBe(createdAt);
   expect(latestRunTime.getAttribute("title")).toBe(formatDateTime(createdAt));
 
-  await act(async (): Promise<void> => {
-    productionRun.resolve(
-      json({
-        data: [{ id: "run-production", attributes: { status: "applied" } }],
-      }),
-    );
-    await new Promise<void>((resolve): void => {
-      window.setTimeout(resolve, 0);
-    });
+  await act(async () => {
+    productionRun.resolve(Response.json({ data: [{ id: "run-production", attributes: { status: "applied" } }] }));
   });
   expect(view.getByRole("link", { name: "run-staging" })).toBeTruthy();
   expect(view.queryByRole("link", { name: "run-production" })).toBeNull();
 });
 
-test("blocks update-only settings when can-update is false", async () => {
-  const requestedUrls: string[] = [];
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
-    requestedUrls.push(url);
-    if (url === "/api/v2/organizations/acme/workspaces/production") {
-      return json({
-        data: {
-          id: "ws-1",
-          attributes: {
-            name: "production",
-            permissions: { "can-update": false },
-          },
-        },
-      });
-    }
+test.each([
+  { section: "notifications", control: "Add notification" },
+  { section: "run-triggers", control: "Add trigger" },
+  { section: "ssh-key", control: "Save assignment" },
+  { section: "team-access", control: "Add team" },
+] as const)("blocks $section settings when can-update is false", async ({ section, control }) => {
+  const { reads, writes } = serve((url) => {
+    if (url === production) return workspace({ permissions: { "can-update": false } });
     throw new Error(`Unexpected request: ${url}`);
-  }) as unknown as typeof fetch;
-
-  const settings = [
-    { section: "notifications", control: "Add notification" },
-    { section: "run-triggers", control: "Add trigger" },
-    { section: "ssh-key", control: "Save assignment" },
-    { section: "team-access", control: "Add team" },
-  ] as const;
-  for (const setting of settings) {
-    const view = render(
-      <MemoryRouter initialEntries={[`/app/acme/workspaces/production/settings/${setting.section}`]}>
-        <Routes>
-          <Route
-            path="/app/:orgName/workspaces/:workspaceName/settings/:setting"
-            element={<WorkspaceDetail section={setting.section} />}
-          />
-        </Routes>
-      </MemoryRouter>,
-    );
-    await waitFor((): void => {
-      expect(view.getByText("Workspace administrator access required")).toBeTruthy();
-    });
-    expect(view.queryByRole("button", { name: setting.control })).toBeNull();
-    view.unmount();
-  }
-
-  expect(requestedUrls).toEqual(settings.map((): string => "/api/v2/organizations/acme/workspaces/production"));
+  });
+  const view = renderWorkspace(section, `/settings/${section}`);
+  await view.findByText("Workspace administrator access required");
+  expect(view.queryByRole("button", { name: control })).toBeNull();
+  expect(reads).toEqual([production]);
+  expect(writes).toEqual([]);
 });
 
-test("fails closed when update permission is missing from readable settings", async () => {
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
-    if (url === "/api/v2/organizations/acme/workspaces/production") {
-      return json({
-        data: {
-          id: "ws-1",
-          attributes: { name: "production", permissions: {} },
-        },
-      });
-    }
+test.each([
+  { section: "health", control: "Save health settings" },
+  { section: "vcs", control: "Connect repository" },
+] as const)("keeps $section readable without update permission", async ({ section, control }) => {
+  const { writes } = serve((url) => {
+    if (url === production) return workspace({ permissions: {} });
     throw new Error(`Unexpected request: ${url}`);
-  }) as unknown as typeof fetch;
-
-  for (const setting of [
-    { section: "health", control: "Save health settings" },
-    { section: "vcs", control: "Connect repository" },
-  ] as const) {
-    const view = render(
-      <MemoryRouter initialEntries={[`/app/acme/workspaces/production/settings/${setting.section}`]}>
-        <Routes>
-          <Route
-            path="/app/:orgName/workspaces/:workspaceName/settings/:setting"
-            element={<WorkspaceDetail section={setting.section} />}
-          />
-        </Routes>
-      </MemoryRouter>,
-    );
-    await waitFor((): void => {
-      expect((view.getByRole("button", { name: setting.control }) as HTMLButtonElement).disabled).toBe(true);
-    });
-    view.unmount();
-  }
+  });
+  const view = renderWorkspace(section, `/settings/${section}`);
+  const button = await view.findByRole("button", { name: control });
+  expect(button.matches(":disabled")).toBeTrue();
+  fireEvent.click(button);
+  expect(writes).toEqual([]);
 });
 
 test("keeps workspace variables readable without mutation permission", async () => {
-  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
-    if (url === "/api/v2/organizations/acme/workspaces/production") {
-      return json({
-        data: {
-          id: "ws-1",
-          attributes: {
-            name: "production",
-            permissions: {
-              "can-read-variable": true,
-              "can-update-variable": false,
-            },
-          },
-        },
-      });
-    }
-    if (url === "/api/v2/workspaces/ws-1/vars?page[size]=100") {
-      return json({
+  const { writes } = serve((url) => {
+    if (url === production)
+      return workspace({ permissions: { "can-read-variable": true, "can-update-variable": false } });
+    if (url === `${workspaceUrl}/vars?page[size]=100`)
+      return Response.json({
         data: [
           {
             id: "var-1",
@@ -345,513 +265,221 @@ test("keeps workspace variables readable without mutation permission", async () 
           },
         ],
       });
-    }
     throw new Error(`Unexpected request: ${url}`);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/production/variables"]}>
-      <Routes>
-        <Route
-          path="/app/:orgName/workspaces/:workspaceName/variables"
-          element={<WorkspaceDetail section="variables" />}
-        />
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(view.getByText("region")).toBeTruthy();
-  });
+  const view = renderWorkspace("variables", "/variables");
+  await view.findByText("region");
   expect(view.getByText("You can view variables, but you do not have permission to change them.")).toBeTruthy();
-  expect(view.queryByRole("button", { name: "Add variable" })).toBeNull();
-  expect(view.queryByRole("button", { name: "Edit" })).toBeNull();
-  expect(view.queryByRole("button", { name: "Delete" })).toBeNull();
+  for (const name of ["Add variable", "Edit", "Delete"]) expect(view.queryByRole("button", { name })).toBeNull();
   expect(view.queryByRole("columnheader", { name: "Actions" })).toBeNull();
+  expect(writes).toEqual([]);
 });
 
-test("keeps the current settings route in sync after renaming a workspace", async () => {
-  const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
-    const workspace = {
-      id: "ws-1",
-      attributes: {
-        name: url.endsWith("/renamed") ? "renamed" : "production",
-        permissions: { "can-update": true },
-      },
-    };
-    if (
-      url === "/api/v2/organizations/acme/workspaces/production" ||
-      url === "/api/v2/organizations/acme/workspaces/renamed"
-    ) {
-      return json({ data: workspace });
+test("renaming a workspace preserves its settings route, query and fragment", async () => {
+  const renamed = `${org}/workspaces/renamed`;
+  const permissions = { "can-update": true };
+  const patches: JsonObject[] = [];
+  const { reads, writes } = serve((url, method, init) => {
+    if (url === production) return workspace({ permissions });
+    if (url === renamed) return workspace({ name: "renamed", permissions });
+    if (url === org) return Response.json({ data: { attributes: { "default-iac-binary": "terraform" } } });
+    if (url.startsWith(`${org}/workspaces?`) || url === `${workspaceUrl}/relationships/remote-state-consumers`)
+      return Response.json({ data: [] });
+    if (url === workspaceUrl && method === "PATCH") {
+      const { data } = requestBody(init);
+      if (!isRecord(data)) throw new Error("Expected workspace");
+      const { attributes } = data;
+      if (!isRecord(attributes)) throw new Error("Expected workspace settings");
+      patches.push(attributes);
+      return workspace({ ...attributes, permissions });
     }
-    if (url === "/api/v2/workspaces/ws-1" && init?.method === "PATCH") {
-      // SAFETY: the request body was JSON.stringify'd by the caller before fetch.
-      const body = JSON.parse(init.body as string) as {
-        data: { attributes: JsonObject };
-      };
-      return json({
-        data: {
-          ...workspace,
-          attributes: { ...workspace.attributes, ...body.data.attributes },
-        },
-      });
-    }
-    throw new Error(`Unexpected request: ${url}`);
+    throw new Error(`Unexpected request: ${method} ${url}`);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/production/settings/general?from=test#advanced"]}>
-      <CurrentLocation />
-      <Routes>
-        <Route
-          path="/app/:orgName/workspaces/:workspaceName/settings/general"
-          element={<WorkspaceDetail section="settings" />}
-        />
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(view.getByText("General settings")).toBeTruthy();
-  });
+  const view = renderWorkspace("settings", "/settings/general", `${overview}/settings/general?from=test#advanced`);
+  await view.findByText("General settings");
   fireEvent.input(view.getByLabelText("Name"), { target: { value: "renamed" } });
-  await act(async (): Promise<void> => {
-    const form = view.getByRole("button", { name: "Save settings" }).closest("form");
-    if (form !== null) fireEvent.submit(form);
+  fireEvent.click(view.getByRole("button", { name: "Save settings" }));
+  await waitFor(() => {
+    expect(view.getByRole("link", { name: "renamed" }).getAttribute("href")).toBe("/app/acme/workspaces/renamed");
   });
-
-  await waitFor((): void => {
-    expect(
-      fetchMock.mock.calls.some(
-        ([input]): boolean =>
-          (isString(input) ? input : input instanceof URL ? input.toString() : input.url) ===
-          "/api/v2/organizations/acme/workspaces/renamed",
-      ),
-    ).toBe(true);
-  });
-  expect(view.getByRole("link", { name: "renamed" }).getAttribute("href")).toBe("/app/acme/workspaces/renamed");
+  expect(writes).toEqual([`PATCH ${workspaceUrl}`]);
+  expect(patches[0]).toMatchObject({ name: "renamed" });
+  expect(reads).toContain(renamed);
   expect(view.getByLabelText("Current location").textContent).toBe(
     "/app/acme/workspaces/renamed/settings/general?from=test#advanced",
   );
 });
 
 test("renders controlled workspace sections with current resources and project context", async () => {
-  const project = deferred<Response>();
-  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
-    if (url === "/api/v2/organizations/acme/workspaces/production") {
-      return json({
+  const project = Promise.withResolvers<Response>();
+  serve((url) => {
+    if (url === production)
+      return Response.json({
         data: {
           id: "ws-1",
           attributes: {
             name: "production",
             locked: false,
             "terraform-version": "1.9.3",
-            "vcs-repo": {
-              identifier: "acme/infrastructure",
-              "github-app-installation-id": "ghain-1",
-            },
+            "vcs-repo": { identifier: "acme/infrastructure", "github-app-installation-id": "ghain-1" },
             "working-directory": "modules/network",
             "iac-binary": "tofu",
-            permissions: {
-              "can-queue-run": true,
-              "can-read-state-versions": true,
-            },
+            permissions: { "can-queue-run": true, "can-read-state-versions": true },
           },
-          relationships: {
-            project: { data: { id: "prj-1", type: "projects" } },
-          },
+          relationships: { project: { data: { id: "prj-1", type: "projects" } } },
         },
       });
-    }
-    if (url === "/api/v2/workspaces/ws-1/runs?page[size]=1") {
-      return json({
-        data: [
-          {
-            id: "run-1",
-            attributes: {
-              status: "planned_and_finished",
-            },
-          },
-        ],
-      });
-    }
-    if (url === "/api/v2/projects/prj-1") {
-      return project.promise;
-    }
-    if (url.startsWith("/api/v2/workspaces/ws-1/resources?")) {
-      return json({
+    if (url === `${workspaceUrl}/runs?page[size]=1`)
+      return Response.json({ data: [{ id: "run-1", attributes: { status: "planned_and_finished" } }] });
+    if (url === "/api/v2/projects/prj-1") return project.promise;
+    if (url.startsWith(`${workspaceUrl}/resources?`))
+      return Response.json({
         data: [
           {
             id: "resource-1",
-            attributes: {
-              address: "aws_instance.web",
-              provider: "aws",
-              "provider-type": "aws_instance",
-            },
+            attributes: { address: "aws_instance.web", provider: "aws", "provider-type": "aws_instance" },
           },
         ],
       });
-    }
-    if (url === "/api/v2/workspaces/ws-1/current-state-version-outputs") {
-      return json({ data: [] });
-    }
+    if (url === `${workspaceUrl}/current-state-version-outputs`) return Response.json({ data: [] });
     throw new Error(`Unexpected request: ${url}`);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/production"]}>
-      <Routes>
-        <Route path="/app/:orgName/workspaces/:workspaceName" element={<WorkspaceDetail section="overview" />} />
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(view.getByText("Workspace details")).toBeTruthy();
-  });
+  const view = renderWorkspace("overview");
+  await view.findByText("Workspace details");
   expect(view.queryByRole("navigation", { name: "Workspace sections" })).toBeNull();
   expect(view.getByRole("link", { name: "Workspaces" }).getAttribute("href")).toBe("/app/acme/workspaces");
-  expect(view.getByRole("link", { name: "New run" }).getAttribute("href")).toBe(
-    "/app/acme/workspaces/production/runs?new-run=true",
-  );
+  expect(view.getByRole("link", { name: "New run" }).getAttribute("href")).toBe(`${overview}/runs?new-run=true`);
   expect(view.getByRole("link", { name: "Open GitHub repository acme/infrastructure" }).getAttribute("href")).toBe(
     "https://github.com/acme/infrastructure",
   );
   expect(view.getByText("modules/network")).toBeTruthy();
   expect(view.getByText("OpenTofu")).toBeTruthy();
   expect(view.getByText("Loading project…")).toBeTruthy();
-  await act(async (): Promise<void> => {
-    project.resolve(json({ data: { id: "prj-1", attributes: { name: "Platform foundation" } } }));
+  await act(async () => {
+    project.resolve(Response.json({ data: { id: "prj-1", attributes: { name: "Platform foundation" } } }));
   });
-  await waitFor((): void => {
-    expect(view.getByText("aws_instance.web")).toBeTruthy();
-    expect(view.getByRole("link", { name: "Platform foundation" }).getAttribute("href")).toBe(
-      "/app/acme/projects/prj-1",
-    );
-  });
+  await view.findByText("aws_instance.web");
+  const link = await view.findByRole("link", { name: "Platform foundation" });
+  expect(link.getAttribute("href")).toBe("/app/acme/projects/prj-1");
 });
 
 test("passes workspace run-task permission into the routed settings section", async () => {
-  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
-    if (url === "/api/v2/organizations/acme/workspaces/production") {
-      return json({
-        data: {
-          id: "ws-1",
-          attributes: {
-            name: "production",
-            permissions: { "can-manage-run-tasks": true },
-          },
-        },
-      });
-    }
-    if (url === "/api/v2/workspaces/ws-1/runs?page[size]=1") return json({ data: [] });
-    if (url === "/api/v2/organizations/acme/run-tasks") return json({ data: [] });
-    if (url === "/api/v2/workspaces/ws-1/run-tasks") return json({ data: [] });
+  const { reads } = serve((url) => {
+    if (url === production) return workspace({ permissions: { "can-manage-run-tasks": true } });
+    if (url === `${org}/run-tasks` || url === `${workspaceUrl}/run-tasks`) return Response.json({ data: [] });
     throw new Error(`Unexpected request: ${url}`);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/production/settings/tasks"]}>
-      <Routes>
-        <Route
-          path="/app/:orgName/workspaces/:workspaceName/settings/tasks"
-          element={<WorkspaceDetail section="run-tasks" />}
-        />
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(view.getByRole("button", { name: "Attach run task" })).toBeTruthy();
-  });
-  await waitFor((): void => {
-    expect(
-      fetchMock.mock.calls.some(
-        ([input]): boolean =>
-          (isString(input) ? input : input instanceof URL ? input.toString() : input.url) ===
-          "/api/v2/organizations/acme/run-tasks",
-      ),
-    ).toBe(true);
-  });
+  const view = renderWorkspace("run-tasks", "/settings/tasks");
+  await view.findByRole("button", { name: "Attach run task" });
+  expect(reads).toContain(`${org}/run-tasks`);
+  expect(reads).toContain(`${workspaceUrl}/run-tasks`);
 });
 
-test("returns to the organization workspace list after deleting a workspace", async () => {
-  const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
-    if (url === "/api/v2/organizations/acme/workspaces/production") {
-      return json({
-        data: {
-          id: "ws-1",
-          attributes: {
-            name: "production",
-            permissions: { "can-force-delete": true },
-          },
-        },
-      });
-    }
-    if (url === "/api/v2/workspaces/ws-1/runs?page[size]=1") return json({ data: [] });
-    if (url === "/api/v2/workspaces/ws-1" && init?.method === "DELETE") {
-      return new Response(null, { status: 204 });
-    }
-    throw new Error(`Unexpected request: ${url}`);
+test("deletion requires the current workspace name and returns to the organization list", async () => {
+  const { writes } = serve((url, method) => {
+    if (url === production) return workspace({ permissions: { "can-force-delete": true } });
+    if (url === workspaceUrl && method === "DELETE") return new Response(null, { status: 204 });
+    throw new Error(`Unexpected request: ${method} ${url}`);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/production/settings/delete"]}>
-      <Routes>
-        <Route
-          path="/app/:orgName/workspaces/:workspaceName/settings/delete"
-          element={<WorkspaceDetail section="destruction" />}
-        />
-        <Route path="/app/:orgName/workspaces" element={<p>Organization workspaces</p>} />
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(view.getByRole("button", { name: "Delete workspace" })).toBeTruthy();
-  });
-  fireEvent.click(view.getByRole("button", { name: "Delete workspace" }));
-  fireEvent.input(view.getByLabelText("Workspace name"), { target: { value: "production" } });
-  await act(async (): Promise<void> => {
-    fireEvent.click(view.getByRole("button", { name: "Delete workspace permanently" }));
-  });
-
-  await waitFor((): void => {
-    expect(view.getByText("Organization workspaces")).toBeTruthy();
-  });
-  expect(
-    fetchMock.mock.calls.some(
-      ([input, init]): boolean =>
-        (isString(input) ? input : input instanceof URL ? input.toString() : input.url) === "/api/v2/workspaces/ws-1" &&
-        init?.method === "DELETE",
-    ),
-  ).toBe(true);
+  const view = renderWorkspace("destruction", "/settings/delete");
+  fireEvent.click(await view.findByRole("button", { name: "Delete workspace" }));
+  const name = view.getByLabelText("Workspace name");
+  fireEvent.input(name, { target: { value: "wrong-name" } });
+  const confirm = view.getByRole("button", { name: "Delete workspace permanently" });
+  expect(confirm.matches(":disabled")).toBeTrue();
+  fireEvent.click(confirm);
+  expect(writes).toEqual([]);
+  fireEvent.input(name, { target: { value: "production" } });
+  fireEvent.click(confirm);
+  await view.findByText("Organization workspaces");
+  expect(writes).toEqual([`DELETE ${workspaceUrl}`]);
 });
 
-test("project settings sidebar marks exactly one section active", async () => {
-  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
-    if (url === "/api/v2/account/details") {
-      return json({ data: { attributes: { username: "alice" } } });
-    }
-    if (url === "/api/v2/projects/prj-1") {
-      return json({ data: { id: "prj-1", attributes: { name: "Default Project" } } });
-    }
-    throw new Error(`Unexpected request: ${url}`);
-  });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
+test("project sidebar updates the active section when navigating to variable sets and back", async () => {
+  serveLayout();
   const view = render(
     <MemoryRouter initialEntries={["/app/acme/projects/prj-1/settings"]}>
       <Routes>
         <Route path="/app" element={<Layout />}>
           <Route path=":orgName/projects/:projectId/settings" element={<p>Project settings content</p>} />
-        </Route>
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(view.getByText("Project settings content")).toBeTruthy();
-  });
-  const general = view.getByRole("link", { name: "General" });
-  const variableSets = view.getByRole("link", { name: "Variable sets" });
-  expect(general.getAttribute("aria-current")).toBe("page");
-  expect(variableSets.getAttribute("aria-current")).toBeNull();
-});
-
-test("project settings variable sets section marks only variable sets active", async () => {
-  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
-    if (url === "/api/v2/account/details") {
-      return json({ data: { attributes: { username: "alice" } } });
-    }
-    if (url === "/api/v2/projects/prj-1") {
-      return json({ data: { id: "prj-1", attributes: { name: "Default Project" } } });
-    }
-    throw new Error(`Unexpected request: ${url}`);
-  });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/projects/prj-1/settings/variable-sets"]}>
-      <Routes>
-        <Route path="/app" element={<Layout />}>
           <Route path=":orgName/projects/:projectId/settings/variable-sets" element={<p>Variable sets content</p>} />
         </Route>
       </Routes>
     </MemoryRouter>,
   );
-
-  await waitFor((): void => {
-    expect(view.getByText("Variable sets content")).toBeTruthy();
-  });
-  const general = view.getByRole("link", { name: "General" });
-  const variableSets = view.getByRole("link", { name: "Variable sets" });
-  expect(general.getAttribute("aria-current")).toBeNull();
-  expect(variableSets.getAttribute("aria-current")).toBe("page");
+  const general = () => view.getByRole("link", { name: "General" });
+  const variables = () => view.getByRole("link", { name: "Variable sets" });
+  await view.findByText("Project settings content");
+  expect(general().getAttribute("aria-current")).toBe("page");
+  expect(variables().getAttribute("aria-current")).toBeNull();
+  fireEvent.click(variables());
+  await view.findByText("Variable sets content");
+  expect(general().getAttribute("aria-current")).toBeNull();
+  expect(variables().getAttribute("aria-current")).toBe("page");
+  fireEvent.click(general());
+  await view.findByText("Project settings content");
+  expect(general().getAttribute("aria-current")).toBe("page");
+  expect(variables().getAttribute("aria-current")).toBeNull();
 });
 
 test("confirms workspace locking and unlocking before sending mutations", async () => {
   let locked = false;
-  let reason: string | null = null;
-  const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = getUrl(input);
-    if (url === "/api/v2/organizations/acme/workspaces/production") {
-      return json({
-        data: {
-          id: "ws-1",
-          attributes: {
-            name: "production",
-            locked,
-            "locked-reason": reason,
-            permissions: { "can-lock": true, "can-unlock": true },
-          },
-        },
+  const reasons: JsonValue[] = [];
+  const lockUrl = `${workspaceUrl}/actions/lock`;
+  const unlockUrl = `${workspaceUrl}/actions/unlock`;
+  const { writes } = serve((url, method, init) => {
+    if (url === production)
+      return workspace({
+        locked,
+        "locked-reason": locked ? (reasons.at(-1) ?? null) : null,
+        permissions: { "can-lock": true, "can-unlock": true },
       });
-    }
-    if (url === "/api/v2/workspaces/ws-1/runs?page[size]=1") return json({ data: [] });
-    if (url === "/api/v2/workspaces/ws-1/actions/lock" && init?.method === "POST") {
+    if (url === `${workspaceUrl}/runs?page[size]=1`) return Response.json({ data: [] });
+    if (url === lockUrl && method === "POST") {
       locked = true;
-      // SAFETY: the request body was JSON.stringify'd by the caller before fetch.
-      reason = JSON.parse(init.body as string).reason as string;
-      return json({ data: { id: "ws-1", attributes: { name: "production", locked: true } } });
+      const { reason: message } = requestBody(init);
+      reasons.push(message ?? null);
+      return workspace({ locked });
     }
-    if (url === "/api/v2/workspaces/ws-1/actions/unlock" && init?.method === "POST") {
+    if (url === unlockUrl && method === "POST") {
       locked = false;
-      reason = null;
-      return json({ data: { id: "ws-1", attributes: { name: "production", locked: false } } });
+      return workspace({ locked });
     }
-    throw new Error(`Unexpected request: ${url}`);
+    throw new Error(`Unexpected request: ${method} ${url}`);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/production"]}>
-      <Routes>
-        <Route path="/app/:orgName/workspaces/:workspaceName" element={<WorkspaceDetail />} />
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(view.getByText("Workspace details")).toBeTruthy();
-  });
+  const view = renderWorkspace("overview");
+  await view.findByText("Workspace details");
   fireEvent.click(view.getByRole("button", { name: "Lock" }));
-  expect(
-    fetchMock.mock.calls.some(
-      ([input, init]): boolean => getUrl(input) === "/api/v2/workspaces/ws-1/actions/lock" && init?.method === "POST",
-    ),
-  ).toBe(false);
+  expect(writes).toEqual([]);
   fireEvent.input(view.getByLabelText("Reason (Optional)"), { target: { value: "Maintenance" } });
   fireEvent.click(view.getByRole("button", { name: "Lock workspace" }));
-  await waitFor((): void => {
-    expect(
-      fetchMock.mock.calls.some(
-        ([input, init]): boolean => getUrl(input) === "/api/v2/workspaces/ws-1/actions/lock" && init?.method === "POST",
-      ),
-    ).toBe(true);
-  });
-  const lockCall = fetchMock.mock.calls.find(
-    ([input, init]): boolean => getUrl(input) === "/api/v2/workspaces/ws-1/actions/lock" && init?.method === "POST",
-  );
-  // SAFETY: the request body was JSON.stringify'd by the caller before fetch.
-  expect(JSON.parse(lockCall?.[1]?.body as string).reason).toBe("Maintenance");
-
-  await waitFor((): void => {
-    expect(view.getByText("Locked")).toBeTruthy();
-  });
+  await view.findByText("Locked");
+  expect(writes).toEqual([`POST ${lockUrl}`]);
+  expect(reasons).toEqual(["Maintenance"]);
   fireEvent.click(view.getByRole("button", { name: "Unlock" }));
   expect(view.getByRole("heading", { name: "Unlock workspace production" })).toBeTruthy();
   expect(view.getByText(/cannot be undone/)).toBeTruthy();
-  expect(
-    fetchMock.mock.calls.some(
-      ([input, init]): boolean => getUrl(input) === "/api/v2/workspaces/ws-1/actions/unlock" && init?.method === "POST",
-    ),
-  ).toBe(false);
+  expect(writes).toEqual([`POST ${lockUrl}`]);
   fireEvent.click(view.getByRole("button", { name: "Yes, unlock workspace" }));
-  await waitFor((): void => {
-    expect(
-      fetchMock.mock.calls.some(
-        ([input, init]): boolean =>
-          getUrl(input) === "/api/v2/workspaces/ws-1/actions/unlock" && init?.method === "POST",
-      ),
-    ).toBe(true);
-  });
+  await view.findByRole("button", { name: "Lock" });
+  expect(writes).toEqual([`POST ${lockUrl}`, `POST ${unlockUrl}`]);
 });
 
-test("drops a sidebar recent when the workspace detail fetch 404s", async () => {
-  // Layout records the visit from the route before the detail fetch resolves.
+test.each([
+  { status: 404, detail: "Workspace missing", expected: ["production"] },
+  { status: 403, detail: "Workspace forbidden", expected: ["production", "ghost"] },
+])("sidebar recents after a workspace lookup returns $status", async ({ status, detail, expected }) => {
+  const recents = () => getRecentWorkspaces().map((visit) => visit.workspaceName);
   recordWorkspaceVisit("acme", "ghost");
   recordWorkspaceVisit("acme", "production");
-  expect(getRecentWorkspaces().map((visit) => visit.workspaceName)).toEqual(["production", "ghost"]);
-
-  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = getUrl(input);
-    if (url === "/api/v2/organizations/acme/workspaces/ghost") {
-      return new Response(JSON.stringify({ errors: [{ status: "404", title: "Not Found" }] }), {
-        status: 404,
-        headers: { "Content-Type": "application/vnd.api+json" },
-      });
-    }
+  expect(recents()).toEqual(["production", "ghost"]);
+  serve((url) => {
+    if (url === `${org}/workspaces/ghost`)
+      return Response.json({ errors: [{ status: String(status), detail }] }, { status });
     throw new Error(`Unexpected request: ${url}`);
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/ghost"]}>
-      <Routes>
-        <Route path="/app/:orgName/workspaces/:workspaceName" element={<WorkspaceDetail section="overview" />} />
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(getRecentWorkspaces().map((visit) => visit.workspaceName)).toEqual(["production"]);
-  });
-  view.unmount();
-});
-
-test("keeps a sidebar recent when the workspace detail fetch fails without a 404", async () => {
-  recordWorkspaceVisit("acme", "ghost");
-  const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
-    const url = getUrl(input);
-    if (url === "/api/v2/organizations/acme/workspaces/ghost") {
-      return new Response(JSON.stringify({ errors: [{ status: "403", title: "Forbidden" }] }), {
-        status: 403,
-        headers: { "Content-Type": "application/vnd.api+json" },
-      });
-    }
-    throw new Error(`Unexpected request: ${url}`);
-  });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-  const view = render(
-    <MemoryRouter initialEntries={["/app/acme/workspaces/ghost"]}>
-      <Routes>
-        <Route path="/app/:orgName/workspaces/:workspaceName" element={<WorkspaceDetail section="overview" />} />
-      </Routes>
-    </MemoryRouter>,
-  );
-
-  await waitFor((): void => {
-    expect(fetchMock.mock.calls.length).toBeGreaterThan(0);
-  });
-  await act(async (): Promise<void> => {
-    await new Promise<void>((resolve): void => {
-      window.setTimeout(resolve, 0);
-    });
-  });
-  expect(getRecentWorkspaces().map((visit) => visit.workspaceName)).toEqual(["ghost"]);
-  view.unmount();
+  const view = renderWorkspace("overview", "", "/app/acme/workspaces/ghost");
+  const error = await view.findByRole("alert");
+  expect(error.textContent).toContain(detail);
+  expect(recents()).toEqual([...expected]);
 });

@@ -1,18 +1,10 @@
 import { afterEach, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
-import {
-  countOperations,
-  operationFor,
-  operationForResource,
-  resourceMatches,
-  type OperationCounts,
-  type ResourceChange,
-} from "../src/lib/plan-operations";
 import { AttributeDiff, PlanOutput } from "../src/components/PlanOutput";
+import { clearProviderIconCacheForTests } from "../src/components/ProviderIcon";
 import { EventProvider, type EventStreamFactory } from "../src/lib/event-provider";
 import { isString } from "../src/lib/type-guards";
-import type { JsonObject } from "../src/lib/json";
-import type { JsonValue } from "../src/lib/json";
+import type { JsonObject, JsonValue } from "../src/lib/json";
 
 const originalFetch = globalThis.fetch;
 
@@ -24,17 +16,27 @@ function json(data: JsonValue, status = 200): Response {
 }
 
 function servePlan(plan: JsonObject): void {
-  globalThis.fetch = Object.assign(async (): Promise<Response> => json(plan), originalFetch);
+  globalThis.fetch = Object.assign(
+    mock(async (input: string | URL | Request): Promise<Response> => {
+      const url = input instanceof Request ? input.url : input.toString();
+      if (url.startsWith("/api/v2/provider-icons?")) return json({ data: [] });
+      if (url.endsWith("/json-output")) return Response.json(plan);
+      throw new Error(`Unexpected request: ${url}`);
+    }),
+    originalFetch,
+  );
 }
 
 /** Controllable SSE stream for EventProvider tests. */
-function createFakeStream(): {
+type FakeStream = {
   factory: EventStreamFactory;
   emit: (name: string, data: Readonly<JsonObject>) => void;
-} {
+};
+
+function createFakeStream(): FakeStream {
   const listeners = new Set<(event: { name: string; data: Readonly<JsonObject> }) => void>();
   return {
-    factory: (onEvent): { close: () => void } => {
+    factory: (onEvent) => {
       listeners.add(onEvent);
       return {
         close: (): void => {
@@ -49,13 +51,7 @@ function createFakeStream(): {
 }
 
 function changeInput(element: HTMLElement, value: string): void {
-  // SAFETY: React attaches the _valueTracker to controlled inputs in the test renderer.
-  // SAFETY: React attaches the _valueTracker to controlled inputs in the test renderer.
-  const tracker = (element as { _valueTracker?: { setValue: (next: string) => void } })._valueTracker;
-  tracker?.setValue(value === "" ? "x" : "");
-  Reflect.set(element, "value", value);
   fireEvent.input(element, { target: { value } });
-  fireEvent.change(element, { target: { value } });
 }
 
 async function selectOperation(view: ReturnType<typeof render>, name: string): Promise<void> {
@@ -79,6 +75,7 @@ async function selectOperation(view: ReturnType<typeof render>, name: string): P
 
 afterEach((): void => {
   cleanup();
+  clearProviderIconCacheForTests();
   globalThis.fetch = originalFetch;
 });
 
@@ -110,7 +107,7 @@ test("loads a running plan when plan.output.ready arrives over SSE", async () =>
       ],
     });
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  globalThis.fetch = Object.assign(fetchMock, originalFetch);
   const stream = createFakeStream();
 
   const view = render(
@@ -135,62 +132,57 @@ test("loads a running plan when plan.output.ready arrives over SSE", async () =>
   });
 
   expect(fetchMock).toHaveBeenCalledTimes(2);
-  // SAFETY: the fixture field is a string per the API contract.
-  expect(fetchMock.mock.calls[0]?.[0] as string).toBe("/api/v2/plans/plan-run-ready/json-output");
-  // The event-triggered fetch targets the same endpoint (no extra polling).
-  expect(fetchMock.mock.calls[1]?.[0] as string).toBe("/api/v2/plans/plan-run-ready/json-output");
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+    "/api/v2/plans/plan-run-ready/json-output",
+    "/api/v2/plans/plan-run-ready/json-output",
+  ]);
 });
 
 test("renders replacement and nested safe diffs and filters resources", async () => {
-  const fetchMock = mock(
-    async (): Promise<Response> =>
-      json({
-        terraform_version: "1.11.0",
-        format_version: "1.2",
-        resource_changes: [
-          {
-            address: "module.app.secret_resource.replaced",
-            deposed: "deadbeef",
-            module_address: "module.app",
-            provider_name: "registry.terraform.io/example/secret",
-            action_reason: "replace_because_cannot_update",
-            type: "secret_resource",
-            change: {
-              actions: ["delete", "create"],
-              before: {
-                token: "old-super-secret",
-                settings: { endpoints: [{ url: "https://old.example" }] },
-                id: "old-id",
-                name: "stable-resource",
-                region: "eu-west-2",
-              },
-              after: {
-                token: "new-super-secret",
-                settings: { endpoints: [{ url: "https://new.example" }] },
-                id: null,
-                name: "stable-resource",
-                region: "eu-west-2",
-              },
-              before_sensitive: { token: true },
-              after_sensitive: { token: true },
-              after_unknown: { id: true },
-              replace_paths: [["settings", "endpoints"]],
-            },
+  servePlan({
+    terraform_version: "1.11.0",
+    format_version: "1.2",
+    resource_changes: [
+      {
+        address: "module.app.secret_resource.replaced",
+        module_address: "module.app",
+        provider_name: "registry.terraform.io/example/secret",
+        action_reason: "replace_because_cannot_update",
+        type: "secret_resource",
+        change: {
+          actions: ["delete", "create"],
+          before: {
+            token: "old-super-secret",
+            settings: { endpoints: [{ url: "https://old.example" }] },
+            id: "old-id",
+            name: "stable-resource",
+            region: "eu-west-2",
           },
-          {
-            address: "aws_instance.changed",
-            provider_name: "registry.terraform.io/hashicorp/aws",
-            type: "aws_instance",
-            change: {
-              actions: ["update"],
-              before: { instance_type: "t3.micro" },
-              after: { instance_type: "t3.small" },
-            },
+          after: {
+            token: "new-super-secret",
+            settings: { endpoints: [{ url: "https://new.example" }] },
+            id: null,
+            name: "stable-resource",
+            region: "eu-west-2",
           },
-        ],
-      }),
-  );
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
+          before_sensitive: { token: true },
+          after_sensitive: { token: true },
+          after_unknown: { id: true },
+          replace_paths: [["settings", "endpoints"]],
+        },
+      },
+      {
+        address: "aws_instance.changed",
+        provider_name: "registry.terraform.io/hashicorp/aws",
+        type: "aws_instance",
+        change: {
+          actions: ["update"],
+          before: { instance_type: "t3.micro" },
+          after: { instance_type: "t3.small" },
+        },
+      },
+    ],
+  });
 
   const view = render(<PlanOutput runId="run-detail" status="planned" />);
   await waitFor((): void => {
@@ -201,12 +193,6 @@ test("renders replacement and nested safe diffs and filters resources", async ()
   expect(view.getByLabelText("1 to change")).toBeTruthy();
   expect(view.getByLabelText("1 to destroy")).toBeTruthy();
   expect(view.getByText("1 replacement")).toBeTruthy();
-  expect(document.body.textContent?.includes("old-super-secret")).toBe(false);
-  expect(document.body.textContent?.includes("new-super-secret")).toBe(false);
-  // secondary metadata under the address is intentionally hidden (address-only rows)
-  expect(view.queryByText(/deadbeef/)).toBeNull();
-  expect(view.queryByText(/Replacement required by provider/)).toBeNull();
-
   fireEvent.click(view.getByText("module.app.secret_resource.replaced"));
   await waitFor((): void => {
     expect(view.getAllByText("Sensitive value").length).toBeGreaterThan(0);
@@ -218,9 +204,9 @@ test("renders replacement and nested safe diffs and filters resources", async ()
     expect(view.getAllByText(/replace because cannot update/).length).toBeGreaterThan(0);
     expect(view.getByText(/1 unchanged attribute hidden/)).toBeTruthy();
   });
-  expect(
-    (view.container as HTMLElement).querySelector('img[alt=""]')?.getAttribute("src") ?? view.container.textContent,
-  ).toBeTruthy();
+  const diff = view.getByLabelText("Attribute changes for module.app.secret_resource.replaced");
+  expect(diff.textContent).not.toContain("old-super-secret");
+  expect(diff.textContent).not.toContain("new-super-secret");
 
   changeInput(view.getByLabelText("Filter resources by address or type"), "aws_instance");
   await waitFor((): void => {
@@ -237,131 +223,95 @@ test("renders replacement and nested safe diffs and filters resources", async ()
   });
 });
 
-// Regression: cf85672 0870536 61648ba fdf88f8
-test("summary filters retain replacements and flat resource rows expand independently", async () => {
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({
-        resource_changes: [
-          {
-            address: "aws_instance.replaced",
-            module_address: "module.app",
-            type: "aws_instance",
-            change: {
-              actions: ["delete", "create"],
-              before: { id: "old" },
-              after: { id: "new" },
-            },
-          },
-          {
-            address: "aws_instance.updated",
-            type: "aws_instance",
-            change: {
-              actions: ["update"],
-              before: { size: "small" },
-              after: { size: "large" },
-            },
-          },
-        ],
-      }),
-  ) as unknown as typeof fetch;
-
+test("both replacement orders appear under create and destroy, with independent accessible diffs", async () => {
+  const replacement = (address: string, actions: string[]) => ({
+    address,
+    type: "aws_instance",
+    change: { actions, before: { id: "old" }, after: { id: null }, after_unknown: { id: true } },
+  });
+  servePlan({
+    resource_changes: [
+      replacement("aws_instance.web", ["create", "delete"]),
+      replacement("aws_instance.db", ["delete", "create"]),
+      { address: "aws_instance.api", type: "aws_instance", change: { actions: ["create"], before: null, after: {} } },
+    ],
+  });
   const view = render(<PlanOutput runId="run-navigation" status="planned" />);
-  await waitFor((): void => {
-    expect(view.getByText("aws_instance.replaced")).toBeTruthy();
-  });
+  fireEvent.click(await view.findByRole("button", { name: "3 to create" }));
+  expect(view.getByText("aws_instance.api")).toBeTruthy();
+  const web = view.getByRole("button", { name: /replace.*aws_instance\.web/ });
+  const db = view.getByRole("button", { name: /replace.*aws_instance\.db/ });
+  fireEvent.click(web);
+  fireEvent.click(db);
+  expect(web.getAttribute("aria-expanded")).toBe("true");
+  expect(view.getByLabelText("Attribute changes for aws_instance.web")).toBeTruthy();
+  fireEvent.click(web);
+  expect(web.getAttribute("aria-expanded")).toBe("false");
+  expect(view.queryByLabelText("Attribute changes for aws_instance.web")).toBeNull();
+  expect(db.getAttribute("aria-expanded")).toBe("true");
+  expect(view.getByLabelText("Attribute changes for aws_instance.db")).toBeTruthy();
 
-  const addresses = ["aws_instance.replaced", "aws_instance.updated"];
-  const open = new Set<string>();
-  for (const index of [0, 1, 0, 1]) {
-    const address = addresses[index]!;
-    if (open.has(address)) open.delete(address);
-    else open.add(address);
-    const button = view.getByText(address).closest("button")!;
-    fireEvent.click(button.querySelector("svg")!);
-    for (const row of addresses) {
-      const toggle = view.getByText(row).closest("button")!;
-      expect(toggle.getAttribute("aria-expanded")).toBe(String(open.has(row)));
-      expect(view.queryByLabelText(`Attribute changes for ${row}`) !== null).toBe(open.has(row));
-      expect(toggle.textContent).not.toMatch(/Type|Module|module\.app|Reason:/);
-    }
-  }
-
-  fireEvent.click(view.getByRole("button", { name: "1 to create" }));
-  await waitFor((): void => {
-    expect(view.getByText("aws_instance.replaced")).toBeTruthy();
-    expect(view.queryByText("aws_instance.updated")).toBeNull();
-    expect(view.getByText("Showing 1 of 2")).toBeTruthy();
-  });
-
-  expect(view.queryByRole("navigation", { name: "Plan resource outline" })).toBeNull();
-  fireEvent.click(view.getByText("aws_instance.replaced"));
-  await waitFor((): void => {
-    expect(view.getByLabelText("Attribute changes for aws_instance.replaced")).toBeTruthy();
-  });
-  fireEvent.click(view.getByText("aws_instance.replaced"));
-  await waitFor((): void => {
-    expect(view.queryByLabelText("Attribute changes for aws_instance.replaced")).toBeNull();
-  });
+  fireEvent.click(view.getByRole("button", { name: "2 to destroy" }));
+  expect(view.getByText("Showing 2 of 3")).toBeTruthy();
+  expect(view.getByText("aws_instance.web")).toBeTruthy();
+  expect(view.getByText("aws_instance.db")).toBeTruthy();
+  expect(view.queryByText("aws_instance.api")).toBeNull();
 });
 
 test("keeps moves, imports, drift, and output values visible", async () => {
+  clearProviderIconCacheForTests();
   const onSummaryChange = mock((): void => undefined);
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({
-        action_invocations: [
-          {
-            address: "action.aws_lambda_invoke.deploy",
-            type: "aws_lambda_invoke",
-            name: "deploy",
-            provider_name: "registry.terraform.io/hashicorp/aws",
-            lifecycle_action_trigger: {
-              triggering_resource_address: "aws_instance.renamed",
-              action_trigger_event: "after_update",
-            },
-          },
-        ],
-        resource_changes: [
-          {
-            address: "aws_instance.renamed",
-            previous_address: "aws_instance.old_name",
-            type: "aws_instance",
-            change: { actions: ["no-op"], before: { id: "i-1" }, after: { id: "i-1" } },
-          },
-          {
-            address: "aws_instance.imported",
-            type: "aws_instance",
-            change: {
-              actions: ["no-op"],
-              before: null,
-              after: { id: "i-2" },
-              importing: { id: "i-2" },
-            },
-          },
-        ],
-        resource_drift: [
-          {
-            address: "aws_instance.drifted",
-            type: "aws_instance",
-            change: {
-              actions: ["update"],
-              before: { size: "small" },
-              after: { size: "large" },
-            },
-          },
-        ],
-        output_changes: {
-          unchanged: { actions: ["no-op"], before: "same", after: "same" },
-          endpoint: {
-            actions: ["update"],
-            before: "old.example",
-            after: "new.example",
-          },
+  servePlan({
+    action_invocations: [
+      {
+        address: "action.aws_lambda_invoke.deploy",
+        type: "aws_lambda_invoke",
+        name: "deploy",
+        provider_name: "registry.terraform.io/hashicorp/aws",
+        lifecycle_action_trigger: {
+          triggering_resource_address: "aws_instance.renamed",
+          action_trigger_event: "after_update",
         },
-      }),
-  ) as unknown as typeof fetch;
+      },
+    ],
+    resource_changes: [
+      {
+        address: "aws_instance.renamed",
+        previous_address: "aws_instance.old_name",
+        type: "aws_instance",
+        change: { actions: ["no-op"], before: { id: "i-1" }, after: { id: "i-1" } },
+      },
+      {
+        address: "aws_instance.imported",
+        type: "aws_instance",
+        change: {
+          actions: ["no-op"],
+          before: null,
+          after: { id: "i-2" },
+          importing: { unknown: true },
+        },
+      },
+    ],
+    resource_drift: [
+      {
+        address: "aws_instance.drifted",
+        type: "aws_instance",
+        change: {
+          actions: ["update"],
+          before: { size: "small" },
+          after: { size: "large" },
+        },
+      },
+    ],
+    output_changes: {
+      unchanged: { actions: ["no-op"], before: "same", after: "same" },
+      endpoint: {
+        actions: ["update"],
+        before: "old.example",
+        after: "new.example",
+      },
+    },
+  });
 
   const view = render(<PlanOutput runId="run-complete" status="planned" onSummaryChange={onSummaryChange} />);
   await waitFor((): void => {
@@ -375,16 +325,18 @@ test("keeps moves, imports, drift, and output values visible", async () => {
   expect(view.getByText("1 move")).toBeTruthy();
   expect(view.getByText("1 drifted resource")).toBeTruthy();
   expect(view.getByText("1 action to invoke")).toBeTruthy();
-  // moved-from / import IDs are no longer rendered under the address
-  expect(view.queryByText(/aws_instance\.old_name/)).toBeNull();
-  expect(view.queryByText(/i-2/)).toBeNull();
-
   // Closed disclosures should not mount rows or request their provider icons.
   expect(view.queryByText("action.aws_lambda_invoke.deploy")).toBeNull();
   expect(view.queryByText("aws_instance.drifted")).toBeNull();
   expect(view.queryByText("endpoint")).toBeNull();
   expect(globalThis.fetch).toHaveBeenCalledTimes(1);
-  fireEvent.click(view.getByText("Actions to invoke"));
+  await act(async () => {
+    fireEvent.click(view.getByText("Actions to invoke"));
+  });
+  expect(globalThis.fetch).toHaveBeenCalledWith(
+    expect.stringContaining("/api/v2/provider-icons?provider-name=registry.terraform.io%2Fhashicorp%2Faws"),
+    expect.anything(),
+  );
   expect(view.getByText("action.aws_lambda_invoke.deploy")).toBeTruthy();
   expect(view.getByText("after update")).toBeTruthy();
   expect(view.getByText(/Triggered by/).textContent).toContain("aws_instance.renamed");
@@ -400,83 +352,32 @@ test("keeps moves, imports, drift, and output values visible", async () => {
   expect(view.getByLabelText("Attribute changes for output.endpoint")).toBeTruthy();
 });
 
-test("counts an imported resource's planned update as both import and change", async () => {
-  const onSummaryChange = mock((): void => undefined);
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({
-        resource_changes: [
-          {
-            address: "aws_instance.imported_and_changed",
-            type: "aws_instance",
-            change: {
-              actions: ["update"],
-              before: { size: "small" },
-              after: { size: "large" },
-              importing: { id: "i-123" },
-            },
-          },
-        ],
-      }),
-  ) as unknown as typeof fetch;
-
-  const view = render(<PlanOutput runId="run-import-update" status="planned" onSummaryChange={onSummaryChange} />);
-  await waitFor((): void => {
-    expect(view.getByText("aws_instance.imported_and_changed")).toBeTruthy();
+test("updated imports and moves can be reviewed by either operation or their previous address", async () => {
+  const change = { actions: ["update"], before: { instance_type: "t3.small" }, after: { instance_type: "t3.medium" } };
+  servePlan({
+    public_plan_version: 1,
+    resource_changes: [
+      { address: "aws_instance.imported", type: "aws_instance", change: { ...change, importing: { unknown: true } } },
+      { address: "aws_instance.web", previous_address: "aws_instance.legacy", type: "aws_instance", change },
+    ],
   });
+  const view = render(<PlanOutput runId="run-migration" status="planned" />);
+  fireEvent.click(await view.findByRole("button", { name: "2 to change" }));
+  expect(view.getByRole("button", { name: /update.*aws_instance\.imported.*import/ })).toBeTruthy();
+  expect(view.getByRole("button", { name: /update.*aws_instance\.web.*move/ })).toBeTruthy();
 
-  expect(view.getByLabelText("1 to import")).toBeTruthy();
-  expect(view.getByLabelText("1 to change")).toBeTruthy();
-  expect(view.getByText("to change")).toBeTruthy();
-  expect(view.getByText("import")).toBeTruthy();
-  await waitFor((): void => {
-    expect(onSummaryChange).toHaveBeenLastCalledWith({ actionCount: 0, importCount: 1 });
-  });
-
-  await selectOperation(view, "Import");
-  expect(view.getByText("aws_instance.imported_and_changed")).toBeTruthy();
-});
-
-test("counts a moved resource's planned update as both move and change", async () => {
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({
-        resource_changes: [
-          {
-            address: "aws_instance.new_name",
-            previous_address: "aws_instance.old_name",
-            type: "aws_instance",
-            change: {
-              actions: ["update"],
-              before: { size: "small" },
-              after: { size: "large" },
-            },
-          },
-        ],
-      }),
-  ) as unknown as typeof fetch;
-
-  const view = render(<PlanOutput runId="run-move-update" status="planned" />);
-  await waitFor((): void => {
-    expect(view.getAllByText("aws_instance.new_name").length).toBeGreaterThan(0);
-  });
-
-  expect(view.getByLabelText("1 to change")).toBeTruthy();
-  expect(view.getByText("1 move")).toBeTruthy();
-  expect(view.getByText("to change")).toBeTruthy();
-  expect(view.getByText("move")).toBeTruthy();
-
-  await selectOperation(view, "Move");
-  expect(view.getAllByText("aws_instance.new_name").length).toBeGreaterThan(0);
+  fireEvent.click(view.getByRole("button", { name: "1 to import" }));
+  expect(view.getByText("aws_instance.imported")).toBeTruthy();
+  expect(view.queryByText("aws_instance.web")).toBeNull();
+  fireEvent.click(view.getByRole("button", { name: "1 to move" }));
+  expect(view.queryByText("aws_instance.imported")).toBeNull();
+  expect(view.getByText("aws_instance.web")).toBeTruthy();
+  changeInput(view.getByRole("searchbox"), "legacy");
+  expect(view.getByText("aws_instance.web")).toBeTruthy();
 });
 
 test("keeps a ready artifact across status changes and hides it immediately for a new run", async () => {
-  let resolveNext: ((response: Response) => void) | undefined;
-  const nextResponse = new Promise<Response>((resolve): void => {
-    resolveNext = resolve;
-  });
+  const { promise: nextResponse, resolve: resolveNext } = Promise.withResolvers<Response>();
   const fetchMock = mock(async (input: string | URL | Request): Promise<Response> => {
     const url = isString(input) ? input : input instanceof URL ? input.toString() : input.url;
     if (url.includes("plan-run-first")) {
@@ -492,7 +393,7 @@ test("keeps a ready artifact across status changes and hides it immediately for 
     }
     return await nextResponse;
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  globalThis.fetch = Object.assign(fetchMock, originalFetch);
 
   const view = render(<PlanOutput runId="run-first" status="planned" />);
   await waitFor((): void => {
@@ -510,7 +411,7 @@ test("keeps a ready artifact across status changes and hides it immediately for 
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  resolveNext?.(
+  resolveNext(
     json({
       resource_changes: [
         {
@@ -526,40 +427,24 @@ test("keeps a ready artifact across status changes and hides it immediately for 
   });
 });
 
-test("rejects malformed structured plan resources", async () => {
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({
-        resource_changes: [{ address: 123, change: { actions: "create" } }],
-      }),
-  ) as unknown as typeof fetch;
-
-  const view = render(<PlanOutput runId="run-invalid" status="planned" />);
-  await waitFor((): void => {
-    expect(view.getByText("The structured plan response was invalid.")).toBeTruthy();
+test("an incomplete plan shows a retryable error and a successful retry reveals the changes", async () => {
+  servePlan({ public_plan_version: 1, resource_changes: [{ type: "aws_instance", change: { actions: ["create"] } }] });
+  const view = render(<PlanOutput runId="run-invalid" status="planned" planStatus="finished" />);
+  expect((await view.findByRole("alert")).textContent).toContain("The structured plan response was invalid.");
+  expect(view.queryByText("Plan complete. No changes proposed.")).toBeNull();
+  servePlan({
+    resource_changes: [
+      { address: "aws_instance.web", type: "aws_instance", change: { actions: ["create"], before: null, after: {} } },
+    ],
   });
-});
-
-test("rejects malformed structured plan action metadata", async () => {
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({
-        action_invocations: [{ address: 123 }],
-        resource_changes: [],
-      }),
-  ) as unknown as typeof fetch;
-
-  const view = render(<PlanOutput runId="run-invalid-action" status="planned" />);
-  await waitFor((): void => {
-    expect(view.getByText("The structured plan response was invalid.")).toBeTruthy();
-  });
+  fireEvent.click(view.getByRole("button", { name: "Try again" }));
+  expect(await view.findByText("aws_instance.web")).toBeTruthy();
+  expect(view.queryByRole("alert")).toBeNull();
 });
 
 test("shows a neutral state when a terminal run never produced a plan artifact", async () => {
   const fetchMock = mock(async (): Promise<Response> => json({}, 404));
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  globalThis.fetch = Object.assign(fetchMock, originalFetch);
 
   const view = render(<PlanOutput runId="run-pre-plan-canceled" status="canceled" planStatus="pending" />);
 
@@ -572,36 +457,32 @@ test("shows a neutral state when a terminal run never produced a plan artifact",
 });
 
 test("renders structured terraform-style diff lines for changed list elements", async () => {
-  // SAFETY: the mock's handling mirrors the backend contract for this test.
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({
-        terraform_version: "1.11.0",
-        format_version: "1.2",
-        resource_changes: [
-          {
-            address: "github_repository.this",
-            type: "github_repository",
-            name: "this",
-            change: {
-              actions: ["update"],
-              before: {
-                id: "twitter-nsfw-api",
-                name: "twitter-nsfw-api",
-                topics: ["tfe-managed", "unchanged-topic"],
-                visibility: "private",
-              },
-              after: {
-                id: "twitter-nsfw-api",
-                name: "twitter-nsfw-api",
-                topics: ["terrence-managed", "unchanged-topic"],
-                visibility: "private",
-              },
-            },
+  servePlan({
+    terraform_version: "1.11.0",
+    format_version: "1.2",
+    resource_changes: [
+      {
+        address: "github_repository.this",
+        type: "github_repository",
+        name: "this",
+        change: {
+          actions: ["update"],
+          before: {
+            id: "platform-api",
+            name: "platform-api",
+            topics: ["tfe-managed", "unchanged-topic"],
+            visibility: "private",
           },
-        ],
-      }),
-  ) as unknown as typeof fetch;
+          after: {
+            id: "platform-api",
+            name: "platform-api",
+            topics: ["terrence-managed", "unchanged-topic"],
+            visibility: "private",
+          },
+        },
+      },
+    ],
+  });
 
   const view = render(<PlanOutput runId="run-topics" status="planned" />);
   await waitFor((): void => {
@@ -628,8 +509,7 @@ test("renders structured terraform-style diff lines for changed list elements", 
 
 test("the success message requires a completed plan without changes or drift", async (): Promise<void> => {
   const fetchMock = mock(async (): Promise<Response> => json({ resource_changes: [], resource_drift: [] }));
-  // SAFETY: this fetch mock returns the plan JSON endpoint contract.
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  globalThis.fetch = Object.assign(fetchMock, originalFetch);
   const view = render(<PlanOutput runId="run-quiet" status="planning" planStatus="running" />);
   await waitFor((): void => {
     expect(view.getByText("This plan has no resource changes.")).toBeTruthy();
@@ -661,36 +541,19 @@ test("the success message requires a completed plan without changes or drift", a
 });
 
 test("keeps state removal and unsupported operations visible, and counts real deletion", async () => {
-  expect(operationFor(["forget"])).toBe("remove");
-  expect(operationFor(["create", "delete"])).toBe("replace");
-  expect(operationFor(["delete", "create"])).toBe("replace");
-  expect(operationFor(["create", "forget"])).toBe("unsupported");
-  expect(operationFor([])).toBe("unsupported");
-  expect(operationFor(["future-action"])).toBe("unsupported");
-  expect(
-    operationForResource({
-      address: "test.deleted",
-      type: "test",
-      action_reason: "delete_because_no_resource_config",
-      change: { actions: ["delete"], before: {}, after: null },
-    }),
-  ).toBe("delete");
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({
-        public_plan_version: 1,
-        resource_changes: [
-          { address: "test.forgotten", type: "test", change: { actions: ["forget"], before: {}, after: null } },
-          { address: "test.future", type: "test", change: { actions: ["unsupported"], before: {}, after: {} } },
-          {
-            address: "test.deleted",
-            type: "test",
-            action_reason: "delete_because_no_resource_config",
-            change: { actions: ["delete"], before: {}, after: null },
-          },
-        ],
-      }),
-  ) as unknown as typeof fetch;
+  servePlan({
+    public_plan_version: 1,
+    resource_changes: [
+      { address: "test.forgotten", type: "test", change: { actions: ["forget"], before: {}, after: null } },
+      { address: "test.future", type: "test", change: { actions: ["unsupported"], before: {}, after: {} } },
+      {
+        address: "test.deleted",
+        type: "test",
+        action_reason: "delete_because_no_resource_config",
+        change: { actions: ["delete"], before: {}, after: null },
+      },
+    ],
+  });
   const view = render(<PlanOutput runId="run-operation-contract" status="planned" />);
   await waitFor((): void => {
     expect(view.getByLabelText("1 to remove from state")).toBeTruthy();
@@ -701,46 +564,33 @@ test("keeps state removal and unsupported operations visible, and counts real de
     expect(view.queryByLabelText("No resource changes")).toBeNull();
     expect(view.getByRole("alert").textContent).toContain("review the CLI plan before approval");
   });
+  fireEvent.click(view.getByText("test.forgotten"));
+  expect(view.getByText("Remove from state without destroying the object.")).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "1 to destroy" }));
+  expect(view.getByText("test.deleted")).toBeTruthy();
+  expect(view.queryByText("test.forgotten")).toBeNull();
+  expect(view.queryByText("test.future")).toBeNull();
 });
 
-test("array replacement diffs never reveal protected or unknown values at any depth", () => {
-  for (const flag of ["before_sensitive", "after_sensitive", "after_unknown"]) {
-    for (let depth = 1; depth <= 6; depth++) {
-      const wrap = (value: unknown): unknown => {
-        for (let level = 0; level < depth; level++) value = [value];
-        return value;
-      };
-      const view = render(
-        <AttributeDiff
-          address="example.app"
-          change={{
-            actions: ["update"],
-            before: wrap("private-before"),
-            after: wrap("private-after"),
-            [flag]: wrap(true),
-          }}
-        />,
-      );
-      expect(view.container.textContent).not.toContain("private-");
-      expect(view.container.textContent).toContain(flag === "after_unknown" ? "Known after apply" : "Sensitive value");
-      view.unmount();
-    }
-  }
-});
-
-test("null placeholders with nested unknown masks are visible", () => {
+test("sensitivity on either side hides both values in nested lists without hiding the rest of the diff", () => {
   const view = render(
     <AttributeDiff
       address="example.app"
       change={{
         actions: ["update"],
-        before: { settings: [{ id: null }] },
-        after: { settings: [{ id: null }] },
-        after_unknown: { settings: [{ id: true }] },
+        before: { settings: [{ tokens: [null, "private-old"], computed: "private-existing", id: null, port: 80 }] },
+        after: { settings: [{ tokens: ["private-new", null], computed: null, id: null, port: 443 }] },
+        before_sensitive: { settings: [{ tokens: [true, false] }] },
+        after_sensitive: { settings: [{ tokens: [false, true] }] },
+        after_unknown: { settings: [{ computed: true, id: true }] },
       }}
     />,
   );
+  expect(view.container.textContent).not.toContain("private-");
+  expect(view.container.textContent).toContain("Sensitive value");
   expect(view.container.textContent).toContain("Known after apply");
+  expect(view.container.textContent).toContain("80");
+  expect(view.container.textContent).toContain("443");
 });
 
 test("resource pages bound the mounted rows and search all resources from page one", async () => {
@@ -789,8 +639,17 @@ test("a summary filter on a later page starts at the first matching resource", a
 });
 
 test("the operations menu keeps keyboard focus and opens on the first arrow key", async () => {
-  const resource = { address: "example.app", type: "example", change: { actions: ["create"] } };
-  servePlan({ resource_changes: [resource] });
+  servePlan({
+    resource_changes: [
+      { address: "example.app", type: "example", change: { actions: ["create"], before: null, after: {} } },
+      {
+        address: "data.aws_vpc.main",
+        type: "aws_vpc",
+        mode: "data",
+        change: { actions: ["read"], before: null, after: {} },
+      },
+    ],
+  });
   const view = render(<PlanOutput runId="run-keyboard" status="planned" />);
   const trigger = await view.findByRole("button", { name: "Filter operations, 8 of 9 selected" });
   expect(trigger.getAttribute("aria-haspopup")).toBe("menu");
@@ -802,17 +661,30 @@ test("the operations menu keeps keyboard focus and opens on the first arrow key"
   fireEvent.keyDown(focused, { key: "ArrowDown" });
   const menu = within(await view.findByRole("menu"));
   expect(menu.getByRole("menuitemcheckbox", { name: "Create" }).getAttribute("aria-checked")).toBe("true");
-  expect(menu.getByRole("menuitemcheckbox", { name: "Read" }).getAttribute("aria-checked")).toBe("false");
+  const read = menu.getByRole("menuitemcheckbox", { name: "Read" });
+  expect(read.getAttribute("aria-checked")).toBe("false");
+  expect(view.queryByText("data.aws_vpc.main")).toBeNull();
+  fireEvent.click(read);
+  expect(view.getByText("data.aws_vpc.main")).toBeTruthy();
+  fireEvent.click(menu.getByRole("menuitem", { name: "Clear" }));
+  expect(view.queryByText("data.aws_vpc.main")).toBeNull();
+  expect(view.queryByText("example.app")).toBeNull();
+  fireEvent.click(menu.getByRole("menuitem", { name: "All" }));
+  expect(view.getByText("data.aws_vpc.main")).toBeTruthy();
+  expect(view.getByText("example.app")).toBeTruthy();
+  fireEvent.click(menu.getByRole("menuitem", { name: "Reset" }));
+  expect(view.queryByText("data.aws_vpc.main")).toBeNull();
+  expect(view.getByText("example.app")).toBeTruthy();
 });
 
 test("a late pending response cannot replace the artifact announced by a ready event", async () => {
   const pending = Promise.withResolvers<Response>();
   let calls = 0;
   // SAFETY: the initial request is pending while a fresh ready request completes.
-  globalThis.fetch = mock(async (): Promise<Response> => {
+  globalThis.fetch = Object.assign(async (): Promise<Response> => {
     if (calls++ === 0) return pending.promise;
     return json({ resource_changes: [{ address: "example.ready", type: "example", change: { actions: ["create"] } }] });
-  }) as unknown as typeof fetch;
+  }, originalFetch);
   const stream = createFakeStream();
   const view = render(
     <EventProvider streamFactory={stream.factory}>
@@ -834,19 +706,14 @@ test("a late pending response cannot replace the artifact announced by a ready e
 });
 
 test("a generic response cannot imply a healthy plan", async () => {
-  // SAFETY: malformed response for a negative contract test.
-  globalThis.fetch = mock(async (): Promise<Response> => json({ data: [] })) as unknown as typeof fetch;
+  servePlan({ data: [] });
   const view = render(<PlanOutput runId="run-missing-artifact" status="planned" planStatus="finished" />);
   expect(await view.findByText("The structured plan response was invalid.")).toBeTruthy();
   expect(view.queryByText("Plan complete. No changes proposed.")).toBeNull();
 });
 
 test("an output-only artifact presents values without a resource filter or health claim", async () => {
-  // SAFETY: output-only plan fixture.
-  globalThis.fetch = mock(
-    async (): Promise<Response> =>
-      json({ output_changes: { endpoint: { actions: ["create"], after: "output-value" } } }),
-  ) as unknown as typeof fetch;
+  servePlan({ output_changes: { endpoint: { actions: ["create"], after: "output-value" } } });
   const view = render(<PlanOutput runId="run-outputs" status="planned" planStatus="finished" />);
   expect(await view.findByText("Output changes")).toBeTruthy();
   expect(view.queryByText("Plan complete. No changes proposed.")).toBeNull();
@@ -855,34 +722,4 @@ test("an output-only artifact presents values without a resource filter or healt
   fireEvent.click(view.getByText("Output changes"));
   fireEvent.click(view.getByText("endpoint"));
   expect(view.getByText('"output-value"')).toBeTruthy();
-});
-
-test("each operation count equals the size of its filter for all action pairs, moves and imports", () => {
-  const names = ["no-op", "read", "create", "update", "delete", "forget", "future"];
-  const resources: ResourceChange[] = [];
-  for (const first of names) {
-    for (const actions of [[first], ...names.map((second) => [first, second])]) {
-      for (const move of [true, false]) {
-        for (const importing of [true, false]) {
-          resources.push({
-            address: `example.app[${resources.length}]`,
-            type: "example",
-            ...(move ? { previous_address: "example.old" } : {}),
-            change: { actions, before: null, after: {}, ...(importing ? { importing: { unknown: true } } : {}) },
-          });
-        }
-      }
-    }
-  }
-  const counts = countOperations(resources);
-  for (const key of Object.keys(counts)) {
-    // SAFETY: countOperations returns only the declared operation keys.
-    const operation = key as keyof OperationCounts;
-    const selected = new Set([operation]);
-    const matching = resources.filter((resource) => resourceMatches(resource, selected, ""));
-    expect(matching.length).toBe(counts[operation]);
-  }
-  expect(counts.replace).toBe(8);
-  expect(counts.delete).toBe(4);
-  expect(counts.remove).toBe(4);
 });

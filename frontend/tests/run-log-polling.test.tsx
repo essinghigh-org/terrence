@@ -1,9 +1,10 @@
 import { afterEach, expect, jest, mock, test } from "bun:test";
-import { act, cleanup, render, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { RunDetail } from "../src/views/RunDetail";
 import type { JsonValue } from "../src/lib/json";
 import { useRunView } from "../src/lib/use-run-view";
+import { phaseLogResponse } from "./support/run-log-fixture";
 
 const originalFetch = globalThis.fetch;
 
@@ -17,29 +18,6 @@ const json = (data: JsonValue): Response =>
   new Response(JSON.stringify(data), {
     headers: { "Content-Type": "application/vnd.api+json" },
   });
-
-/**
- * A phase log that grows between polls, served over the byte-offset protocol
- * the raw log endpoints speak.
- *
- * The view used to read the paged `/runs/:id/logs` collection, which returns
- * page 1 of 20 rows: once a run wrote more than twenty rows the pane was
- * pinned to the first twenty forever, which is what "the log window is frozen
- * while the run streams" was. These fixtures make that failure observable —
- * a reader that ignores `offset` can only ever show the first chunk.
- */
-function logSlice(whole: string, offsetParam: string | null): Response {
-  const bytes = new TextEncoder().encode(whole);
-  const offset = Number.parseInt(offsetParam ?? "0", 10);
-  const from = Number.isSafeInteger(offset) && offset > 0 ? offset : 0;
-  return new Response(bytes.slice(from), {
-    headers: {
-      "Content-Type": "text/plain; charset=utf-8",
-      "X-Terrence-Log-Total-Bytes": String(bytes.byteLength),
-      "X-Terrence-Log-Truncated": "false",
-    },
-  });
-}
 
 type FetchMockOptions = Readonly<{
   beforeRun?: Promise<void>;
@@ -56,12 +34,14 @@ function installFetchMock(
   options: FetchMockOptions = {},
 ): void {
   const fetchMock = mock((input: string | URL | Request): Promise<Response> => {
-    const raw = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const raw = input instanceof Request ? input.url : input.toString();
     const url = new URL(raw, "http://terrence.local");
     options.onRead?.(url.pathname);
     if (url.pathname.endsWith("/runs/run-polling")) {
-      const timestamps: Record<string, string> = { "planning-at": "2026-07-29T10:00:01.000Z" };
-      if (status === "applied") timestamps["applied-at"] = "2026-07-29T10:00:02.000Z";
+      const timestamps = {
+        "planning-at": "2026-07-29T10:00:01.000Z",
+        ...(status === "applied" ? { "applied-at": "2026-07-29T10:00:02.000Z" } : undefined),
+      };
       return (options.beforeRun ?? Promise.resolve()).then(
         (): Response =>
           json({
@@ -71,7 +51,7 @@ function installFetchMock(
                 message: "Polling run",
                 status,
                 ...(options.structuredRunOutputEnabled === undefined
-                  ? {}
+                  ? undefined
                   : { "structured-run-output-enabled": options.structuredRunOutputEnabled }),
                 actions: { "is-confirmable": false },
                 permissions: { "can-apply": false },
@@ -84,11 +64,11 @@ function installFetchMock(
     }
     if (url.pathname.endsWith("/runs/run-polling/plan/log")) {
       onPlanLog(url.searchParams.get("offset"));
-      return Promise.resolve(logSlice(planLog(), url.searchParams.get("offset")));
+      return Promise.resolve(phaseLogResponse(planLog(), raw));
     }
     if (url.pathname.endsWith("/runs/run-polling/apply/log")) {
       onApplyLog(url.searchParams.get("offset"));
-      return Promise.resolve(logSlice(options.applyLog?.() ?? "", url.searchParams.get("offset")));
+      return Promise.resolve(phaseLogResponse(options.applyLog?.() ?? "", raw));
     }
     if (url.pathname.endsWith("/plans/plan-run-polling/json-output")) {
       return Promise.resolve(
@@ -101,7 +81,7 @@ function installFetchMock(
     }
     return Promise.resolve(json({ data: null }));
   });
-  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  globalThis.fetch = Object.assign(fetchMock, originalFetch);
 }
 
 /** This test does not care which offsets were requested, only what renders. */
@@ -169,11 +149,10 @@ test.each([{}, { structuredRunOutputEnabled: true }])(
   },
 );
 
-// Regression: 1641912
-test("an active run tails its plan log from committed byte offsets every two seconds", async () => {
+test("live plan output appends each poll from the last committed UTF-8 byte offset", async () => {
   jest.useFakeTimers();
   const offsets: (string | null)[] = [];
-  let log = "first line\n";
+  let log = "terraform_data.example: Refreshing state... [id=café⚡]\n";
   installFetchMock(
     "planning",
     (offset): void => {
@@ -181,29 +160,26 @@ test("an active run tails its plan log from committed byte offsets every two sec
     },
     () => log,
   );
-  const { result } = renderHook(() => useRunView("run-polling"));
-  await act(async (): Promise<void> => {
-    await Promise.resolve();
-  });
+  const view = await act(async () => renderDetail());
+  const pane = view.getByLabelText("Plan operational log output");
+  expect(pane.textContent).toBe(log);
   expect(offsets).toEqual(["0"]);
-  for (const suffix of ["next line\n", "café⚡\n", "last line\n"]) {
-    const offset = String(new TextEncoder().encode(log).length);
+
+  // An idle poll must neither rewind the stream nor duplicate the previous chunk.
+  for (const suffix of ["", "Plan: 1 to add, 0 to change, 0 to destroy.\n", "Warning: Argument is deprecated\n"]) {
+    const offset = String(new TextEncoder().encode(log).byteLength);
     log += suffix;
     await act(async (): Promise<void> => {
       jest.advanceTimersByTime(2_000);
-      await Promise.resolve();
     });
     expect(offsets.at(-1)).toBe(offset);
-    expect(result.current.state.planLog.text).toBe(log);
+    expect(pane.textContent).toBe(log);
   }
+  expect(view.getByText("Argument is deprecated")).toBeTruthy();
 });
 
-// Regression: 92bc749
 test("overlapping refreshes coalesce without dropping queued sections", async () => {
-  let release = noteNothing;
-  const beforeRun = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { promise: beforeRun, resolve: release } = Promise.withResolvers<undefined>();
   const paths: string[] = [];
   installFetchMock("planning", noteNothing, () => "", noteNothing, {
     beforeRun,
@@ -214,7 +190,7 @@ test("overlapping refreshes coalesce without dropping queued sections", async ()
   const { result } = renderHook(() => useRunView("run-polling"));
   await act(async () => {
     for (const kind of ["comments", "apply", "comments", "events", "apply"] as const) result.current.refresh([kind]);
-    release();
+    release(undefined);
     await beforeRun;
   });
   for (const suffix of ["/comments", "/applies/apply-run-polling", "/run-events"]) {
@@ -223,39 +199,9 @@ test("overlapping refreshes coalesce without dropping queued sections", async ()
   expect(paths.filter((path) => path.endsWith("/plan"))).toHaveLength(1);
 });
 
-test("appended log output is added to what is already on screen", async () => {
-  let log = "alpha\n";
-  installFetchMock("planning", noteNothing, (): string => log);
-  // NOTE: global `screen` queries stay bound to the document at import time
-  // and throw under bun+happy-dom ("a global document has to be available"),
-  // so every query here goes through the render result like the other suites.
-  const view = renderDetail();
-
-  await waitFor(
-    (): void => {
-      expect(view.getByText(/alpha/)).toBeTruthy();
-    },
-    { timeout: 10000 },
-  );
-
-  log = "alpha\nomega\n";
-  // Both the original and the appended text must be present: a reader that
-  // replaced its buffer with each response would show only the delta.
-  await waitFor(
-    (): void => {
-      const pane = view.getByText(/omega/);
-      expect(pane.textContent ?? "").toContain("alpha");
-    },
-    { timeout: 15000 },
-  );
-}, 25000);
-
 test("a terminal run stops polling once it has read its logs", async () => {
   jest.useFakeTimers();
-  let releaseRun = noteNothing;
-  const beforeRun = new Promise<void>((resolve): void => {
-    releaseRun = resolve;
-  });
+  const { promise: beforeRun, resolve: releaseRun } = Promise.withResolvers<undefined>();
   let planLog = "plan started\n";
   let applyLog = "apply started\n";
   const planOffsets: (string | null)[] = [];
@@ -288,7 +234,7 @@ test("a terminal run stops polling once it has read its logs", async () => {
   planLog += "plan finished\n";
   applyLog += "apply finished\n";
   await act(async (): Promise<void> => {
-    releaseRun();
+    releaseRun(undefined);
     await beforeRun;
   });
   expect(result.current.state.run?.attributes.status).toBe("applied");

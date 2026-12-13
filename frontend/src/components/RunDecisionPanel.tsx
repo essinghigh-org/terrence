@@ -117,6 +117,7 @@ function ConfirmStep({
   const busy = pending !== "";
   const appliesChanges = action === "apply";
   const needsJustification = isMissingJustification(action, comment);
+  const showComment = canComment || action === "override-policy";
   return (
     <>
       <h2 id="run-decision-heading" className="text-base font-semibold">
@@ -139,7 +140,7 @@ function ConfirmStep({
       )}
       <p className="mt-2 max-w-prose text-sm text-muted-foreground">{copy.body}</p>
       {risk !== null && <p className="mt-2 max-w-prose text-sm font-medium text-warning-text">{risk}</p>}
-      {canComment && (
+      {showComment && (
         <div className="mt-4">
           <label htmlFor="run-action-comment" className="mb-1.5 block text-sm font-medium">
             Comment{" "}
@@ -180,7 +181,7 @@ function ConfirmStep({
         >
           {busy ? "Sending…" : copy.confirmLabel}
         </Button>
-        <Button variant="ghost" autoFocus={!canComment} disabled={busy} onClick={onBack}>
+        <Button variant="ghost" autoFocus={!showComment} disabled={busy} onClick={onBack}>
           Never mind
         </Button>
       </div>

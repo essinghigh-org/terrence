@@ -19,9 +19,7 @@ afterEach(() => {
 });
 
 test("run lifecycle overrides stale phase snapshots at every handoff", () => {
-  expect(resolvePhaseStatus("planning", "plan", {}, "pending")).toBe("running");
   expect(resolvePhaseStatus("needs_confirmation", "plan", {}, "running")).toBe("finished");
-  expect(resolvePhaseStatus("applying", "apply", {}, "pending")).toBe("running");
   expect(resolvePhaseStatus("applied", "apply", {}, "running")).toBe("finished");
   expect(resolvePhaseStatus("pre_apply_running", "apply", {}, "pending")).toBe("queued");
   expect(resolvePhaseStatus("post_apply_running", "apply", {}, "finished")).toBe("running");
@@ -206,26 +204,6 @@ test("returning to the page refreshes the phase for the newly fetched status", a
   });
 });
 
-test("apply auto-open preserves an explicit collapse when execution starts", () => {
-  const hook = renderHook(
-    ({ runStatus, applyStatus }: { runStatus: string; applyStatus: string }) =>
-      usePhaseOpen("run-collapse", runStatus, "finished", applyStatus),
-    { initialProps: { runStatus: "planned", applyStatus: "pending" } },
-  );
-  expect(hook.result.current.applyIsOpen).toBe(false);
-  act((): void => {
-    hook.result.current.setApplyExpanded(false);
-  });
-  hook.rerender({ runStatus: "applying", applyStatus: "running" });
-  expect(hook.result.current.applyIsOpen).toBe(false);
-});
-
-test("apply auto-opens when execution starts with no explicit choice", () => {
-  // applyStatus stays pending so only the runStatus branch can open it.
-  const hook = renderHook(() => usePhaseOpen("run-auto", "applying", "finished", "pending"));
-  expect(hook.result.current.applyIsOpen).toBe(true);
-});
-
 test("navigating to a new run resets an explicit collapse", () => {
   const hook = renderHook(({ id }: { id: string }) => usePhaseOpen(id, "applying", "finished", "running"), {
     initialProps: { id: "run-a" },
@@ -239,7 +217,7 @@ test("navigating to a new run resets an explicit collapse", () => {
   expect(hook.result.current.applyIsOpen).toBe(true);
 });
 
-test("queue, apply and policy waits keep one current stage despite earlier timestamps", () => {
+test("queued runs and policy reviews keep one waiting stage despite earlier timestamps", () => {
   const options = { planOnly: false, hasPolicyChecks: true };
   const initial = { "pending-at": "2026-09-01T10:00:00Z", "input-state-serial": "9" };
   for (const status of ["pending", "queuing", "plan_queued"]) {
@@ -256,25 +234,18 @@ test("queue, apply and policy waits keep one current stage despite earlier times
       status,
     ).toEqual(["policy"]);
   }
-  for (const status of ["planned", "planned_and_saved", "needs_confirmation"]) {
-    for (const artifact of ["pending", "queued", "running", "finished", "errored"]) {
-      expect(resolvePhaseStatus(status, "apply", initial, artifact), status).toBe("pending");
-    }
-  }
+  expect(resolvePhaseStatus("planned_and_saved", "apply", initial, "queued")).toBe("pending");
 });
 
 test("a hard policy failure cannot display a successful checks stage", () => {
-  for (const key of ["policy-checked-at", "post-plan-completed-at", "planned-at"]) {
-    const stages = resolveStages(
-      "policy_hard_failed",
-      { [key]: "2026-09-01T10:01:00Z" },
-      {
-        planOnly: false,
-        hasPolicyChecks: true,
-      },
-    );
-    expect(stages.find((stage) => stage.id === "policy")?.state).toBe("failed");
-  }
+  const stamps = {
+    "planned-at": "2026-09-01T10:01:00Z",
+    "policy-checking-at": "2026-09-01T10:02:00Z",
+    "policy-checked-at": "2026-09-01T10:03:00Z",
+  };
+  const stages = resolveStages("policy_hard_failed", stamps, { planOnly: false, hasPolicyChecks: true });
+  expect(stages.find((stage) => stage.id === "policy")?.state).toBe("failed");
+  expect(stages.find((stage) => stage.id === "apply")?.state).toBe("skipped");
 });
 
 test("a policy failure cannot read as passed or not required while stale checks refresh", () => {

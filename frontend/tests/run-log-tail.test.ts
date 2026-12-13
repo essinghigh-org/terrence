@@ -20,13 +20,15 @@ test.each([
   "log tails preserve %s split after %i UTF-8 bytes by the server budget",
   async (character, split): Promise<void> => {
     setAuthToken("log-tail-test");
-    const prefix = "x".repeat(logSliceBytes - split);
+    const prefixBytes = logSliceBytes - split;
+    const key = 'terraform_data.host["café"]: ';
+    const prefix = key + "x".repeat(prefixBytes - new TextEncoder().encode(key).byteLength);
     const whole = `${prefix}${character} tail`;
     const bytes = new TextEncoder().encode(whole);
     const requestedOffsets: number[] = [];
     // SAFETY: this mock implements the fetch call surface exercised by log reads.
     globalThis.fetch = ((input: string | URL | Request): Promise<Response> => {
-      const raw = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const raw = input instanceof Request ? input.url : input.toString();
       const offset = Number(new URL(raw, "http://terrence.local").searchParams.get("offset"));
       requestedOffsets.push(offset);
       return Promise.resolve(
@@ -42,14 +44,14 @@ test.each([
 
     const first = await fetchRunLogTail("run-utf8", "plan", 0);
     expect(first.chunk).toBe(prefix);
-    expect(first.nextOffset).toBe(prefix.length);
+    expect(first.nextOffset).toBe(prefixBytes);
     expect(first.totalBytes).toBe(bytes.byteLength);
     expect(first.totalKnown).toBe(true);
     expect(first.truncated).toBe(true);
     const second = await fetchRunLogTail("run-utf8", "plan", first.nextOffset);
     expect(first.chunk + second.chunk).toBe(whole);
     expect(second.nextOffset).toBe(bytes.byteLength);
-    expect(requestedOffsets).toEqual([0, prefix.length]);
+    expect(requestedOffsets).toEqual([0, prefixBytes]);
   },
 );
 
