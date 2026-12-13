@@ -208,7 +208,7 @@ function terminalDecision(attributes: RunAttributes, fresh: boolean): RunDecisio
   // Cancel is recorded before a worker necessarily exits. Only offer the
   // escalation the controller permits for this particular cancellation.
   const escalation =
-    status === "canceled" ? stopOffers(attributes, fresh).filter((item) => item.kind === "force-cancel") : [];
+    status === "canceled" ? stopOffers(attributes, fresh).filter((item): boolean => item.kind === "force-cancel") : [];
   return {
     kind: "settled",
     headline: SETTLED_HEADLINES[status] ?? "Run finished",

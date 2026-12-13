@@ -95,8 +95,42 @@ function PlanDetails({
   );
 }
 
-function isMissingJustification(action: RunActionKind, comment: string): boolean {
-  return action === "override-policy" && comment.trim() === "";
+function ReviewComment({
+  required,
+  busy,
+  comment,
+  setComment,
+}: Readonly<{
+  required: boolean;
+  busy: boolean;
+  comment: string;
+  setComment: (value: string) => void;
+}>): React.JSX.Element {
+  return (
+    <div className="mt-4">
+      <label htmlFor="run-action-comment" className="mb-1.5 block text-sm font-medium">
+        Comment <span className="font-normal text-muted-foreground">{required ? "(required)" : "(optional)"}</span>
+      </label>
+      <Textarea
+        id="run-action-comment"
+        name="run-action-comment"
+        autoComplete="off"
+        spellCheck={false}
+        rows={2}
+        autoFocus
+        disabled={busy}
+        required={required}
+        value={comment}
+        onChange={(event): void => {
+          setComment(event.currentTarget.value);
+        }}
+        onInput={(event): void => {
+          setComment(event.currentTarget.value);
+        }}
+        placeholder={required ? "Why is this finding acceptable?" : "Add context for this decision"}
+      />
+    </div>
+  );
 }
 
 function ConfirmStep({
@@ -116,8 +150,9 @@ function ConfirmStep({
   const risk = action === "cancel" ? cancelRiskNote(status) : null;
   const busy = pending !== "";
   const appliesChanges = action === "apply";
-  const needsJustification = isMissingJustification(action, comment);
-  const showComment = canComment || action === "override-policy";
+  const override = action === "override-policy";
+  const needsJustification = override && comment.trim() === "";
+  const showComment = canComment || override;
   return (
     <>
       <h2 id="run-decision-heading" className="text-base font-semibold">
@@ -140,36 +175,7 @@ function ConfirmStep({
       )}
       <p className="mt-2 max-w-prose text-sm text-muted-foreground">{copy.body}</p>
       {risk !== null && <p className="mt-2 max-w-prose text-sm font-medium text-warning-text">{risk}</p>}
-      {showComment && (
-        <div className="mt-4">
-          <label htmlFor="run-action-comment" className="mb-1.5 block text-sm font-medium">
-            Comment{" "}
-            <span className="font-normal text-muted-foreground">
-              {action === "override-policy" ? "(required)" : "(optional)"}
-            </span>
-          </label>
-          <Textarea
-            id="run-action-comment"
-            name="run-action-comment"
-            autoComplete="off"
-            spellCheck={false}
-            rows={2}
-            autoFocus
-            disabled={busy}
-            required={action === "override-policy"}
-            value={comment}
-            onChange={(event): void => {
-              setComment(event.currentTarget.value);
-            }}
-            onInput={(event): void => {
-              setComment(event.currentTarget.value);
-            }}
-            placeholder={
-              action === "override-policy" ? "Why is this finding acceptable?" : "Add context for this decision"
-            }
-          />
-        </div>
-      )}
+      {showComment && <ReviewComment required={override} busy={busy} comment={comment} setComment={setComment} />}
       <div className="mt-4 flex flex-wrap items-center gap-2 max-[360px]:[&>button]:px-2">
         <Button
           variant={appliesChanges && destroy !== true ? "default" : "destructive"}

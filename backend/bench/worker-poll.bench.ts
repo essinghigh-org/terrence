@@ -60,34 +60,32 @@ try {
     for (let i = 0; i < 3; i++) await claim();
     await Promise.all([pollWorkerQueue(), applyDueScheduledRuns()]);
   });
-  await db.run(sql`WITH RECURSIVE source(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM source WHERE i<10000)
+  db.run(sql`WITH RECURSIVE source(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM source WHERE i<10000)
     INSERT INTO durable_jobs(id,kind,status,run_after,created_at,updated_at)
     SELECT 'id'||i,'explorer-inventory','queued',253402300799000,100,100 FROM source`);
   await measure("10,000 future jobs", 1250, claim);
   await db.insert(organizations).values({ id: "org", name: "org" });
   await db.insert(agentPools).values({ id: "pool", name: "pool", orgId: "org" });
-  await db.run(sql`WITH RECURSIVE source(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM source WHERE i<1000)
+  db.run(sql`WITH RECURSIVE source(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM source WHERE i<1000)
     INSERT INTO agents(id,agent_pool_id,name,status,last_ping_at,created_at)
     SELECT 'id'||i,'pool','agent'||i,'exited',100,100 FROM source`);
   await db
     .insert(workspaces)
-    .values(Array.from({ length: 20 }, (_, i) => ({ id: "id" + i, orgId: "org", name: "ws" + i })));
+    .values(Array.from({ length: 20 }, (_, i) => ({ id: `id${i}`, orgId: "org", name: `ws${i}` })));
   await measure("1,000 exited agents", 500, () => recoverStaleAgentJobs());
   await db
     .insert(workspaces)
     .values({ id: "locked", orgId: "org", name: "locked", locked: true, lockedReason: "hold" });
   const variables = [{ key: "ordinary", value: "a".repeat(32768) }];
-  await db
-    .insert(runs)
-    .values(
-      Array.from({ length: 50 }, (_, i) => ({
-        id: "run-" + i,
-        workspaceId: "locked",
-        status: "pending",
-        createdAt: 10 + i,
-        variables,
-      })),
-    );
+  await db.insert(runs).values(
+    Array.from({ length: 50 }, (_, i) => ({
+      id: `run-${i}`,
+      workspaceId: "locked",
+      status: "pending",
+      createdAt: 10 + i,
+      variables,
+    })),
+  );
   await measure("50 locked runs", 350, async () => {
     if ((await pollWorkerQueue()).length !== 0) throw new Error("Locked run was claimed");
   });
