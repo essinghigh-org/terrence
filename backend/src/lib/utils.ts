@@ -1039,23 +1039,33 @@ async function loadWorkspaceAccessBaseUncached(
   };
 }
 
-/**
- * Derive one permission level's workspace-ID set from a loaded access base.
- * Pure in-memory; mirrors the exact early-return semantics of the original
- * single-level implementation so behavior is unchanged.
- */
-const TEAM_PROJECT_PROJECT_PRESETS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
-  read: { settings: "read", teams: "none" },
-  write: { settings: "read", teams: "none" },
-  maintain: { settings: "read", teams: "none" },
-  admin: { settings: "delete", teams: "manage" },
-};
+// Fixed project roles and the team-projects API share these defaults. The
+// project permission matrix grants variable set management only to Admin.
+// https://developer.hashicorp.com/terraform/cloud-docs/users-teams-organizations/permissions/project
+export const defaultCustomProjectAccess = {
+  projectAccess: { settings: "read", teams: "none", "variable-sets": "none" },
+  workspaceAccess: {
+    create: false,
+    move: false,
+    locking: false,
+    delete: false,
+    runs: "read",
+    variables: "none",
+    "state-versions": "none",
+    "sentinel-mocks": "none",
+    "run-tasks": false,
+    "policy-overrides": false,
+  },
+} as const;
 
-function resolvedTeamProjectProjectAccess(
+const adminProjectAccess = { settings: "delete", teams: "manage", "variable-sets": "write" } as const;
+
+export function resolvedTeamProjectProjectAccess(
   grant: DeepReadonly<typeof teamProjects.$inferSelect>,
 ): Readonly<Record<string, string>> {
-  if (grant.access === "custom") return grant.projectAccess ?? {};
-  return TEAM_PROJECT_PROJECT_PRESETS[grant.access] ?? TEAM_PROJECT_PROJECT_PRESETS["read"] ?? {};
+  if (grant.access === "admin") return adminProjectAccess;
+  if (grant.access === "custom") return grant.projectAccess ?? defaultCustomProjectAccess.projectAccess;
+  return defaultCustomProjectAccess.projectAccess;
 }
 
 export type ProjectPermission = "read" | "update" | "delete" | "manage-teams";
@@ -1074,58 +1084,43 @@ function teamProjectAllows(
   return teamAccess === "manage";
 }
 
-const TEAM_PROJECT_WORKSPACE_PRESETS: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
-  read: {
-    create: false,
-    move: false,
-    locking: false,
-    delete: false,
-    runs: "read",
-    variables: "read",
-    "state-versions": "read",
-    "run-tasks": false,
-    "policy-overrides": false,
-  },
-  write: {
-    create: false,
-    move: false,
-    locking: true,
-    delete: false,
-    runs: "apply",
-    variables: "write",
-    "state-versions": "write",
-    "run-tasks": false,
-    "policy-overrides": false,
-  },
-  maintain: {
-    create: true,
-    move: false,
-    locking: true,
-    delete: true,
-    runs: "apply",
-    variables: "write",
-    "state-versions": "write",
-    "run-tasks": true,
-    "policy-overrides": true,
-  },
-  admin: {
-    create: true,
-    move: true,
-    locking: true,
-    delete: true,
-    runs: "apply",
-    variables: "write",
-    "state-versions": "write",
-    "run-tasks": true,
-    "policy-overrides": true,
-  },
+const readWorkspaceAccess = {
+  ...defaultCustomProjectAccess.workspaceAccess,
+  variables: "read",
+  "state-versions": "read",
 };
+const writeWorkspaceAccess = {
+  ...readWorkspaceAccess,
+  locking: true,
+  runs: "apply",
+  variables: "write",
+  "state-versions": "write",
+  "sentinel-mocks": "read",
+};
+const maintainWorkspaceAccess = {
+  ...writeWorkspaceAccess,
+  create: true,
+  delete: true,
+  "run-tasks": true,
+  "policy-overrides": true,
+};
+const adminWorkspaceAccess = { ...maintainWorkspaceAccess, move: true };
 
-function resolvedTeamProjectWorkspaceAccess(
+export function resolvedTeamProjectWorkspaceAccess(
   grant: DeepReadonly<typeof teamProjects.$inferSelect>,
 ): Readonly<Record<string, unknown>> {
-  if (grant.access === "custom") return grant.workspaceAccess ?? {};
-  return TEAM_PROJECT_WORKSPACE_PRESETS[grant.access] ?? TEAM_PROJECT_WORKSPACE_PRESETS["read"] ?? {};
+  switch (grant.access) {
+    case "custom":
+      return grant.workspaceAccess ?? defaultCustomProjectAccess.workspaceAccess;
+    case "admin":
+      return adminWorkspaceAccess;
+    case "maintain":
+      return maintainWorkspaceAccess;
+    case "write":
+      return writeWorkspaceAccess;
+    default:
+      return readWorkspaceAccess;
+  }
 }
 
 function teamProjectRunAccessAllows(
@@ -1640,6 +1635,48 @@ export async function checkRegistryReadPermission(
   return partnership !== undefined;
 }
 
+type VariableSetPermission = "read-varsets" | "manage-varsets";
+
+// null grants organization-wide access. Otherwise only a listed project can
+// own the set. Attaching a set to a project never confers ownership.
+export async function variableSetProjectIds(
+  orgId: string,
+  userId: string | undefined,
+  tokenOrgId: string | null,
+  tokenTeamId: string | null,
+  required: VariableSetPermission = "read-varsets",
+): Promise<readonly string[] | null> {
+  const scopes = currentTokenScopes();
+  const action = required === "manage-varsets" ? "varsets:write" : "varsets:read";
+  if (scopes !== null && (!scopeCoversOrg(scopes, orgId) || !scopeGrants(scopes, action))) return [];
+  if (await checkOrganizationPermission(orgId, userId, tokenOrgId, tokenTeamId, required)) return null;
+  if (tokenOrgId !== null) return [];
+  const grants = await teamProjectGrantsForPrincipal(orgId, userId, tokenTeamId);
+  const owners = new Set<string>();
+  for (const grant of grants) {
+    const permission = resolvedTeamProjectProjectAccess(grant)["variable-sets"];
+    if (permission === "write" || (permission === "read" && required === "read-varsets")) owners.add(grant.projectId);
+  }
+  return [...owners];
+}
+
+export function variableSetOwnerAllowed(
+  owners: readonly string[] | null,
+  parentProjectId: string | null,
+  required: VariableSetPermission = "read-varsets",
+): boolean {
+  if (owners !== null && (parentProjectId === null || !owners.includes(parentProjectId))) return false;
+  const scopes = currentTokenScopes();
+  // Mutations affect the owner and all assignments. A selector can allow
+  // reads of applied sets, but writes must cover the entire owning scope.
+  return (
+    required === "read-varsets" ||
+    scopes === null ||
+    hasNoWorkspaceRestriction(scopes) ||
+    (parentProjectId !== null && scopes.projects?.includes(parentProjectId) === true)
+  );
+}
+
 // A project selector can see the sets that project owns. A workspace or
 // tag selector can only see sets actually assigned to a matching workspace.
 // Use this same boundary for lists, direct IDs and nested variable requests.
@@ -1697,12 +1734,12 @@ export async function findAuthorizedVariableSet(
   userId: string | undefined,
   tokenOrgId: string | null,
   tokenTeamId: string | null = null,
-  required: "read-varsets" | "manage-varsets" = "read-varsets",
+  required: VariableSetPermission = "read-varsets",
 ): Promise<typeof variableSets.$inferSelect | undefined> {
   const variableSet = await db.query.variableSets.findFirst({ where: eq(variableSets.id, variableSetId) });
   if (variableSet === undefined) return undefined;
-  const hasPerm = await checkOrganizationPermission(variableSet.orgId, userId, tokenOrgId, tokenTeamId, required);
-  if (!hasPerm) return undefined;
+  const owners = await variableSetProjectIds(variableSet.orgId, userId, tokenOrgId, tokenTeamId, required);
+  if (!variableSetOwnerAllowed(owners, variableSet.parentProjectId, required)) return undefined;
   const scoped = await scopedVarsetIds(variableSet.orgId);
   if (scoped === undefined) return variableSet;
   const [visible] = await db
@@ -1710,68 +1747,6 @@ export async function findAuthorizedVariableSet(
     .from(variableSets)
     .where(and(eq(variableSets.id, variableSetId), scoped));
   return visible;
-}
-
-function isJsonApiData(item: unknown, expectedType: string): item is { readonly id: string; readonly type: string } {
-  if (item === null || typeof item !== "object") return false;
-  const i = item as Record<string, unknown>;
-  return i["type"] === expectedType && typeof i["id"] === "string" && i["id"] !== "";
-}
-
-export function workspaceRelationshipIds(body: unknown): string[] | undefined {
-  const payload = body as Record<string, unknown> | null;
-  const data = payload?.["data"];
-  if (!Array.isArray(data)) return undefined;
-  const items = data;
-  if (items.some((item: unknown): boolean => !isJsonApiData(item, "workspaces"))) return undefined;
-  // JSON:API: an explicit empty array is a no-op add/remove, not an error
-  // (the reference format accepts data: [] on relationship add/remove). Missing data or
-  // malformed items still reject.
-  return [...new Set(items.map((item: unknown): string => (item as { readonly id: string }).id))];
-}
-
-export function stackRelationshipIds(body: unknown): string[] | undefined {
-  const payload = body as Record<string, unknown> | null;
-  const data = payload?.["data"];
-  if (!Array.isArray(data)) return undefined;
-  const items = data;
-  if (items.some((item: unknown): boolean => !isJsonApiData(item, "stacks"))) return undefined;
-  // JSON:API: an explicit empty array is a no-op add/remove, not an error
-  // (the reference format accepts data: [] on relationship add/remove). Missing data or
-  // malformed items still reject.
-  return [...new Set(items.map((item: unknown): string => (item as { readonly id: string }).id))];
-}
-
-export function projectRelationshipIds(body: unknown): string[] | undefined {
-  const payload = body as Record<string, unknown> | null;
-  const data = payload?.["data"];
-  if (!Array.isArray(data)) return undefined;
-  const items = data;
-  if (items.some((item: unknown): boolean => !isJsonApiData(item, "projects"))) return undefined;
-  // JSON:API: an explicit empty array is a no-op add/remove, not an error
-  // (the reference format accepts data: [] on relationship add/remove). Missing data or
-  // malformed items still reject.
-  return [...new Set(items.map((item: unknown): string => (item as { readonly id: string }).id))];
-}
-
-type VarRelationshipResult = { many: boolean; resources: unknown[] };
-
-export function variableRelationshipResources(body: unknown): VarRelationshipResult | undefined {
-  const payload = body as Record<string, unknown> | null;
-  const data = payload?.["data"];
-  if (data === undefined || data === null) return undefined;
-  const many = Array.isArray(data);
-  const resources = many ? (data as unknown[]) : [data];
-  if (
-    resources.length > 0 &&
-    (resources.some((item: unknown): boolean => !isJsonApiData(item, "vars")) ||
-      new Set(resources.map((item: unknown): string => (item as { readonly id: string }).id)).size !== resources.length)
-  )
-    return undefined;
-  // An explicit empty array (data: []) is a valid no-op bulk request under
-  // JSON:API; the reference format accepts it. Only missing data or malformed/duplicate
-  // items reject.
-  return { many, resources };
 }
 
 export async function findWorkspaceByName(

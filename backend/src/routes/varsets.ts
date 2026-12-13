@@ -21,8 +21,11 @@ import {
 } from "../lib/validation";
 import { variableValueForWrite } from "../lib/variable-crypto";
 import {
+  apiError,
   caseInsensitiveLike,
-  checkOrganizationPermission,
+  notFound,
+  variableSetProjectIds,
+  variableSetOwnerAllowed,
   checkProjectPermission,
   workspaceIdsForPermission,
   findAuthorizedVariableSet,
@@ -110,18 +113,46 @@ async function includeWorkspaces(
   return rows.map(({ id, name }) => ({ type: "workspaces", id, attributes: { name } }));
 }
 
+type ReadableOwners = readonly string[] | null;
+
+// Workspace views can mix project-owned sets with applied organization
+// sets. Read values only for authorized sets, retaining linkage for the rest.
+async function variablesBySet(records: readonly VarSetItem[], expand?: ReadableOwners) {
+  const expanded: string[] = [];
+  const linkage: string[] = [];
+  for (const record of records) {
+    if (expand !== undefined && variableSetOwnerAllowed(expand, record.parentProjectId)) expanded.push(record.id);
+    else linkage.push(record.id);
+  }
+  const [values, ids] = await Promise.all([
+    expanded.length === 0
+      ? []
+      : db.query.variableSetVariables.findMany({
+          where: inArray(variableSetVariables.variableSetId, expanded),
+          columns: { valueEncrypted: false },
+          orderBy: [asc(variableSetVariables.key), asc(variableSetVariables.id)],
+        }),
+    linkage.length === 0
+      ? []
+      : db.query.variableSetVariables.findMany({
+          where: inArray(variableSetVariables.variableSetId, linkage),
+          columns: { variableSetId: true, id: true },
+        }),
+  ]);
+  return groupLinks([...values, ...ids]);
+}
+
 async function hydrateVarsetRecords(
   records: readonly VarSetItem[],
   orgName: string,
-  mode: "ids" | "expanded" | "restricted",
+  expand?: ReadableOwners,
   principal?: Principal,
 ): Promise<Record<string, unknown>> {
-  // By default load only identifiers, never variable values. Batch every
-  // relationship by page so a hundred sets cost the same four queries as one.
+  // Batch each relationship across the page, including mixed access levels.
   const first = records[0];
   if (first === undefined) return { data: [] };
   const setIds = records.map((r) => r.id);
-  const [workspaceRows, projectRows, stackRows, variableRows] = await Promise.all([
+  const [workspaceRows, projectRows, stackRows, variables] = await Promise.all([
     db.query.variableSetWorkspaces.findMany({
       where: inArray(variableSetWorkspaces.variableSetId, setIds),
       columns: { variableSetId: true, workspaceId: true },
@@ -131,21 +162,11 @@ async function hydrateVarsetRecords(
       columns: { variableSetId: true, projectId: true },
     }),
     db.query.stackVariableSets.findMany({ where: inArray(stackVariableSets.variableSetId, setIds) }),
-    mode === "expanded"
-      ? db.query.variableSetVariables.findMany({
-          where: inArray(variableSetVariables.variableSetId, setIds),
-          columns: { valueEncrypted: false },
-          orderBy: [asc(variableSetVariables.key), asc(variableSetVariables.id)],
-        })
-      : db.query.variableSetVariables.findMany({
-          where: inArray(variableSetVariables.variableSetId, setIds),
-          columns: { variableSetId: true, id: true },
-        }),
+    variablesBySet(records, expand),
   ]);
   const workspaceLinks = groupLinks(workspaceRows);
   const projectLinks = groupLinks(projectRows);
   const stackLinks = groupLinks(stackRows);
-  const variables = groupLinks<(typeof variableRows)[number]>(variableRows);
   const data = await Promise.all(
     records.map(async (r) =>
       variableSetResource(r, {
@@ -154,7 +175,8 @@ async function hydrateVarsetRecords(
         projectLinks: projectLinks.get(r.id) ?? [],
         stackLinks: stackLinks.get(r.id) ?? [],
         variables: variables.get(r.id) ?? [],
-        variableAccess: mode,
+        variableAccess:
+          expand === undefined ? "ids" : variableSetOwnerAllowed(expand, r.parentProjectId) ? "expanded" : "restricted",
       }),
     ),
   );
@@ -170,15 +192,17 @@ async function hydrateVarsetRecords(
 async function variableSetPage(
   request: ParamCtx["request"],
   org: Readonly<{ id: string; name: string }>,
-  filters: readonly (SQL | undefined)[],
+  filter: SQL | undefined,
   principal: Principal,
+  owners?: ReadableOwners,
 ): Promise<Record<string, unknown>> {
   const { number, size } = pageRequest(request);
   const { search } = varsetListParams(request);
   const where = and(
     eq(variableSets.orgId, org.id),
     await scopedVarsetIds(org.id),
-    ...filters,
+    filter,
+    owners == null ? undefined : inArray(variableSets.parentProjectId, [...owners]),
     search === "" ? undefined : caseInsensitiveLike(variableSets.name, `%${search}%`),
   );
 
@@ -193,15 +217,13 @@ async function variableSetPage(
     db.select({ total: count() }).from(variableSets).where(where),
   ]);
   const include = new URL(request.url).searchParams.get("include")?.split(",") ?? [];
-  // Reading a workspace's variable metadata does not imply access to the
-  // values on the owning sets. Expansion requires the same org grant as /vars.
-  const mode = !include.includes("vars")
-    ? "ids"
-    : (await checkOrganizationPermission(org.id, principal.userId, principal.orgId, principal.teamId, "read-varsets"))
-      ? "expanded"
-      : "restricted";
+  const expand = !include.includes("vars")
+    ? undefined
+    : owners === undefined
+      ? await variableSetProjectIds(org.id, principal.userId, principal.orgId, principal.teamId)
+      : owners;
   return {
-    ...(await hydrateVarsetRecords(records, org.name, mode, include.includes("workspaces") ? principal : undefined)),
+    ...(await hydrateVarsetRecords(records, org.name, expand, include.includes("workspaces") ? principal : undefined)),
     ...pagination(request, number, size, countRows[0]?.total ?? 0),
   };
 }
@@ -224,7 +246,7 @@ export async function workspaceVariableSetPage(
     or(isNull(variableSets.parentProjectId), owner),
     or(eq(variableSets.global, true), inArray(variableSets.id, applied), inherited),
   );
-  return variableSetPage(request, org ?? { id: workspace.orgId, name: workspace.orgId }, [filter], principal);
+  return variableSetPage(request, org ?? { id: workspace.orgId, name: workspace.orgId }, filter, principal);
 }
 
 async function projectVariableSetPage({ params, user, orgId, teamId, request, set }: ParamCtx): Promise<unknown> {
@@ -234,19 +256,20 @@ async function projectVariableSetPage({ params, user, orgId, teamId, request, se
   });
   if (
     project === undefined ||
-    !(await checkProjectPermission(project.id, project.orgId, user?.id, orgId, teamId, "read")) ||
-    !(await checkOrganizationPermission(project.orgId, user?.id, orgId, teamId, "read-varsets"))
-  ) {
-    (set as { status: number }).status = 404;
-    return { errors: [{ status: "404", title: "Not Found" }] };
-  }
+    !(await checkProjectPermission(project.id, project.orgId, user?.id, orgId, teamId, "read"))
+  )
+    return notFound(set);
+  const owners = await variableSetProjectIds(project.orgId, user?.id, orgId, teamId);
+  if (!variableSetOwnerAllowed(owners, project.id)) return notFound(set);
   const org = await cachedOrgById(project.orgId);
   const filter = or(eq(variableSets.global, true), projectAssignments(project.id));
-  return variableSetPage(request, org ?? { id: project.orgId, name: project.orgId }, [filter], {
-    userId: user?.id,
-    orgId,
-    teamId,
-  });
+  return variableSetPage(
+    request,
+    org ?? { id: project.orgId, name: project.orgId },
+    filter,
+    { userId: user?.id, orgId, teamId },
+    owners,
+  );
 }
 
 const assignmentReaders = {
@@ -264,9 +287,8 @@ type VarsetInput = Readonly<{
   variables: readonly Readonly<Record<string, unknown>>[];
 }>;
 
-function invalid(set: SetObj, detail: string): { errors: { status: string; title: string; detail: string }[] } {
-  (set as { status: number }).status = 422;
-  return { errors: [{ status: "422", title: "Unprocessable Entity", detail }] };
+function invalid(set: SetObj, detail: string) {
+  return apiError(set, 422, "Unprocessable Entity", detail);
 }
 
 function object(value: unknown): Readonly<Record<string, unknown>> | undefined {
@@ -408,10 +430,7 @@ async function addAssignments(store: Store, variableSetId: string, { kind, ids }
 async function editAssignments(ctx: ParamCtx, kind: AssignmentKind, action: "add" | "remove"): Promise<unknown> {
   const { params, user, orgId, teamId, body, set } = ctx;
   const record = await findAuthorizedVariableSet(params["varset_id"] ?? "", user?.id, orgId, teamId, "manage-varsets");
-  if (record === undefined) {
-    (set as { status: number }).status = 404;
-    return { errors: [{ status: "404", title: "Not Found" }] };
-  }
+  if (record === undefined) return notFound(set);
   const ids = assignmentReaders[kind](body);
   if (ids === undefined) return invalid(set, `Invalid ${kind} relationships`);
   if (ids.length > 0) {
@@ -497,10 +516,7 @@ function parseVarsetVariableAttributes(
       ? (data["attributes"] as Record<string, unknown>)
       : undefined;
   if (data?.["type"] !== "vars" || !validVariableSetVariableAttributes(attributes, partial)) {
-    (set as { status: number }).status = 422;
-    return {
-      error: { errors: [{ status: "422", title: "Unprocessable Entity", detail: "Invalid variable attributes" }] },
-    };
+    return { error: invalid(set, "Invalid variable attributes") };
   }
   return { attributes };
 }
@@ -561,14 +577,12 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
     async ({ params, user, orgId, teamId, request, set }: ParamCtx): Promise<unknown> => {
       const orgName = params["org_name"] ?? "";
       const org = await cachedOrgByName(orgName);
-      if (org === undefined || !(await checkOrganizationPermission(org.id, user?.id, orgId, teamId, "read-varsets"))) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (org === undefined) return notFound(set);
+      const owners = await variableSetProjectIds(org.id, user?.id, orgId, teamId);
+      if (owners?.length === 0) return notFound(set);
       const { projectFilter } = varsetListParams(request);
-      const conditions: (SQL | undefined)[] = [];
-      if (projectFilter !== "") conditions.push(projectAssignments(projectFilter));
-      return variableSetPage(request, org, conditions, { userId: user?.id, orgId, teamId });
+      const filter = projectFilter === "" ? undefined : projectAssignments(projectFilter);
+      return variableSetPage(request, org, filter, { userId: user?.id, orgId, teamId }, owners);
     },
   )
   .get("/api/v2/projects/:project_id/varsets", projectVariableSetPage)
@@ -577,20 +591,18 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
     async ({ params, user, orgId, teamId, body, set }: ParamCtx): Promise<unknown> => {
       const orgName = params["org_name"] ?? "";
       const org = await cachedOrgByName(orgName);
-      if (
-        org === undefined ||
-        !(await checkOrganizationPermission(org.id, user?.id, orgId, teamId, "manage-varsets"))
-      ) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (org === undefined) return notFound(set);
+      const owners = await variableSetProjectIds(org.id, user?.id, orgId, teamId, "manage-varsets");
+      if (owners?.length === 0) return notFound(set);
       const input = parseVarset(body, org.name);
       if (typeof input === "string") return invalid(set, input);
       const parent = input.attributes["parent-project-id"];
+      const parentProjectId = typeof parent === "string" ? parent : null;
+      if (!variableSetOwnerAllowed(owners, parentProjectId, "manage-varsets")) return notFound(set);
       const record = {
         id: newResourceId("varset"),
         orgId: org.id,
-        parentProjectId: typeof parent === "string" ? parent : null,
+        parentProjectId,
         implicitProjectAssignment: input.implicitProjectAssignment,
         ...buildVarsetUpdate({ name: "", description: null, global: false, priority: false }, input.attributes),
       };
@@ -600,10 +612,7 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
   .get("/api/v2/varsets/:varset_id", async ({ params, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {
     const varsetId = params["varset_id"] ?? "";
     const record = await findAuthorizedVariableSet(varsetId, user?.id, orgId, teamId);
-    if (record === undefined) {
-      (set as { status: number }).status = 404;
-      return { errors: [{ status: "404", title: "Not Found" }] };
-    }
+    if (record === undefined) return notFound(set);
     return { data: await variableSetResource(record) };
   })
   .patch(
@@ -611,10 +620,7 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
     async ({ params, user, orgId, teamId, body, set }: ParamCtx): Promise<unknown> => {
       const varsetId = params["varset_id"] ?? "";
       const record = await findAuthorizedVariableSet(varsetId, user?.id, orgId, teamId, "manage-varsets");
-      if (record === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (record === undefined) return notFound(set);
       const input = parseVarset(body);
       if (typeof input === "string") return invalid(set, input);
       const updated = { ...record, ...buildVarsetUpdate(record, input.attributes) };
@@ -632,10 +638,7 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
     }: ParamCtx): Promise<Record<string, never> | { errors: { status: string; title: string }[] }> => {
       const varsetId = params["varset_id"] ?? "";
       const record = await findAuthorizedVariableSet(varsetId, user?.id, orgId, teamId, "manage-varsets");
-      if (record === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (record === undefined) return notFound(set);
       await db.delete(variableSets).where(eq(variableSets.id, record.id));
       (set as { status: number }).status = 204;
       return {};
@@ -649,10 +652,7 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
     async ({ params, user, orgId, teamId, set }: ParamCtx): Promise<unknown> => {
       const varsetId = params["varset_id"] ?? "";
       const record = await findAuthorizedVariableSet(varsetId, user?.id, orgId, teamId);
-      if (record === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (record === undefined) return notFound(set);
       const links = await db.query.variableSetWorkspaces.findMany({
         where: eq(variableSetWorkspaces.variableSetId, record.id),
         orderBy: [asc(variableSetWorkspaces.workspaceId)],
@@ -688,10 +688,7 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
     async ({ params, user, orgId, teamId, request, set }: ParamCtx): Promise<unknown> => {
       const varsetId = params["varset_id"] ?? "";
       const record = await findAuthorizedVariableSet(varsetId, user?.id, orgId, teamId);
-      if (record === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (record === undefined) return notFound(set);
       const { number, size } = pageRequest(request);
       const where = eq(variableSetVariables.variableSetId, record.id);
       const [variables, countRows] = await Promise.all([
@@ -722,10 +719,7 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
               where: and(eq(variableSetVariables.id, varId), eq(variableSetVariables.variableSetId, record.id)),
             })
           : undefined;
-      if (variable === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (variable === undefined) return notFound(set);
       return { data: variableSetVariableResource(variable) };
     },
   )
@@ -734,24 +728,14 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
     async ({ params, user, orgId, teamId, body, set }: ParamCtx): Promise<unknown> => {
       const varsetId = params["varset_id"] ?? "";
       const record = await findAuthorizedVariableSet(varsetId, user?.id, orgId, teamId, "manage-varsets");
-      if (record === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (record === undefined) return notFound(set);
       const parsed = parseVarsetVariableAttributes(body, set);
       if ("error" in parsed) return parsed.error;
       const variable = await buildVarsetVariable(parsed.attributes, record.id);
       try {
         await db.insert(variableSetVariables).values(variable);
       } catch (error: unknown) {
-        if (isUniqueConstraintError(error)) {
-          (set as { status: number }).status = 422;
-          return {
-            errors: [
-              { status: "422", title: "Unprocessable Entity", detail: "Variable key already exists in this set" },
-            ],
-          };
-        }
+        if (isUniqueConstraintError(error)) return invalid(set, "Variable key already exists in this set");
         throw error;
       }
       (set as { status: number }).status = 201;
@@ -763,15 +747,9 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
     async ({ params, user, orgId, teamId, body, set }: ParamCtx): Promise<unknown> => {
       const varsetId = params["varset_id"] ?? "";
       const record = await findAuthorizedVariableSet(varsetId, user?.id, orgId, teamId, "manage-varsets");
-      if (record === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (record === undefined) return notFound(set);
       const relationship = variableRelationshipResources(body);
-      if (relationship === undefined) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: "Invalid variable resources" }] };
-      }
+      if (relationship === undefined) return invalid(set, "Invalid variable resources");
       // JSON:API no-op: an explicit empty bulk PATCH does nothing (the reference format accepts it).
       if (relationship.resources.length === 0) {
         (set as { status: number }).status = 204;
@@ -781,18 +759,13 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
         (relationship.resources as ResItem[]).some(
           (item: ResItem): boolean => !validVariableSetVariableAttributes(item.attributes, true),
         )
-      ) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: "Invalid variable resources" }] };
-      }
+      )
+        return invalid(set, "Invalid variable resources");
       const ids = (relationship.resources as ResItem[]).map((item: ResItem): string => item.id);
       const variables = await db.query.variableSetVariables.findMany({
         where: and(eq(variableSetVariables.variableSetId, record.id), inArray(variableSetVariables.id, ids)),
       });
-      if (variables.length !== ids.length) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (variables.length !== ids.length) return notFound(set);
       const byId = new Map(variables.map((v: VarItem): [string, VarItem] => [v.id, v]));
       const updates = await Promise.all(
         (relationship.resources as ResItem[]).map(
@@ -821,14 +794,7 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
           );
         });
       } catch (error: unknown) {
-        if (isUniqueConstraintError(error)) {
-          (set as { status: number }).status = 422;
-          return {
-            errors: [
-              { status: "422", title: "Unprocessable Entity", detail: "Variable key already exists in this set" },
-            ],
-          };
-        }
+        if (isUniqueConstraintError(error)) return invalid(set, "Variable key already exists in this set");
         throw error;
       }
       const resources = updates.map(
@@ -852,15 +818,9 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
     }: ParamCtx): Promise<Record<string, never> | { errors: { status: string; title: string; detail?: string }[] }> => {
       const varsetId = params["varset_id"] ?? "";
       const record = await findAuthorizedVariableSet(varsetId, user?.id, orgId, teamId, "manage-varsets");
-      if (record === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (record === undefined) return notFound(set);
       const relationship = variableRelationshipResources(body);
-      if (relationship === undefined) {
-        (set as { status: number }).status = 422;
-        return { errors: [{ status: "422", title: "Unprocessable Entity", detail: "Invalid variable resources" }] };
-      }
+      if (relationship === undefined) return invalid(set, "Invalid variable resources");
       // JSON:API no-op: an explicit empty bulk DELETE does nothing (the reference format accepts it).
       if (relationship.resources.length === 0) {
         (set as { status: number }).status = 204;
@@ -870,10 +830,7 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
       const variables = await db.query.variableSetVariables.findMany({
         where: and(eq(variableSetVariables.variableSetId, record.id), inArray(variableSetVariables.id, ids)),
       });
-      if (variables.length !== ids.length) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (variables.length !== ids.length) return notFound(set);
       await db
         .delete(variableSetVariables)
         .where(and(eq(variableSetVariables.variableSetId, record.id), inArray(variableSetVariables.id, ids)));
@@ -893,10 +850,7 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
               where: and(eq(variableSetVariables.id, varId), eq(variableSetVariables.variableSetId, record.id)),
             })
           : undefined;
-      if (record === undefined || variable === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (record === undefined || variable === undefined) return notFound(set);
       const parsed = parseVarsetVariableAttributes(body, set, true);
       if ("error" in parsed) return parsed.error;
       const updated = variableSetVariableUpdate(
@@ -907,14 +861,7 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
       try {
         await db.update(variableSetVariables).set(updated).where(eq(variableSetVariables.id, variable.id));
       } catch (error: unknown) {
-        if (isUniqueConstraintError(error)) {
-          (set as { status: number }).status = 422;
-          return {
-            errors: [
-              { status: "422", title: "Unprocessable Entity", detail: "Variable key already exists in this set" },
-            ],
-          };
-        }
+        if (isUniqueConstraintError(error)) return invalid(set, "Variable key already exists in this set");
         throw error;
       }
       return { data: variableSetVariableResource({ ...variable, ...updated }) };
@@ -938,10 +885,7 @@ export const varsetRoutes = new Elysia({ name: "varsets" })
               where: and(eq(variableSetVariables.id, varId), eq(variableSetVariables.variableSetId, record.id)),
             })
           : undefined;
-      if (record === undefined || variable === undefined) {
-        (set as { status: number }).status = 404;
-        return { errors: [{ status: "404", title: "Not Found" }] };
-      }
+      if (record === undefined || variable === undefined) return notFound(set);
       await db.delete(variableSetVariables).where(eq(variableSetVariables.id, variable.id));
       (set as { status: number }).status = 204;
       return {};

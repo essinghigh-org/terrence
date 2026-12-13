@@ -4,7 +4,14 @@ import { db } from "../db";
 import { teamProjects, teams, projects, type users } from "../db/schema";
 import { and, asc, count, eq, inArray, isNull, or } from "drizzle-orm";
 import { authPlugin } from "../auth";
-import { checkProjectPermission, pageRequest, pagination } from "../lib/utils";
+import {
+  checkProjectPermission,
+  defaultCustomProjectAccess,
+  pageRequest,
+  pagination,
+  resolvedTeamProjectProjectAccess,
+  resolvedTeamProjectWorkspaceAccess,
+} from "../lib/utils";
 
 type SetObj = Readonly<{ status?: number | string; headers: Record<string, string | number> }>;
 
@@ -24,84 +31,6 @@ type TeamProjectItem = Readonly<typeof teamProjects.$inferSelect>;
 type AccessLevel = {
   readonly projectAccess: Record<string, string>;
   readonly workspaceAccess: Record<string, unknown>;
-};
-const defaultAccessLevels: Record<string, AccessLevel> = {
-  read: {
-    projectAccess: { settings: "read", teams: "none" },
-    workspaceAccess: {
-      create: false,
-      move: false,
-      locking: false,
-      delete: false,
-      runs: "read",
-      variables: "read",
-      "state-versions": "read",
-      "sentinel-mocks": "none",
-      "run-tasks": false,
-      "policy-overrides": false,
-    },
-  },
-  write: {
-    projectAccess: { settings: "read", teams: "none" },
-    workspaceAccess: {
-      create: false,
-      move: false,
-      locking: true,
-      delete: false,
-      runs: "apply",
-      variables: "write",
-      "state-versions": "write",
-      "sentinel-mocks": "read",
-      "run-tasks": false,
-      "policy-overrides": false,
-    },
-  },
-  maintain: {
-    projectAccess: { settings: "read", teams: "none" },
-    workspaceAccess: {
-      create: true,
-      move: false,
-      locking: true,
-      delete: true,
-      runs: "apply",
-      variables: "write",
-      "state-versions": "write",
-      "sentinel-mocks": "read",
-      "run-tasks": true,
-      "policy-overrides": true,
-    },
-  },
-  admin: {
-    projectAccess: { settings: "delete", teams: "manage" },
-    workspaceAccess: {
-      create: true,
-      move: true,
-      locking: true,
-      delete: true,
-      runs: "apply",
-      variables: "write",
-      "state-versions": "write",
-      "sentinel-mocks": "read",
-      "run-tasks": true,
-      "policy-overrides": true,
-    },
-  },
-};
-
-const FALLBACK_ACCESS: AccessLevel = {
-  projectAccess: { settings: "read", teams: "none", "variable-sets": "none" },
-  workspaceAccess: {
-    create: false,
-    move: false,
-    locking: false,
-    delete: false,
-    runs: "read",
-    variables: "none",
-    "state-versions": "none",
-    "sentinel-mocks": "none",
-    "run-tasks": false,
-    "policy-overrides": false,
-  },
 };
 const ACCESS_LEVELS = new Set(["read", "write", "maintain", "admin", "custom"]);
 const PROJECT_ACCESS_KEYS = new Set(["settings", "teams", "variable-sets"]);
@@ -178,12 +107,12 @@ function normalizedCustomAccess(
   // fields, including explicit false values, until the caller clears a map.
   return {
     projectAccess: {
-      ...FALLBACK_ACCESS.projectAccess,
+      ...defaultCustomProjectAccess.projectAccess,
       ...(projectAccess === null ? null : current?.projectAccess),
       ...project,
-    } as Record<string, string>,
+    },
     workspaceAccess: {
-      ...FALLBACK_ACCESS.workspaceAccess,
+      ...defaultCustomProjectAccess.workspaceAccess,
       ...(workspaceAccess === null ? null : current?.workspaceAccess),
       ...workspace,
     },
@@ -283,14 +212,13 @@ async function findOrCreateTeamProject(
 }
 
 function teamProjectResource(tp: TeamProjectItem): Record<string, unknown> {
-  const defaults = defaultAccessLevels[tp.access] ?? FALLBACK_ACCESS;
   return {
     id: tp.id,
     type: "team-projects",
     attributes: {
       access: tp.access,
-      "project-access": tp.projectAccess ?? defaults.projectAccess,
-      "workspace-access": tp.workspaceAccess ?? defaults.workspaceAccess,
+      "project-access": resolvedTeamProjectProjectAccess(tp),
+      "workspace-access": resolvedTeamProjectWorkspaceAccess(tp),
     },
     relationships: {
       team: {
