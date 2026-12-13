@@ -93,9 +93,9 @@ const WorkspaceRunTasks = lazyView(
   async (): Promise<typeof WorkspaceRunTasksModule> => import("../components/WorkspaceRunTasks"),
   "WorkspaceRunTasks",
 );
-const WorkspaceRetention = lazyView(
+const RetentionSettings = lazyView(
   async (): Promise<typeof WorkspaceRetentionModule> => import("../components/WorkspaceRetention"),
-  "WorkspaceRetention",
+  "RetentionSettings",
 );
 const WorkspaceDestruction = lazyView(
   async (): Promise<typeof WorkspaceDestructionModule> => import("../components/WorkspaceDestruction"),
@@ -151,7 +151,7 @@ const SETTINGS_SECTIONS: Partial<Record<WorkspaceSection, SettingsSectionMeta>> 
   },
   retention: {
     title: "Data retention",
-    description: "How long state versions and configuration versions are kept before deletion.",
+    description: "Choose when workspace history expires.",
     layout: "form",
   },
   destruction: {
@@ -266,6 +266,7 @@ type Workspace = {
   relationships?: {
     project?: { data: { id: string; type: string } | null };
     "ssh-key"?: { data: { id: string; type: string } | null };
+    "data-retention-policy"?: { data: { id: string } | null };
     [key: string]: JsonValue;
   };
 };
@@ -908,7 +909,14 @@ function EditorContent({
   workspace,
   orgName,
   canUpdate,
-}: Readonly<{ section: EditorSection; workspace: Workspace; orgName: string; canUpdate: boolean }>): React.JSX.Element {
+  onWorkspaceSaved,
+}: Readonly<{
+  section: EditorSection;
+  workspace: Workspace;
+  orgName: string;
+  canUpdate: boolean;
+  onWorkspaceSaved: (saved: Workspace) => void;
+}>): React.JSX.Element {
   if (!canUpdate) {
     return (
       <Card>
@@ -940,7 +948,21 @@ function EditorContent({
         />
       );
     case "retention":
-      return <WorkspaceRetention workspaceId={workspaceId} />;
+      return (
+        <RetentionSettings
+          scope="workspace"
+          name={workspace.attributes.name}
+          endpoint={`/workspaces/${encodeURIComponent(workspaceId)}`}
+          relation={workspace.relationships?.["data-retention-policy"]?.data}
+          canUpdate={canUpdate}
+          onSaved={(data): void => {
+            onWorkspaceSaved({
+              ...workspace,
+              relationships: { ...workspace.relationships, "data-retention-policy": { data } },
+            });
+          }}
+        />
+      );
   }
 }
 
@@ -962,7 +984,13 @@ function WorkspaceContent({
   const workspaceId = workspace.id;
   if (isEditorSection(section))
     return (
-      <EditorContent section={section} workspace={workspace} orgName={orgName} canUpdate={permissions.canUpdate} />
+      <EditorContent
+        section={section}
+        workspace={workspace}
+        orgName={orgName}
+        canUpdate={permissions.canUpdate}
+        onWorkspaceSaved={onWorkspaceSaved}
+      />
     );
   switch (section) {
     case "overview":

@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useParams, useNavigate, useSearchParams } from "react-router-dom";
 import { ChevronDown, KeyRound, MailPlus, Plus, ShieldCheck, Trash2, UserMinus, Users } from "lucide-react";
 import { fetchNavigationData } from "../lib/navigation-data";
-import { ApiError, fetchApi } from "../lib/api";
+import { fetchApi } from "../lib/api";
 import { isRecord, isString, isNumber } from "../lib/type-guards";
 import { useUnsavedChangesWarning } from "../lib/use-unsaved-changes";
 import { Badge } from "../components/ui/badge";
@@ -13,7 +13,8 @@ import { Field, FieldGroup, FieldLabel, FieldDescription } from "../components/u
 import { Select } from "../components/ui/select";
 import { Checkbox } from "../components/ui/checkbox";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
-import { toast } from "../components/ui/toast";
+import { RetentionSettings } from "../components/WorkspaceRetention";
+import { useRead, useSave } from "../components/use-settings-request";
 import { ConfirmDialog } from "../components/ui/confirm-dialog";
 import { Disclosure } from "../components/ui/disclosure";
 import { ErrorPanel } from "../components/ui/error-panel";
@@ -69,70 +70,6 @@ type SettingsTab = keyof typeof tabNames;
 
 function isSettingsTab(tab: string | null): tab is SettingsTab {
   return tab !== null && Object.hasOwn(tabNames, tab);
-}
-
-function asError(error: unknown): Error {
-  return error instanceof Error ? error : new Error("The request failed. Try again.");
-}
-
-/** Keep the latest read for this mounted section. A slow retry must never replace a later edit. */
-function useRead<T>(endpoint: string, read: (url: string, signal: AbortSignal) => Promise<T>) {
-  const [value, setValue] = useState<T | null>(null);
-  const [error, setError] = useState<Error | null>(null);
-  const [loading, setLoading] = useState(true);
-  const active = useRef<AbortController | null>(null);
-  const refresh = useCallback(
-    async (next?: { url: string; merge: (before: T, page: T) => T }): Promise<void> => {
-      active.current?.abort();
-      const controller = new AbortController();
-      active.current = controller;
-      setLoading(true);
-      setError(null);
-      try {
-        const result = await read(next?.url ?? endpoint, controller.signal);
-        if (!controller.signal.aborted)
-          setValue((before) => (before !== null && next !== undefined ? next.merge(before, result) : result));
-      } catch (caught: unknown) {
-        if (!controller.signal.aborted) setError(asError(caught));
-      } finally {
-        if (!controller.signal.aborted) setLoading(false);
-      }
-    },
-    [endpoint, read],
-  );
-  useEffect(() => {
-    void refresh();
-    return () => active.current?.abort();
-  }, [refresh]);
-  return { value, setValue, error, loading, refresh };
-}
-
-function useSave() {
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
-  const mounted = useRef(false);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-  async function save<T>(request: () => Promise<T>, onSuccess: (value: T) => void, title: string): Promise<void> {
-    if (saving) return;
-    setSaving(true);
-    setError(null);
-    try {
-      const value = await request();
-      if (!mounted.current) return;
-      onSuccess(value);
-      toast.add({ title, type: "success" });
-    } catch (caught: unknown) {
-      setError(asError(caught));
-    } finally {
-      setSaving(false);
-    }
-  }
-  return { saving, error, save };
 }
 
 async function readOrganization(endpoint: string, signal: AbortSignal): Promise<Organization> {
@@ -498,214 +435,17 @@ function GeneralSettings({
         </div>
       </form>
       <RetentionSettings
-        org={org}
+        scope="organization"
+        name={org.attributes.name}
         endpoint={endpoint}
+        relation={org.relationships?.["data-retention-policy"]?.data}
+        canUpdate={writable}
         onDirty={setPolicyDirty}
-        onSaved={(id) => {
-          onSaved({ ...org, relationships: { ...org.relationships, "data-retention-policy": { data: { id } } } });
+        onSaved={(data) => {
+          onSaved({ ...org, relationships: { ...org.relationships, "data-retention-policy": { data } } });
         }}
       />
       <DeleteOrganization org={org} endpoint={endpoint} hasDraft={dirty || policyDirty} />
-    </>
-  );
-}
-
-type Policy = { count: number; days: number };
-type PolicyDocument = {
-  data: {
-    id: string;
-    attributes: { "state-versions-count": number | null; "delete-older-than-n-days": number | null };
-  };
-};
-const noLimits: Policy = { count: 0, days: 0 };
-
-function policyValues({ data }: PolicyDocument): Policy {
-  return {
-    count: data.attributes["state-versions-count"] ?? 0,
-    days: data.attributes["delete-older-than-n-days"] ?? 0,
-  };
-}
-
-type RetentionEvents = Readonly<{ onDirty: (dirty: boolean) => void; onSaved: (id: string) => void }>;
-
-function RetentionSettings({
-  org,
-  endpoint,
-  onDirty,
-  onSaved,
-}: OrganizationProps & RetentionEvents): React.JSX.Element {
-  const url = `${endpoint}/relationships/data-retention-policy`;
-  const [initialRelation] = useState(org.relationships?.["data-retention-policy"]?.data);
-  const load = useCallback(
-    async (path: string, signal: AbortSignal): Promise<Policy> => {
-      // A null relationship already tells us the organization has no policy.
-      if (initialRelation === null) return noLimits;
-      try {
-        return policyValues(await fetchApi<PolicyDocument>(path, { signal }));
-      } catch (caught: unknown) {
-        // Older servers may omit the relationship and signal absence via 404.
-        if (initialRelation === undefined && caught instanceof ApiError && caught.status === 404) return noLimits;
-        throw caught;
-      }
-    },
-    [initialRelation],
-  );
-  const { value, error, refresh } = useRead(url, load);
-  if (error !== null)
-    return <ErrorPanel title="Could not load the retention policy" error={error} onRetry={() => void refresh()} />;
-  if (value === null)
-    return (
-      <p role="status" className="text-sm text-muted-foreground">
-        Loading retention policy…
-      </p>
-    );
-  return (
-    <RetentionForm
-      url={url}
-      policy={value}
-      onDirty={onDirty}
-      onSaved={onSaved}
-      canUpdate={org.attributes.permissions?.["can-update"] === true}
-      orgName={org.attributes.name}
-    />
-  );
-}
-
-function RetentionForm({
-  url,
-  policy,
-  onDirty,
-  onSaved,
-  canUpdate,
-  orgName,
-}: Readonly<{ url: string; policy: Policy; canUpdate: boolean; orgName: string }> &
-  RetentionEvents): React.JSX.Element {
-  const [saved, setSaved] = useState(policy);
-  const [count, setCount] = useState(policy.count);
-  const [days, setDays] = useState(policy.days);
-  const [confirm, setConfirm] = useState(false);
-  const { saving, save, error } = useSave();
-  const dirty = saved.count !== count || saved.days !== days;
-  const disabled = saving || !canUpdate;
-  useUnsavedChangesWarning(dirty);
-  useEffect(() => {
-    onDirty(dirty);
-  }, [dirty, onDirty]);
-  function applyPolicy(): void {
-    if (disabled || !dirty) return;
-    // A null count preserves the previous limit on the server. Zero clears that rule.
-    void save(
-      async () =>
-        fetchApi<PolicyDocument>(url, {
-          method: "POST",
-          body: JSON.stringify({
-            data: {
-              type: days > 0 ? "data-retention-policy-delete-olders" : "data-retention-policy-dont-deletes",
-              attributes: { "state-versions-count": count, "delete-older-than-n-days": days > 0 ? days : null },
-            },
-          }),
-        }),
-      (result) => {
-        const next = policyValues(result);
-        onSaved(result.data.id);
-        setSaved(next);
-        setCount(next.count);
-        setDays(next.days);
-        setConfirm(false);
-      },
-      "Organization retention policy saved",
-    );
-  }
-  return (
-    <>
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (dirty && !disabled) setConfirm(true);
-        }}
-      >
-        <SettingsSection
-          title="Organization data retention"
-          description="Workspaces can override these limits. Set either value to zero to disable that rule."
-          footer={
-            <>
-              {dirty && (
-                <Button
-                  variant="outline"
-                  disabled={disabled}
-                  onClick={() => {
-                    setCount(saved.count);
-                    setDays(saved.days);
-                  }}
-                >
-                  Discard retention changes
-                </Button>
-              )}
-              <Button type="submit" disabled={disabled || !dirty}>
-                {saving ? "Saving…" : "Save retention policy"}
-              </Button>
-            </>
-          }
-        >
-          <FieldGroup className="grid gap-4 @xl/settings-section:grid-cols-2">
-            <Field>
-              <FieldLabel htmlFor="org-retention-count">Keep state versions</FieldLabel>
-              <Input
-                id="org-retention-count"
-                name="retention-count"
-                type="number"
-                min="0"
-                required
-                disabled={disabled}
-                value={count}
-                onInput={(event) => {
-                  setCount(Number(event.currentTarget.value));
-                }}
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="org-retention-days">Delete older than (days)</FieldLabel>
-              <Input
-                id="org-retention-days"
-                name="retention-days"
-                type="number"
-                min="0"
-                required
-                disabled={disabled}
-                value={days}
-                onInput={(event) => {
-                  setDays(Number(event.currentTarget.value));
-                }}
-              />
-            </Field>
-          </FieldGroup>
-          <p className="mt-3 text-sm text-muted-foreground">
-            State history expires when either limit is reached. The current state stays available. The age limit also
-            applies to completed runs, logs and unused configurations.
-          </p>
-        </SettingsSection>
-      </form>
-      <ConfirmDialog
-        open={confirm}
-        onOpenChange={setConfirm}
-        loading={saving}
-        title="Apply retention policy?"
-        description={
-          <>
-            Saving starts cleanup immediately across {orgName}.{" "}
-            {count === 0 ? "No limit on state count." : `State history limit is ${count}.`}{" "}
-            {days === 0 ? "No age limit." : `Age limit is ${days} days.`} Expired history may become unavailable.
-            {error !== null && (
-              <span role="alert" className="mt-2 block text-destructive">
-                {error.message}
-              </span>
-            )}
-          </>
-        }
-        confirmText="Apply policy"
-        confirmVariant={days > 0 || count > 0 ? "destructive" : "default"}
-        onConfirm={applyPolicy}
-      />
     </>
   );
 }

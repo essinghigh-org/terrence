@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-libra
 import { createMemoryRouter, Link, MemoryRouter, Route, RouterProvider, Routes } from "react-router-dom";
 import { UnsavedChangesProvider } from "../src/lib/use-unsaved-changes";
 
+import { WorkspaceDetail } from "../src/views/WorkspaceDetail";
 import { OrganizationSettings } from "../src/views/OrganizationSettings";
 import { Layout } from "../src/components/Layout";
 import { setActiveUserId } from "../src/lib/storage-identity";
@@ -610,6 +611,101 @@ test("a missing policy response cannot silently replace limits and clearing a li
   await waitFor(() => {
     expect(posts).toEqual([{ "state-versions-count": 0, "delete-older-than-n-days": 90 }]);
   });
+});
+
+test("clearing a workspace limit stays scoped through an override and return to organization defaults", async () => {
+  const path = (name: string) => `/api/v2/workspaces/ws-${name}/relationships/data-retention-policy`;
+  const page = (name: string) => `/app/acme/workspaces/${name}/settings/retention`;
+  const writes: JsonValue[] = [];
+  let reads = 0;
+  installFetch(async (input, init) => {
+    const url = urlOf(input);
+    const name = url.split("/").at(-1) ?? "";
+    if (url.startsWith(orgPath + "/workspaces/")) {
+      const attributes = { name, permissions: { "can-update": true } };
+      const relationships = name === "home" ? { "data-retention-policy": { data: { id: "drp-home" } } } : {};
+      return json({ data: { id: "ws-" + name, attributes, relationships } });
+    }
+    if (init?.method === "POST") {
+      const data = JSON.parse(requestBody(init)).data;
+      writes.push({ url, ...data });
+      return json({ data: { id: "drp-saved", ...data } });
+    }
+    if (init?.method === "DELETE") {
+      writes.push([url, "DELETE"]);
+      return new Response(null, { status: 204 });
+    }
+    if (url === path("lab") || (url === path("home") && ++reads === 1))
+      return json({ errors: [{ title: "Not Found" }] }, 404);
+    if (url === path("home"))
+      return json({
+        data: { id: "drp-home", attributes: { "state-versions-count": 2, "delete-older-than-n-days": 14 } },
+      });
+    throw new Error("Unexpected request " + url);
+  });
+  const router = createMemoryRouter(
+    [
+      {
+        path: "/app/:orgName/workspaces/:workspaceName/settings/retention",
+        element: (
+          <UnsavedChangesProvider>
+            <WorkspaceDetail section="retention" />
+          </UnsavedChangesProvider>
+        ),
+      },
+    ],
+    { initialEntries: [page("home")] },
+  );
+  const view = render(<RouterProvider router={router} />);
+  const button = (name: string) => view.getByRole("button", { name });
+  const save = () => button("Save retention policy");
+  await view.findByText("Could not load the retention policy");
+  expect(view.queryByLabelText("Keep state versions")).toBeNull();
+  fireEvent.click(button("Retry"));
+  const count = await view.findByLabelText("Keep state versions");
+  expect(count).toHaveProperty("value", "2");
+  fireEvent.input(count, { target: { value: "" } });
+  expect(save()).toHaveProperty("disabled", true);
+  expect(count.getAttribute("aria-invalid")).toBe("true");
+  fireEvent.input(count, { target: { value: "0" } });
+  expect(view.queryByRole("button", { name: "Use organization defaults" })).toBeNull();
+  fireEvent.click(save());
+  const dialog = await view.findByRole("dialog", { name: "Apply retention policy?" });
+  expect(dialog.textContent).toContain("home");
+  expect(writes).toEqual([]);
+  fireEvent.click(button("Apply policy"));
+  await view.findByRole("button", { name: "Use organization defaults" });
+  expect(writes.shift()).toEqual({
+    url: path("home"),
+    type: "data-retention-policy-delete-olders",
+    attributes: { "state-versions-count": 0, "delete-older-than-n-days": 14 },
+  });
+
+  fireEvent.input(count, { target: { value: "5" } });
+  await act(async () => {
+    await router.navigate(page("lab"));
+  });
+  await view.findByRole("dialog", { name: "Unsaved changes" });
+  fireEvent.click(button("Discard and leave"));
+  await view.findByText("Using organization defaults");
+  expect(view.queryByLabelText("Keep state versions")).toBeNull();
+  fireEvent.click(button("Override defaults"));
+  expect(view.getByLabelText("Keep state versions")).toHaveProperty("value", "0");
+  expect(view.getByLabelText("Delete older than (days)")).toHaveProperty("value", "0");
+  fireEvent.click(save());
+  fireEvent.click(button("Apply policy"));
+  fireEvent.click(await view.findByRole("button", { name: "Use organization defaults" }));
+  await view.findByRole("dialog", { name: "Use organization defaults?" });
+  expect(writes.shift()).toEqual({
+    url: path("lab"),
+    type: "data-retention-policy-dont-deletes",
+    attributes: { "state-versions-count": 0, "delete-older-than-n-days": null },
+  });
+  expect(writes).toEqual([]);
+  fireEvent.click(button("Use defaults"));
+  await view.findByText("Using organization defaults");
+  expect(writes).toEqual([[path("lab"), "DELETE"]]);
+  router.dispose();
 });
 
 test("switching organizations discards a pending membership confirmation and its invitation draft", async () => {
