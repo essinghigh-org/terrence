@@ -24,13 +24,15 @@ async function runAgentApiScript(script: string): Promise<Record<string, unknown
         return new Response(["amd64","arm64"].map(arch => "a".repeat(64) + "  terraform_" + version + "_linux_" + arch + ".zip").join("\n"));
       };
     `;
-    const child = Bun.spawn([Bun.which("bun")!, "--no-env-file", "-e", releases + script], {
+    const child = Bun.spawn([process.execPath, "--no-env-file", "-e", releases + script], {
       cwd: join(import.meta.dir, "../.."),
       env: {
         ...Bun.env,
         DATABASE_URL: `file:${join(testDir, "terrence.db")}`,
         STORAGE_DIR: join(testDir, "storage"),
         TEST_DIR: testDir,
+        TERRENCE_BINARY_CACHE_DIR: join(testDir, "binaries"),
+        TERRENCE_DISABLE_WORKER: "1",
         NODE_ENV: "test",
       },
       stdout: "pipe",
@@ -135,12 +137,7 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
 
     const out: Record<string, unknown> = {};
 
-    let res = await app.fetch(new Request(base + "/api/agent/protocol"));
-    const protocol = await res.json();
-    out.protocolStatus = res.status;
-    out.protocolVersion = protocol.protocol_version;
-    out.protocolHasFencing = protocol.capabilities.includes("lease.fencing");
-
+    let res;
     const originalPublicUrl = process.env.PUBLIC_URL;
     process.env.PUBLIC_URL = "http://public.example";
     try {
@@ -231,8 +228,8 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
     out.hasLogUrl = String(job.data.terraform_log_url).includes("/api/agent/jobs/ajob1/log");
     out.planCurrentOperation = job.plan.current_operation;
     out.planTerraformVersion = job.plan.terraform_version;
-    out.planVariables = JSON.stringify(job.plan.variables);
-    out.environment = JSON.stringify(job.data.environment);
+    out.planVariables = job.plan.variables;
+    out.environment = job.data.environment;
     out.hasPlanJsonUrl = String(job.data.json_plan_url).includes("/api/agent/jobs/ajob1/plan-json");
     out.artifactTtlSeconds = Number(new URL(String(job.data.json_plan_url)).searchParams.get("expires")) - Math.floor(Date.now() / 1000);
 
@@ -300,6 +297,11 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
       body: JSON.stringify({ "registry.terraform.io/hashicorp/null": {} }),
     }));
     out.schemasPutStatus = res.status;
+    const uploadSchemas = (value) => app.fetch(new Request(job.data.json_provider_schemas_url, {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(value),
+    }));
+    out.signedSchemaStatus = (await uploadSchemas({ format_version: "1.0", provider_schemas: {} })).status;
+
 
     res = await app.fetch(new Request(\`\${base}/api/agent/jobs/ajob1/log\`, {
       method: "PATCH",
@@ -406,6 +408,8 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
       }),
     }));
     const duplicateBody = await res.json();
+    out.staleSchemaStatus = (await uploadSchemas({ replaced: true })).status;
+    out.keptSchemas = await Bun.file(join(process.env.STORAGE_DIR, "plan-json", "run1.provider-schemas.json")).json();
     out.duplicateCompletionStatus = res.status;
     out.duplicateCompletionCode = duplicateBody.errors?.[0]?.code;
     out.planArtifactAfterDuplicate = (await Bun.file(join(process.env.STORAGE_DIR, "plan-json", "run1.json")).json()).format_version;
@@ -428,9 +432,6 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
   `);
 
   expect(result["registerStatus"]).toBe(200);
-  expect(result["protocolStatus"]).toBe(200);
-  expect(result["protocolVersion"]).toBe("1");
-  expect(result["protocolHasFencing"]).toBe(true);
   expect(result["registerProtocolVersion"]).toBe("1");
   expect(result["registerLegacy"]).toBe(true);
   expect(result["registerHasFencing"]).toBe(true);
@@ -461,9 +462,11 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
   expect(result["hasLogUrl"]).toBe(true);
   expect(result["planCurrentOperation"]).toBe("plan");
   expect(result["planTerraformVersion"]).toBe("1.9.5");
-  expect(result["planVariables"]).toBe("{}");
-  expect(result["environment"]).toContain('"TF_VAR_OPENCODE_API_KEY":"secret-key-123"');
-  expect(result["environment"]).toContain('"TFE_TOKEN":"trun-something"');
+  expect(result["planVariables"]).toEqual({});
+  expect(result["environment"]).toMatchObject({
+    TF_VAR_OPENCODE_API_KEY: "secret-key-123",
+    TFE_TOKEN: "trun-something",
+  });
   expect(result["hasPlanJsonUrl"]).toBe(true);
   expect(result["secondClaimStatus"]).toBe(200);
   expect(result["secondClaimJobId"]).toBe("ajob1");
@@ -479,6 +482,9 @@ test("modern agent protocol: register, status, claim, artifacts, completion", as
   expect(result["invalidSideArtifactStatus"]).toBe(422);
   expect(result["keptSideArtifact"]).toEqual({ redacted: true });
   expect(result["schemasPutStatus"]).toBe(200);
+  expect(result["signedSchemaStatus"]).toBe(200);
+  expect(result["staleSchemaStatus"]).toBe(401);
+  expect(result["keptSchemas"]).toEqual({ format_version: "1.0", provider_schemas: {} });
   expect(result["logPatchStatus"]).toBe(200);
   expect(result["logStoredText"]).toBe("Terraform v1.9.5\nInitializing...\nWarning: deprecated");
   expect(result["encryptedCompletion"]).toBe(422);

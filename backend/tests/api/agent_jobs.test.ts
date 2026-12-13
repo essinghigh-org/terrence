@@ -6,13 +6,15 @@ import { join } from "path";
 async function runAgentProtocolScript(script: string): Promise<Record<string, unknown>> {
   const testDir = await mkdtemp(join(tmpdir(), "terrence-agent-jobs-"));
   try {
-    const child = Bun.spawn([Bun.which("bun")!, "-e", script], {
+    const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
       cwd: join(import.meta.dir, "../.."),
       env: {
         ...Bun.env,
         DATABASE_URL: `file:${join(testDir, "terrence.db")}`,
         STORAGE_DIR: join(testDir, "storage"),
         TEST_DIR: testDir,
+        TERRENCE_BINARY_CACHE_DIR: join(testDir, "binaries"),
+        TERRENCE_DISABLE_WORKER: "1",
         NODE_ENV: "test",
       },
       stdout: "pipe",
@@ -153,8 +155,8 @@ test("dispatches agent runs through authenticated atomic claim, logs, and comple
       id: "state-3",
       workspaceId: "workspace",
       serial: 3,
-      statePayload: JSON.stringify({ version: 4, serial: 3 }),
-      jsonState: JSON.stringify({ version: 4, serial: 3 }),
+      statePayload: JSON.stringify({ version: 4, serial: 3, lineage: "agent-lineage", resources: [] }),
+      jsonState: JSON.stringify({ version: 4, serial: 3, lineage: "agent-lineage", resources: [] }),
       status: "finalized",
     });
     await db.insert(runs).values([
@@ -222,7 +224,10 @@ test("dispatches agent runs through authenticated atomic claim, logs, and comple
       "/jobs/" + jobId + "/configuration",
       { method: "GET", fencingToken },
     );
-    const configurationBody = await configurationResponse.text();
+    const configuration = Bun.spawnSync(["tar", "-xOzf", "-", "./main.tf"], {
+      stdin: Buffer.from(await configurationResponse.arrayBuffer()),
+    });
+    if (configuration.exitCode !== 0) throw new Error(configuration.stderr.toString());
     const stateResponse = await request(
       winnerAgentId,
       "/jobs/" + jobId + "/state",
@@ -300,7 +305,7 @@ test("dispatches agent runs through authenticated atomic claim, logs, and comple
         },
       },
     });
-    const appliedState = JSON.stringify({ version: 4, serial: 4, lineage: "agent-lineage" });
+    const appliedState = JSON.stringify({ version: 4, serial: 4, lineage: "agent-lineage", resources: [] });
     const invalidApplyPlanJsonCompletion = await request(loserAgentId, "/jobs/" + applyData.id + "/complete", {
       fencingToken: applyFencingToken,
       body: {
@@ -446,7 +451,7 @@ test("dispatches agent runs through authenticated atomic claim, logs, and comple
       claimRunId: claimData.relationships.run.data.id,
       claimVariables: claimData.attributes.run.variables,
       configurationStatus: configurationResponse.status,
-      configurationBody: configurationResponse.status === 200 ? "served" : configurationBody,
+      configurationBody: configuration.stdout.toString(),
       stateStatus: stateResponse.status,
       inputStateBody,
       logStatus: logResponse.status,
@@ -510,9 +515,9 @@ test("dispatches agent runs through authenticated atomic claim, logs, and comple
     claimRunId: "run",
     claimVariables: [{ key: "region", value: "eu-west-2" }],
     configurationStatus: 200,
-    configurationBody: "served",
+    configurationBody: "terraform {}",
     stateStatus: 200,
-    inputStateBody: JSON.stringify({ version: 4, serial: 3 }),
+    inputStateBody: JSON.stringify({ version: 4, serial: 3, lineage: "agent-lineage", resources: [] }),
     logStatus: 201,
     wrongAgentCompletion: 409,
     invalidPlanJsonCompletion: 422,
@@ -549,7 +554,7 @@ test("dispatches agent runs through authenticated atomic claim, logs, and comple
     finalRunPlanImports: 2,
     finalRunApplyImports: 2,
     finalStateSerial: 4,
-    finalStatePayload: JSON.stringify({ version: 4, serial: 4, lineage: "agent-lineage" }),
+    finalStatePayload: JSON.stringify({ version: 4, serial: 4, lineage: "agent-lineage", resources: [] }),
     finalLogs: [
       ["plan", "Plan: 2 to import, 0 to add, 0 to change, 0 to destroy."],
       ["apply", "Apply complete! Resources: 2 imported, 0 added, 0 changed, 0 destroyed."],
@@ -1215,93 +1220,56 @@ test("stale agent recovery drains the oldest leases in bounded batches and fence
   );
 }, 30_000);
 
-test("cancel holds the workspace lock while a claimed agent job is outstanding (issue #617)", async () => {
+test("cancellation releases queued applies immediately and claimed applies only on acknowledgment (#617)", async () => {
   const result = await runAgentProtocolScript(`
     const { eq } = await import("drizzle-orm");
     const { db } = await import("./src/db/index.ts");
     const { agentJobs, agentPools, agents, organizations, runs, workspaces } = await import("./src/db/schema.ts");
     const { cancelAgentJobsForRun, completeAgentJob } = await import("./src/lib/agent-jobs.ts");
-
     const now = Date.now();
     await db.insert(organizations).values({ id: "org", name: "org" });
     await db.insert(agentPools).values({ id: "pool", orgId: "org", name: "pool", organizationScoped: true });
     await db.insert(agents).values({ id: "agent", agentPoolId: "pool", name: "agent", status: "busy", lastPingAt: now });
-    await db.insert(workspaces).values({
-      id: "workspace", orgId: "org", name: "workspace", executionMode: "agent", agentPoolId: "pool",
-      locked: true, lockedReason: "Run run is applying", lockOwnerType: "agent-run", lockOwnerId: "run",
-    });
-    await db.insert(runs).values({ id: "run", workspaceId: "workspace", agentPoolId: "pool", agentId: "agent", status: "applying", createdAt: now });
-    await db.insert(agentJobs).values({
-      id: "job", runId: "run", agentPoolId: "pool", agentId: "agent",
-      phase: "apply", status: "claimed", fencingToken: 0, createdAt: now,
-    });
 
-    await db.update(runs).set({ status: "canceled" }).where(eq(runs.id, "run"));
-    await cancelAgentJobsForRun("run");
-    const jobAfterCancel = await db.query.agentJobs.findFirst({ where: eq(agentJobs.id, "job") });
-    const wsAfterCancel = await db.query.workspaces.findFirst({ where: eq(workspaces.id, "workspace") });
-
-    // The agent's terminal report for the canceled job acknowledges the stop.
-    const ack = await completeAgentJob("agent", "job", 0, {
-      status: "errored", errorMessage: "canceled", resourceAdditions: null, resourceChanges: null,
-      resourceDestructions: null, resourceImports: null, planJson: null, statePayload: null,
-      jsonState: null, jsonStateOutputs: null, result: {},
-    });
-    const wsAfterAck = await db.query.workspaces.findFirst({ where: eq(workspaces.id, "workspace") });
-    const agentAfterAck = await db.query.agents.findFirst({ where: eq(agents.id, "agent") });
-    const runAfterAck = await db.query.runs.findFirst({ where: eq(runs.id, "run") });
-    console.log(JSON.stringify({
-      jobStatus: jobAfterCancel?.status,
-      heldLocked: wsAfterCancel?.locked,
-      heldOwner: wsAfterCancel?.lockOwnerId,
-      acked: ack !== undefined,
-      ackRunStatus: ack?.runStatus,
-      unlocked: wsAfterAck?.locked,
-      agentIdle: agentAfterAck?.status,
-      runStatus: runAfterAck?.status,
-    }));
-    process.exit(0);
+    const result = {};
+    for (const status of ["queued", "claimed"]) {
+      const id = "run-" + status;
+      const agentId = status === "claimed" ? "agent" : null;
+      await db.insert(workspaces).values({
+        id, orgId: "org", name: id, executionMode: "agent", agentPoolId: "pool",
+        locked: true, lockOwnerType: "agent-run", lockOwnerId: id,
+      });
+      await db.insert(runs).values({
+        id, workspaceId: id, agentPoolId: "pool", agentId, status: agentId ? "applying" : "apply_queued", createdAt: now,
+      });
+      await db.insert(agentJobs).values({
+        id, runId: id, agentPoolId: "pool", agentId, phase: "apply", status, fencingToken: 0, createdAt: now,
+      });
+      await db.update(runs).set({ status: "canceled" }).where(eq(runs.id, id));
+      await cancelAgentJobsForRun(id);
+      const job = await db.query.agentJobs.findFirst({ where: eq(agentJobs.id, id) });
+      const workspace = () => db.query.workspaces.findFirst({ where: eq(workspaces.id, id) });
+      const held = await workspace();
+      result[status] = { job: job.status, locked: held.locked, owner: held.lockOwnerId };
+      if (agentId) {
+        const ack = await completeAgentJob(agentId, id, 0, {
+          status: "errored", errorMessage: "canceled", resourceAdditions: null, resourceChanges: null,
+          resourceDestructions: null, resourceImports: null, planJson: null, statePayload: null,
+          jsonState: null, jsonStateOutputs: null, result: {},
+        });
+        const released = await workspace();
+        const run = await db.query.runs.findFirst({ where: eq(runs.id, id) });
+        const agent = await db.query.agents.findFirst({ where: eq(agents.id, agentId) });
+        result.afterAck = { ack: ack?.runStatus, locked: released.locked, owner: released.lockOwnerId, agent: agent.status, run: run.status };
+      }
+    }
+    console.log(JSON.stringify(result));
   `);
   expect(result).toEqual({
-    jobStatus: "canceled",
-    heldLocked: true,
-    heldOwner: "run",
-    acked: true,
-    ackRunStatus: "canceled",
-    unlocked: false,
-    agentIdle: "idle",
-    runStatus: "canceled",
+    queued: { job: "canceled", locked: false, owner: null },
+    claimed: { job: "canceled", locked: true, owner: "run-claimed" },
+    afterAck: { ack: "canceled", locked: false, owner: null, agent: "idle", run: "canceled" },
   });
-}, 30_000);
-
-test("cancel releases the workspace lock when only queued agent jobs existed (issue #617)", async () => {
-  const result = await runAgentProtocolScript(`
-    const { eq } = await import("drizzle-orm");
-    const { db } = await import("./src/db/index.ts");
-    const { agentJobs, agentPools, agents, organizations, runs, workspaces } = await import("./src/db/schema.ts");
-    const { cancelAgentJobsForRun } = await import("./src/lib/agent-jobs.ts");
-
-    const now = Date.now();
-    await db.insert(organizations).values({ id: "org", name: "org" });
-    await db.insert(agentPools).values({ id: "pool", orgId: "org", name: "pool", organizationScoped: true });
-    await db.insert(agents).values({ id: "agent", agentPoolId: "pool", name: "agent", status: "idle", lastPingAt: now });
-    await db.insert(workspaces).values({
-      id: "workspace", orgId: "org", name: "workspace", executionMode: "agent", agentPoolId: "pool",
-      locked: true, lockedReason: "Run run is applying", lockOwnerType: "agent-run", lockOwnerId: "run",
-    });
-    await db.insert(runs).values({ id: "run", workspaceId: "workspace", agentPoolId: "pool", status: "apply_queued", createdAt: now });
-    await db.insert(agentJobs).values({
-      id: "job", runId: "run", agentPoolId: "pool", phase: "apply", status: "queued", createdAt: now,
-    });
-
-    await db.update(runs).set({ status: "canceled" }).where(eq(runs.id, "run"));
-    await cancelAgentJobsForRun("run");
-    const job = await db.query.agentJobs.findFirst({ where: eq(agentJobs.id, "job") });
-    const ws = await db.query.workspaces.findFirst({ where: eq(workspaces.id, "workspace") });
-    console.log(JSON.stringify({ jobStatus: job?.status, locked: ws?.locked, owner: ws?.lockOwnerId }));
-    process.exit(0);
-  `);
-  expect(result).toEqual({ jobStatus: "canceled", locked: false, owner: null });
 }, 30_000);
 
 // Regression: c5af8a6
