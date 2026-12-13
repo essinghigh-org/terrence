@@ -88,6 +88,7 @@ function renderList(): ReturnType<typeof render> {
   );
 }
 
+// Regression: cae4931
 test("run history requests exactly one page for each load-more action", async () => {
   installFetchMock();
   const list = renderList();

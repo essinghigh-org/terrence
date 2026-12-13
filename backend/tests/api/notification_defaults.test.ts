@@ -21,6 +21,7 @@ describe("Notification configuration defaults and quota", () => {
   });
   afterAll(async () => cleanupSeed(seed));
 
+  // Regression: a9f9057
   it("persists default and explicit triggers and enabled flags", async () => {
     for (const options of [{}, { enabled: false, triggers: ["run:errored"] }]) {
       const created = await request(`/api/v2/workspaces/${workspaceId}/notification-configurations`, "POST", {

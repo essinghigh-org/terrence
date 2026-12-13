@@ -127,6 +127,7 @@ describe("Azure DevOps Services PAT integration", () => {
   });
 
   for (const alias of aliases) {
+    // Regression: 65d9739
     test(`rejects stale ${alias} rotations after a concurrent scope change`, async () => {
       const endpoint = "https://dev.azure.com/fabrikam";
       for (const [attributes, field, value, preserve] of [

@@ -102,6 +102,7 @@ test("terminal stages retain completed work and identify the stage that stopped"
   ).toBe("active");
 });
 
+// Regression: fdf88f8
 test.each(["planning", "applying"])(
   "%s opens the active phase and logs even when its endpoint still reports pending",
   async (status) => {

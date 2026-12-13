@@ -3,6 +3,7 @@ import { db } from "../../src/db";
 import { runs, workspaces } from "../../src/db/schema";
 import { cleanupSeed, jsonHeaders, persistSeed, request, seedOrg } from "./compat_contract_helpers";
 
+// Regression: e272f44
 test("current_run links the newest run on each workspace alias and includes it in the list only on request", async () => {
   const seed = seedOrg("current-run");
   const workspaceId = `ws-${seed.suffix}`;

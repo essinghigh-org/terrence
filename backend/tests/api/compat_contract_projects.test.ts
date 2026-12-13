@@ -74,6 +74,7 @@ describe("remote-workflow projects contract", () => {
     await expectErrorResponse(await request(path, { headers }), 404);
   });
 
+  // Regression: 19d7edb
   it("rejects mismatched resource types and blank names without a partial edit", async () => {
     const project = await create("Network");
     const path = `/api/v2/projects/${project.id}`;
@@ -89,6 +90,7 @@ describe("remote-workflow projects contract", () => {
     expect(read.attributes).toMatchObject({ name: "Network", description: project.attributes["description"] });
   });
 
+  // Regression: aafead7
   it("rejects malformed or duplicate bindings without saving the valid part of the request", async () => {
     const project = await create("Applications");
     const path = `/api/v2/projects/${project.id}/tag-bindings`;
@@ -96,7 +98,7 @@ describe("remote-workflow projects contract", () => {
     for (const method of ["POST", "PATCH"]) {
       for (const invalid of [
         valid,
-        valid.attributes,
+        { key: "environment", value: "prod" },
         { type: "tag-bindings", attributes: { key: "", value: "v" } },
         { type: "tag-bindings", attributes: { key: "name", value: null } },
       ]) {
@@ -107,5 +109,8 @@ describe("remote-workflow projects contract", () => {
       }
       expect((await (await request(path, { headers })).json()).data).toEqual([]);
     }
+    const created = await request(path, { method: "POST", headers, body: JSON.stringify({ data: valid }) });
+    expect(created.status).toBe(201);
+    expect((await created.json()).data).toMatchObject([valid]);
   });
 });

@@ -81,6 +81,7 @@ describe("remote-workflow workspaces contract", () => {
     }
   });
 
+  // Regression: 6f399a4
   it("rejects stale updates through either workspace alias without changing the accepted edit", async () => {
     const initial = await create("concurrent");
     const named = `${collection}/concurrent`;
@@ -100,6 +101,7 @@ describe("remote-workflow workspaces contract", () => {
     }
   });
 
+  // Regression: 1ccea37
   it("returns created once per retention scope and keeps the ID stable on replacement", async () => {
     const org = `/api/v2/organizations/${seed.orgName}`;
     const workspace = await create("retention");
@@ -164,6 +166,7 @@ describe("remote-workflow workspaces contract", () => {
     }
   });
 
+  // Regression: 2d03c97
   it("validates go-tfe lock reasons and rejects repeated releases", async () => {
     const workspace = await create("lock");
     const act = (action: string, reason?: string) =>

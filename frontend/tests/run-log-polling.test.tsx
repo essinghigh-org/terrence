@@ -149,6 +149,7 @@ test.each([{}, { structuredRunOutputEnabled: true }])(
   },
 );
 
+// Regression: 1641912
 test("live plan output appends each poll from the last committed UTF-8 byte offset", async () => {
   jest.useFakeTimers();
   const offsets: (string | null)[] = [];
@@ -178,7 +179,9 @@ test("live plan output appends each poll from the last committed UTF-8 byte offs
   expect(view.getByText("Argument is deprecated")).toBeTruthy();
 });
 
-test("overlapping refreshes coalesce without dropping queued sections", async () => {
+// Regression: 92bc749
+test("overlapping refreshes coalesce and periodic status checks resume without events", async () => {
+  jest.useFakeTimers();
   const { promise: beforeRun, resolve: release } = Promise.withResolvers<undefined>();
   const paths: string[] = [];
   installFetchMock("planning", noteNothing, () => "", noteNothing, {
@@ -197,6 +200,11 @@ test("overlapping refreshes coalesce without dropping queued sections", async ()
     expect(paths.filter((path) => path.endsWith(suffix))).toHaveLength(2);
   }
   expect(paths.filter((path) => path.endsWith("/plan"))).toHaveLength(1);
+  // With no event stream the next safety refresh still has to pick up a status change.
+  await act(async () => {
+    jest.advanceTimersByTime(16_000);
+  });
+  expect(paths.filter((path) => path.endsWith("/runs/run-polling"))).toHaveLength(2);
 });
 
 test("a terminal run stops polling once it has read its logs", async () => {

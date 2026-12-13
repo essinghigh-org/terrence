@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { eq } from "drizzle-orm";
-import { db, getQueryCount, resetQueryCount } from "../../src/db";
+import { db, getQueryCount, getQueryLog, isPostgres, resetQueryCount, setQueryLogging } from "../../src/db";
 import {
   agentJobs,
   agents,
@@ -22,6 +22,7 @@ import {
   workspaces,
   workspaceTags,
 } from "../../src/db/schema";
+import { envFlag } from "../../src/lib/env";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { MAX_TAG_RULE_DEPTH } from "../../src/lib/token-scopes";
 import { variableValueForRead } from "../../src/lib/variable-crypto";
@@ -454,6 +455,7 @@ describe("scoped MCP tools", () => {
 });
 
 describe("fine-grained tag expressions", () => {
+  // Regression: 49432b0
   it("keeps tag-scoped pages and totals accurate across a large organization without per-workspace queries", async () => {
     const { secret } = await issue({ "workspaces:read": true }, { tags: [{ key: "environment", value: "prod" }] });
     const previous = process.env["TERRENCE_QUERY_COUNT"];
@@ -464,9 +466,16 @@ describe("fine-grained tag expressions", () => {
         `${s.orgPath}/workspaces?fields[workspaces]=name&page[size]=100&page[number]=${number}`,
         secret,
       );
+      if (!isPostgres) {
+        // Exercise the request against a 999-parameter budget even on SQLite builds with higher limits.
+        const bindings = getQueryLog().map((sql) => sql.match(/\?/g)?.length ?? 0);
+        expect(Math.max(...bindings)).toBeGreaterThan(0);
+        expect(Math.max(...bindings)).toBeLessThanOrEqual(999);
+      }
       return { rows: ids(body.data), total: body.meta.pagination["total-count"], queries: getQueryCount() };
     };
     try {
+      if (!isPostgres) setQueryLogging(true);
       const baseline = await page(1);
       expect(baseline.rows).toEqual([s.tagWsId]);
       expect(baseline.queries).toBeGreaterThan(0);
@@ -474,10 +483,10 @@ describe("fine-grained tag expressions", () => {
       // Span multiple tag lookup batches, with allowed and denied rows
       // interleaved in the alphabetical order seen by API clients.
       const expected: string[] = [];
-      for (let offset = 0; offset < 501; offset += 100) {
-        const batch = Array.from({ length: Math.min(100, 501 - offset) }, (_, index) => ({
+      for (let offset = 0; offset < 1001; offset += 100) {
+        const batch = Array.from({ length: Math.min(100, 1001 - offset) }, (_, index) => ({
           id: `ws-${s.suffix}-${offset + index}`,
-          name: `fleet-${String(offset + index).padStart(3, "0")}`,
+          name: `fleet-${String(offset + index).padStart(4, "0")}`,
           orgId: s.orgId,
         }));
         await db.insert(workspaces).values(batch);
@@ -485,7 +494,7 @@ describe("fine-grained tag expressions", () => {
           id: crypto.randomUUID(),
           workspaceId: id,
           key: "environment",
-          value: index % 2 === 0 ? "prod" : "dev",
+          value: index % 4 === 0 ? "prod" : "dev",
         }));
         await db.insert(workspaceTags).values(tags);
         expected.push(...tags.filter((tag) => tag.value === "prod").map((tag) => tag.workspaceId));
@@ -501,6 +510,7 @@ describe("fine-grained tag expressions", () => {
       }
       expect(visible).toEqual(expected);
     } finally {
+      if (!isPostgres) setQueryLogging(envFlag("TERRENCE_QUERY_LOG"));
       if (previous === undefined) delete process.env["TERRENCE_QUERY_COUNT"];
       else process.env["TERRENCE_QUERY_COUNT"] = previous;
     }

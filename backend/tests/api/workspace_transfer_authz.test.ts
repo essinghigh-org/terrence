@@ -112,6 +112,7 @@ describe("workspace transfer authorization", () => {
     });
   });
 
+  // Regression: 7d0d35c
   it("requires authority over both sides to create, cancel or resume a transfer", async () => {
     await expectErrorResponse(await create(), 401);
     const denied = [outsider.token, member.token, source.token, destination.token];

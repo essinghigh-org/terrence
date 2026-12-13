@@ -432,6 +432,7 @@ test("omits stages that cannot run for a finished plan-only run", async () => {
   expect(view.getByText("Plan duration").nextElementSibling?.textContent).toBe("Unavailable");
 });
 
+// Regression: 23bf6e9
 test.each(["plain", "boxed"])(
   "shows %s diagnostics and keeps the raw log available after a failed apply",
   async (format) => {

@@ -248,6 +248,7 @@ test("destroy runs show a disabled re-run with a reason", async () => {
   expect(view.getByRole("button", { name: "Re-run" }).hasAttribute("disabled")).toBe(true);
 });
 
+// Regression: 742b959
 test("destroy runs from the dialog confirm and pin auto-apply false (issue #586)", async () => {
   let createBody: unknown;
   globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {

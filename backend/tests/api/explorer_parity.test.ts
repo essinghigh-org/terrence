@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { eq, inArray } from "drizzle-orm";
-import { db } from "../../src/db";
+import { eq, inArray, sql } from "drizzle-orm";
+import { db, isPostgres } from "../../src/db";
 import {
   apiTokens,
   explorerCatalogMemberships,
@@ -76,6 +76,7 @@ describe("Explorer API", () => {
     await expectErrorResponse(await explore("?type=workspaces&filter[0][unknown_field][is][0]=value"), 422);
   });
 
+  // Regression: 0afafd6
   test("create and update enforce the same name, type and data bounds without modifying valid views", async () => {
     const name = "x".repeat(255);
     const created = await explore("/views", "POST", { ...view, name: ` ${name} ` });
@@ -112,6 +113,7 @@ describe("Explorer API", () => {
     }
   });
 
+  // Regression: cf140e0
   test("workspace readers can inspect a saved view but cannot change it by any write method", async () => {
     const saved = await explore("/views", "POST", view);
     expect(saved.status).toBe(201);
@@ -147,6 +149,7 @@ describe("Explorer API", () => {
     expect((await explore(path, "DELETE")).status).toBe(200);
   });
 
+  // Regression: 02ff877 c0d8c99
   test("equal timestamps paginate deterministically and corrupt queries affect only their own page", async () => {
     const ids = ["a", "b", "c", "d"].map((key) => `sq-${key}-${suffix}`);
     const badId = `sq-z-${suffix}`;
@@ -177,11 +180,22 @@ describe("Explorer API", () => {
       expect(removed.status).toBe(200);
       expect((await removed.json()).data).toMatchObject({ id: badId, type: "explorer-saved-queries" });
       await expectErrorResponse(await inspect(path), 404);
+
+      if (!isPostgres) {
+        // SQLite stores JSON as text. Decoding every row before slicing would
+        // fail on malformed JSON on either side of the requested page.
+        const outside = ids.filter((_, index) => index !== 1);
+        await db.update(explorerSavedQueries).set({ query: sql`'{'` }).where(inArray(explorerSavedQueries.id, outside));
+        const middle = await inspect("/views?page[size]=1&page[number]=2");
+        expect(middle.status).toBe(200);
+        expect((await middle.json()).data).toMatchObject([{ id: ids[1] }]);
+      }
     } finally {
       await db.delete(explorerSavedQueries).where(eq(explorerSavedQueries.orgId, orgId));
     }
   });
 
+  // Regression: cb055db 3c21836
   test("catalog filters see sorted names and inventory text filters see both boolean words", async () => {
     const rows = ["zulu", "alpha", "delta"].map((name) => ({ id: `ws-${name}-${suffix}`, orgId, name }));
     const refs = rows.map(({ id, name }) => ({ orgId, workspaceId: id, workspaceName: name }));

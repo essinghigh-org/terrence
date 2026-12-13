@@ -138,6 +138,7 @@ test("loads a running plan when plan.output.ready arrives over SSE", async () =>
   ]);
 });
 
+// Regression: 0870536 61648ba
 test("renders replacement and nested safe diffs and filters resources", async () => {
   servePlan({
     terraform_version: "1.11.0",
@@ -193,7 +194,8 @@ test("renders replacement and nested safe diffs and filters resources", async ()
   expect(view.getByLabelText("1 to change")).toBeTruthy();
   expect(view.getByLabelText("1 to destroy")).toBeTruthy();
   expect(view.getByText("1 replacement")).toBeTruthy();
-  fireEvent.click(view.getByText("module.app.secret_resource.replaced"));
+  // The collapsed row names the operation and address. Its explanation belongs in the diff.
+  fireEvent.click(view.getByRole("button", { name: /^replace\s*module\.app\.secret_resource\.replaced$/ }));
   await waitFor((): void => {
     expect(view.getAllByText("Sensitive value").length).toBeGreaterThan(0);
     expect(view.getByText("Known after apply")).toBeTruthy();
@@ -223,6 +225,7 @@ test("renders replacement and nested safe diffs and filters resources", async ()
   });
 });
 
+// Regression: fdf88f8
 test("both replacement orders appear under create and destroy, with independent accessible diffs", async () => {
   const replacement = (address: string, actions: string[]) => ({
     address,
@@ -258,6 +261,7 @@ test("both replacement orders appear under create and destroy, with independent 
   expect(view.queryByText("aws_instance.api")).toBeNull();
 });
 
+// Regression: 0bf6a73
 test("keeps moves, imports, drift, and output values visible", async () => {
   clearProviderIconCacheForTests();
   const onSummaryChange = mock((): void => undefined);

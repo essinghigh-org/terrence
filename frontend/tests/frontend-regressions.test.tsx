@@ -127,6 +127,7 @@ test("concurrent destroys separate current progress from cleanup and ignore ambi
   expect(view.getByLabelText(`Apply details for ${address}`).textContent).toContain("50s");
 });
 
+// Regression: b683822
 test("repeated provider icons share one slow request and replace both fallbacks when it finishes", async () => {
   jest.useFakeTimers();
   const pending = Promise.withResolvers<Response>();

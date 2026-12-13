@@ -60,6 +60,7 @@ describe("TFE legacy and modern team tokens", () => {
     expect(account.relationships?.["authenticated-resource"]).toMatchObject({ data: { type: "teams", id: teamId } });
   };
 
+  // Regression: d1c5790
   it("rotates only the legacy credential and independently revokes modern tokens by either ID route", async () => {
     const first = await create();
     const build = await create("Build");
@@ -109,6 +110,7 @@ describe("TFE legacy and modern team tokens", () => {
   });
 
   for (const action of ["rotation", "deletion"]) {
+    // Regression: 9c6af93
     it(`recognizes a non-expiring pre-upgrade credential during legacy ${action}`, async () => {
       const legacyToken = await create();
       const modernToken = await create("Deployment");

@@ -100,6 +100,7 @@ describe("Webhook verification and delivery diagnostics", () => {
     return (await response.json()).data.attributes;
   }
 
+  // Regression: 71364a4
   it("creates and renames a webhook without probing, then returns sanitized verification diagnostics", async () => {
     const { path, id, url } = await create("/generic");
     expect((await api(path, "PATCH", { name: "Renamed" })).status).toBe(200);

@@ -343,6 +343,7 @@ describe("Admin Operations API contract", () => {
     }
   });
 
+  // Regression: 4cc0f07
   it("preserves a replica's newer settings and both concurrent admin patches", async () => {
     const original = await db.query.adminSettings.findFirst({ where: eq(adminSettings.id, "site") });
     const patch = (attributes: Record<string, boolean>) =>

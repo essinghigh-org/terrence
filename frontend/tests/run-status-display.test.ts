@@ -49,6 +49,7 @@ test("policy rejection and execution failure remain distinct", () => {
   expect(failed.outcomeLabel).toBe("Execution failed");
 });
 
+// Regression: 6e649b4 0bf6a73
 test("approval aliases share a label across views and plan-only runs never require approval", () => {
   for (const status of ["planned", "needs_confirmation"]) {
     const approval = resolveRunDisplay({ status });

@@ -104,6 +104,7 @@ test("operational log controls expose phase navigation, search counts, safe down
   expect(toggleWrap).toHaveBeenCalledTimes(1);
 });
 
+// Regression: 2f2b55a 742b959
 test("pausing a long log counts a partial line once and retains the latest failure", () => {
   const output = (log: string): React.JSX.Element => (
     <RunLogOutput active phase="apply" className="">
