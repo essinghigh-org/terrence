@@ -1020,3 +1020,150 @@ ${nativeAgentFixture}
     }, 30_000);
   }
 }
+
+test("standard agent configuration carries only the exact claimed input state", async () => {
+  const result = await runAgentApiScript(`
+    const { createHash } = await import("node:crypto");
+    const { join } = await import("node:path");
+    const { mkdir, writeFile, readFile, readdir, stat } = await import("node:fs/promises");
+    const { eq } = await import("drizzle-orm");
+    const { app } = await import("./src/app.ts");
+    const { db } = await import("./src/db/index.ts");
+    const { agentJobs, agentPools, agentPoolTokens, configurationVersions,
+      organizations, runs, stateVersions, workspaces } = await import("./src/db/schema.ts");
+    const { encryptStatePayload } = await import("./src/lib/validation.ts");
+    const { signedApiURL } = await import("./src/lib/utils.ts");
+
+    const origin = "http://test.local";
+    const dir = process.env.TEST_DIR;
+    const token = "agent-test-pool-only";
+    const auth = { authorization: "Bearer " + token };
+    const json = { ...auth, "content-type": "application/json" };
+    const resource = 'resource "terraform_data" "canary" { input = "proof" }';
+    const terraform = Bun.which("terraform");
+
+    function exec(args, cwd, stdin) {
+      const result = Bun.spawnSync(args, { cwd, stdin });
+      if (result.exitCode !== 0) throw new Error(args[1] + " exited " + result.exitCode + ": " + result.stderr.toString());
+      return result.stdout;
+    }
+
+    // Exercise real Terraform where installed. The archive and authenticated
+    // route assertions below are mandatory even on unit-only CI runners.
+    const first = join(dir, "first");
+    await mkdir(first);
+    await writeFile(join(first, "main.tf"), resource);
+    let state = JSON.stringify({
+      version: 4, terraform_version: "1.9.5", serial: 1, lineage: "original",
+      outputs: {}, resources: [{
+        mode: "managed", type: "terraform_data", name: "canary",
+        provider: 'provider["terraform.io/builtin/terraform"]',
+        instances: [{ schema_version: 0, attributes: { id: "realistic-id", input: "proof", output: "proof", triggers_replace: null } }],
+      }],
+    });
+    if (terraform !== null) {
+      exec([terraform, "init", "-input=false"], first);
+      exec([terraform, "apply", "-auto-approve", "-input=false"], first);
+      state = await readFile(join(first, "terraform.tfstate"), "utf8");
+    }
+
+    const original = JSON.parse(state);
+    const root = join(dir, "source");
+    const wrapped = join(root, "vcs-generated-root", "infra");
+    const archive = join(dir, "incoming.tar.gz");
+    await mkdir(wrapped, { recursive: true });
+    await writeFile(join(wrapped, "main.tf"), resource);
+    function pack() { exec(["tar", "-czf", archive, "vcs-generated-root"], root); }
+    pack();
+
+    const createdAt = Date.now();
+    await db.insert(organizations).values({ id: "org", name: "org" });
+    await db.insert(agentPools).values({ id: "pool", orgId: "org", name: "pool", organizationScoped: true, createdAt });
+    await db.insert(agentPoolTokens).values({
+      id: "token", agentPoolId: "pool", token: createHash("sha256").update(token).digest("hex"), createdAt,
+    });
+    await db.insert(workspaces).values({
+      id: "ws", name: "ws", orgId: "org", executionMode: "agent", agentPoolId: "pool",
+      workingDirectory: "infra", terraformVersion: "1.9.5", createdAt,
+    });
+    await db.insert(configurationVersions).values({ id: "config", workspaceId: "ws", status: "uploaded", archivePath: archive, createdAt });
+    await db.insert(stateVersions).values([
+      { id: "first", workspaceId: "ws", serial: original.serial, status: "finalized", intermediate: false, createdAt,
+        statePayload: await encryptStatePayload(state) },
+      { id: "newer", workspaceId: "ws", serial: original.serial + 1, status: "finalized", intermediate: false, createdAt,
+        statePayload: await encryptStatePayload(JSON.stringify({ ...original, serial: original.serial + 1, resources: [] })) },
+    ]);
+    await db.insert(runs).values({
+      id: "run", planId: "run", workspaceId: "ws", configurationVersionId: "config", agentPoolId: "pool",
+      status: "plan_queued", createdAt,
+      statusTimestamps: { "input-state-version-id": "first", "input-state-serial": String(original.serial) },
+    });
+    await db.insert(agentJobs).values({ id: "job", runId: "run", agentPoolId: "pool", phase: "plan", status: "queued", createdAt });
+    const registration = await app.fetch(new Request(origin + "/api/agent/register", {
+      method: "POST", headers: json, body: JSON.stringify({ name: "worker" }),
+    }));
+    const registered = await registration.json();
+    const claim = await app.fetch(new Request(origin + "/api/agent/jobs", {
+      headers: { ...auth, "tfc-agent-id": registered.id, "tfc-agent-accept": "plan,apply" },
+    }));
+    if (claim.status !== 200) throw new Error("Fixture failed to claim agent job: " + claim.status);
+    const job = await claim.json();
+    const uri = new URL(job.data.configuration_version_url);
+    const wrong = new URL(uri);
+    wrong.searchParams.set("fencing_token", String(job.data.fencing_token + 1));
+    const legacy = new URL(signedApiURL({ url: origin }, uri.pathname, "*", 60));
+    legacy.searchParams.set("fencing_token", String(job.data.fencing_token));
+
+    const download = () => app.fetch(new Request(uri));
+    const response = await download();
+    if (response.status !== 200) throw new Error("Expected seeded agent archive. HTTP " + response.status);
+    const received = join(dir, "received.tar.gz");
+    await writeFile(received, Buffer.from(await response.arrayBuffer()));
+    const work = join(dir, "second");
+    await mkdir(work);
+    exec(["tar", "-xzf", received], work);
+    const execution = join(work, "infra");
+    const deliveredState = join(execution, "terraform.tfstate");
+    const out = {
+      pinExact: (await readFile(deliveredState, "utf8")) === state,
+      mode: (await stat(deliveredState)).mode & 0o777,
+      cache: response.headers.get("cache-control"),
+      archiveWasNotModified: !exec(["tar", "-tzf", archive], root).toString().includes("terraform.tfstate"),
+      privateStageRemoved: !(await readdir(process.env.STORAGE_DIR)).some(name => name.startsWith(".agent-cv-")),
+      wrongFence: (await app.fetch(new Request(wrong))).status,
+      legacySignature: (await app.fetch(new Request(legacy))).status,
+      poolOnly: (await app.fetch(new Request(origin + uri.pathname, {
+        headers: { ...auth, "tfc-agent-fencing-token": String(job.data.fencing_token) },
+      }))).status,
+      terraformRan: terraform !== null,
+    };
+    if (terraform !== null) {
+      exec([terraform, "init", "-input=false"], execution);
+      const result = Bun.spawnSync([terraform, "plan", "-input=false", "-detailed-exitcode", "-no-color"], { cwd: execution });
+      out.secondPlanExit = result.exitCode;
+    }
+
+    await writeFile(join(wrapped, "terraform.tfstate"), '{}');
+    pack();
+    out.conflictingSourceState = (await download()).status;
+    await db.delete(stateVersions).where(eq(stateVersions.id, "first"));
+    out.vanishedPin = (await download()).status;
+    await db.update(agentJobs).set({ status:"canceled" }).where(eq(agentJobs.id, "job"));
+    out.revokedLease = (await download()).status;
+    console.log(JSON.stringify(out));
+  `);
+  expect(result).toMatchObject({
+    pinExact: true,
+    mode: 0o600,
+    cache: "no-store",
+    archiveWasNotModified: true,
+    privateStageRemoved: true,
+    wrongFence: 401,
+    legacySignature: 401,
+    poolOnly: 401,
+    conflictingSourceState: 404,
+    vanishedPin: 404,
+    revokedLease: 401,
+  });
+  if (result["terraformRan"] === true) expect(result["secondPlanExit"]).toBe(0);
+}, 30_000);
