@@ -68,15 +68,19 @@ export async function agentConfigurationResponse(path: string, options: Configur
     const normalizedRoot = join(tree, root ?? ".");
     if (options.inputState !== undefined) {
       const parts = (options.workingDirectory ?? "").split("/").filter((part): boolean => part !== "" && part !== ".");
-      if (parts.some((part): boolean => part === ".." || part.includes("\\")) ||
-          options.workingDirectory?.startsWith("/") === true) {
+      if (
+        parts.some((part): boolean => part === ".." || part.includes("\\")) ||
+        options.workingDirectory?.startsWith("/") === true
+      ) {
         throw new Error("Invalid agent working directory");
       }
       const executionDirectory = join(normalizedRoot, ...parts);
       if (!(await lstat(executionDirectory)).isDirectory()) throw new Error("Missing agent working directory");
       // Exclusive creation: never use or overwrite a state file supplied by VCS.
       await writeFile(join(executionDirectory, "terraform.tfstate"), options.inputState.contents, {
-        flag: "wx", mode: 0o600, signal,
+        flag: "wx",
+        mode: 0o600,
+        signal,
       });
     }
     await runBoundedProcess(["tar", "-czf", output, "-C", normalizedRoot, "."], { signal });

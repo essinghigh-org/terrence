@@ -1,6 +1,11 @@
 import { NoMatchingRelease } from "../binaryManager";
 import { integrationSetting } from "../lib/runtime-config";
-import { CLIENT_ENCRYPTED_STATE_ERROR, isClientEncryptedState, decryptStatePayload, readStateDocument } from "../lib/validation";
+import {
+  CLIENT_ENCRYPTED_STATE_ERROR,
+  isClientEncryptedState,
+  decryptStatePayload,
+  readStateDocument,
+} from "../lib/validation";
 import { newResourceId } from "../lib/resource-id";
 import { Elysia } from "elysia";
 import { tokenHashCandidates } from "../lib/token-service";
@@ -447,9 +452,13 @@ function agentPlanStatePin(
 
 function validateAgentPlanState(payload: string, id: string, workspaceId: string, serial: number): string {
   const doc = readStateDocument(payload, { id, workspaceId });
-  if (doc.parsed?.["version"] !== 4 || doc.parsed["serial"] !== serial ||
-      typeof doc.parsed["lineage"] !== "string" || doc.parsed["lineage"] === "" ||
-      !Array.isArray(doc.parsed["resources"])) {
+  if (
+    doc.parsed?.["version"] !== 4 ||
+    doc.parsed["serial"] !== serial ||
+    typeof doc.parsed["lineage"] !== "string" ||
+    doc.parsed["lineage"] === "" ||
+    !Array.isArray(doc.parsed["resources"])
+  ) {
     throw new Error("Pinned agent input state is not usable Terraform v4 state");
   }
   return doc.text;
@@ -1555,15 +1564,21 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
         set.status = 401;
         return { errors: [{ status: "401", title: "Unauthorized" }] };
       }
-      const inputState = statePin === undefined ? undefined : await pinnedAgentPlanState(details.run.workspaceId, statePin);
+      const inputState =
+        statePin === undefined ? undefined : await pinnedAgentPlanState(details.run.workspaceId, statePin);
       return await agentConfigurationResponse(configuration.archivePath, {
         storage: storageRoot(),
         workingDirectory: details.workspace.workingDirectory,
         preserveRoot: configuration.ingressAttributes?.vcsProvider === "azure_devops",
         signal: ctx.request.signal,
-        ...(inputState === undefined ? {} : {
-          inputState: { contents: inputState, leaseCurrent: async (): Promise<boolean> => claimedRunLeaseCurrent(details) },
-        }),
+        ...(inputState === undefined
+          ? {}
+          : {
+              inputState: {
+                contents: inputState,
+                leaseCurrent: async (): Promise<boolean> => claimedRunLeaseCurrent(details),
+              },
+            }),
       });
     } catch {
       set.status = 404;
