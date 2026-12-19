@@ -1,6 +1,11 @@
 import { NoMatchingRelease } from "../binaryManager";
 import { integrationSetting } from "../lib/runtime-config";
-import { CLIENT_ENCRYPTED_STATE_ERROR, isClientEncryptedState, decryptStatePayload } from "../lib/validation";
+import {
+  CLIENT_ENCRYPTED_STATE_ERROR,
+  isClientEncryptedState,
+  decryptStatePayload,
+  readStateDocument,
+} from "../lib/validation";
 import { newResourceId } from "../lib/resource-id";
 import { Elysia } from "elysia";
 import { tokenHashCandidates } from "../lib/token-service";
@@ -18,6 +23,7 @@ import {
   runs,
   workspaces,
   stackAgentJobs,
+  stateVersions,
 } from "../db/schema";
 import { authPlugin } from "../auth";
 import { isAgentResultValid, MAX_AGENT_RESULT_BYTES } from "../lib/agent-jobs";
@@ -61,7 +67,7 @@ import { log } from "../lib/log";
 import { runConfigurationTrusted } from "../lib/run-trust";
 import { revokeRunTokenValue } from "../lib/run-token";
 import { validSignedApiURL, type DeepReadonly } from "../lib/utils";
-import { agentConfigurationResponse, gzipFileResponse } from "../lib/agent-archive";
+import { AgentArchiveLeaseLostError, agentConfigurationResponse, gzipFileResponse } from "../lib/agent-archive";
 import { resolveExternalUrl } from "../lib/url-safety";
 import { isAgentPoolTokenActive } from "../lib/agent-token";
 import {
@@ -412,7 +418,7 @@ async function claimedJobForArtifact(ctx: AgentCtx, jobId: string): Promise<Clai
   return lease === undefined ? undefined : findClaimedAgentJob(lease.agentId, jobId, lease.fencingToken, "artifact");
 }
 
-async function nativeLeaseCurrent(details: DeepReadonly<ClaimedAgentJob>): Promise<boolean> {
+async function claimedRunLeaseCurrent(details: DeepReadonly<ClaimedAgentJob>): Promise<boolean> {
   const job = await db.query.agentJobs.findFirst({
     where: and(
       eq(agentJobs.id, details.job.id),
@@ -431,6 +437,69 @@ async function nativeLeaseCurrent(details: DeepReadonly<ClaimedAgentJob>): Promi
     columns: { id: true },
   });
   return job !== undefined && run !== undefined;
+}
+
+/** Select only controller-pinned state for ordinary agent plans. Native
+ * execution packages its prior state independently in the policy manifest. */
+function agentPlanStatePin(
+  details: DeepReadonly<ClaimedAgentJob>,
+): Readonly<{ id: string | undefined; serial: string | undefined }> | undefined {
+  if (details.job.phase !== "plan" || details.nativePolicy !== null) return undefined;
+  const id = details.run.statusTimestamps?.["input-state-version-id"];
+  const serial = details.run.statusTimestamps?.["input-state-serial"];
+  return id === undefined && serial === undefined ? undefined : { id, serial };
+}
+
+function validateAgentPlanState(payload: string, id: string, workspaceId: string, serial: number): string {
+  const doc = readStateDocument(payload, { id, workspaceId });
+  if (
+    doc.parsed?.["version"] !== 4 ||
+    doc.parsed["serial"] !== serial ||
+    typeof doc.parsed["lineage"] !== "string" ||
+    doc.parsed["lineage"] === "" ||
+    !Array.isArray(doc.parsed["resources"])
+  ) {
+    throw new Error("Pinned agent input state is not usable Terraform v4 state");
+  }
+  return doc.text;
+}
+
+/** Never replace the recorded input version with a newer one, or proceed on
+ * an empty checkout if that version vanishes. */
+async function pinnedAgentPlanState(
+  workspaceId: string,
+  pin: Readonly<{ id: string | undefined; serial: string | undefined }>,
+): Promise<string> {
+  const { id, serial } = pin;
+  if (!id || !serial) throw new Error("Incomplete agent input state pin");
+  const state = await db.query.stateVersions.findFirst({
+    where: and(
+      eq(stateVersions.id, id),
+      eq(stateVersions.workspaceId, workspaceId),
+      eq(stateVersions.status, "finalized"),
+      eq(stateVersions.intermediate, false),
+    ),
+    columns: { serial: true, statePayload: true },
+  });
+  if (state?.statePayload == null || String(state.serial) !== serial) {
+    throw new Error("Pinned agent input state is unavailable");
+  }
+  return validateAgentPlanState(state.statePayload, id, workspaceId, state.serial);
+}
+
+async function agentMayReadPinnedState(ctx: AgentCtx, details: DeepReadonly<ClaimedAgentJob>): Promise<boolean> {
+  const path = new URL(ctx.request.url).pathname;
+  // The state-bearing response must not honor legacy path-only signatures:
+  // they could be replayed with a different lease's fencing token.
+  if (validSignedApiURL(ctx.request, `${path}?fencing_token=${details.job.fencingToken}`, "*")) return true;
+  const agent = await agentFromRequest(ctx);
+  return agent?.id === details.job.agentId;
+}
+
+function agentArchiveFailure(error: unknown, set: { status?: number }): Record<string, unknown> {
+  if (error instanceof AgentArchiveLeaseLostError) return fencingConflict(set);
+  set.status = 404;
+  return { errors: [{ status: "404", title: "Not Found" }] };
 }
 
 async function claimedNativeJob(ctx: AgentCtx): Promise<ClaimedAgentJob | undefined> {
@@ -1434,7 +1503,7 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
       details.job,
       details.inputState?.statePayload == null ? null : decryptStatePayload(details.inputState.statePayload),
     );
-    if (!(await nativeLeaseCurrent(details))) {
+    if (!(await claimedRunLeaseCurrent(details))) {
       await revokeNativeAgentToken(details.nativePolicy, details.job);
       return fencingConflict(ctx.set as { status?: number });
     }
@@ -1496,15 +1565,29 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
       return { errors: [{ status: "404", title: "Not Found" }] };
     }
     try {
+      const statePin = agentPlanStatePin(details);
+      if (statePin !== undefined && !(await agentMayReadPinnedState(ctx, details))) {
+        set.status = 401;
+        return { errors: [{ status: "401", title: "Unauthorized" }] };
+      }
+      const inputState =
+        statePin === undefined ? undefined : await pinnedAgentPlanState(details.run.workspaceId, statePin);
       return await agentConfigurationResponse(configuration.archivePath, {
         storage: storageRoot(),
         workingDirectory: details.workspace.workingDirectory,
         preserveRoot: configuration.ingressAttributes?.vcsProvider === "azure_devops",
         signal: ctx.request.signal,
+        ...(inputState === undefined
+          ? {}
+          : {
+              inputState: {
+                contents: inputState,
+                leaseCurrent: async (): Promise<boolean> => claimedRunLeaseCurrent(details),
+              },
+            }),
       });
-    } catch {
-      set.status = 404;
-      return { errors: [{ status: "404", title: "Not Found" }] };
+    } catch (error) {
+      return agentArchiveFailure(error, set);
     }
   })
 

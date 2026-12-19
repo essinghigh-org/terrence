@@ -1,6 +1,6 @@
-import { mkdir, mkdtemp, open, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { assertSafeTarArchive } from "./archive";
+import { assertSafeTarArchive, MAX_EXPANDED_ARCHIVE_BYTES } from "./archive";
 import { runBoundedProcess } from "./bounded-process";
 
 /** Pin the opened file before returning, including when its staging path is removed. */
@@ -21,11 +21,19 @@ export async function gzipFileResponse(path: string): Promise<Response> {
   }
 }
 
+export class AgentArchiveLeaseLostError extends Error {
+  constructor() {
+    super("Agent job lease is no longer current");
+    this.name = "AgentArchiveLeaseLostError";
+  }
+}
+
 type ConfigurationLayout = Readonly<{
   workingDirectory: string | null;
   preserveRoot: boolean;
   storage: string;
   signal: Readonly<AbortSignal>;
+  inputState?: Readonly<{ contents: string; leaseCurrent: () => Promise<boolean> }>;
 }>;
 
 /** Only rebase a single directory when it actually wraps the project. */
@@ -54,14 +62,39 @@ export async function agentConfigurationResponse(path: string, options: Configur
   const root = archiveRoot([...members], options);
   // Most API uploads already have the layout the agent expects. Serve the
   // validated bytes directly instead of keeping a second copy for every CV.
-  if (root === undefined) return gzipFileResponse(path);
+  if (root === undefined && options.inputState === undefined) return gzipFileResponse(path);
+  if (options.inputState !== undefined && Buffer.byteLength(options.inputState.contents) > MAX_EXPANDED_ARCHIVE_BYTES) {
+    throw new Error("Agent input state exceeds the archive limit");
+  }
   const staging = await mkdtemp(join(options.storage, ".agent-cv-"));
   try {
     const tree = join(staging, "source");
     const output = join(staging, "configuration.tar.gz");
     await mkdir(tree, { mode: 0o700 });
     await runBoundedProcess(["tar", "-xozf", path, "-C", tree], { signal });
-    await runBoundedProcess(["tar", "-czf", output, "-C", join(tree, root), "."], { signal });
+    const normalizedRoot = join(tree, root ?? ".");
+    if (options.inputState !== undefined) {
+      const parts = (options.workingDirectory ?? "").split("/").filter((part): boolean => part !== "" && part !== ".");
+      if (
+        parts.some((part): boolean => part === ".." || part.includes("\\")) ||
+        options.workingDirectory?.startsWith("/") === true
+      ) {
+        throw new Error("Invalid agent working directory");
+      }
+      const executionDirectory = join(normalizedRoot, ...parts);
+      if (!(await lstat(executionDirectory)).isDirectory()) throw new Error("Missing agent working directory");
+      // Exclusive creation: never use or overwrite a state file supplied by VCS.
+      await writeFile(join(executionDirectory, "terraform.tfstate"), options.inputState.contents, {
+        flag: "wx",
+        mode: 0o600,
+        signal,
+      });
+    }
+    await runBoundedProcess(["tar", "-czf", output, "-C", normalizedRoot, "."], { signal });
+    if (options.inputState !== undefined) {
+      await assertSafeTarArchive(output, { signal });
+      if (!(await options.inputState.leaseCurrent())) throw new AgentArchiveLeaseLostError();
+    }
     return await gzipFileResponse(output);
   } finally {
     await rm(staging, { recursive: true, force: true });
