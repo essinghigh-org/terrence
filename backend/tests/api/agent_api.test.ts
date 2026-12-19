@@ -1025,7 +1025,7 @@ test("standard agent configuration carries only the exact claimed input state", 
   const result = await runAgentApiScript(`
     const { createHash } = await import("node:crypto");
     const { join } = await import("node:path");
-    const { mkdir, writeFile, readFile, readdir, stat } = await import("node:fs/promises");
+    const { mkdir, writeFile, readFile, readdir, rm, stat } = await import("node:fs/promises");
     const { eq } = await import("drizzle-orm");
     const { app } = await import("./src/app.ts");
     const { db } = await import("./src/db/index.ts");
@@ -1146,9 +1146,46 @@ test("standard agent configuration carries only the exact claimed input state", 
     await writeFile(join(wrapped, "terraform.tfstate"), '{}');
     pack();
     out.conflictingSourceState = (await download()).status;
-    await db.delete(stateVersions).where(eq(stateVersions.id, "first"));
+    await rm(join(wrapped, "terraform.tfstate"));
+    pack();
+    const pin = { "input-state-version-id": "first", "input-state-serial": String(original.serial) };
+    await db.update(runs).set({ statusTimestamps: { ...pin, "input-state-version-id": "missing" } }).where(eq(runs.id, "run"));
     out.vanishedPin = (await download()).status;
-    await db.update(agentJobs).set({ status:"canceled" }).where(eq(agentJobs.id, "job"));
+    await db.update(runs).set({ statusTimestamps: pin }).where(eq(runs.id, "run"));
+
+    // Pause only the real repack subprocess after state staging. Cancel the
+    // claim while its already-authorized download is still in flight.
+    const gate = join(dir, "tar-gate");
+    const entered = join(gate, "entered");
+    const release = join(gate, "release");
+    await mkdir(gate);
+    const path = process.env.PATH;
+    process.env.REAL_TAR = Bun.which("tar");
+    process.env.TAR_GATE_ENTERED = entered;
+    process.env.TAR_GATE_RELEASE = release;
+    await writeFile(join(gate, "tar"), [
+      "#!/bin/sh",
+      'if [ "$1" = "-czf" ]; then',
+      '  : > "$TAR_GATE_ENTERED"',
+      '  while [ ! -f "$TAR_GATE_RELEASE" ]; do sleep 0.01; done',
+      "fi",
+      'exec "$REAL_TAR" "$@"',
+      "",
+    ].join("\\n"), { mode: 0o700 });
+    process.env.PATH = gate + ":" + path;
+    const inFlight = download();
+    try {
+      for (let i = 0; i < 500 && !(await Bun.file(entered).exists()); i++) await Bun.sleep(10);
+      if (!(await Bun.file(entered).exists())) throw new Error("Fixture did not reach the archived-state repack");
+      await db.update(agentJobs).set({ status:"canceled" }).where(eq(agentJobs.id, "job"));
+    } finally {
+      await writeFile(release, "");
+      process.env.PATH = path;
+    }
+    const stale = await inFlight;
+    out.inFlightLeaseLoss = stale.status;
+    out.inFlightLeaseError = (await stale.json()).errors?.[0]?.code;
+    out.privateStageRemovedOnLeaseLoss = !(await readdir(process.env.STORAGE_DIR)).some(name => name.startsWith(".agent-cv-"));
     out.revokedLease = (await download()).status;
     console.log(JSON.stringify(out));
   `);
@@ -1163,6 +1200,9 @@ test("standard agent configuration carries only the exact claimed input state", 
     poolOnly: 401,
     conflictingSourceState: 404,
     vanishedPin: 404,
+    inFlightLeaseLoss: 409,
+    inFlightLeaseError: "stale-agent-lease",
+    privateStageRemovedOnLeaseLoss: true,
     revokedLease: 401,
   });
   if (result["terraformRan"] === true) expect(result["secondPlanExit"]).toBe(0);

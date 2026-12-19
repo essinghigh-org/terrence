@@ -67,7 +67,7 @@ import { log } from "../lib/log";
 import { runConfigurationTrusted } from "../lib/run-trust";
 import { revokeRunTokenValue } from "../lib/run-token";
 import { validSignedApiURL, type DeepReadonly } from "../lib/utils";
-import { agentConfigurationResponse, gzipFileResponse } from "../lib/agent-archive";
+import { AgentArchiveLeaseLostError, agentConfigurationResponse, gzipFileResponse } from "../lib/agent-archive";
 import { resolveExternalUrl } from "../lib/url-safety";
 import { isAgentPoolTokenActive } from "../lib/agent-token";
 import {
@@ -494,6 +494,12 @@ async function agentMayReadPinnedState(ctx: AgentCtx, details: DeepReadonly<Clai
   if (validSignedApiURL(ctx.request, `${path}?fencing_token=${details.job.fencingToken}`, "*")) return true;
   const agent = await agentFromRequest(ctx);
   return agent?.id === details.job.agentId;
+}
+
+function agentArchiveFailure(error: unknown, set: { status?: number }): Record<string, unknown> {
+  if (error instanceof AgentArchiveLeaseLostError) return fencingConflict(set);
+  set.status = 404;
+  return { errors: [{ status: "404", title: "Not Found" }] };
 }
 
 async function claimedNativeJob(ctx: AgentCtx): Promise<ClaimedAgentJob | undefined> {
@@ -1580,9 +1586,8 @@ export const agentApiRoutes = new Elysia({ name: "agent-api" })
               },
             }),
       });
-    } catch {
-      set.status = 404;
-      return { errors: [{ status: "404", title: "Not Found" }] };
+    } catch (error) {
+      return agentArchiveFailure(error, set);
     }
   })
 

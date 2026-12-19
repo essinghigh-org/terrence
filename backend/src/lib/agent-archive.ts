@@ -21,6 +21,13 @@ export async function gzipFileResponse(path: string): Promise<Response> {
   }
 }
 
+export class AgentArchiveLeaseLostError extends Error {
+  constructor() {
+    super("Agent job lease is no longer current");
+    this.name = "AgentArchiveLeaseLostError";
+  }
+}
+
 type ConfigurationLayout = Readonly<{
   workingDirectory: string | null;
   preserveRoot: boolean;
@@ -86,7 +93,7 @@ export async function agentConfigurationResponse(path: string, options: Configur
     await runBoundedProcess(["tar", "-czf", output, "-C", normalizedRoot, "."], { signal });
     if (options.inputState !== undefined) {
       await assertSafeTarArchive(output, { signal });
-      if (!(await options.inputState.leaseCurrent())) throw new Error("Agent job lease is no longer current");
+      if (!(await options.inputState.leaseCurrent())) throw new AgentArchiveLeaseLostError();
     }
     return await gzipFileResponse(output);
   } finally {
