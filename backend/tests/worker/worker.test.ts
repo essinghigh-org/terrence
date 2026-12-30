@@ -291,8 +291,12 @@ test("plans uploaded cloud configuration against the latest local state and reco
   expect(result["planTfLog"]).toBe("TRACE");
   expect(result["applyTfLog"]).toBe("TRACE");
   expect(result["stateSerials"]).toEqual([7, 8, 9, 10, 11]);
+  // The engine returned serial 8, but existing history reserves 8–10.
+  // The published state must use the same serial as its new history row.
   expect(result["appliedState"]).toMatchObject({
-    serial: 8,
+    version: 4,
+    serial: 11,
+    lineage: "lineage",
     resources: [{ mode: "managed", type: "test_resource" }],
   });
   expect(result["persistedPlanJson"]).toMatchObject({
