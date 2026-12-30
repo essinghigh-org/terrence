@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { app } from "../../src/app";
 import { ensureBinary } from "../../src/binaryManager";
+import cliMatrix from "../e2e/cli_matrix.json";
 import { db } from "../../src/db";
 import { storageDir } from "../../src/db/driver";
 import { runs, stateVersions, workspaces } from "../../src/db/schema";
@@ -135,7 +136,7 @@ for (const engine of ["terraform", "tofu"] as const) {
     };
 
     beforeAll(async () => {
-      binary = Bun.which(engine) ?? (await ensureBinary(engine))?.binaryPath ?? "";
+      binary = Bun.which(engine) ?? (await ensureBinary(engine, cliMatrix[engine].current))?.binaryPath ?? "";
       if (binary === "") throw new Error(`Could not obtain ${engine}`);
       directory = await mkdtemp(join(tmpdir(), `terrence-cli-life-${engine}-`));
       rivalDirectory = await mkdtemp(join(tmpdir(), `terrence-cli-rival-${engine}-`));
