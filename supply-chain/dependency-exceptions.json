@@ -7,11 +7,21 @@
       "id": "override-brace-expansion",
       "kind": "dependency-override",
       "package": "brace-expansion",
-      "constraint": "5.1.0",
+      "constraint": "5.1.6",
       "owner": "platform-maintainers",
-      "reason": "Keep the transitive brace-expansion resolution on the reviewed patched release while upstream ranges converge.",
+      "reason": "Satisfy the corrected minimatch 11.0.28 dependency range while retaining a reviewed patched brace-expansion resolution.",
       "disposition": "Accepted override; re-check consumers before renewal.",
-      "expiresOn": "2026-12-31"
+      "expiresOn": "2027-01-31"
+    },
+    {
+      "id": "override-bun-peer",
+      "kind": "dependency-override",
+      "package": "bun",
+      "constraint": "1.4.5",
+      "owner": "platform-maintainers",
+      "reason": "Align the bun-plugin-tailwind npm peer with the already pinned project runtime, resolving GHSA-663w-cv8g-jj2p in the lockfile.",
+      "disposition": "Review with the next Bun runtime bump; keep the peer on the same patched runtime version.",
+      "expiresOn": "2027-01-31"
     },
     {
       "id": "override-esbuild",
@@ -27,11 +37,11 @@
       "id": "override-minimatch",
       "kind": "dependency-override",
       "package": "minimatch",
-      "constraint": "11.0.12",
+      "constraint": "11.0.28",
       "owner": "platform-maintainers",
-      "reason": "Use the patched minimatch 11 release while ESLint and typescript-eslint still declare older major versions.",
-      "disposition": "Temporary cross-major override; verify lint and typecheck, and remove when upstream ranges accept minimatch 11.",
-      "expiresOn": "2026-12-31"
+      "reason": "Upgrade the existing pin past GHSA-p9q2-3w37-w9wr; current ESLint consumers accept minimatch 11.",
+      "disposition": "Reviewed patch override; verify lint and typecheck, then remove when the resolved transitive version remains patched without an override.",
+      "expiresOn": "2027-01-31"
     }
   ]
 }
