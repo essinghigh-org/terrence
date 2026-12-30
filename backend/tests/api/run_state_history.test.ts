@@ -505,6 +505,38 @@ describe("workspace run history and state metadata", () => {
     }
   });
 
+  it("publishes a new coherent serial when an apply returns an unchanged engine serial", async () => {
+    const first = `same-serial-first-${suffix}`;
+    const second = `same-serial-second-${suffix}`;
+    const raw = `{"version":4,"serial":11,"lineage":"${suffix}","resources":[],"outputs":{"wide":{"value":9007199254740993,"type":"number","sensitive":false}}}`;
+    try {
+      expect(
+        await insertStateVersionWithSerialRetry({
+          id: first,
+          workspaceId: otherWorkspaceId,
+          ...(await encryptStateFields(raw, raw, null)),
+        }),
+      ).toBe(11);
+      expect(
+        await insertStateVersionWithSerialRetry({
+          id: second,
+          workspaceId: otherWorkspaceId,
+          ...(await encryptStateFields(raw, raw, null)),
+        }),
+      ).toBe(12);
+      const expected = raw.replace('"serial":11', '"serial":12');
+      for (const path of ["download", "json-download"]) {
+        const response = await request(`/api/v2/state-versions/${second}/${path}`);
+        expect(response.status).toBe(200);
+        expect(await response.text()).toBe(expected);
+      }
+      const response = await request(`/api/v2/state-versions/${second}`);
+      expect((await response.json()).data.attributes.serial).toBe(12);
+    } finally {
+      await db.delete(stateVersions).where(inArray(stateVersions.id, [first, second]));
+    }
+  });
+
   // Regression: 0f4bd58
   it("rolls back the apply serial, state and output index when the enclosing transaction aborts", async () => {
     const id = `aborted-${suffix}`;

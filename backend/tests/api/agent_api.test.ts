@@ -1031,7 +1031,8 @@ test("standard agent configuration carries only the exact claimed input state", 
     const { db } = await import("./src/db/index.ts");
     const { agentJobs, agentPools, agentPoolTokens, configurationVersions,
       organizations, runs, stateVersions, workspaces } = await import("./src/db/schema.ts");
-    const { encryptStatePayload } = await import("./src/lib/validation.ts");
+    const { encryptStatePayload, statePayloadWithSerial } = await import("./src/lib/validation.ts");
+    const { insertStateVersionWithSerialRetry } = await import("./src/lib/state-serial.ts");
     const { signedApiURL } = await import("./src/lib/utils.ts");
 
     const origin = "http://test.local";
@@ -1067,6 +1068,8 @@ test("standard agent configuration carries only the exact claimed input state", 
       state = await readFile(join(first, "terraform.tfstate"), "utf8");
     }
 
+    // Model a state emitted by an apply with multiple intermediate snapshots.
+    state = statePayloadWithSerial(state, JSON.parse(state).serial + 2);
     const original = JSON.parse(state);
     const root = join(dir, "source");
     const wrapped = join(root, "vcs-generated-root", "infra");
@@ -1087,12 +1090,14 @@ test("standard agent configuration carries only the exact claimed input state", 
       workingDirectory: "infra", terraformVersion: "1.9.5", createdAt,
     });
     await db.insert(configurationVersions).values({ id: "config", workspaceId: "ws", status: "uploaded", archivePath: archive, createdAt });
-    await db.insert(stateVersions).values([
-      { id: "first", workspaceId: "ws", serial: original.serial, status: "finalized", intermediate: false, createdAt,
-        statePayload: await encryptStatePayload(state) },
-      { id: "newer", workspaceId: "ws", serial: original.serial + 1, status: "finalized", intermediate: false, createdAt,
-        statePayload: await encryptStatePayload(JSON.stringify({ ...original, serial: original.serial + 1, resources: [] })) },
-    ]);
+    await insertStateVersionWithSerialRetry({
+      id: "first", workspaceId: "ws", status: "finalized", intermediate: false, createdAt,
+      statePayload: await encryptStatePayload(state),
+    });
+    await db.insert(stateVersions).values({
+      id: "newer", workspaceId: "ws", serial: original.serial + 1, status: "finalized", intermediate: false, createdAt,
+      statePayload: await encryptStatePayload(JSON.stringify({ ...original, serial: original.serial + 1, resources: [] })),
+    });
     await db.insert(runs).values({
       id: "run", planId: "run", workspaceId: "ws", configurationVersionId: "config", agentPoolId: "pool",
       status: "plan_queued", createdAt,
