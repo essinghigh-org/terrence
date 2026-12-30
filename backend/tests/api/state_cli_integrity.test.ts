@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { ensureBinary } from "../../src/binaryManager";
+import cliMatrix from "../e2e/cli_matrix.json";
 import { db } from "../../src/db";
 import { storageDir } from "../../src/db/driver";
 import { runs, stateVersions, workspaces } from "../../src/db/schema";
@@ -38,7 +39,7 @@ for (const engine of ["terraform", "tofu"] as const) {
     });
 
     it("reads inline, deferred, rollback and recovery bytes with matching serial, digest and outputs", async () => {
-      const binary = Bun.which(engine) ?? (await ensureBinary(engine))?.binaryPath;
+      const binary = Bun.which(engine) ?? (await ensureBinary(engine, cliMatrix[engine].current))?.binaryPath;
       if (!binary) throw new Error(`Could not obtain ${engine}`);
       directory = await mkdtemp(join(tmpdir(), "terrence-state-cli-"));
       const cli = async (...args: string[]): Promise<string> => {

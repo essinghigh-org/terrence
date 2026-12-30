@@ -1,7 +1,9 @@
-import { describe, expect, test, beforeAll } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { eq } from "drizzle-orm";
 import { hashAuthenticationToken } from "../../src/lib/token-service";
 import { app } from "../../src/app";
 import { db } from "../../src/db";
+import { deleteOrganization } from "../../src/lib/lifecycle";
 import {
   users,
   apiTokens,
@@ -14,14 +16,14 @@ import {
 } from "../../src/db/schema";
 
 describe("Task Stages & Multi-Stage API", () => {
+  const userId = `usr-${crypto.randomUUID()}`;
+  const orgId = `org-${crypto.randomUUID()}`;
   let token: string;
   let runId: string;
   let stageId: string;
 
   beforeAll(async () => {
-    const userId = `usr-${crypto.randomUUID()}`;
     const tokenVal = `test-token-${crypto.randomUUID()}`;
-    const orgId = `org-${crypto.randomUUID()}`;
     const projId = `prj-${crypto.randomUUID()}`;
     const wsId = `ws-${crypto.randomUUID()}`;
     runId = `run-${crypto.randomUUID()}`;
@@ -84,6 +86,14 @@ describe("Task Stages & Multi-Stage API", () => {
     });
 
     token = tokenVal;
+  });
+
+  afterAll(async () => {
+    // Startup reconciliation scans every interrupted run in the shared test DB.
+    // Remove this fixture's entire organization instead of leaving a planning run.
+    await db.delete(apiTokens).where(eq(apiTokens.userId, userId));
+    await deleteOrganization(orgId);
+    await db.delete(users).where(eq(users.id, userId));
   });
 
   test("GET /runs/:run_id/task-stages lists task stages", async () => {
