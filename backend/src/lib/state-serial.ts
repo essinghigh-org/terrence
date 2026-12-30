@@ -1,24 +1,53 @@
 import { db } from "../db";
 import type { stateVersions } from "../db/schema";
 import { assertRunExecutionFenceTx, type RunExecutionLease } from "./execution-lease";
-import { decodeStatePayload, isUniqueConstraintError } from "./validation";
+import { encryptStatePayload, isUniqueConstraintError, readStateDocument, statePayloadWithSerial } from "./validation";
 import { commitStateVersionAtSerialTx, nextStateSerialTx } from "./state-commit";
 
 type StateInsert = Omit<typeof stateVersions.$inferInsert, "serial">;
 
-/** Insert the next workspace state serial using an existing transaction. */
+type StateDocument = ReturnType<typeof readStateDocument>;
+
+function terraformSerial(document: StateDocument | null): number | null {
+  const value = document?.parsed?.["serial"];
+  return document?.parsed?.["version"] === 4 && typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : null;
+}
+
+async function alignStateSerial(
+  stored: string | null | undefined,
+  document: StateDocument | null,
+  serial: number,
+): Promise<string | null | undefined> {
+  const original = terraformSerial(document);
+  if (document === null || original === null || original === serial) return stored;
+  return encryptStatePayload(statePayloadWithSerial(document.text, serial));
+}
+
+/** Publish a monotonic serial that matches the Terraform state used by future
+ * plans. Terraform may write several snapshots in one apply, so its final
+ * serial can already be ahead of the controller's next history number. */
 export async function insertStateVersionWithSerialTx(
   transaction: unknown,
   values: Readonly<StateInsert>,
 ): Promise<number> {
   const tx = transaction as typeof db;
-  // The indexer checks the raw document (or the JSON fallback). Verify
-  // a second, distinct representation too when the producer supplied one.
-  if (values.statePayload != null && values.jsonState != null && values.jsonState !== values.statePayload) {
-    decodeStatePayload(values.jsonState);
-  }
-  const serial = await nextStateSerialTx(tx, values.workspaceId);
-  await commitStateVersionAtSerialTx(tx, { ...values, serial });
+  const raw = values.statePayload == null ? null : readStateDocument(values.statePayload);
+  const json =
+    values.jsonState == null
+      ? null
+      : values.jsonState === values.statePayload
+        ? raw
+        : readStateDocument(values.jsonState);
+  const serial = Math.max(await nextStateSerialTx(tx, values.workspaceId), terraformSerial(raw ?? json) ?? 0);
+  // Preserve the producer's exact bytes if the serial already matches. For
+  // equal/older engine serials, normalize just state metadata without rounding
+  // wide resource numbers. A separate terraform show JSON view is not v4 state.
+  const statePayload = await alignStateSerial(values.statePayload, raw, serial);
+  const jsonState =
+    raw !== null && raw === json ? statePayload : await alignStateSerial(values.jsonState, json, serial);
+  await commitStateVersionAtSerialTx(tx, { ...values, statePayload, jsonState, serial });
   return serial;
 }
 

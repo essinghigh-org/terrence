@@ -278,7 +278,8 @@ test("dispatches agent runs through authenticated atomic claim, logs, and comple
         },
       },
     });
-    const appliedState = JSON.stringify({ version: 4, serial: 4, lineage: "agent-lineage", resources: [] });
+    // Terraform can snapshot more than once inside a single apply.
+    const appliedState = JSON.stringify({ version: 4, serial: 5, lineage: "agent-lineage", resources: [] });
     const invalidApplyPlanJsonCompletion = await request(loserAgentId, "/jobs/" + applyData.id + "/complete", {
       fencingToken: applyFencingToken,
       body: {
@@ -528,8 +529,8 @@ test("dispatches agent runs through authenticated atomic claim, logs, and comple
     finalRunPoolId: "pool",
     finalRunPlanImports: 2,
     finalRunApplyImports: 2,
-    finalStateSerial: 4,
-    finalStatePayload: JSON.stringify({ version: 4, serial: 4, lineage: "agent-lineage", resources: [] }),
+    finalStateSerial: 5,
+    finalStatePayload: JSON.stringify({ version: 4, serial: 5, lineage: "agent-lineage", resources: [] }),
     finalLogs: [
       ["plan", "Plan: 2 to import, 0 to add, 0 to change, 0 to destroy."],
       ["apply", "Apply complete! Resources: 2 imported, 0 added, 0 changed, 0 destroyed."],
